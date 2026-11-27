@@ -51,6 +51,14 @@ cat $BLOOM/wallets/<wallet>/policy-updates/latest/approval_challenge.json   # ap
 cp /tmp/policy.json $BLOOM/wallets/<wallet>/policy.json                     # commits once approved
 ```
 
+A destination the policy does not allow is refused when it is staged, with
+the reason, the allowed list and the policy change that fixes it; the owner's
+phone is never involved. Try one unlisted address first to see it. The paying
+account's own address is refused too, allowed or not: a transfer to itself
+has a two-account layout the Broker's transfer verifier rejects, so pay a
+second account you control, or the incinerator
+(`1nc1nerator11111111111111111111111111111111`) if you only want the SOL gone.
+
 ## 4. Send once
 
 ```sh
@@ -66,6 +74,15 @@ the owner the link. **Nothing more has to be written**: Bloom polls the Broker
 every half second and signs and broadcasts the moment the approval is active,
 because a Solana message is valid for only about a minute of block production
 and an agent's second confirm routinely lost that race.
+
+**Devnet gives the owner about 40 s, not a minute.** A blockhash is valid for
+150 blocks, and devnet produces blocks faster than mainnet (roughly 250 a
+minute against mainnet's 130 to 150), so an approval that lands 45 s after
+staging finds the blockhash dead: Bloom refuses to sign it and the entry is
+swept to `failed/` with `restage.md`. Have the phone unlocked and the owner
+ready before you write `send.tx`; a rehearsal that fails this way has shown
+you the sweep, not a bug. Mainnet's window is the minute the agent docs
+describe.
 
 Watch it happen:
 
@@ -100,16 +117,22 @@ receipt; a receipt whose `outcome` is `failed` makes it exit non-zero.
 
 Stage with `new.tx` (which does not ask the owner) and wait about two minutes
 without confirming. The expiry sweep moves the entry to `failed/` with status
-`expired`; `failed/<id>/` then advertises a `restage` sink, and the CLI has it
-as a command:
+`expired` and writes `restage.md` beside it saying what to do; the CLI has
+the same restage as a command:
 
 ```sh
 printf '%s' '{"destination":"<destination address>","lamports":10000000}' > new.tx
 sleep 150
 ls failed/
-cat failed/<id>/intent.json | grep status
+cat failed/<id>/restage.md
 bloom wallet restage <wallet> solana-devnet <id> [--account <n>]
 ```
+
+Then try the other order: stage, wait until the blockhash has expired but
+before the sweep runs (about 70 s), and write `y` to `pending/<id>/confirm`.
+Nothing was approved or signed, so the confirm stages the transfer again
+itself and answers with the replacement's approval link; `bloom wallet
+confirm` prints `Restaged as <replacement>` and the confirm to run next.
 
 The replacement is a fresh entry with the same account, destination and
 amount and a new blockhash. It needs its own approval: confirm it as in
@@ -144,6 +167,14 @@ Run at least twenty with a real phone passkey, varying how quickly the owner
 picks up the phone, and report the miss rate and the approval-latency
 distribution on pm#58. That number decides whether a longer approval window
 (durable nonces) is needed for prompt approvals or only for slow ones.
+
+For scale, the first rehearsal of this guide (2026-12-04, devnet, one owner
+on a phone passkey) made seven attempts: four were never approved inside the
+40 s window, one was approved at 73 s and found the blockhash dead, one at
+18 s was refused by the Broker as a self-transfer (hence the rule in step 3),
+and one approved at 31 s landed. On that one Bloom signed 0.4 s after the
+approval became active and broadcast 0.6 s after it; the finalized receipt
+was written on the next reconciler tick, 5 s after broadcast.
 
 ## What this does not cover
 

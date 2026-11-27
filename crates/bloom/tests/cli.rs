@@ -3056,6 +3056,39 @@ fn wallet_confirm_reports_a_solana_broadcast_by_its_signature() {
     stop_ipc_server(server, server_thread);
 }
 
+/// A Solana entry whose blockhash expired before the owner was asked is
+/// staged again by the confirm itself; the CLI names the replacement and the
+/// confirm to run next, and exits 3 because nothing is signed yet.
+#[test]
+fn wallet_confirm_reports_a_restaged_expired_entry() {
+    let home = fresh_home();
+    let mut files = std::collections::HashMap::new();
+    files.insert(
+        "/alice/0/chains/solana-devnet/outbox/failed/sol-0001/restage_advice.json".to_string(),
+        b"{\"schema\":\"bloom.solana-restage-advice/1\",\"reason\":\"blockhash_expired\",\"replacement_id\":\"sol-0002\"}".to_vec(),
+    );
+    let handler = Arc::new(ServingHandler {
+        files,
+        write_error: HandlerError::ApprovalPending(
+            "wallets/alice/0/chains/solana-devnet/outbox/pending/sol-0002/approval_challenge.json"
+                .into(),
+        ),
+    });
+    let vfs = bloom_vfs::Vfs::builder().mount("wallets", handler).build();
+    let (server, server_thread) = spawn_ipc_server(home.path(), vfs);
+
+    bloom_cmd(home.path())
+        .args(["wallet", "confirm", "alice", "solana-devnet", "sol-0001"])
+        .assert()
+        .code(3)
+        .stdout(predicate::str::contains("Restaged as sol-0002"))
+        .stdout(predicate::str::contains(
+            "Next: bloom wallet confirm alice solana-devnet sol-0002",
+        ));
+
+    stop_ipc_server(server, server_thread);
+}
+
 /// A Solana transfer that landed but failed reports `failed`, not
 /// `reverted`; confirm must not exit 0 for it either.
 #[test]

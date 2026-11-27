@@ -788,6 +788,30 @@ impl SolanaOutbox {
             expired.state = state;
             expired.dir = dir;
             self.rewrite_intent(&expired)?;
+            if state == SolanaOutboxState::Failed {
+                // The entry carried no signature, so nothing can have landed.
+                // Say so beside it, and say how to send the same transfer:
+                // the sweep is the only writer that retires an entry nobody
+                // is watching.
+                self.write_artefact(
+                    &expired.dir,
+                    "restage.md",
+                    format!(
+                        "This transfer expired before it was signed: its blockhash stopped being \
+                         valid at block {} with no owner approval. Nothing was sent.\n\n\
+                         To send it, write `y` to `restage` beside this file, or run \
+                         `bloom wallet restage {} {} {} [--account <n>]` with the account \
+                         number it was staged from: that stages the same account, \
+                         destination and amount again with a fresh blockhash and asks the \
+                         owner anew.\n",
+                        expired.staged.last_valid_block_height,
+                        expired.staged.wallet,
+                        expired.staged.chain,
+                        expired.staged.id,
+                    )
+                    .as_bytes(),
+                )?;
+            }
             count += 1;
         }
         Ok(count)

@@ -3676,6 +3676,9 @@ enum ConfirmProjection {
         /// `reverted`.
         solana: bool,
     },
+    /// A Solana entry whose blockhash expired before the owner was asked was
+    /// staged again; `replacement` is the entry to confirm now.
+    Restaged { replacement: String },
 }
 
 fn unix_now_ms() -> u128 {
@@ -3742,6 +3745,23 @@ async fn confirm_projection(
             return Some(ConfirmProjection::Broadcast {
                 tx_hash: signature.to_string(),
                 solana: true,
+            });
+        }
+    }
+    // A Solana entry that expired before the owner was asked was staged again
+    // by the confirm itself; the expired entry names its replacement.
+    let advice_path = format!(
+        "/wallets/{wallet}/{account}/chains/{chain}/outbox/failed/{id}/restage_advice.json"
+    );
+    if let Ok(bytes) = ipc_read(endpoint, &advice_path).await {
+        let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+        if let Some(replacement) = value
+            .get("replacement_id")
+            .and_then(serde_json::Value::as_str)
+            && !replacement.trim().is_empty()
+        {
+            return Some(ConfirmProjection::Restaged {
+                replacement: replacement.to_string(),
             });
         }
     }
@@ -3916,6 +3936,9 @@ fn confirm_context_note(projection: &ConfirmProjection) -> Option<String> {
         )),
         ConfirmProjection::Broadcast { tx_hash, .. } => Some(format!(
             "this entry was already broadcast as {tx_hash}; the failed request may be a repeat"
+        )),
+        ConfirmProjection::Restaged { replacement } => Some(format!(
+            "this entry expired unsigned and was staged again as {replacement}"
         )),
     }
 }
@@ -5729,6 +5752,28 @@ async fn wallet_confirm(
             println!("Already broadcast: {tx_hash}");
             println!("Entry: wallets/{wallet}/{account}/chains/{chain}/outbox/sent/{id}");
             print_receipt(client_endpoint, &wallet, account, &chain, &id, *solana).await
+        }
+        // The blockhash expired before the owner was asked, so the confirm
+        // staged the same transfer again and asked for the replacement; this
+        // entry is finished, the replacement is what waits for approval.
+        (_, Some(ConfirmProjection::Restaged { replacement })) if !is_cancel => {
+            let account_flag = if account == 0 {
+                String::new()
+            } else {
+                format!(" --account {account}")
+            };
+            println!(
+                "Restaged as {replacement}: the blockhash expired before the owner was asked, so the same transfer was staged again with a fresh one."
+            );
+            println!("Next: bloom wallet confirm {wallet} {chain} {replacement}{account_flag}");
+            EXIT_CODE_OVERRIDE.store(EXIT_APPROVAL_PENDING, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+        // A cancel that went through: the expired entry is already retired,
+        // and its replacement is untouched by this write.
+        (Ok(_), Some(ConfirmProjection::Restaged { replacement })) => {
+            println!("Discarded entry {id}; its replacement {replacement} is still pending.");
+            Ok(())
         }
         (Err((_, error)), Some(context)) => {
             if let Some(note) = confirm_context_note(context) {

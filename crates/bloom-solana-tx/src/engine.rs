@@ -120,6 +120,16 @@ pub enum EngineError {
     Signer(String),
     #[error("invalid transfer: {0}")]
     Invalid(String),
+    /// The staged blockhash can no longer be included: the cluster's block
+    /// height has passed its last valid height. Typed so a caller can tell
+    /// "stage it again" from every other refusal.
+    #[error(
+        "staged blockhash expired at block height {last_valid_block_height}; current block height is {current}; restage the transfer"
+    )]
+    BlockhashExpired {
+        last_valid_block_height: u64,
+        current: u64,
+    },
 }
 
 /// Orchestrates the native SOL transfer lifecycle.
@@ -176,9 +186,10 @@ impl SolanaTransferEngine {
     ) -> Result<u64, EngineError> {
         let current = self.client.get_block_height().await?;
         if current > last_valid_block_height {
-            return Err(EngineError::Invalid(format!(
-                "staged blockhash expired at block height {last_valid_block_height}; current block height is {current}; restage the transfer"
-            )));
+            return Err(EngineError::BlockhashExpired {
+                last_valid_block_height,
+                current,
+            });
         }
         Ok(current)
     }
