@@ -634,11 +634,13 @@ async fn solana_expired_blockhash_fails_closed_then_restages() -> Result<()> {
         "    first confirm prepared the approval: {}",
         first.unwrap_err()
     );
-    daemon
-        .vfs
-        .write(&confirm_t2, b"y\n")
-        .await
-        .map_err(|e| anyhow!("second confirm of T2: {e}"))?;
+    // Bloom also sends T2 itself as soon as it sees the approval active, so
+    // this confirm either sends it or learns that it was already sent.
+    match daemon.vfs.write(&confirm_t2, b"y\n").await {
+        Ok(()) => {}
+        Err(error) if error.to_string().contains("no longer pending") => {}
+        Err(error) => return Err(anyhow!("second confirm of T2: {error}")),
+    }
     println!("    second confirm accepted");
 
     // Exactly one signing call happened across the whole test — for T2 only.

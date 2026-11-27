@@ -2988,8 +2988,11 @@ fn reconcile_approval_challenge(
         (None, None) => "write retry_body to retry_path".into(),
     };
     let direct = petal.is_none() && command.is_none();
+    // A native Solana transfer is signed and sent by Bloom itself once the
+    // owner approves, so its challenge says so instead of asking for a retry.
+    let sends_on_approval = challenge["sends_on_approval"] == true;
     let (state, mut next) = match live {
-        Some(status) => approval_next_step(status.state, &retry, direct),
+        Some(status) => approval_next_step(status.state, &retry, direct, sends_on_approval),
         None => (
             "unknown",
             format!(
@@ -3027,17 +3030,22 @@ fn reconcile_approval_challenge(
 
 /// What the approval's live Broker state means for the agent holding the
 /// challenge, as `(state, next)`. `retry` says how to retry the confirm;
-/// `direct` means it is the entry's own confirm, which waits over IPC.
+/// `direct` means it is the entry's own confirm, which waits over IPC;
+/// `sends_on_approval` means Bloom itself signs and sends the entry as soon
+/// as the approval is active, so no retry is needed to finish it.
 fn approval_next_step(
     state: bloom_broker_api::ApprovalLifecycleState,
     retry: &str,
     direct: bool,
+    sends_on_approval: bool,
 ) -> (&'static str, String) {
     use bloom_broker_api::ApprovalLifecycleState as S;
     match state {
         S::Prepared | S::AwaitingCeremony => (
             "awaiting_ceremony",
-            if direct {
+            if sends_on_approval {
+                "Show ceremony_url to the owner. Bloom signs and sends this transfer itself the moment they approve, so nothing more has to be written: the entry's intent.json status turns `sent` and its receipt.json follows. To block until then, write retry_body to retry_path (on a mount that write is denied until they approve). Neither starts a new ceremony. Stop when ceremony_expires_at_ms passes and tell the owner.".into()
+            } else if direct {
                 "Show ceremony_url to the owner. Write retry_body to retry_path right away, without waiting for their reply: it waits for their approval and sends. It starts no new ceremony. Stop when ceremony_expires_at_ms passes and tell the owner.".into()
             } else {
                 format!("Give ceremony_url to the owner. As soon as they approve, {retry}. Until then a retry only reports the approval as still pending. If the owner declines, this state becomes cancelled; at ceremony_expires_at_ms it becomes expired. Either way, stop and tell the owner.")
@@ -3045,7 +3053,11 @@ fn approval_next_step(
         ),
         S::Active => (
             "active",
-            format!("The owner approved. Now {retry} to sign and broadcast."),
+            if sends_on_approval {
+                format!("The owner approved and Bloom is signing and sending it now. Read the entry's intent.json: once its status is `sent`, read its receipt.json. If it stays pending, last_error.json beside it says why; then {retry}.")
+            } else {
+                format!("The owner approved. Now {retry} to sign and broadcast.")
+            },
         ),
         S::Exhausted => (
             "exhausted",

@@ -895,8 +895,15 @@ async fn await_approval(
             } else {
                 url.to_owned()
             };
+            // A native Solana transfer is sent by Bloom itself the moment the
+            // owner approves; writing confirm again only waits for that.
+            let then = if challenge["sends_on_approval"] == true {
+                "Bloom signs and sends it the moment they approve: read the entry's intent.json for `sent`, or write confirm again to keep waiting."
+            } else {
+                "Write confirm again: it waits for their approval, then sends."
+            };
             return Err(WriteError::Approval(format!(
-                "permission denied: owner approval required: {link} . Write confirm again: it waits for their approval, then sends."
+                "permission denied: owner approval required: {link} . {then}"
             )));
         }
         first = false;
@@ -1157,6 +1164,50 @@ mod tests {
         assert_eq!(
             changes(&after[..2], &after[..1]),
             "1.5 ETH, 0 USDC (-51144.0333)"
+        );
+    }
+
+    /// A pending Solana entry: the first confirm prepares the owner's
+    /// ceremony, and Bloom itself sends the entry once they approve.
+    #[derive(Default)]
+    struct SendsOnApproval(AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl Handler for SendsOnApproval {
+        async fn lookup(&self, p: &VfsPath) -> Result<Entry, HandlerError> {
+            Ok(Entry::file(p.segments().last().unwrap()))
+        }
+        async fn read(&self, p: &VfsPath) -> Result<Vec<u8>, HandlerError> {
+            if self.0.load(Ordering::SeqCst) == 0 {
+                return Err(HandlerError::not_found(p.to_string_path()));
+            }
+            Ok(br#"{"approval_id":"a1","state":"awaiting_ceremony","ceremony_url":"http://localhost/c/sol","sends_on_approval":true}"#.to_vec())
+        }
+        async fn write(&self, _p: &VfsPath, _data: &[u8]) -> Result<(), HandlerError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(HandlerError::ApprovalPending(
+                "wallets/w/0/chains/sol/outbox/pending/tx-1/approval_challenge.json".into(),
+            ))
+        }
+    }
+
+    /// The link for a transfer Bloom sends on approval says so, instead of
+    /// asking for a second confirm as the only way to send.
+    #[tokio::test]
+    async fn a_solana_confirm_says_bloom_sends_on_approval() {
+        let vfs = Vfs::builder()
+            .mount("wallets", Arc::new(SendsOnApproval::default()))
+            .build();
+        let path = VfsPath::parse("/wallets/w/0/chains/sol/outbox/pending/tx-1/confirm").unwrap();
+        let Err(WriteError::Approval(message)) =
+            write(&vfs, &path, b"y", Duration::from_secs(50), &|| false, true).await
+        else {
+            panic!("the first confirm must report the approval link");
+        };
+        assert!(
+            message.contains("http://localhost/c/sol")
+                && message.contains("Bloom signs and sends it the moment they approve"),
+            "{message}"
         );
     }
 

@@ -243,6 +243,17 @@ fn step(n: &str, msg: &str) {
     println!("\n=== {n} :: {msg}");
 }
 
+/// Bloom sends an approved Solana transfer itself the moment the Broker
+/// reports the approval active, so a confirm written just after approval
+/// either sends the entry or is told that it was already sent.
+async fn confirm_or_already_sent(daemon: &Daemon, confirm: &VfsPath) -> Result<()> {
+    match daemon.vfs.write(confirm, b"y\n").await {
+        Ok(()) => Ok(()),
+        Err(error) if error.to_string().contains("no longer pending") => Ok(()),
+        Err(error) => Err(anyhow!("confirm: {error}")),
+    }
+}
+
 // ------------------------------------------------------------------ main ---
 
 #[tokio::test(flavor = "multi_thread")]
@@ -487,13 +498,11 @@ async fn solana_full_stage_confirm_flow() -> Result<()> {
     }
 
     // 8. Owner completes the ceremony; retry confirms, signs, broadcasts.
+    //    Bloom also sends the entry itself as soon as it sees the approval
+    //    active, so the retry may instead learn that it was already sent.
     step("8", "owner approves; confirm again -> sign + broadcast");
     broker.approval_active.store(true, Ordering::SeqCst);
-    daemon
-        .vfs
-        .write(&confirm, b"y\n")
-        .await
-        .map_err(|e| anyhow!("second confirm: {e}"))?;
+    confirm_or_already_sent(&daemon, &confirm).await?;
     println!("    confirm accepted");
 
     let sent = daemon

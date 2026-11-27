@@ -95,6 +95,39 @@ blockheight, and live cluster genesis; runs signature-verifying simulation over
 the exact transaction bytes; and requires `sendTransaction` to return the
 same signature before advancing durable state.
 
+## Approval completion is Machine's job, not the agent's
+
+The approval binds the exact message bytes, blockhash included, and the
+Broker approval expires about a minute after it is prepared, so everything
+between the owner's approval and `sendTransaction` competes with the blockhash
+window. An agent that has to notice the approval and write `confirm` again
+routinely loses that race, and the owner is asked to approve the same transfer
+twice (#259 records the mainnet evidence).
+
+Machine therefore finishes the confirm itself. When a `confirm` prepares a
+ceremony, the wallets handler writes the public `approval_challenge.json`
+(with `sends_on_approval: true`) and starts a completer for that approval id.
+The completer polls the Broker's approval status every 500 ms until the
+ceremony or the blockhash window closes, the approval reaches a terminal
+state, the entry leaves `pending/`, or a later confirm replaced the ceremony
+it watches. The moment the Broker reports the approval active it runs the
+same sign-and-broadcast path a repeated `confirm` would, so no signing or
+broadcast rule is bypassed; it only removes the agent's round trip. On a
+refusal it records `last_error.json` beside the entry, because it has no
+caller to report to.
+
+Two properties make the repeated `confirm` harmless while a completer runs:
+`SolanaTransferEngine::sign` holds the entry's operation lock, and it returns
+an already recorded signature instead of asking the Broker to sign a second
+time (which the Broker would refuse as a replay of a used approval). A
+confirm that arrives after the entry has been sent is answered with where the
+entry now is, and an IPC confirm that was waiting on the approval returns
+success when the entry reaches `sent/` meanwhile.
+
+This does not lengthen the window itself. A multi-minute ceremony still needs
+the approval decoupled from the blockhash (durable nonces or a normalized
+binding), which is tracked in #259 and pm#58.
+
 ## Provenance and operator configuration
 
 The provenance catalog gains a `solana.transfer.confirm` entry

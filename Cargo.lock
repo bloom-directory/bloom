@@ -3033,6 +3033,7 @@ dependencies = [
  "bloom-update",
  "bloom-watch",
  "bs58",
+ "ed25519-dalek",
  "fs2",
  "futures",
  "hex",

@@ -35,8 +35,18 @@ struct SimulationArtifact<'a> {
     logs: &'a Option<Vec<String>>,
 }
 
-/// Default approval/signing TTL for a staged transfer (ms).
-const SIGN_TTL_MS: u64 = 60_000;
+/// Approval and signing TTL for a staged transfer (ms). The Signer clamps the
+/// owner's ceremony to it, so it is how long the approval page stays open.
+///
+/// It is set from the other clock, the blockhash: 150 blocks at the real
+/// 400–480 ms block time are 60–72 s from staging, and `confirm` usually
+/// follows staging within seconds. A 60 s approval could therefore close the
+/// ceremony while the transfer was still signable; 90 s cannot. It never
+/// lets a dead blockhash through: [`SolanaTransferEngine::sign`] and
+/// [`SolanaTransferEngine::broadcast`] both re-check the live block height.
+/// Lengthening it further changes nothing, because the blockhash window is
+/// the binding clock (see pm#58 and bloom#259 for the decoupling designs).
+const SIGN_TTL_MS: u64 = 90_000;
 
 /// Conservative estimate of Solana's per-slot duration, used only to turn a
 /// block-height-denominated blockhash validity window into a wall-clock
@@ -424,6 +434,13 @@ impl SolanaTransferEngine {
     /// owns the deterministic signature. On
     /// `ApprovalRequired` the ceremony details are returned and the entry
     /// stays pending for a retry with the returned `approval_id`.
+    ///
+    /// Signing holds the entry's operation lock, so it is serialized against
+    /// a concurrent confirm, cancel, restage or broadcast of the same entry.
+    /// A signature already recorded for the entry is returned as `Signed`
+    /// without asking the Broker again: that signature was the approval's
+    /// single use, and a second request would be refused as a replay even
+    /// though the signed bytes are ready to broadcast.
     pub async fn sign(
         &self,
         wallet: &str,
@@ -433,16 +450,31 @@ impl SolanaTransferEngine {
         approval_id: Option<Digest32>,
         now_ms: u128,
     ) -> Result<SolanaSignOutcome, EngineError> {
+        let operation_lock = self.operation_lock(wallet, id);
+        let _operation_guard = operation_lock.lock().await;
         let entry =
             self.outbox
                 .read_in_state(wallet, &self.chain, id, SolanaOutboxState::Pending)?;
-        self.require_fresh_blockhash(entry.staged.last_valid_block_height)
-            .await?;
         let message = base64::engine::general_purpose::STANDARD
             .decode(&entry.staged.message_b64)
             .map_err(|e| EngineError::Invalid(format!("message base64: {e}")))?;
         validate_staged_message(&entry.staged, fee_payer, &message)?;
         validate_staged_account(&entry.staged, account_key_ref.as_ref())?;
+        if let Some(recorded) = self.outbox.recorded_signature(&entry)? {
+            let signature: [u8; 64] = bs58::decode(&recorded)
+                .into_vec()
+                .map_err(|e| EngineError::Invalid(format!("signature base58: {e}")))?
+                .try_into()
+                .map_err(|_| EngineError::Invalid("signature must be 64 bytes".into()))?;
+            if !verify_signature(fee_payer, &message, &signature) {
+                return Err(EngineError::Invalid(
+                    "recorded signature does not verify over the staged message".into(),
+                ));
+            }
+            return Ok(SolanaSignOutcome::Signed { signature });
+        }
+        self.require_fresh_blockhash(entry.staged.last_valid_block_height)
+            .await?;
         let canonical_plan_facts = serde_jcs::to_vec(&entry.staged)
             .map_err(|e| EngineError::Invalid(format!("canonical plan facts: {e}")))?;
         let plan_facts_digest = Digest32::from_bytes(Sha256::digest(&canonical_plan_facts).into());
@@ -500,13 +532,23 @@ impl SolanaTransferEngine {
         let entry =
             self.outbox
                 .read_in_state(wallet, &self.chain, id, SolanaOutboxState::Pending)?;
-        let observed_genesis = self.client.verify_genesis().await?;
+        // Both preflight reads must pass before anything is written, and
+        // neither depends on the other, so they are issued together: after
+        // the owner approves, every round trip to the cluster is time the
+        // blockhash has left. The genesis result is still judged first, so a
+        // wrong cluster is reported as such even when the window has closed.
+        let (observed_genesis, block_height) = tokio::join!(
+            self.client.verify_genesis(),
+            self.require_fresh_blockhash(entry.staged.last_valid_block_height),
+        );
+        let observed_genesis = observed_genesis?;
         if observed_genesis != entry.staged.genesis_hash {
             return Err(EngineError::Invalid(format!(
                 "live cluster genesis {} differs from staged genesis {}",
                 observed_genesis, entry.staged.genesis_hash
             )));
         }
+        let block_height = block_height?;
         let signature_b58 = self
             .outbox
             .recorded_signature(&entry)?
@@ -530,9 +572,6 @@ impl SolanaTransferEngine {
                 "recorded signature does not verify over the staged message".into(),
             ));
         }
-        let block_height = self
-            .require_fresh_blockhash(entry.staged.last_valid_block_height)
-            .await?;
         let tx_bytes = assemble_transaction(&message, &signature)
             .map_err(|e| EngineError::Invalid(e.to_string()))?;
         let tx_b64 = base64::engine::general_purpose::STANDARD.encode(&tx_bytes);
