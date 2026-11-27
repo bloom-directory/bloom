@@ -187,7 +187,13 @@ fn mount_write_path_uses_wallet_signer(path: &VfsPath) -> bool {
             && chains == "chains"
             && outbox == "outbox"
             && pending == "pending"
-            && matches!(action.as_str(), "cancel" | "replace") =>
+            // `cancel` reaches the handler like `confirm`: an EVM cancel is
+            // gated there by the owner's Broker approval, a Solana cancel is a
+            // local outbox transition that signs nothing, and the CLI already
+            // reaches the same handler without this lane. Only `replace`
+            // stays out, since the mount cannot carry its fee-repair body
+            // through the IPC admission check.
+            && action == "replace" =>
         {
             true
         }
@@ -2498,6 +2504,10 @@ mod tests {
             "/wallets/minnow/sealed-approvals/approval-id/revoke",
             "/wallets/minnow/sealed-approvals/revoke_all",
             "/requests/pending/req_1/confirm",
+            // Cancel reaches the handler as confirm does; a Solana cancel is
+            // a local transition and an EVM one is gated by Broker there.
+            "/wallets/minnow/0/chains/polygon/outbox/pending/0001/cancel",
+            "/wallets/minnow/0/chains/solana-devnet/outbox/pending/sol-1/cancel",
         ] {
             let p = VfsPath::parse(path).unwrap();
             assert!(!mount_write_path_uses_wallet_signer(&p), "{path}");
@@ -2507,7 +2517,6 @@ mod tests {
             "/wallets/minnow/sign/message",
             "/wallets/minnow/sign/hash",
             "/wallets/minnow/sign/typed_data",
-            "/wallets/minnow/0/chains/polygon/outbox/pending/0001/cancel",
             "/wallets/minnow/0/chains/polygon/outbox/pending/0001/replace",
         ] {
             let p = VfsPath::parse(path).unwrap();

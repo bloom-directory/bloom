@@ -141,13 +141,13 @@ step 4. Approval and signature state never carry over from the expired entry.
 ## 7. Cancel
 
 A pending entry that was never broadcast is discarded locally; no signature,
-no ceremony:
+no ceremony. From the mount, over IPC or from the CLI:
 
 ```sh
+printf 'y' > pending/<id>/cancel
+: > pending/<id>/cancel                            # refused: an empty body never cancels
 bloom wallet cancel <wallet> solana-devnet <id> [--account <n>]
 ```
-
-Writing `cancel` to the entry's `confirm` does the same through the mount.
 
 ## 8. Record the timing
 

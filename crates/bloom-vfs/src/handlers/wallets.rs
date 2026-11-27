@@ -5034,6 +5034,16 @@ impl WalletsHandler {
             // a successful cancel can never race an on-chain submission.
             [state, id, fname] if state == "pending" && fname == "cancel" => {
                 self.write_permit()?;
+                // A mount creates the sink with an empty write before the
+                // body arrives; only the body may discard the entry.
+                let cancel_text = std::str::from_utf8(data)
+                    .map_err(|_| HandlerError::invalid("non-utf8 cancel content"))?
+                    .trim();
+                if cancel_text.is_empty() {
+                    return Err(HandlerError::invalid(
+                        "cancel requires non-empty content (e.g. 'y')",
+                    ));
+                }
                 self.solana_pending_entry(engine, wallet, chain, id, &pinned)?;
                 engine
                     .cancel(wallet, id)
@@ -9901,6 +9911,63 @@ value = "0""#,
             .read_in_state("alice", "solana-devnet", &id, pending)
             .unwrap();
         assert!(entry.dir.join(CONFIRM_ERROR_FILE).exists());
+        assert_eq!(broker.signs.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// Cancel from a mount or IPC: the `cancel` sink discards an unsigned
+    /// entry locally on a body, and never on the empty write a mount makes
+    /// when it creates the file.
+    #[tokio::test]
+    async fn solana_cancel_sink_needs_a_body_and_discards_locally() {
+        let node = spawn_solana_node().await;
+        let broker = std::sync::Arc::new(SolanaApprovingBroker::new());
+        let (projection, _, _) =
+            bip39_projection_with_solana_account0(Address::repeat_byte(0x11), &broker.pubkey());
+        let (handler, outbox, _tmp) =
+            solana_handler_with_projection(projection, node, broker.clone());
+        let outbox_path = "/alice/0/chains/solana-devnet/outbox";
+        handler
+            .write(
+                &VfsPath::parse(&format!("{outbox_path}/new.tx")).unwrap(),
+                serde_json::to_vec(&serde_json::json!({
+                    "destination": bs58::encode([0xbbu8; 32]).into_string(),
+                    "lamports": 1_000_000
+                }))
+                .unwrap()
+                .as_slice(),
+            )
+            .await
+            .unwrap();
+        let pending = bloom_solana_tx::outbox::SolanaOutboxState::Pending;
+        let id = outbox
+            .list("alice", "solana-devnet", pending)
+            .unwrap()
+            .remove(0);
+        let cancel = VfsPath::parse(&format!("{outbox_path}/pending/{id}/cancel")).unwrap();
+
+        let error = handler.write(&cancel, b"").await.unwrap_err();
+        assert!(
+            matches!(&error, HandlerError::Invalid(message) if message.contains("non-empty")),
+            "{error:?}"
+        );
+        assert_eq!(
+            outbox.list("alice", "solana-devnet", pending).unwrap(),
+            vec![id.clone()]
+        );
+
+        handler.write(&cancel, b"y\n").await.unwrap();
+        let cancelled = outbox
+            .read_in_state(
+                "alice",
+                "solana-devnet",
+                &id,
+                bloom_solana_tx::outbox::SolanaOutboxState::Failed,
+            )
+            .unwrap();
+        assert_eq!(
+            cancelled.staged.status,
+            bloom_solana_tx::SolanaTxStatus::Cancelled
+        );
         assert_eq!(broker.signs.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
