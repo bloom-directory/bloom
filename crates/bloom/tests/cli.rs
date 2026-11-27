@@ -3030,7 +3030,7 @@ fn wallet_confirm_reports_a_solana_broadcast_by_its_signature() {
     );
     files.insert(
         "/alice/0/chains/solana-devnet/outbox/sent/sol-0001/broadcast_attempted.json".to_string(),
-        b"{\"signature\":\"5SigSigSig\"}".to_vec(),
+        b"{\"signature\":\"5SigSigSig\",\"explorer_url\":\"https://explorer.solana.com/tx/5SigSigSig?cluster=devnet\"}".to_vec(),
     );
     files.insert(
         "/alice/0/chains/solana-devnet/outbox/sent/sol-0001/receipt.json".to_string(),
@@ -3048,6 +3048,9 @@ fn wallet_confirm_reports_a_solana_broadcast_by_its_signature() {
         .assert()
         .success()
         .stdout(predicate::str::contains("Already broadcast: 5SigSigSig"))
+        .stdout(predicate::str::contains(
+            "Explorer: https://explorer.solana.com/tx/5SigSigSig?cluster=devnet",
+        ))
         .stdout(predicate::str::contains("outbox/sent/sol-0001"))
         .stdout(predicate::str::contains(
             "\"confirmation_status\":\"finalized\"",

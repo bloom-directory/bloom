@@ -3662,6 +3662,7 @@ const PUBLIC_SOLANA_OUTBOX_ARTIFACTS: &[&str] = &[
     "restage_advice.json",
     "restage.md",
     bloom_solana_tx::types::UNRESOLVED_FILE,
+    bloom_solana_tx::types::CONFIRMATION_FILE,
     CONFIRM_ERROR_FILE,
 ];
 

@@ -246,6 +246,64 @@ async fn processed_signature_stays_unreconciled() {
             .unwrap()
             .is_none()
     );
+    // The cluster's non-final view is published beside the entry, so a
+    // reader sees the transfer landing before the receipt exists.
+    let sent = outbox.read("alice", "solana-devnet", "0001-00001").unwrap();
+    let confirmation: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(sent.dir.join(bloom_solana_tx::types::CONFIRMATION_FILE)).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(confirmation["confirmation_status"], "processed");
+    assert_eq!(confirmation["slot"], 42);
+    assert_eq!(confirmation["signature"], s.signature.as_deref().unwrap());
+}
+
+/// A finalized receipt on a cluster Bloom pins links the explorer; a local
+/// validator has none to link.
+#[tokio::test]
+async fn a_finalized_receipt_links_the_explorer_for_a_pinned_cluster() {
+    let endpoint = spawn_status_stub(Some(32), false, true, 2).await;
+    let dir = TempDir::new().unwrap();
+    let outbox = SolanaOutbox::new(dir.path().join("outbox")).unwrap();
+    let s = sent_entry("0001-00001");
+    outbox.write_pending(&s, "plan").unwrap();
+    let entry = outbox.read("alice", "solana-devnet", "0001-00001").unwrap();
+    outbox
+        .write_broadcast_attempt(&entry, s.signature.as_deref().unwrap(), b"raw", 1)
+        .unwrap();
+    outbox.transition(&entry, SolanaOutboxState::Sent).unwrap();
+
+    let registry = SolanaChainRegistry::new();
+    registry.add(
+        SolanaClient::build(&SolanaSpec {
+            name: "solana-devnet".into(),
+            endpoints: vec![EndpointSpec {
+                url: endpoint,
+                weight: 100,
+                cu_per_sec: None,
+                max_rps: None,
+                http_only: false,
+            }],
+            expected_genesis_base58: Some(bloom_proto::chain::SOLANA_DEVNET_GENESIS_HASH.into()),
+        })
+        .unwrap(),
+    );
+    let reconciler = SolanaReconciler::new(outbox.clone(), registry, audit(&dir));
+    assert_eq!(reconciler.tick().await, 1);
+    let receipt = outbox
+        .read_receipt("alice", "solana-devnet", "0001-00001")
+        .unwrap()
+        .expect("finalized receipt");
+    assert_eq!(
+        receipt.explorer_url.as_deref(),
+        Some(
+            format!(
+                "https://explorer.solana.com/tx/{}?cluster=devnet",
+                s.signature.as_deref().unwrap()
+            )
+            .as_str()
+        )
+    );
 }
 
 /// Every endpoint answering `null` after the window does not prove the

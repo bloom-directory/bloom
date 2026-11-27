@@ -100,18 +100,21 @@ approves. The owner is never asked twice for one transfer.
 ## 5. Read the result
 
 Bloom writes `receipt.json` only at **finality**, about 13 s after the
-transfer lands, and its reconciler polls on top of that. Expect the receipt
-15 to 30 s after broadcast:
+transfer lands. Its reconciler polls every 5 s and publishes the cluster's
+view in the meantime, so expect `confirmation.json` within seconds and the
+receipt 15 to 20 s after broadcast:
 
 ```sh
-cat latest/broadcast_attempted.json                # the signature
-cat latest/receipt.json                            # outcome, slot, confirmation_status
+cat latest/broadcast_attempted.json                # the signature and explorer_url
+cat latest/confirmation.json                       # processed / confirmed, slot
+cat latest/receipt.json                            # outcome, slot, confirmation_status, explorer_url
 ```
 
-Look the signature up at `https://explorer.solana.com/tx/<signature>?cluster=devnet`.
+Open the `explorer_url` (`https://explorer.solana.com/tx/<signature>?cluster=devnet`).
 From the CLI, `bloom wallet confirm <wallet> solana-devnet <id>` reports an
-already sent entry by its signature and waits up to 35 s for the finalized
-receipt; a receipt whose `outcome` is `failed` makes it exit non-zero.
+already sent entry by its signature with the explorer link and waits up to
+35 s for the finalized receipt; a receipt whose `outcome` is `failed` makes it
+exit non-zero.
 
 ## 6. Let one expire, then restage it
 

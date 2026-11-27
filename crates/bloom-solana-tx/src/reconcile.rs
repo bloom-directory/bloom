@@ -16,7 +16,17 @@ use sha2::Digest as _;
 use tokio::sync::oneshot;
 
 use crate::outbox::{OutboxError, SolanaOutbox};
-use crate::types::{RECEIPT_FILE, SolanaReceipt, UNRESOLVED_FILE};
+use crate::types::{
+    CONFIRMATION_FILE, CONFIRMATION_SCHEMA, RECEIPT_FILE, SolanaConfirmation, SolanaReceipt,
+    UNRESOLVED_FILE,
+};
+
+/// How often sent transfers are polled. A Solana transfer is confirmed within
+/// a second or two of landing and final about 13 s later; polling every five
+/// seconds keeps `confirmation.json` and the receipt close behind the cluster
+/// at the cost of one `getSignatureStatuses` call per tick, batched over
+/// every unreconciled entry.
+const POLL_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Polls sent transfers and records their on-chain outcome.
 pub struct SolanaReconciler {
@@ -31,7 +41,7 @@ impl SolanaReconciler {
         Self {
             outbox,
             chains,
-            interval: Duration::from_secs(15),
+            interval: POLL_INTERVAL,
             audit,
         }
     }
@@ -127,31 +137,77 @@ impl SolanaReconciler {
                 .iter()
                 .find(|s| s.confirmation_status.as_deref() == Some("finalized"))
             {
-                return self.write_outcome_receipt(entry, status);
+                return self.write_outcome_receipt(chain, entry, status);
             }
-            if !observed.is_empty() {
+            if let Some(status) = observed.first() {
                 // Seen but not yet finalized; a receipt stays terminal-only.
+                self.write_confirmation(entry, status)?;
                 return Ok(None);
             }
             // No endpoint reports it, but RPC history can miss a landed
             // transaction, so absence never becomes a failed receipt. The
             // entry stays `sent`; tell the operator how to settle it.
-            self.write_unresolved_notice(entry, current_height)?;
+            self.write_unresolved_notice(chain, entry, current_height)?;
             return Ok(None);
         };
 
         // `processed` and `confirmed` are forkable observations. A durable
-        // receipt is terminal state, so wait until the cluster reports finality.
+        // receipt is terminal state, so wait until the cluster reports finality;
+        // meanwhile say what the cluster sees, so a reader is not left with a
+        // bare `sent` for the half minute finality takes.
         if status.confirmation_status.as_deref() != Some("finalized") {
+            self.write_confirmation(entry, &status)?;
             return Ok(None);
         }
-        self.write_outcome_receipt(entry, &status)
+        self.write_outcome_receipt(chain, entry, &status)
+    }
+
+    /// Record the cluster's latest non-final view of a sent transfer. Not an
+    /// audited effect: it is overwritten as the view changes and superseded
+    /// by the receipt, which is the only audited projection.
+    fn write_confirmation(
+        &self,
+        entry: &crate::types::SolanaSentEntry,
+        status: &bloom_solana::SignatureStatus,
+    ) -> Result<(), OutboxError> {
+        // The view usually holds for several ticks; rewrite only on a change.
+        let sent = self.outbox.read_in_state(
+            &entry.wallet,
+            &entry.chain,
+            &entry.id,
+            crate::outbox::SolanaOutboxState::Sent,
+        )?;
+        if let Ok(bytes) = std::fs::read(sent.dir.join(CONFIRMATION_FILE))
+            && let Ok(previous) = serde_json::from_slice::<SolanaConfirmation>(&bytes)
+            && previous.slot == status.slot
+            && previous.confirmation_status == status.confirmation_status
+            && previous.err == status.err
+        {
+            return Ok(());
+        }
+        let confirmation = SolanaConfirmation {
+            schema: CONFIRMATION_SCHEMA.to_string(),
+            signature: entry.signature.clone(),
+            slot: status.slot,
+            confirmation_status: status.confirmation_status.clone(),
+            err: status.err.clone(),
+            observed_at_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_millis() as u64)
+                .unwrap_or(0),
+        };
+        self.outbox.write_sent_sibling(
+            entry,
+            CONFIRMATION_FILE,
+            &serde_json::to_vec_pretty(&confirmation)?,
+        )
     }
 
     /// Publish `unresolved.md` once for a transfer no endpoint reports after
     /// its blockhash expired.
     fn write_unresolved_notice(
         &self,
+        chain: &SolanaClient,
         entry: &crate::types::SolanaSentEntry,
         current_height: u64,
     ) -> Result<(), OutboxError> {
@@ -164,12 +220,17 @@ impl SolanaReconciler {
         if sent.dir.join(UNRESOLVED_FILE).exists() {
             return Ok(());
         }
+        let explorer = chain
+            .configured_genesis()
+            .and_then(|genesis| crate::types::explorer_url(genesis, &entry.signature))
+            .map(|url| format!(" ({url})"))
+            .unwrap_or_default();
         let text = format!(
             "Unresolved: no configured RPC reports signature `{signature}`, and its \
 blockhash expired at block height {last_valid} (observed {current_height}).\n\n\
 This does not prove the transfer failed. RPC history can miss a landed \
 transaction, so Bloom will not mark it failed or restage it.\n\n\
-Look up `{signature}` in a block explorer or an archival RPC for this chain.\n\
+Look up `{signature}` in a block explorer{explorer} or an archival RPC for this chain.\n\
 - If it landed, the payment is done: do not pay again. Bloom records the receipt \
 once a configured RPC reports it.\n\
 - If it did not land, it can no longer land. Stage a new transfer to pay again. \
@@ -184,6 +245,7 @@ This entry stays in `sent` as a record.\n",
     /// Record a receipt from a finalized on-chain observation.
     fn write_outcome_receipt(
         &self,
+        chain: &SolanaClient,
         entry: &crate::types::SolanaSentEntry,
         status: &bloom_solana::SignatureStatus,
     ) -> Result<Option<SolanaReceipt>, OutboxError> {
@@ -198,6 +260,9 @@ This entry stays in `sent` as a record.\n",
             slot: Some(status.slot),
             err: status.err.clone(),
             confirmation_status: status.confirmation_status.clone(),
+            explorer_url: chain
+                .configured_genesis()
+                .and_then(|genesis| crate::types::explorer_url(genesis, &entry.signature)),
         };
         let bytes = serde_json::to_vec_pretty(&receipt)?;
         self.project_receipt(entry, &bytes)?;
