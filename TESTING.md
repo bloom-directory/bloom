@@ -102,12 +102,16 @@ SOLANA_VALIDATOR_HTTP=http://127.0.0.1:8899 \
   --ignored --nocapture
 cargo test -p bloom-it --locked --test solana_workflow -- --ignored --nocapture
 cargo test -p bloom-it --locked --test solana_multi_account -- --ignored --nocapture
+cargo test -p bloom-it --locked --test solana_restage -- --ignored --nocapture
 ```
 
-`local_validator` reads `SOLANA_VALIDATOR_HTTP`. Both `solana_workflow` and
-`solana_multi_account` use `http://127.0.0.1:8899` directly. Those two suites
-exercise a real daemon and validator with an in-process Broker fixture; they
-do not verify separate Broker/Signer processes or a kernel mount.
+`local_validator` reads `SOLANA_VALIDATOR_HTTP`. The `bloom-it` suites use
+`http://127.0.0.1:8899` directly. They exercise a real daemon and validator
+with an in-process Broker fixture; they do not verify separate Broker/Signer
+processes or a kernel mount. For that, and for the owner's real approval
+timing, run the devnet rehearsal in
+[`docs/guides/solana-devnet-rehearsal.md`](./docs/guides/solana-devnet-rehearsal.md)
+with the real triad and record the three commits with the evidence.
 
 ## Change-to-test map
 
