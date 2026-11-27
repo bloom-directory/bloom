@@ -148,7 +148,15 @@ impl MultiAccountBroker {
             wallet_id: wallet_id.clone(),
             maximum_approval_lifetime_ms: 3_600_000,
             allowed_petal_packages: Vec::new(),
-            allowed_destinations: Vec::new(),
+            // Machine refuses a destination the policy does not allow before
+            // staging, as Broker would at signing: allow the ones this test pays.
+            allowed_destinations: [[0xccu8; 32], [0xddu8; 32]]
+                .into_iter()
+                .map(|destination| PolicyDestination {
+                    chain: tok("solana"),
+                    destination: bs58::encode(destination).into_string(),
+                })
+                .collect(),
             required_verifiers: Vec::new(),
         })
         .unwrap();

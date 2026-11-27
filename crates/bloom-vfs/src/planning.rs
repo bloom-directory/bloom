@@ -37,6 +37,143 @@ pub fn advisory_evm_policy(projection: &WalletProjection, chain: &str) -> Result
     Ok(policy)
 }
 
+/// The chain token a Solana destination is allowed under. Policy allows
+/// Solana recipients per family, not per cluster: the same token covers
+/// devnet and mainnet, and the native transfer's claim declares it.
+pub const SOLANA_POLICY_CHAIN: &str = "solana";
+
+/// Prefix of a policy destination that names a Petal class rather than an
+/// account. A hand-staged transfer can never match one.
+const PETAL_DESTINATION_PREFIX: &str = "petal:";
+
+/// The Solana destinations the canonical Broker policy allows, read from the
+/// wallet projection. Advisory only: Broker enforces the same list when it
+/// signs, so this can refuse earlier but never allow more.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SolanaDestinationPreflight {
+    /// Allowed accounts, as the policy spells them and as decoded keys.
+    allowed: Vec<(String, Option<[u8; 32]>)>,
+    /// Petal classes the policy allows; they admit no hand-staged transfer.
+    petal_classes: Vec<String>,
+}
+
+/// What the policy says about one destination.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SolanaDestinationVerdict {
+    Allowed,
+    /// The policy allows other Solana accounts, not this one.
+    NotListed {
+        allowed: Vec<String>,
+    },
+    /// The policy allows no Solana account at all.
+    NoneAllowed {
+        petal_classes: Vec<String>,
+    },
+}
+
+impl SolanaDestinationVerdict {
+    /// The refusal to report, or `None` when the destination is allowed.
+    /// Names the fix: the policy document the owner approves changes to.
+    pub fn refusal(&self, destination: &str, wallet: &str) -> Option<String> {
+        let fix = format!(
+            "To allow it, add {{\"chain\":\"{SOLANA_POLICY_CHAIN}\",\"destination\":\"{destination}\"}} to \
+             allowed_destinations in wallets/{wallet}/policy.json (the owner approves the \
+             change; it allows the address on every Solana cluster), then stage again."
+        );
+        match self {
+            Self::Allowed => None,
+            Self::NotListed { allowed } => Some(format!(
+                "destination {destination} is not allowed by the wallet policy for chain \
+                 \"{SOLANA_POLICY_CHAIN}\" (allowed: {}); the Broker would refuse the approval, \
+                 so nothing was staged. {fix}",
+                allowed.join(", ")
+            )),
+            Self::NoneAllowed { petal_classes } if petal_classes.is_empty() => Some(format!(
+                "the wallet policy allows no Solana destination, so the Broker would refuse the \
+                 approval; nothing was staged. {fix}"
+            )),
+            Self::NoneAllowed { petal_classes } => Some(format!(
+                "the wallet policy allows no Solana account, only the Petal classes {}; a \
+                 transfer staged by hand cannot match those, and the Broker would refuse the \
+                 approval; nothing was staged. {fix}",
+                petal_classes.join(", ")
+            )),
+        }
+    }
+}
+
+impl SolanaDestinationPreflight {
+    /// Whether `destination` (base58) is allowed. Accounts compare by their
+    /// decoded 32-byte key, as Broker compares them, so a different base58
+    /// spelling of the same key matches; anything that does not decode
+    /// compares literally.
+    pub fn verdict(&self, destination: &str) -> SolanaDestinationVerdict {
+        let wanted = solana_key(destination);
+        let matches = self
+            .allowed
+            .iter()
+            .any(|(spelling, key)| match (key, &wanted) {
+                (Some(key), Some(wanted)) => key == wanted,
+                _ => spelling == destination,
+            });
+        if matches {
+            SolanaDestinationVerdict::Allowed
+        } else if self.allowed.is_empty() {
+            SolanaDestinationVerdict::NoneAllowed {
+                petal_classes: self.petal_classes.clone(),
+            }
+        } else {
+            SolanaDestinationVerdict::NotListed {
+                allowed: self
+                    .allowed
+                    .iter()
+                    .map(|(spelling, _)| spelling.clone())
+                    .collect(),
+            }
+        }
+    }
+}
+
+fn solana_key(destination: &str) -> Option<[u8; 32]> {
+    bs58::decode(destination)
+        .into_vec()
+        .ok()
+        .and_then(|bytes| bytes.try_into().ok())
+}
+
+/// Read the Solana destinations the canonical Broker policy allows.
+pub fn advisory_solana_destinations(
+    projection: &WalletProjection,
+) -> Result<SolanaDestinationPreflight, String> {
+    let canonical: CanonicalWalletPolicy =
+        serde_json::from_slice(&projection.policy.canonical_policy.decode())
+            .map_err(|error| format!("parse canonical Broker policy projection: {error}"))?;
+    if canonical.wallet_id != projection.wallet.wallet_id {
+        return Err("canonical Broker policy projection names a different wallet".into());
+    }
+    let mut preflight = SolanaDestinationPreflight {
+        allowed: Vec::new(),
+        petal_classes: Vec::new(),
+    };
+    for destination in canonical
+        .allowed_destinations
+        .iter()
+        .filter(|destination| destination.chain.as_str() == SOLANA_POLICY_CHAIN)
+    {
+        match destination
+            .destination
+            .strip_prefix(PETAL_DESTINATION_PREFIX)
+        {
+            Some(class) => preflight.petal_classes.push(class.to_owned()),
+            None => preflight.allowed.push((
+                destination.destination.clone(),
+                solana_key(&destination.destination),
+            )),
+        }
+    }
+    Ok(preflight)
+}
+
 /// Advisory opt-in for native exact transactions, scoped to numeric chain ID.
 /// Broker still checks the policy and decodes the exact payload for owner review.
 /// Reusable Petal planning must continue using `advisory_evm_policy`.
@@ -142,6 +279,96 @@ mod tests {
             freshness: ProjectionFreshness::Fresh,
             verification: ProjectionVerification::AuthenticatedBroker,
         }
+    }
+
+    fn solana_destination(chain: &str, destination: &str) -> PolicyDestination {
+        PolicyDestination {
+            chain: Token::new(chain).unwrap(),
+            destination: destination.to_owned(),
+        }
+    }
+
+    /// Solana destinations are allowed under the family token `solana`, as
+    /// the transfer's claim declares them; an entry under a configured
+    /// cluster name does not count, and a Petal class admits no hand-staged
+    /// transfer. Accounts compare by decoded key.
+    #[test]
+    fn solana_destination_preflight_matches_broker_policy_semantics() {
+        let allowed = bs58::encode([0xbbu8; 32]).into_string();
+        let other = bs58::encode([0xccu8; 32]).into_string();
+        let preflight = advisory_solana_destinations(&projection(vec![
+            solana_destination("solana", &allowed),
+            solana_destination("solana-devnet", &other),
+            solana_destination("solana", "petal:pumpfun"),
+        ]))
+        .unwrap();
+        assert_eq!(
+            preflight.verdict(&allowed),
+            SolanaDestinationVerdict::Allowed
+        );
+        assert!(
+            preflight
+                .verdict(&allowed)
+                .refusal(&allowed, "alice")
+                .is_none()
+        );
+        let verdict = preflight.verdict(&other);
+        assert_eq!(
+            verdict,
+            SolanaDestinationVerdict::NotListed {
+                allowed: vec![allowed.clone()]
+            },
+            "an entry under the cluster name is not a family permission"
+        );
+        let refusal = verdict.refusal(&other, "alice").unwrap();
+        assert!(
+            refusal.contains(&other) && refusal.contains(&allowed),
+            "{refusal}"
+        );
+        assert!(
+            refusal.contains("wallets/alice/policy.json")
+                && refusal.contains("every Solana cluster"),
+            "{refusal}"
+        );
+
+        // No Solana account at all, only a Petal class.
+        let petal_only = advisory_solana_destinations(&projection(vec![solana_destination(
+            "solana",
+            "petal:pumpfun",
+        )]))
+        .unwrap();
+        let verdict = petal_only.verdict(&allowed);
+        assert_eq!(
+            verdict,
+            SolanaDestinationVerdict::NoneAllowed {
+                petal_classes: vec!["pumpfun".into()]
+            }
+        );
+        assert!(
+            verdict
+                .refusal(&allowed, "alice")
+                .unwrap()
+                .contains("Petal classes pumpfun")
+        );
+
+        // Nothing for Solana.
+        let none = advisory_solana_destinations(&projection(vec![solana_destination(
+            "base",
+            "0x00000000000000000000000000000000000000bb",
+        )]))
+        .unwrap();
+        assert_eq!(
+            none.verdict(&allowed),
+            SolanaDestinationVerdict::NoneAllowed {
+                petal_classes: Vec::new()
+            }
+        );
+        assert!(
+            none.verdict(&allowed)
+                .refusal(&allowed, "alice")
+                .unwrap()
+                .contains("allows no Solana destination")
+        );
     }
 
     #[test]

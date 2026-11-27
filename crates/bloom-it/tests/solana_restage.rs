@@ -60,6 +60,10 @@ struct SolanaBroker {
     key_ref: KeyRef,
     approval_active: AtomicBool,
     sign_calls: parking_lot::Mutex<Vec<Vec<u8>>>,
+    /// Destinations the wallet policy allows. Machine refuses any other
+    /// before staging, as Broker would at signing, so the test's unique
+    /// destination is allowed once it is known.
+    allowed_destinations: parking_lot::Mutex<Vec<String>>,
 }
 
 impl SolanaBroker {
@@ -69,7 +73,15 @@ impl SolanaBroker {
             wallet_id: wallet_id.clone(),
             maximum_approval_lifetime_ms: 3_600_000,
             allowed_petal_packages: Vec::new(),
-            allowed_destinations: Vec::new(),
+            allowed_destinations: self
+                .allowed_destinations
+                .lock()
+                .iter()
+                .map(|destination| PolicyDestination {
+                    chain: tok("solana"),
+                    destination: destination.clone(),
+                })
+                .collect(),
             required_verifiers: Vec::new(),
         })
         .unwrap();
@@ -329,6 +341,7 @@ async fn solana_expired_blockhash_fails_closed_then_restages() -> Result<()> {
         },
         approval_active: AtomicBool::new(false),
         sign_calls: parking_lot::Mutex::new(Vec::new()),
+        allowed_destinations: parking_lot::Mutex::new(Vec::new()),
     });
 
     let genesis = rpc("getGenesisHash", serde_json::json!([]))?["result"]
@@ -421,6 +434,7 @@ async fn solana_expired_blockhash_fails_closed_then_restages() -> Result<()> {
     // 4. A unique, non-fixed destination — idempotent on a reused ledger.
     let destination_bytes = unique_destination();
     let destination = bs58::encode(destination_bytes).into_string();
+    broker.allowed_destinations.lock().push(destination.clone());
     let dest_before = rpc("getBalance", serde_json::json!([destination]))?["result"]["value"]
         .as_u64()
         .unwrap_or(0);

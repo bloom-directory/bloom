@@ -3564,6 +3564,15 @@ fn record_confirm_error(
     let message = error.to_string();
     let (kind, next) = if let Some(next) = possibly_signed {
         ("possibly_signed", next)
+    } else if message.contains("not allowed by the wallet policy")
+        || message.contains("allows no Solana")
+    {
+        (
+            "destination_not_allowed",
+            format!(
+                "The wallet policy does not allow this destination, so the Broker would refuse the approval and the owner was not asked. Have the owner add it to allowed_destinations in wallets/{wallet}/policy.json, then write confirm again."
+            ),
+        )
     } else if message.contains("POLICY_APPROVAL_REQUIRED") {
         (
             "policy_approval_required",
@@ -4762,6 +4771,43 @@ impl WalletsHandler {
         }
     }
 
+    /// Refuse a Solana destination the wallet policy does not allow, before
+    /// anything is staged or the owner is asked. Advisory and fail-closed:
+    /// Broker enforces the same list when it signs, so this only moves the
+    /// refusal earlier (bloom#287). A navigation projection serves an
+    /// unsigned stage; a confirm about to ask the owner reads live.
+    async fn solana_destination_preflight(
+        &self,
+        wallet: &str,
+        destination: &str,
+        unsigned_stage: bool,
+    ) -> Result<(), HandlerError> {
+        let projection = if unsigned_stage {
+            self.wallet_projection_navigation(wallet).await?
+        } else {
+            self.wallet_projection(wallet).await?
+        };
+        let preflight =
+            crate::planning::advisory_solana_destinations(&projection).map_err(err_be)?;
+        let Some(reason) = preflight.verdict(destination).refusal(destination, wallet) else {
+            return Ok(());
+        };
+        // The cached projection may predate a policy change the owner just
+        // approved. Before refusing on its word alone, look once at the live
+        // one; if that cannot be read, the cached refusal stands.
+        if unsigned_stage
+            && let Ok(live) = self.wallet_projection(wallet).await
+            && let Ok(preflight) = crate::planning::advisory_solana_destinations(&live)
+            && preflight
+                .verdict(destination)
+                .refusal(destination, wallet)
+                .is_none()
+        {
+            return Ok(());
+        }
+        Err(HandlerError::invalid(reason))
+    }
+
     /// Resolve the exact active Solana derived child to transact with, from
     /// the Broker's `wallet.accounts` projection.
     ///
@@ -4889,9 +4935,25 @@ impl WalletsHandler {
                 }
                 intent.account_fingerprint = Some(pinned.fingerprint.to_owned());
                 let destination = intent.destination_bytes().map_err(HandlerError::invalid)?;
+                // A destination the policy does not allow would be refused by
+                // the Broker after the owner approved; refuse it here, before
+                // anything is staged or anyone is asked.
+                self.solana_destination_preflight(wallet, &intent.destination, true)
+                    .await?;
                 let child = self
                     .resolve_solana_child(wallet, intent.account_fingerprint.as_deref(), true)
                     .await?;
+                // A transfer to the paying account compiles to two account
+                // keys, and the Broker's transfer verifier refuses that
+                // layout after the owner has approved it. Refuse it here.
+                if destination == child.pubkey {
+                    return Err(HandlerError::invalid(format!(
+                        "destination {} is this account's own address; a Solana transfer to \
+                         itself has an account layout the Broker refuses, so nothing was \
+                         staged. Pay a different account.",
+                        intent.destination
+                    )));
+                }
                 let staged = engine
                     .stage(
                         wallet,
@@ -5164,6 +5226,14 @@ impl WalletsHandler {
                         .and_then(|s| bloom_broker_api::Digest32::new(s.to_owned()).ok())
                 })
         });
+        // About to ask the owner: the policy may have changed since staging,
+        // and an approval the Broker will refuse costs them a wasted ceremony.
+        // An approval already in hand is Broker's judgement; it is not
+        // second-guessed from a projection.
+        if approval_id.is_none() {
+            self.solana_destination_preflight(wallet, &entry.staged.destination, false)
+                .await?;
+        }
         match engine
             .sign(
                 wallet,
@@ -6287,7 +6357,12 @@ mod tests {
             wallet_id: wallet_id.clone(),
             maximum_approval_lifetime_ms: 300_000,
             allowed_petal_packages: Vec::new(),
-            allowed_destinations: Vec::new(),
+            // The Solana destination the staging tests pay. Machine refuses
+            // any other before staging, as Broker would at signing.
+            allowed_destinations: vec![bloom_broker_api::PolicyDestination {
+                chain: token("solana"),
+                destination: bs58::encode([0xbbu8; 32]).into_string(),
+            }],
             required_verifiers: Vec::new(),
         })
         .unwrap();
@@ -9558,6 +9633,292 @@ value = "0""#,
             "{error:?}"
         );
         assert_eq!(broker.signs.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// A Solana handler over a stub node, approving Broker and the account-0
+    /// projection, ready to stage; shared by the destination preflight tests.
+    fn solana_handler_with_projection(
+        projection: Arc<dyn WalletProjectionReader>,
+        node: String,
+        broker: std::sync::Arc<SolanaApprovingBroker>,
+    ) -> (
+        WalletsHandler,
+        bloom_solana_tx::outbox::SolanaOutbox,
+        tempfile::TempDir,
+    ) {
+        let f = make_handler_with_chain(true);
+        let tmp = tempfile::tempdir().unwrap();
+        let outbox =
+            bloom_solana_tx::outbox::SolanaOutbox::new(tmp.path().join("solana-outbox")).unwrap();
+        let client = bloom_solana::SolanaClient::build(&bloom_solana::SolanaSpec {
+            name: "solana-devnet".into(),
+            endpoints: vec![bloom_solana::EndpointSpec {
+                url: node,
+                weight: 100,
+                cu_per_sec: None,
+                max_rps: None,
+                http_only: false,
+            }],
+            expected_genesis_base58: Some("test-genesis".into()),
+        })
+        .unwrap();
+        let signer = bloom_solana_tx::signing::SolanaTransferSigner::from_catalog(
+            bloom_machine_client::MachineBrokerClient::new(broker.clone()),
+            &solana_native_catalog(),
+        )
+        .unwrap();
+        let engine = bloom_solana_tx::engine::SolanaTransferEngine::new(
+            outbox.clone(),
+            client,
+            signer,
+            "solana-devnet",
+        );
+        let handler = f
+            .handler
+            .with_projection_reader(projection)
+            .with_broker(Some(bloom_machine_client::MachineBrokerClient::new(broker)))
+            .with_solana(std::collections::BTreeMap::from([(
+                "solana-devnet".to_string(),
+                std::sync::Arc::new(engine),
+            )]));
+        (handler, outbox, tmp)
+    }
+
+    /// A projection whose policy a test can replace between writes.
+    struct SwappableProjection(parking_lot::RwLock<WalletProjection>);
+
+    #[async_trait]
+    impl WalletProjectionReader for SwappableProjection {
+        async fn list_wallets(
+            &self,
+        ) -> Result<Vec<WalletProjection>, bloom_broker_api::ProtocolError> {
+            Ok(vec![self.0.read().clone()])
+        }
+
+        async fn get_wallet(
+            &self,
+            _wallet_id: &Token,
+        ) -> Result<WalletProjection, bloom_broker_api::ProtocolError> {
+            Ok(self.0.read().clone())
+        }
+
+        fn cached_wallets(&self) -> Result<Vec<WalletProjection>, bloom_broker_api::ProtocolError> {
+            Ok(vec![self.0.read().clone()])
+        }
+    }
+
+    /// The same projection with its policy's Solana destinations replaced.
+    fn with_solana_destinations(
+        mut projection: WalletProjection,
+        destinations: &[[u8; 32]],
+    ) -> WalletProjection {
+        let mut canonical: CanonicalWalletPolicy =
+            serde_json::from_slice(&projection.policy.canonical_policy.decode()).unwrap();
+        canonical.allowed_destinations = destinations
+            .iter()
+            .map(|destination| bloom_broker_api::PolicyDestination {
+                chain: token("solana"),
+                destination: bs58::encode(destination).into_string(),
+            })
+            .collect();
+        let bytes = serde_jcs::to_vec(&canonical).unwrap();
+        projection.policy.policy_digest = Digest32::from_bytes(sha2::Sha256::digest(&bytes).into());
+        projection.policy.canonical_policy = Base64UrlBytes::from_bytes(&bytes);
+        projection
+    }
+
+    /// A destination the wallet policy does not allow is refused when it is
+    /// staged, with the reason and the fix, so the owner is never asked to
+    /// approve a transfer the Broker would refuse (bloom#287).
+    #[tokio::test]
+    async fn solana_new_tx_refuses_a_destination_the_policy_does_not_allow() {
+        let node = spawn_solana_node().await;
+        let broker = std::sync::Arc::new(SolanaApprovingBroker::new());
+        let (projection, _, _) =
+            bip39_projection_with_solana_account0(Address::repeat_byte(0x11), &broker.pubkey());
+        let (handler, outbox, _tmp) =
+            solana_handler_with_projection(projection, node, broker.clone());
+        let allowed = bs58::encode([0xbbu8; 32]).into_string();
+        let unlisted = bs58::encode([0xeeu8; 32]).into_string();
+        let new_tx = VfsPath::parse("/alice/0/chains/solana-devnet/outbox/new.tx").unwrap();
+
+        let error = handler
+            .write(
+                &new_tx,
+                serde_json::to_vec(&serde_json::json!({
+                    "destination": unlisted, "lamports": 1_000_000
+                }))
+                .unwrap()
+                .as_slice(),
+            )
+            .await
+            .unwrap_err();
+        let HandlerError::Invalid(message) = &error else {
+            panic!("{error:?}");
+        };
+        assert!(
+            message.contains("not allowed by the wallet policy")
+                && message.contains(&unlisted)
+                && message.contains(&allowed)
+                && message.contains("wallets/alice/policy.json"),
+            "{message}"
+        );
+        assert!(
+            outbox
+                .list(
+                    "alice",
+                    "solana-devnet",
+                    bloom_solana_tx::outbox::SolanaOutboxState::Pending
+                )
+                .unwrap()
+                .is_empty(),
+            "nothing is staged for a refused destination"
+        );
+        assert_eq!(broker.signs.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // The allowed destination stages as before.
+        handler
+            .write(
+                &new_tx,
+                serde_json::to_vec(&serde_json::json!({
+                    "destination": allowed, "lamports": 1_000_000
+                }))
+                .unwrap()
+                .as_slice(),
+            )
+            .await
+            .unwrap();
+    }
+
+    /// A transfer to the paying account itself is refused at staging: the
+    /// Broker's transfer verifier rejects its two-account layout, which on
+    /// devnet cost the owner an approval that could never sign.
+    #[tokio::test]
+    async fn solana_new_tx_refuses_a_transfer_to_the_paying_account() {
+        let node = spawn_solana_node().await;
+        let broker = std::sync::Arc::new(SolanaApprovingBroker::new());
+        let self_key = broker.pubkey();
+        let (fixed, _, _) =
+            bip39_projection_with_solana_account0(Address::repeat_byte(0x11), &self_key);
+        // The policy allows the account's own address, as the owner did live.
+        let value = with_solana_destinations(
+            fixed.get_wallet(&token("alice")).await.unwrap(),
+            &[self_key],
+        );
+        let projection = Arc::new(SwappableProjection(parking_lot::RwLock::new(value)));
+        let (handler, outbox, _tmp) =
+            solana_handler_with_projection(projection, node, broker.clone());
+        let self_address = bs58::encode(self_key).into_string();
+
+        let error = handler
+            .write(
+                &VfsPath::parse("/alice/0/chains/solana-devnet/outbox/new.tx").unwrap(),
+                serde_json::to_vec(&serde_json::json!({
+                    "destination": self_address, "lamports": 1_000_000
+                }))
+                .unwrap()
+                .as_slice(),
+            )
+            .await
+            .unwrap_err();
+        let HandlerError::Invalid(message) = &error else {
+            panic!("{error:?}");
+        };
+        assert!(
+            message.contains("own address") && message.contains(&self_address),
+            "{message}"
+        );
+        assert!(
+            outbox
+                .list(
+                    "alice",
+                    "solana-devnet",
+                    bloom_solana_tx::outbox::SolanaOutboxState::Pending
+                )
+                .unwrap()
+                .is_empty(),
+            "nothing is staged for a self-transfer"
+        );
+        assert_eq!(broker.signs.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// The policy can change between staging and the confirm that asks the
+    /// owner. The confirm re-checks it before preparing a ceremony, records
+    /// the refusal beside the entry, and asks the Broker for nothing.
+    #[tokio::test]
+    async fn solana_confirm_rechecks_the_destination_before_a_ceremony() {
+        let node = spawn_solana_node().await;
+        let broker = std::sync::Arc::new(SolanaApprovingBroker::new());
+        let (fixed, _, _) =
+            bip39_projection_with_solana_account0(Address::repeat_byte(0x11), &broker.pubkey());
+        let value = fixed.get_wallet(&token("alice")).await.unwrap();
+        let swappable = Arc::new(SwappableProjection(parking_lot::RwLock::new(value.clone())));
+        let (handler, outbox, _tmp) =
+            solana_handler_with_projection(swappable.clone(), node, broker.clone());
+        let outbox_path = "/alice/0/chains/solana-devnet/outbox";
+        handler
+            .write(
+                &VfsPath::parse(&format!("{outbox_path}/new.tx")).unwrap(),
+                serde_json::to_vec(&serde_json::json!({
+                    "destination": bs58::encode([0xbbu8; 32]).into_string(),
+                    "lamports": 1_000_000
+                }))
+                .unwrap()
+                .as_slice(),
+            )
+            .await
+            .unwrap();
+        let id = outbox
+            .list(
+                "alice",
+                "solana-devnet",
+                bloom_solana_tx::outbox::SolanaOutboxState::Pending,
+            )
+            .unwrap()
+            .remove(0);
+
+        // The owner removes the destination from the policy before anyone
+        // confirms.
+        *swappable.0.write() = with_solana_destinations(value, &[[0xccu8; 32]]);
+        let confirm = VfsPath::parse(&format!("{outbox_path}/pending/{id}/confirm")).unwrap();
+        let error = handler.write(&confirm, b"y").await.unwrap_err();
+        assert!(
+            matches!(&error, HandlerError::Invalid(message) if message.contains("not allowed by the wallet policy")),
+            "{error:?}"
+        );
+        let entry = outbox
+            .read_in_state(
+                "alice",
+                "solana-devnet",
+                &id,
+                bloom_solana_tx::outbox::SolanaOutboxState::Pending,
+            )
+            .unwrap();
+        assert!(
+            !entry
+                .dir
+                .join(bloom_solana_tx::outbox::APPROVAL_CHALLENGE_FILE)
+                .exists(),
+            "no ceremony is prepared for a destination the Broker would refuse"
+        );
+        assert_eq!(broker.signs.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let last_error: serde_json::Value = serde_json::from_slice(
+            &handler
+                .read(
+                    &VfsPath::parse(&format!("{outbox_path}/pending/{id}/{CONFIRM_ERROR_FILE}"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(last_error["kind"], "destination_not_allowed");
+        assert!(
+            last_error["next"]
+                .as_str()
+                .unwrap()
+                .contains("wallets/alice/policy.json")
+        );
     }
 
     #[tokio::test]
