@@ -166,13 +166,17 @@ fn hosted_stripe_key(url: &url::Url) -> Option<&str> {
             let link = url.path().trim_start_matches('/');
             (!link.is_empty() && !link.contains('/')).then_some(link)
         }
-        "https://checkout.stripe.com" => url
-            .path()
-            .strip_prefix("/c/pay/")
-            .map(|id| id.trim_end_matches('/'))
-            .filter(|id| {
-                id.starts_with("cs_") && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-            }),
+        "https://checkout.stripe.com" => {
+            let path = url.path();
+            path.strip_prefix("/c/pay/")
+                .or_else(|| path.strip_prefix("/g/pay/"))
+                .or_else(|| path.strip_prefix("/pay/"))
+                .map(|id| id.trim_end_matches('/'))
+                .filter(|id| {
+                    id.starts_with("cs_")
+                        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                })
+        }
         _ => None,
     }
 }
@@ -699,6 +703,31 @@ pub(crate) mod tests {
     use crate::browser::{BrowseRequest, Browser};
     use axum::{Router, response::Html, routing::get};
     use std::{sync::Arc, time::Duration};
+
+    #[test]
+    fn hosted_stripe_key_matches_buy_and_checkout_paths() {
+        for (raw, expected) in [
+            ("https://buy.stripe.com/test_28o7u4", Some("test_28o7u4")),
+            (
+                "https://checkout.stripe.com/c/pay/cs_live_a1b2C3#fidkdWxOYHwnPyd1",
+                Some("cs_live_a1b2C3"),
+            ),
+            (
+                "https://checkout.stripe.com/g/pay/cs_live_a1b2C3#fidkdWxOYHwnPyd1",
+                Some("cs_live_a1b2C3"),
+            ),
+            (
+                "https://checkout.stripe.com/pay/cs_test_99/",
+                Some("cs_test_99"),
+            ),
+            ("https://checkout.stripe.com/g/pay/not_cs", None),
+            ("https://checkout.stripe.com/x/pay/cs_live_a1b2C3", None),
+            ("https://evil.example/g/pay/cs_live_a1b2C3", None),
+        ] {
+            let url = url::Url::parse(raw).unwrap();
+            assert_eq!(hosted_stripe_key(&url), expected, "{raw}");
+        }
+    }
 
     #[tokio::test]
     #[ignore = "real public hosted Stripe sandbox discovery; requires network"]
