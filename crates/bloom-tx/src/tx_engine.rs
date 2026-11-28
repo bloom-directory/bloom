@@ -2127,6 +2127,13 @@ impl TxEngine {
             tx_hash: None,
             token: token_for_plan,
             nft: nft_for_plan,
+            call: match &intent.body {
+                RawIntentBody::Call { method, args, .. } => Some(bloom_proto::CallRef {
+                    method: method.clone(),
+                    args: args.clone(),
+                }),
+                _ => None,
+            },
             usd_value: policy_ctx.usd_value,
             valuation,
             depends_on: None,
@@ -3750,12 +3757,18 @@ impl TxEngine {
                         "Broker ceremony is not complete",
                     )?));
                 }
-                ApprovalLifecycleState::Expired | ApprovalLifecycleState::Cancelled => {
+                ApprovalLifecycleState::Expired => {
                     // The immutable payload is still valid, but this owner ceremony
-                    // can no longer activate its approval. Start a fresh approval and
-                    // signing lineage instead of permanently stranding the outbox row.
+                    // timed out. Start a fresh approval and signing lineage instead
+                    // of permanently stranding the outbox row.
                     state = new_state()?;
                     write_triad_signing_state(&state_path, &state)?;
+                }
+                ApprovalLifecycleState::Cancelled => {
+                    return Err(TxEngineError::ApprovalDenied(
+                        "the owner declined this request; cancel or replace the staged transaction instead of retrying"
+                            .into(),
+                    ));
                 }
                 ApprovalLifecycleState::Orphaned
                 | ApprovalLifecycleState::Exhausted
@@ -4105,11 +4118,17 @@ impl TxEngine {
                         "Broker ceremony is not complete",
                     )?));
                 }
-                ApprovalLifecycleState::Expired | ApprovalLifecycleState::Cancelled => {
+                ApprovalLifecycleState::Expired => {
                     // Preserve the exact ordered batch identity while replacing the
-                    // unusable ceremony and every operation identifier derived for it.
+                    // expired ceremony and every operation identifier derived for it.
                     state = new_state()?;
                     write_triad_batch_signing_state(&state_path, &state)?;
+                }
+                ApprovalLifecycleState::Cancelled => {
+                    return Err(TxEngineError::ApprovalDenied(
+                        "the owner declined this request; cancel or replace the staged transaction instead of retrying"
+                            .into(),
+                    ));
                 }
                 ApprovalLifecycleState::Orphaned
                 | ApprovalLifecycleState::Exhausted
@@ -7000,6 +7019,7 @@ mod tests {
             tx_hash: None,
             token: None,
             nft: None,
+            call: None,
             usd_value: None,
             valuation: None,
             depends_on: None,
@@ -11526,11 +11546,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn triad_batch_reissues_a_cancelled_approval_with_fresh_operation_identity() {
+    async fn triad_batch_reissues_an_expired_approval_with_fresh_operation_identity() {
         let directory = tempfile::tempdir().unwrap();
         let outbox = Outbox::new(directory.path().join("outbox")).unwrap();
         let (engine, fixture, _) = triad_batch_fixture(outbox.clone(), false, false);
-        let (refs, staged, preimages, hashes) = batch_material(&["cancelled-a", "cancelled-b"]);
+        let (refs, staged, preimages, hashes) = batch_material(&["expired-a", "expired-b"]);
 
         assert!(matches!(
             engine
@@ -11542,7 +11562,7 @@ mod tests {
         let first = read_triad_batch_signing_state(&state_path)
             .unwrap()
             .unwrap();
-        *fixture.approval_terminal.lock() = Some(ApprovalLifecycleState::Cancelled);
+        *fixture.approval_terminal.lock() = Some(ApprovalLifecycleState::Expired);
 
         assert!(matches!(
             engine
@@ -11565,6 +11585,40 @@ mod tests {
                 .filter(|request| matches!(request, MachineBrokerRequest::SealedApprovalPrepare(_)))
                 .count(),
             2
+        );
+    }
+
+    #[tokio::test]
+    async fn triad_batch_reports_declined_when_owner_cancels_ceremony() {
+        let directory = tempfile::tempdir().unwrap();
+        let outbox = Outbox::new(directory.path().join("outbox")).unwrap();
+        let (engine, fixture, _) = triad_batch_fixture(outbox.clone(), false, false);
+        let (refs, staged, preimages, hashes) = batch_material(&["declined-a", "declined-b"]);
+
+        assert!(matches!(
+            engine
+                .triad_sign_evm_batch("alice", &refs, &staged, &preimages, &hashes)
+                .await,
+            Err(TxEngineError::ApprovalRequired(_))
+        ));
+        *fixture.approval_terminal.lock() = Some(ApprovalLifecycleState::Cancelled);
+
+        let err = engine
+            .triad_sign_evm_batch("alice", &refs, &staged, &preimages, &hashes)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, TxEngineError::ApprovalDenied(ref msg) if msg.contains("owner declined")),
+            "{err:?}"
+        );
+        assert_eq!(
+            fixture
+                .requests
+                .lock()
+                .iter()
+                .filter(|request| matches!(request, MachineBrokerRequest::SealedApprovalPrepare(_)))
+                .count(),
+            1
         );
     }
 

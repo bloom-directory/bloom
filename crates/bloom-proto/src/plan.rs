@@ -172,6 +172,14 @@ mod execution_origin_tests {
     }
 }
 
+/// Decoded contract-call summary recorded when staging a `kind: "call"` intent,
+/// so `plan.md` shows the method and arguments instead of only `Data: N bytes`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CallRef {
+    pub method: String,
+    pub args: Vec<serde_json::Value>,
+}
+
 /// A staged tx ready to be confirmed. `id` is unique per wallet.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StagedTx {
@@ -212,6 +220,10 @@ pub struct StagedTx {
     /// and approval intents. Mutually exclusive with `token`.
     #[serde(default)]
     pub nft: Option<NftRef>,
+    /// Optional contract-call summary for plan rendering. Set when staged
+    /// from a `kind: "call"` intent so `plan.md` shows method and arguments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call: Option<CallRef>,
     /// USD-denominated value at stage time, when a price oracle was
     /// available. Persisted so the per-day rolling-window enforcement
     /// can sum historical sends without re-querying prices.
@@ -448,6 +460,17 @@ impl PlanRender {
                 "To:     {}\n",
                 staged.to.as_deref().unwrap_or("(none)")
             ));
+            if let Some(call) = &staged.call {
+                let args: Vec<String> = call
+                    .args
+                    .iter()
+                    .map(|arg| match arg {
+                        serde_json::Value::String(text) => text.clone(),
+                        other => other.to_string(),
+                    })
+                    .collect();
+                s.push_str(&format!("Call:   {}({})\n", call.method, args.join(", ")));
+            }
         }
         s.push_str(&format!(
             "Chain:  {} (id {})\n",
@@ -539,6 +562,7 @@ mod tests {
             tx_hash: None,
             token: None,
             nft: None,
+            call: None,
             usd_value: None,
             valuation: None,
             depends_on: None,

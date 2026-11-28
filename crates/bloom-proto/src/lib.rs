@@ -45,7 +45,8 @@ pub use intent::{
     intent_hash_of,
 };
 pub use plan::{
-    NftAction, NftRef, PlanRender, StagedTx, TokenRef, TxActionKind, TxStatus, is_valid_action_id,
+    CallRef, NftAction, NftRef, PlanRender, StagedTx, TokenRef, TxActionKind, TxStatus,
+    is_valid_action_id,
 };
 pub use policy::{
     AgentAutonomyMode, ApprovalPolicy, ApprovalStepUpPolicy, AuthorizationSubject,

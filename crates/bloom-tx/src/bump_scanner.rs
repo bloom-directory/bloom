@@ -408,6 +408,7 @@ mod tests {
             tx_hash: Some(hash.into()),
             token: None,
             nft: None,
+            call: None,
             usd_value: None,
             valuation: None,
             depends_on: None,

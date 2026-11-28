@@ -577,8 +577,10 @@ async fn await_batch(
             || cancelled()
             || tokio::time::Instant::now() >= deadline
         {
+            let confirm = path.to_string_path();
+            let confirm = confirm.trim_start_matches('/');
             return Err(WriteError::Approval(format!(
-                "permission denied: owner approval required: {url} . Write y to confirm-batch: it waits for their approval, then sends."
+                "permission denied: owner approval required: {url} . Write y to {confirm}: it waits for their approval, then sends."
             )));
         }
         // Each attempt is an audited request, so poll less often than a

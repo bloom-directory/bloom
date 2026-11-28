@@ -1870,6 +1870,7 @@ mod tests {
             tx_hash: None,
             token: None,
             nft: None,
+            call: None,
             usd_value: None,
             valuation: None,
             depends_on: None,
