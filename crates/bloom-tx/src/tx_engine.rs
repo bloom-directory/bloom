@@ -2128,10 +2128,16 @@ impl TxEngine {
             token: token_for_plan,
             nft: nft_for_plan,
             call: match &intent.body {
-                RawIntentBody::Call { method, args, .. } => Some(bloom_proto::CallRef {
-                    method: method.clone(),
-                    args: args.clone(),
-                }),
+                RawIntentBody::Call { method, args, .. } => {
+                    let formatted: Vec<String> = args
+                        .iter()
+                        .map(|arg| match arg {
+                            serde_json::Value::String(text) => text.clone(),
+                            other => other.to_string(),
+                        })
+                        .collect();
+                    Some(format!("{method}({})", formatted.join(", ")))
+                }
                 _ => None,
             },
             usd_value: policy_ctx.usd_value,
@@ -2516,9 +2522,27 @@ impl TxEngine {
             .iter()
             .map(|entry| entry.staged.clone())
             .collect::<Vec<_>>();
-        let result = self
+        let result = match self
             .triad_sign_evm_batch(wallet, &ordered_refs, &staged_plans, &preimages, &hashes)
-            .await?;
+            .await
+        {
+            Ok(result) => result,
+            Err(e @ TxEngineError::ApprovalDenied(_)) => {
+                // A terminal refusal before signing cannot yield signatures.
+                // Release local nonce reservations unless an entry is possibly signed.
+                for target in &targets {
+                    match self
+                        .outbox_cancel(wallet, &target.chain_name, &target.id)
+                        .await?
+                    {
+                        Ok(()) | Err(OutboxError::PossiblySigned { .. }) => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        };
         if result.signatures.len() != prepared.len() {
             return Err(TxEngineError::Signer(
                 "Broker returned an invalid batch signature count".into(),
@@ -3766,7 +3790,7 @@ impl TxEngine {
                 }
                 ApprovalLifecycleState::Cancelled => {
                     return Err(TxEngineError::ApprovalDenied(
-                        "the owner declined this request; cancel or replace the staged transaction instead of retrying"
+                        "the owner declined this request; the staged transaction was cancelled"
                             .into(),
                     ));
                 }
@@ -4126,7 +4150,7 @@ impl TxEngine {
                 }
                 ApprovalLifecycleState::Cancelled => {
                     return Err(TxEngineError::ApprovalDenied(
-                        "the owner declined this request; cancel or replace the staged transaction instead of retrying"
+                        "the owner declined this request; the staged transaction was cancelled"
                             .into(),
                     ));
                 }
@@ -11917,6 +11941,53 @@ mod tests {
                 .await,
             Err(TxEngineError::ApprovalState(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn confirm_batch_discards_pending_entries_when_owner_cancels_ceremony() {
+        let url = spawn_batch_rpc(None).await;
+        let directory = tempfile::tempdir().unwrap();
+        let outbox = Outbox::new(directory.path().join("outbox")).unwrap();
+        let (mut refs, mut staged, _, _) = batch_material(&["decline-a", "decline-b"]);
+        for child in &mut staged {
+            child.created_ms = now_ms();
+            outbox.write_pending(child, "batch review").unwrap();
+        }
+        let (engine, fixture, _) = triad_batch_fixture(outbox.clone(), false, false);
+        let permit = permit_for(&directory);
+        let chain = stage_chain(&url);
+        let targets: Vec<ConfirmBatchTarget> = refs
+            .drain(..)
+            .map(|reference| ConfirmBatchTarget {
+                chain_name: reference.chain,
+                id: reference.id,
+                chain: chain.clone(),
+                policy: Policy::default(),
+            })
+            .collect();
+
+        assert!(matches!(
+            engine
+                .confirm_batch(&permit, "alice", targets.clone(), false)
+                .await,
+            Err(TxEngineError::ApprovalRequired(_))
+        ));
+        *fixture.approval_terminal.lock() = Some(ApprovalLifecycleState::Cancelled);
+
+        let err = engine
+            .confirm_batch(&permit, "alice", targets, false)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, TxEngineError::ApprovalDenied(ref msg) if msg.contains("owner declined")),
+            "{err:?}"
+        );
+        assert!(
+            outbox
+                .list("alice", "anvil", OutboxState::Pending)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]

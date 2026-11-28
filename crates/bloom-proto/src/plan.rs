@@ -172,14 +172,6 @@ mod execution_origin_tests {
     }
 }
 
-/// Decoded contract-call summary recorded when staging a `kind: "call"` intent,
-/// so `plan.md` shows the method and arguments instead of only `Data: N bytes`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct CallRef {
-    pub method: String,
-    pub args: Vec<serde_json::Value>,
-}
-
 /// A staged tx ready to be confirmed. `id` is unique per wallet.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StagedTx {
@@ -220,10 +212,9 @@ pub struct StagedTx {
     /// and approval intents. Mutually exclusive with `token`.
     #[serde(default)]
     pub nft: Option<NftRef>,
-    /// Optional contract-call summary for plan rendering. Set when staged
-    /// from a `kind: "call"` intent so `plan.md` shows method and arguments.
+    /// Optional contract-call summary (`method(args...)`) for plan rendering.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub call: Option<CallRef>,
+    pub call: Option<String>,
     /// USD-denominated value at stage time, when a price oracle was
     /// available. Persisted so the per-day rolling-window enforcement
     /// can sum historical sends without re-querying prices.
@@ -461,15 +452,7 @@ impl PlanRender {
                 staged.to.as_deref().unwrap_or("(none)")
             ));
             if let Some(call) = &staged.call {
-                let args: Vec<String> = call
-                    .args
-                    .iter()
-                    .map(|arg| match arg {
-                        serde_json::Value::String(text) => text.clone(),
-                        other => other.to_string(),
-                    })
-                    .collect();
-                s.push_str(&format!("Call:   {}({})\n", call.method, args.join(", ")));
+                s.push_str(&format!("Call:   {call}\n"));
             }
         }
         s.push_str(&format!(
@@ -611,6 +594,18 @@ mod tests {
         );
         staged.to = None;
         assert!(staged.transaction_kind().is_err());
+    }
+
+    #[test]
+    fn plan_renders_call_summary_only_when_present() {
+        let mut staged = base_eth_send();
+        assert!(!PlanRender::render(&staged, "ETH", 18).contains("Call:"));
+        staged.call = Some("depositForBurn(1000, 6, 0x000000000000000000000000abcd)".into());
+        let rendered = PlanRender::render(&staged, "ETH", 18);
+        assert!(
+            rendered.contains("Call:   depositForBurn(1000, 6, 0x000000000000000000000000abcd)\n"),
+            "{rendered}"
+        );
     }
 
     #[test]

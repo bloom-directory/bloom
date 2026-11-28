@@ -405,56 +405,28 @@ pub fn parse(input: &str) -> Result<RawIntent, ParseError> {
     loose.into_raw()
 }
 
-/// Reject a multi-line batch that mixes a `send ...` shell line and a JSON
-/// `send` object for the exact same transfer (e.g. an agent writing both forms
-/// for one transaction instead of choosing one).
-pub fn check_batch(bodies: &[&str], parsed: &[RawIntent]) -> Result<(), ParseError> {
-    if bodies.len() <= 1 || bodies.len() != parsed.len() {
-        return Ok(());
+/// Validate every body in a multi-line batch before staging any of them, and
+/// reject mixing `send ...` shell lines with JSON `send` objects in one write.
+pub fn validate_batch(bodies: &[&str]) -> Result<(), ParseError> {
+    let mut has_shell_send = false;
+    let mut has_json_send = false;
+    for (n, body) in bodies.iter().enumerate() {
+        let intent = parse(body)
+            .map_err(|e| ParseError::Invalid(format!("line {} of {}: {e}", n + 1, bodies.len())))?;
+        if matches!(intent.body, RawIntentBody::Send { .. }) {
+            let trimmed = body.trim_start();
+            if trimmed.starts_with("send ") {
+                has_shell_send = true;
+            } else if trimmed.starts_with('{') {
+                has_json_send = true;
+            }
+        }
     }
-    let same_send = |a: &RawIntentBody, b: &RawIntentBody| -> bool {
-        match (a, b) {
-            (
-                RawIntentBody::Send {
-                    to: to_a,
-                    value: val_a,
-                    token: tok_a,
-                    amount: amt_a,
-                    data: data_a,
-                },
-                RawIntentBody::Send {
-                    to: to_b,
-                    value: val_b,
-                    token: tok_b,
-                    amount: amt_b,
-                    data: data_b,
-                },
-            ) => {
-                to_a.trim().eq_ignore_ascii_case(to_b.trim())
-                    && tok_a.as_deref().map(|t| t.trim().to_ascii_lowercase())
-                        == tok_b.as_deref().map(|t| t.trim().to_ascii_lowercase())
-                    && amt_a.trim() == amt_b.trim()
-                    && val_a.trim().eq_ignore_ascii_case(val_b.trim())
-                    && data_a == data_b
-            }
-            _ => false,
-        }
-    };
-    for i in 0..bodies.len() {
-        let a_shell = bodies[i].trim_start().starts_with("send ");
-        let a_json = bodies[i].trim_start().starts_with('{');
-        for j in (i + 1)..bodies.len() {
-            let b_shell = bodies[j].trim_start().starts_with("send ");
-            let b_json = bodies[j].trim_start().starts_with('{');
-            if ((a_shell && b_json) || (a_json && b_shell))
-                && same_send(&parsed[i].body, &parsed[j].body)
-            {
-                return Err(ParseError::Invalid(
-                    "duplicate send in one write (both 'send ...' and JSON forms for the same transfer); write only one form per transaction"
-                        .into(),
-                ));
-            }
-        }
+    if has_shell_send && has_json_send {
+        return Err(ParseError::Invalid(
+            "duplicate send in one write (mixed 'send ...' and JSON send forms); write only one form per transaction"
+                .into(),
+        ));
     }
     Ok(())
 }
@@ -988,26 +960,26 @@ usd_value_hint = "42.5""#,
     }
 
     #[test]
-    fn batch_rejects_duplicate_shell_and_json_send() {
+    fn batch_rejects_mixed_shell_and_json_send() {
         let input = "send 1000 USDC to 0x70997970C51812dc3A010C7d01b50e0d17dc79C8\n{\"kind\":\"send\",\"to\":\"0x70997970c51812dc3a010c7d01b50e0d17dc79c8\",\"token\":\"usdc\",\"amount\":\"1000\"}";
         let parts = bodies(input);
         assert_eq!(parts.len(), 2);
-        let parsed: Vec<RawIntent> = parts.iter().map(|b| parse(b).unwrap()).collect();
-        let err = check_batch(&parts, &parsed).unwrap_err();
+        let err = validate_batch(&parts).unwrap_err();
         assert!(matches!(err, ParseError::Invalid(_)), "{err}");
         assert!(err.to_string().contains("duplicate send"), "{err}");
+
+        let distinct = "send 100 USDC to 0x1111111111111111111111111111111111111111\n{\"kind\":\"send\",\"to\":\"0x2222222222222222222222222222222222222222\",\"token\":\"USDC\",\"amount\":\"100\"}";
+        let parts = bodies(distinct);
+        let err = validate_batch(&parts).unwrap_err();
+        assert!(matches!(err, ParseError::Invalid(_)), "{err}");
     }
 
     #[test]
-    fn batch_allows_distinct_sends_and_approve_plus_call() {
-        let input = "send 100 USDC to 0x1111111111111111111111111111111111111111\n{\"kind\":\"send\",\"to\":\"0x2222222222222222222222222222222222222222\",\"token\":\"USDC\",\"amount\":\"100\"}";
-        let parts = bodies(input);
-        let parsed: Vec<RawIntent> = parts.iter().map(|b| parse(b).unwrap()).collect();
-        check_batch(&parts, &parsed).unwrap();
+    fn batch_allows_uniform_sends_and_approve_plus_call() {
+        let shell_sends = "send 100 USDC to 0x1111111111111111111111111111111111111111\nsend 200 USDC to 0x2222222222222222222222222222222222222222";
+        validate_batch(&bodies(shell_sends)).unwrap();
 
         let defi = "{\"kind\":\"approve\",\"token\":\"0xUSDC\",\"spender\":\"0xPool\",\"amount\":\"100\"}\n{\"kind\":\"call\",\"contract\":\"0xPool\",\"method\":\"supply(address,uint256)\",\"args\":[\"0xUSDC\",\"100\"]}";
-        let parts = bodies(defi);
-        let parsed: Vec<RawIntent> = parts.iter().map(|b| parse(b).unwrap()).collect();
-        check_batch(&parts, &parsed).unwrap();
+        validate_batch(&bodies(defi)).unwrap();
     }
 }
