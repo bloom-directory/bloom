@@ -10,10 +10,11 @@
     }
     return '';
   };
-  // Card markup on a box captioned email or phone is a site's autofill guard
-  // (JetSMART's confirm boxes), not a card field.
+  // The agent snapshot's card test, except that card markup on a box captioned
+  // email or phone is a site's autofill guard (JetSMART's confirm boxes).
+  const cardSecret = BLOOM_CARD_SECRET;
   const secret = (e, label) => e.type === 'password'
-    || (/^cc-/.test((e.autocomplete || '').split(' ').at(-1)) && !/e-?mail|correo|tel[eé]fono|phone/i.test(label));
+    || (cardSecret(e) && !/e-?mail|correo|tel[eé]fono|phone/i.test(label));
   const fields = [];
   for (const e of document.querySelectorAll('input,select,textarea')) {
     if (!e.getClientRects().length || e.type === 'hidden' || e.disabled) continue;

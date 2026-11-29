@@ -966,7 +966,12 @@ impl CheckoutService {
                 }
             }
             if tokio::time::Instant::now() >= deadline {
-                self.set_state(&operation_id, "expired");
+                // Broker never reported a final state. Cancel there and leave
+                // the result for the person to check, as saved details do.
+                let _ = self
+                    .intake(json!({"method":"cancel","operation_id":operation_id}))
+                    .await;
+                self.set_state(&operation_id, "disclosure_unknown");
                 if self.return_unreleased().await.is_ok() {
                     *private = None;
                 } else {
@@ -2155,6 +2160,9 @@ const BROWSE_ERRORS: &[&str] = &[
     "Only ordinary shopping documents can be observed",
     "Shopping document changed; request a new snapshot",
     "Choose an input for typing or a select for selection; request a new snapshot",
+    "Choose an available option value from a new snapshot",
+    "Multiple shopping pages opened; choose the page in private control",
+    "Only ordinary HTTP(S) shopping popups are supported",
     "Invalid element reference",
     "Stale element reference; request a new snapshot",
     "payment requires approval",
@@ -2167,6 +2175,20 @@ const BROWSE_ERRORS: &[&str] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browse_refusals_reach_the_agent() {
+        for refusal in [
+            "Choose an available option value from a new snapshot",
+            "Multiple shopping pages opened; choose the page in private control",
+            "Only ordinary HTTP(S) shopping popups are supported",
+        ] {
+            assert_eq!(
+                browse_error(&anyhow::anyhow!(refusal)),
+                json!({"error": refusal})
+            );
+        }
+    }
 
     fn facts() -> CheckoutFacts {
         CheckoutFacts {

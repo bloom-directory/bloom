@@ -282,7 +282,7 @@ pub(crate) async fn order_fields(tab: &PrivateTab) -> Value {
         .call(
             Some(&tab.session),
             "Runtime.evaluate",
-            json!({"expression":include_str!("order-fields.js"),"returnByValue":true}),
+            json!({"expression":crate::scripts::prepare(include_str!("order-fields.js")),"returnByValue":true}),
         )
         .await
         .ok()
@@ -2890,7 +2890,8 @@ pub(crate) mod tests {
             <div><div>Nombres *</div><input value='Synthetic'></div>
             <div><div>Correo *</div><input value='fixture@example.com'></div><input>
             <div><div>Confirma correo</div><input autocomplete='cc-csc' value='fixture@example.com'></div>
-            <input autocomplete='cc-number' value='4242'><p>Total USD 3.99</p><button>Pay</button>";
+            <input autocomplete='cc-number' value='4242'><input name='cardnumber' value='4242424242424242'>
+            <p>Total USD 3.99</p><button>Pay</button>";
         let browser = browser().await;
         let (url, server) = fixture(html.into()).await;
         let tab = open(&browser, url).await;
