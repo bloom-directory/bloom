@@ -99,7 +99,9 @@ Petals you chose: `bloom wallet new main` then asks you to approve one policy
 that allows all of them, in the same step. If you create the wallet first,
 Bloom proposes nothing until they are installed; then run
 `bloom wallet default-policy main` for that one approval. If a Petal stays
-missing, restart Bloom. Every transaction still needs your approval.
+missing, restart Bloom. `bloom init` works while packaged Bloom is running:
+it saves your choices, and the running Bloom installs the Petals and reads
+them when it proposes the policy. Every transaction still needs your approval.
 
 Native Solana transfers use the same wallet outbox shape as EVM transfers,
 with genesis pinning, exact-message semantic verification in Broker,
