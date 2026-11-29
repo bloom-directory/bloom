@@ -168,6 +168,8 @@ pub fn json_to_sol(ty: &DynSolType, v: &serde_json::Value) -> Result<DynSolValue
                 && b.len() == 32
                 && b[20..].iter().all(|&x| x == 0)
                 && b[..12].iter().any(|&x| x != 0)
+                // A right-padded short string (`bytes32("ETH-A")`) is not an address.
+                && !b.iter().all(|&x| x == 0 || x.is_ascii_graphic() || x == b' ')
             {
                 return Err(
                     "bytes32 looks like a right-padded 20-byte address (12 trailing zero bytes, e.g. from `cast --to-bytes32`); pass the 20-byte 0x address directly or left-pad with 12 leading zero bytes"
@@ -357,11 +359,10 @@ mod tests {
         assert!(encoded.contains(expected_left_padded), "{encoded}");
 
         // Right-padded address (what `cast --to-bytes32 <addr>` produces) must be refused,
-        // including addresses ending in four zero bytes or made solely of ASCII bytes.
+        // including addresses ending in four zero bytes.
         for right_padded in [
             "0xa0066f3b71efa96d0dc37ce59ccd60ba50b2d7bc000000000000000000000000",
             "0xa0066f3b71efa96d0dc37ce59ccd60ba00000000000000000000000000000000",
-            "0x4142434445464748494a4b4c4d4e4f5051525354000000000000000000000000",
         ] {
             let err = abi_encode(
                 "depositForBurn(uint256,uint32,bytes32,address)",
@@ -374,10 +375,11 @@ mod tests {
             );
         }
 
-        // Plain left-padded 32-byte address and all-zero bytes32 still work.
+        // Plain left-padded 32-byte address, all-zero and a short string still work.
         let left_padded = format!("0x{expected_left_padded}");
         let all_zero = "0x0000000000000000000000000000000000000000000000000000000000000000";
-        for valid in [left_padded.as_str(), all_zero] {
+        let short_string = "0x4554482d41000000000000000000000000000000000000000000000000000000";
+        for valid in [left_padded.as_str(), all_zero, short_string] {
             assert!(
                 abi_encode(
                     "depositForBurn(uint256,uint32,bytes32,address)",
