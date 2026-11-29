@@ -11370,7 +11370,13 @@ value = "0""#,
         // `send.tx` (stage and ask the owner in one write) sits beside `new.tx`.
         assert!(listed.iter().any(|entry| entry.name == "send.tx"));
         let send = VfsPath::parse(&format!("{root}/send.tx")).unwrap();
-        assert_eq!(f.handler.lookup(&send).await.unwrap().name, "send.tx");
+        let send_entry = f.handler.lookup(&send).await.unwrap();
+        assert_eq!(send_entry.name, "send.tx");
+        let send_help = String::from_utf8(f.handler.read(&send).await.unwrap()).unwrap();
+        assert_eq!(send_entry.size, send_help.len() as u64);
+        assert!(send_help.contains("\"kind\":\"call\""), "{send_help}");
+        let new_tx = VfsPath::parse(&format!("{root}/new.tx")).unwrap();
+        assert_eq!(f.handler.read(&new_tx).await.unwrap(), send_help.as_bytes());
         for word in [
             "`send.tx`",
             "`new.tx`",

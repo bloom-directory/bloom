@@ -112,6 +112,21 @@ const CONFIRM_BATCH_HELP: &str = "write the staged entries to send under one app
 /// `outbox/send.tx`: stage a body and ask the owner in one write.
 const SEND_TX: &str = "send.tx";
 
+const EVM_OUTBOX_SINK_HELP: &str = "\
+Write one transaction per line to `send.tx` (stage + ask owner) or `new.tx` (stage only).
+No header or comment lines. Accepted forms:
+  send 0.25 ETH to 0x...
+  {\"kind\":\"send\",\"to\":\"0x...\",\"token\":\"USDC\",\"amount\":\"10\"}
+  {\"kind\":\"approve\",\"token\":\"0x...\",\"spender\":\"0x...\",\"amount\":\"1000000\"}
+  {\"kind\":\"call\",\"contract\":\"0x...\",\"method\":\"fn(type,...)\",\"args\":[...]}
+  {\"kind\":\"raw\",\"to\":\"0x...\",\"data\":\"0x...\",\"value\":\"0\"}
+";
+
+const SOLANA_OUTBOX_SINK_HELP: &str = "\
+Write one JSON body to `send.tx` (stage + ask owner) or `new.tx` (stage only):
+  {\"kind\":\"send\",\"to\":\"<base58>\",\"amount\":\"0.1\",\"asset\":\"SOL\"}
+";
+
 /// The outbox explains itself where it is used, so the root guide need not.
 const OUTBOX_README: &str = "README.md";
 const EVM_OUTBOX_README: &str = include_str!("../../docs/outbox-evm.md");
@@ -1577,8 +1592,12 @@ impl WalletsHandler {
         match rest {
             [] => Ok(Entry::dir("outbox")),
             [leaf] if leaf == OUTBOX_README => Ok(outbox_readme_entry(EVM_OUTBOX_README)),
-            [leaf] if leaf == "new.tx" => Ok(Entry::writable_file("new.tx")),
-            [leaf] if leaf == SEND_TX => Ok(Entry::writable_file(SEND_TX)),
+            [leaf] if leaf == "new.tx" => {
+                Ok(Entry::writable_file("new.tx").with_size(EVM_OUTBOX_SINK_HELP.len() as u64))
+            }
+            [leaf] if leaf == SEND_TX => {
+                Ok(Entry::writable_file(SEND_TX).with_size(EVM_OUTBOX_SINK_HELP.len() as u64))
+            }
             [leaf] if leaf == "latest" => {
                 let target = self
                     .evm_latest_target(wallet, family, chain)?
@@ -1627,6 +1646,9 @@ impl WalletsHandler {
     ) -> Result<Vec<u8>, HandlerError> {
         match rest {
             [leaf] if leaf == OUTBOX_README => Ok(EVM_OUTBOX_README.as_bytes().to_vec()),
+            [leaf] if leaf == "new.tx" || leaf == SEND_TX => {
+                Ok(EVM_OUTBOX_SINK_HELP.as_bytes().to_vec())
+            }
             [state, id, fname] => {
                 let entry = self.evm_outbox_entry(wallet, family, chain, state, id)?;
                 if fname == APPROVAL_CHALLENGE {
@@ -1706,8 +1728,8 @@ impl WalletsHandler {
             [] => {
                 let mut entries = vec![
                     outbox_readme_entry(EVM_OUTBOX_README),
-                    Entry::writable_file("new.tx"),
-                    Entry::writable_file(SEND_TX),
+                    Entry::writable_file("new.tx").with_size(EVM_OUTBOX_SINK_HELP.len() as u64),
+                    Entry::writable_file(SEND_TX).with_size(EVM_OUTBOX_SINK_HELP.len() as u64),
                     Entry::dir("pending"),
                     Entry::dir("sent"),
                     Entry::dir("failed"),
@@ -2133,8 +2155,12 @@ impl WalletsHandler {
         match rest {
             [] => Ok(Entry::dir("outbox")),
             [leaf] if leaf == OUTBOX_README => Ok(outbox_readme_entry(SOLANA_OUTBOX_README)),
-            [leaf] if leaf == "new.tx" => Ok(Entry::writable_file("new.tx")),
-            [leaf] if leaf == SEND_TX => Ok(Entry::writable_file(SEND_TX)),
+            [leaf] if leaf == "new.tx" => {
+                Ok(Entry::writable_file("new.tx").with_size(SOLANA_OUTBOX_SINK_HELP.len() as u64))
+            }
+            [leaf] if leaf == SEND_TX => {
+                Ok(Entry::writable_file(SEND_TX).with_size(SOLANA_OUTBOX_SINK_HELP.len() as u64))
+            }
             [leaf] if leaf == "latest" => {
                 let target = self
                     .solana_latest_target(wallet, family, chain)?
@@ -2186,6 +2212,9 @@ impl WalletsHandler {
     ) -> Result<Vec<u8>, HandlerError> {
         match rest {
             [leaf] if leaf == OUTBOX_README => Ok(SOLANA_OUTBOX_README.as_bytes().to_vec()),
+            [leaf] if leaf == "new.tx" || leaf == SEND_TX => {
+                Ok(SOLANA_OUTBOX_SINK_HELP.as_bytes().to_vec())
+            }
             [state, id, fname] => {
                 if !is_public_solana_outbox_artifact(fname) {
                     return Err(HandlerError::not_found(fname));
@@ -2222,8 +2251,8 @@ impl WalletsHandler {
             [] => {
                 let mut entries = vec![
                     outbox_readme_entry(SOLANA_OUTBOX_README),
-                    Entry::writable_file("new.tx"),
-                    Entry::writable_file(SEND_TX),
+                    Entry::writable_file("new.tx").with_size(SOLANA_OUTBOX_SINK_HELP.len() as u64),
+                    Entry::writable_file(SEND_TX).with_size(SOLANA_OUTBOX_SINK_HELP.len() as u64),
                     Entry::dir("pending"),
                     Entry::dir("sent"),
                     Entry::dir("failed"),
