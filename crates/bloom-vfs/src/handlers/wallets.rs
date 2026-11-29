@@ -349,6 +349,10 @@ pub trait AccountPetalMount: Send + Sync {
 
     /// The installed package hash of the Petal named `petal`, if any.
     fn installed_package(&self, petal: &str) -> Option<String>;
+
+    /// Whether the package with this hash confirms the outbox entries it
+    /// stages itself. False when the package cannot be read.
+    fn package_confirms_outbox(&self, package_hash: &str) -> bool;
 }
 /// What a request does once the wallet's policy has changed since wallet
 /// creation. A named type rather than a `bool`, so another flag passed in the
@@ -2467,6 +2471,41 @@ impl WalletsHandler {
     ) -> Result<(), HandlerError> {
         self.require_outbox_petal_eligibility_for_action(wallet, chain, id, false)
             .await
+    }
+
+    /// Refuse a direct `confirm` of a pending entry whose staging Petal
+    /// confirms its entries itself: that Petal rechecks its quote and venue
+    /// when it confirms, and a direct confirm would skip those checks.
+    /// Petals that only stage (Safe, for one) keep the direct confirm.
+    pub fn require_direct_confirm_allowed(
+        &self,
+        wallet: &str,
+        chain: &str,
+        id: &str,
+    ) -> Result<(), HandlerError> {
+        let entry = self
+            .tx_engine
+            .outbox
+            .read(wallet, chain, id)
+            .map_err(err_be)?;
+        let Some(origin) = entry.staged.execution_origin.as_ref() else {
+            return Ok(());
+        };
+        let Some(name) = origin
+            .petal_id
+            .strip_prefix(bloom_proto::petal_identity::PETAL_ID_PREFIX)
+        else {
+            return Ok(());
+        };
+        let petals = self.account_petals.read().clone();
+        if entry.state != OutboxState::Pending
+            || !petals.is_some_and(|petals| petals.package_confirms_outbox(&origin.petal_digest))
+        {
+            return Ok(());
+        }
+        Err(HandlerError::Refused(format!(
+            "the {name} Petal staged this entry and confirms it itself; write confirm through petals/{name}/ (see its README), or write cancel here to discard it"
+        )))
     }
 
     async fn require_outbox_petal_eligibility_for_action(
@@ -5186,6 +5225,7 @@ impl WalletsHandler {
                     .dir;
                 clear_confirm_error(&entry_dir);
                 let result = async {
+                    self.require_direct_confirm_allowed(wallet, chain, id)?;
                     self.require_outbox_petal_eligibility(wallet, chain, id)
                         .await?;
                     self.tx_engine
@@ -6785,6 +6825,105 @@ mod tests {
             let next = possibly_signed_next(&error, 3, "base").unwrap();
             assert!(next.contains(command), "{next}");
         }
+    }
+
+    /// Installed packages by whether they confirm their own outbox entries.
+    struct ConfirmingPackages(Vec<String>);
+
+    #[async_trait]
+    impl AccountPetalMount for ConfirmingPackages {
+        fn sessions(
+            &self,
+            _: &AccountPetalContext,
+        ) -> Result<Vec<AccountSessionEntry>, HandlerError> {
+            Ok(Vec::new())
+        }
+        async fn stop_session(
+            &self,
+            _: &AccountPetalContext,
+            _: &str,
+            _: &str,
+        ) -> Result<(), HandlerError> {
+            Ok(())
+        }
+        fn installed_package(&self, _: &str) -> Option<String> {
+            None
+        }
+        fn package_confirms_outbox(&self, package_hash: &str) -> bool {
+            self.0.iter().any(|hash| hash == package_hash)
+        }
+    }
+
+    /// A Petal that confirms its own entries rechecks its quote when it
+    /// does; a direct confirm of its entry would skip that check. A Petal
+    /// that only stages leaves the direct confirm to its agent.
+    #[tokio::test]
+    async fn direct_confirm_is_refused_only_for_self_confirming_petals() {
+        let f = cancel_fixture();
+        let w = &f.wallet_name;
+        let seed = |id: &str, petal: &str, digest: &str| {
+            let staged: bloom_proto::StagedTx = serde_json::from_value(serde_json::json!({
+                "id": id, "wallet": w, "chain": "anvil", "chain_id": 31337,
+                "from": bloom_proto::checksum_address(&f.wallet_addr),
+                "to": "0x0000000000000000000000000000000000000002",
+                "value_wei": "0", "data_hex": "0x", "gas_limit": 21000,
+                "max_fee_per_gas": "100", "max_priority_fee_per_gas": "10",
+                "nonce": 0, "policy_checks": [], "created_ms": 1,
+                "expires_ms": 99999999999999u64, "status": "pending",
+                "execution_origin": {
+                    "petal_id": format!("petal:{petal}"), "petal_digest": digest,
+                    "petal_version": "v1-package", "route_id": "r000001"
+                }
+            }))
+            .unwrap();
+            f.handler
+                .tx_engine
+                .outbox
+                .write_pending(&staged, "p")
+                .unwrap();
+        };
+        let pendle = "ab".repeat(32);
+        seed("0001-pendle", "pendle", &pendle);
+        seed("0002-safe", "safe", &"cd".repeat(32));
+        f.handler
+            .set_account_petals(Arc::new(ConfirmingPackages(vec![pendle])));
+        let control =
+            |id: &str, file: &str| vfs(format!("/{w}/0/chains/anvil/outbox/pending/{id}/{file}"));
+
+        for file in ["confirm", "confirm.override"] {
+            let refused = f
+                .handler
+                .write(&control("0001-pendle", file), b"y")
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&refused, HandlerError::Refused(reason)
+                    if reason.contains("the pendle Petal staged this entry")
+                        && reason.contains("through petals/pendle/")
+                        && reason.contains("write cancel here")),
+                "{file}: {refused:?}"
+            );
+        }
+        let allowed = f
+            .handler
+            .write(&control("0002-safe", "confirm"), b"y")
+            .await;
+        assert!(
+            !matches!(allowed, Err(HandlerError::Refused(_))),
+            "a Petal that only stages keeps the direct confirm: {allowed:?}"
+        );
+        f.handler
+            .write(&control("0001-pendle", "confirm"), b"cancel")
+            .await
+            .unwrap();
+        assert!(
+            f.handler
+                .tx_engine
+                .outbox
+                .read(w, "anvil", "0001-pendle")
+                .is_ok_and(|entry| entry.state != OutboxState::Pending),
+            "cancel discards the self-confirming Petal's entry"
+        );
     }
 
     #[tokio::test]

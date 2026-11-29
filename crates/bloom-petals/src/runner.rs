@@ -201,6 +201,8 @@ pub struct PetalRunner {
     provenance_catalog: Option<Arc<ProvenanceCatalog>>,
     catalog_shape_error: Option<String>,
     prepared_private_stores: Arc<Mutex<HashSet<String>>>,
+    /// Per package hash: whether it confirms its own outbox entries.
+    outbox_confirmers: Arc<Mutex<BTreeMap<String, bool>>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -223,6 +225,7 @@ impl PetalRunner {
             provenance_catalog: None,
             catalog_shape_error: None,
             prepared_private_stores: Arc::new(Mutex::new(HashSet::new())),
+            outbox_confirmers: Arc::default(),
         }
     }
 
@@ -525,6 +528,27 @@ impl PetalRunner {
 
     pub fn registry(&self) -> &Arc<NameRegistry> {
         &self.registry
+    }
+
+    /// Whether any route of package `hash` imports the outbox `confirm`, so
+    /// the Petal confirms the entries it stages itself. Packages are
+    /// immutable, so the answer is cached per hash.
+    pub fn package_confirms_outbox(&self, hash: &str) -> Result<bool, PetalError> {
+        if let Some(confirms) = self.outbox_confirmers.lock().get(hash) {
+            return Ok(*confirms);
+        }
+        let mut confirms = false;
+        for route in self.store.load_route_index(hash)?.routes {
+            let wasm = self.store.read_route_artifact(hash, &route.route_id)?;
+            if crate::package::component_imports_outbox_confirm(&wasm)? {
+                confirms = true;
+                break;
+            }
+        }
+        self.outbox_confirmers
+            .lock()
+            .insert(hash.to_owned(), confirms);
+        Ok(confirms)
     }
 
     /// Remove an installed petal and any petname pointing at it. The

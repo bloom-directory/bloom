@@ -3755,6 +3755,9 @@ impl ipc::BatchConfirmationService for CanonicalBatchConfirmation {
                     .await
                     .map_err(|error| error.to_string())?;
                 self.wallets
+                    .require_direct_confirm_allowed(&request.wallet, chain_name, id)
+                    .map_err(|error| error.to_string())?;
+                self.wallets
                     .require_outbox_petal_eligibility(&request.wallet, chain_name, id)
                     .await
                     .map_err(|error| error.to_string())?;
@@ -4090,6 +4093,12 @@ impl AccountPetalMount for AccountPetals {
             .resolve_petal_owner(petal)
             .ok()
             .flatten()
+    }
+
+    fn package_confirms_outbox(&self, package_hash: &str) -> bool {
+        self.runner
+            .package_confirms_outbox(package_hash)
+            .unwrap_or(false)
     }
 
     async fn stop_session(
