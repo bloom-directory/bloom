@@ -35,6 +35,13 @@ which, so the owner can change `[setup.wallets.main.petals]` before creating
 created before setup existed, or a packaged install that never runs
 `bloom init`, has no choices, and nothing is proposed for it.
 
+A packaged install starts Machine before the owner runs `bloom init`, and
+Machine holds the home's write lock. `bloom init` then records setup's choices
+into the config Machine wrote and skips installing the catalog Petals, which
+Machine installs itself. Machine reads `[setup]` from disk whenever it proposes
+the default policy, so the choices apply without a restart. Running
+`bloom init` again leaves a completed setup as it is.
+
 ## Rules
 
 1. **Only proposals.** Setup and the default policy grant nothing. The policy
