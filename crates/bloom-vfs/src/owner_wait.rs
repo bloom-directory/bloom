@@ -204,12 +204,18 @@ pub async fn write(
             }
             // A Petal write the owner must approve answers with its action
             // id. The same bytes written again sign once they approve (the
-            // Petal keys the pending action by them), so wait here as a
-            // confirm does, instead of the caller stopping or polling.
+            // Petal keys the pending action by them). As with a confirm, the
+            // first write answers at once so the caller can tell the owner;
+            // the repeat waits, instead of the caller stopping or polling.
             Err(error)
                 if path.segments().first().is_some_and(|root| root == "petals")
                     && petal_approval_pending(&error) =>
             {
+                if first_petal_ask(path, bytes) {
+                    return Err(WriteError::Approval(format!(
+                        "{error} . Tell the owner, then write the same body again: it waits for their approval, then sends."
+                    )));
+                }
                 wait_for_petal_approval(vfs, path, bytes, error.to_string(), wait, cancelled).await
             }
             written => Ok(written.map(|()| Written::Done)?),
@@ -289,17 +295,40 @@ pub async fn write(
 
 /// Whether a Petal's refusal says only that the owner has not approved yet.
 /// Petals word it differently: `approval required for exchange: {"action_id":…}`,
-/// `APPROVAL_PENDING action_id=…`, or `Sealed Approval required for action …;
-/// … retry the exact write`.
+/// `APPROVAL_PENDING action_id=…`, `Sealed Approval required for action …;
+/// … retry the exact write`, or `… approve it, then retry the exact write: {"action_id":…}`.
 fn petal_approval_pending(error: &HandlerError) -> bool {
-    let (HandlerError::Denied(message) | HandlerError::Invalid(message)) = error else {
+    match error {
+        HandlerError::Backend(message) => {
+            message.contains("APPROVAL_PENDING") && message.contains("action_id")
+        }
+        HandlerError::Denied(message) | HandlerError::Invalid(message) => {
+            let asks = message.contains("APPROVAL_PENDING")
+                || message.to_ascii_lowercase().contains("approval required")
+                || message.contains("retry the exact write");
+            asks && (message.contains("action_id")
+                || message.contains("for action ")
+                || message.contains("retry the exact write"))
+        }
+        _ => false,
+    }
+}
+
+/// Petal requests that answered "approval required" once, so a repeat waits.
+static PETAL_ASKED: std::sync::Mutex<Vec<(String, Vec<u8>)>> = std::sync::Mutex::new(Vec::new());
+
+/// Whether this Petal request has not been asked for before; records it.
+fn first_petal_ask(path: &VfsPath, bytes: &[u8]) -> bool {
+    let key = (path.to_string_path(), bytes.to_vec());
+    let mut asked = PETAL_ASKED.lock().unwrap_or_else(|e| e.into_inner());
+    if asked.contains(&key) {
         return false;
-    };
-    let asks = message.contains("APPROVAL_PENDING")
-        || message.to_ascii_lowercase().contains("approval required");
-    asks && (message.contains("action_id")
-        || message.contains("for action ")
-        || message.contains("retry the exact write"))
+    }
+    if asked.len() >= 32 {
+        asked.remove(0);
+    }
+    asked.push(key);
+    true
 }
 
 /// Write the same Petal request again until the owner approves it, `wait`
@@ -316,7 +345,12 @@ async fn wait_for_petal_approval(
     while !cancelled() && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(BATCH_APPROVAL_POLL).await;
         match vfs.write(path, bytes).await {
-            Ok(()) => return Ok(Written::Done),
+            Ok(()) => {
+                let key = (path.to_string_path(), bytes.to_vec());
+                let mut asked = PETAL_ASKED.lock().unwrap_or_else(|e| e.into_inner());
+                asked.retain(|asked| *asked != key);
+                return Ok(Written::Done);
+            }
             Err(again) if petal_approval_pending(&again) => message = again.to_string(),
             Err(error) => return Err(error.into()),
         }
@@ -1112,8 +1146,9 @@ mod tests {
         }
     }
 
-    /// A Petal write the owner must approve waits for them and then succeeds;
-    /// without the approval it says to write the same body again.
+    /// A Petal write the owner must approve answers at once, so the caller
+    /// can tell the owner; the same write again waits for them and succeeds.
+    /// Without the approval it says to write the same body again.
     #[tokio::test]
     async fn a_petal_write_waits_for_the_owner() {
         let path =
@@ -1124,18 +1159,46 @@ mod tests {
                 approved,
             })
         };
-        // Two polls of BATCH_APPROVAL_POLL: approved on the third write.
+        let ask = |vfs: Vfs, wait| async move {
+            let started = tokio::time::Instant::now();
+            let path =
+                VfsPath::parse("/petals/hyperliquid/mainnet/exchange/main/0/order.json").unwrap();
+            let Err(WriteError::Approval(message)) =
+                write(&vfs, &path, b"{}", wait, &|| false, true).await
+            else {
+                panic!("an unapproved Petal write must say it waits");
+            };
+            assert!(
+                started.elapsed() < BATCH_APPROVAL_POLL,
+                "the first ask must not wait"
+            );
+            assert!(message.contains("Tell the owner"), "{message}");
+        };
+        // The repeat polls once (BATCH_APPROVAL_POLL): approved on the third write.
         let vfs = Vfs::builder().mount("petals", petal(3)).build();
+        ask(vfs.clone(), Duration::from_secs(10)).await;
         let written = write(&vfs, &path, b"{}", Duration::from_secs(10), &|| false, true).await;
         assert_eq!(written.ok(), Some(Written::Done));
 
+        // Sent, so the same body asks again at once next time.
         let vfs = Vfs::builder().mount("petals", petal(usize::MAX)).build();
+        ask(vfs.clone(), Duration::from_secs(10)).await;
         let Err(WriteError::Approval(message)) =
             write(&vfs, &path, b"{}", Duration::ZERO, &|| false, true).await
         else {
             panic!("an unapproved Petal write must say it waits");
         };
         assert!(message.contains("write the same body again"), "{message}");
+
+        assert!(petal_approval_pending(&HandlerError::Backend(
+            "APPROVAL_PENDING action_id=act_1 ceremony_url=http://localhost/c/1".into()
+        )));
+        assert!(petal_approval_pending(&HandlerError::Denied(
+            "review the Relay route and required minimum output, approve it, then retry the exact write: {\"action_id\":\"act_2\"}".into()
+        )));
+        assert!(!petal_approval_pending(&HandlerError::Backend(
+            "rpc timeout".into()
+        )));
     }
 
     /// Staging answers with the plan and the link instead of an error, so the

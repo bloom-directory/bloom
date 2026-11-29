@@ -3299,11 +3299,15 @@ pub fn is_policy_coordination_busy(error: &HandlerError) -> bool {
 fn tx_open_err(e: TxEngineError) -> HandlerError {
     match e {
         TxEngineError::ApprovalRequired(_) => HandlerError::PermissionDenied,
-        // Name where the allowed destinations are, so a refused router can
-        // be swapped for an allowed one without guessing.
-        TxEngineError::PolicyDenied(ref m) if m.contains("not on allowlist") => HandlerError::Refused(
-            format!("{e}; `wallets/<wallet>/policy.json` lists the destinations it allows"),
-        ),
+        // Name where the allowed contracts are, so a refused router can
+        // be swapped for an allowed one without suggesting payee substitution.
+        TxEngineError::PolicyDenied(ref m)
+            if m.contains("allowlists.contracts") && m.contains("not on allowlist") =>
+        {
+            HandlerError::Refused(format!(
+                "{e}; `wallets/<wallet>/policy.json` lists the contracts it allows"
+            ))
+        }
         TxEngineError::PolicyDenied(_) | TxEngineError::ApprovalDenied(_) => {
             HandlerError::Refused(e.to_string())
         }
@@ -5431,8 +5435,15 @@ mod tests {
         ));
         assert_eq!(
             refused.to_string(),
-            "operation not permitted: policy denied: allowlists.recipients: 0xe592 not on allowlist; \
-             `wallets/<wallet>/policy.json` lists the destinations it allows"
+            "operation not permitted: policy denied: allowlists.recipients: 0xe592 not on allowlist"
+        );
+        let refused = tx_open_err(TxEngineError::PolicyDenied(
+            "allowlists.contracts: 0xe592 not on allowlist".into(),
+        ));
+        assert_eq!(
+            refused.to_string(),
+            "operation not permitted: policy denied: allowlists.contracts: 0xe592 not on allowlist; \
+             `wallets/<wallet>/policy.json` lists the contracts it allows"
         );
         let declined = tx_open_err(TxEngineError::ApprovalDenied(
             "the owner declined this request; the staged transaction was cancelled".into(),
