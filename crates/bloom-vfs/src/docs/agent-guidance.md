@@ -22,7 +22,7 @@ Bodies on separate lines go under one approval, in order (an approve, then the
 call that spends it); Bloom simulates them first and names a line that would
 revert. A swap, loan, stake or bridge is an approve and a `call` to the
 protocol's contract. `petals/` holds venue packages; read one's `README.md`
-only when the request names its venue. Nothing signs off-chain messages
+only when the request names its venue. The outbox signs no off-chain messages
 (permits, EIP-712 data).
 
 The write answers with what will be signed, the owner's approval link and the
@@ -37,8 +37,8 @@ confirm path discards the entry and the rest of its batch. On a mount a write an
   never in a write, shell argument, environment variable or log.
 - Give the human the approval link unchanged and say what you asked for. Then
   confirm in the same turn: the confirm waits for them.
-- A Petal write that needs the owner's approval also waits (CLI and MCP). If
-  it answers that they have not approved yet, tell them and write it again.
+- A Petal write that needs the owner's approval answers at once: tell them,
+  then write the same body again. That write waits for them (CLI and MCP).
 - A refusal (`Operation not permitted`, or `policy denied`) is final. Do not
   change policy, switch accounts or try another interface to get around it.
   If it refused a contract you chose, such as a router, use one for the same
