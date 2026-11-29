@@ -4095,10 +4095,8 @@ impl AccountPetalMount for AccountPetals {
             .flatten()
     }
 
-    fn package_confirms_outbox(&self, package_hash: &str) -> bool {
-        self.runner
-            .package_confirms_outbox(package_hash)
-            .unwrap_or(false)
+    fn package_confirms_outbox(&self, package_hash: &str) -> Option<bool> {
+        self.runner.package_confirms_outbox(package_hash).ok()
     }
 
     async fn stop_session(
@@ -5876,8 +5874,9 @@ fn configured_mount(
     })
 }
 
-/// The installed package hash of a Petal by name.
-type InstalledPetals = dyn Fn(&str) -> Option<String> + Send + Sync;
+/// The installed package hash of a Petal by name, and whether that package
+/// confirms its own outbox entries.
+type InstalledPetals = dyn Fn(&str) -> Option<(String, bool)> + Send + Sync;
 
 async fn render_next_actions(
     projections: &dyn WalletProjectionReader,
@@ -7553,7 +7552,7 @@ mod tests {
 
     #[tokio::test]
     async fn next_actions_lists_pending_entries_and_approvals() {
-        let pendle = |petal: &str| (petal == "pendle").then(|| "aa".to_owned());
+        let pendle = |petal: &str| (petal == "pendle").then(|| ("aa".to_owned(), true));
         let md = render_pending_actions(
             &alice_tree(),
             &pendle,

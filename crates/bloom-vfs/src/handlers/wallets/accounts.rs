@@ -2822,7 +2822,7 @@ fn evm_approval_challenge(
     entry: &bloom_tx::outbox::OutboxEntry,
     signing: &serde_json::Value,
     outbox: &str,
-    installed: &dyn Fn(&str) -> Option<String>,
+    installed: &dyn Fn(&str) -> Option<(String, bool)>,
 ) -> Result<serde_json::Value, HandlerError> {
     use sha2::Digest as _;
     let mut staged = entry.staged.clone();
@@ -3329,7 +3329,7 @@ mod tests {
             })),
         );
         let signing = serde_json::json!({ "action_id": "42161:buy:confirm" });
-        let installed = |petal: &str| (petal == "pendle").then(|| "ab".repeat(32));
+        let installed = |petal: &str| (petal == "pendle").then(|| ("ab".repeat(32), true));
         let mut challenge = evm_approval_challenge(&petal, &signing, root, &installed).unwrap();
         assert!(challenge.get("retry_path").is_none(), "{challenge}");
         assert!(challenge.get("retry_body").is_none(), "{challenge}");
@@ -3350,9 +3350,9 @@ mod tests {
                 "petal_version": "v1-package"
             })),
         );
-        let upgraded = |_: &str| Some("cd".repeat(32));
+        let upgraded = |_: &str| Some(("cd".repeat(32), true));
         for (entry, installed) in [
-            (&petal, &upgraded as &dyn Fn(&str) -> Option<String>),
+            (&petal, &upgraded as &dyn Fn(&str) -> Option<(String, bool)>),
             (&legacy, &installed),
         ] {
             let mut challenge = evm_approval_challenge(entry, &signing, root, installed).unwrap();
@@ -3365,17 +3365,29 @@ mod tests {
             );
         }
 
-        // An entry staged directly through the wallet outbox keeps its control.
+        // An entry staged directly through the wallet outbox keeps its
+        // control, and so does one a Petal staged but does not confirm.
         let direct = staged("send", None);
-        let signing = serde_json::json!({ "action_id": "42161:send:confirm" });
-        let mut challenge = evm_approval_challenge(&direct, &signing, root, &|_| None).unwrap();
-        assert_eq!(
-            challenge["retry_path"],
-            format!("{root}/pending/send/confirm")
+        let safe = staged(
+            "deploy",
+            Some(serde_json::json!({
+                "petal_id": "petal:safe", "petal_digest": "ef".repeat(32),
+                "petal_version": "v1-package", "route_id": "r000001"
+            })),
         );
-        assert!(challenge.get("staged_by").is_none());
-        let next = active(&mut challenge);
-        assert!(next.contains("write retry_body to retry_path"), "{next}");
+        let stages_only = |petal: &str| (petal == "safe").then(|| ("ef".repeat(32), false));
+        for (entry, id) in [(&direct, "send"), (&safe, "deploy")] {
+            let signing = serde_json::json!({ "action_id": format!("42161:{id}:confirm") });
+            let mut challenge =
+                evm_approval_challenge(entry, &signing, root, &stages_only).unwrap();
+            assert_eq!(
+                challenge["retry_path"],
+                format!("{root}/pending/{id}/confirm")
+            );
+            assert!(challenge.get("staged_by").is_none(), "{challenge}");
+            let next = active(&mut challenge);
+            assert!(next.contains("write retry_body to retry_path"), "{next}");
+        }
     }
 
     #[test]

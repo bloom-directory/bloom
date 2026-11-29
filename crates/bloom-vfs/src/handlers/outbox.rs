@@ -27,20 +27,27 @@ use crate::path::VfsPath;
 /// so its entries are confirmed through it, but it accepts only entries its
 /// installed package staged through a recorded route. After an upgrade, or for
 /// an entry staged before routes were recorded, the entry must be restaged.
-/// `installed` gives a Petal's installed package hash by name.
+/// `installed` gives a Petal's installed package hash by name, and whether
+/// that package confirms its own entries. None when the installed package
+/// staged the entry but only stages: its entries are confirmed directly.
 pub fn staging_petal(
     origin: &bloom_proto::plan::ExecutionOrigin,
-    installed: &dyn Fn(&str) -> Option<String>,
+    installed: &dyn Fn(&str) -> Option<(String, bool)>,
 ) -> Option<(String, bool)> {
     let name = origin
         .petal_id
         .strip_prefix(bloom_proto::petal_identity::PETAL_ID_PREFIX)?;
+    let current = match installed(name) {
+        Some((hash, false)) if hash == origin.petal_digest => return None,
+        Some((hash, _)) => hash == origin.petal_digest,
+        None => false,
+    };
     let can_confirm = origin
         .route_id
         .as_deref()
         .is_some_and(|route| !route.is_empty())
         && origin.petal_version == "v1-package"
-        && installed(name).as_deref() == Some(origin.petal_digest.as_str());
+        && current;
     Some((format!("petals/{name}/"), can_confirm))
 }
 

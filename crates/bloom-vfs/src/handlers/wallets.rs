@@ -351,8 +351,8 @@ pub trait AccountPetalMount: Send + Sync {
     fn installed_package(&self, petal: &str) -> Option<String>;
 
     /// Whether the package with this hash confirms the outbox entries it
-    /// stages itself. False when the package cannot be read.
-    fn package_confirms_outbox(&self, package_hash: &str) -> bool;
+    /// stages itself. None when the package cannot be read.
+    fn package_confirms_outbox(&self, package_hash: &str) -> Option<bool>;
 }
 /// What a request does once the wallet's policy has changed since wallet
 /// creation. A named type rather than a `bool`, so another flag passed in the
@@ -594,13 +594,14 @@ impl WalletsHandler {
         *self.account_petals.write() = Some(petals);
     }
 
-    /// The installed package hash of the Petal named `petal`; none before the
-    /// Petal runtime is attached.
-    pub fn installed_petal_package(&self, petal: &str) -> Option<String> {
-        self.account_petals
-            .read()
-            .as_ref()?
-            .installed_package(petal)
+    /// The installed package hash of the Petal named `petal`, and whether it
+    /// confirms its own outbox entries (assumed when unreadable); none before
+    /// the Petal runtime is attached.
+    pub fn installed_petal_package(&self, petal: &str) -> Option<(String, bool)> {
+        let petals = self.account_petals.read().clone()?;
+        let hash = petals.installed_package(petal)?;
+        let confirms = petals.package_confirms_outbox(&hash).unwrap_or(true);
+        Some((hash, confirms))
     }
 
     /// Attach the Solana transfer engines (keyed by chain name). When set,
@@ -2499,7 +2500,9 @@ impl WalletsHandler {
         };
         let petals = self.account_petals.read().clone();
         if entry.state != OutboxState::Pending
-            || !petals.is_some_and(|petals| petals.package_confirms_outbox(&origin.petal_digest))
+            || !petals.is_some_and(|petals| {
+                petals.package_confirms_outbox(&origin.petal_digest) == Some(true)
+            })
         {
             return Ok(());
         }
@@ -6849,8 +6852,8 @@ mod tests {
         fn installed_package(&self, _: &str) -> Option<String> {
             None
         }
-        fn package_confirms_outbox(&self, package_hash: &str) -> bool {
-            self.0.iter().any(|hash| hash == package_hash)
+        fn package_confirms_outbox(&self, package_hash: &str) -> Option<bool> {
+            Some(self.0.iter().any(|hash| hash == package_hash))
         }
     }
 
