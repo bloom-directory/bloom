@@ -112,7 +112,12 @@
   // meaning, and are not whitespace to a regular expression, so they come
   // out before anything is matched against the page.
   const clean = text => text.replace(/[\u00ad\u200b-\u200d\u2060\ufeff]/g, '');
-  let text = clean(document.body.innerText);
+  // Stripe's newer hosted page: this script runs in the js.stripe.com form
+  // frame, and checkout passes in what the page around it shows.
+  const hosted = BLOOM_HOSTED_DISPLAY;
+  const hostedForm = hosted && location.origin === 'https://js.stripe.com'
+    && /^\/v3\/elements-inner-habanero-[0-9a-f]+\.html$/.test(location.pathname);
+  let text = clean((hostedForm ? hosted.text + '\n' : '') + document.body.innerText);
   const controls = [...document.querySelectorAll('button,input[type=submit],input[type=button],a,[role=button]')].filter(visible);
   // The one final payment button, in the main checkout languages (observed on
   // Shopify de/fr/es/pt/it/en checkouts, common shop systems, and Booking.com,
@@ -154,7 +159,8 @@
     catch { return false; }
   }).map(e => e.form || e.closest('form')));
   const cardForm = cardForms.size === 1 ? [...cardForms][0] : null;
-  const pay = controls.filter(e => {
+  // The hosted form also offers "Pay with Link"; its own submit button is the one pay control.
+  const pay = hostedForm ? controls.filter(e => e.type === 'submit' && e.getAttribute('data-testid') === 'payment-form-submit-button') : controls.filter(e => {
     const name = (e.innerText || e.value || '').replace(/\s+/g, ' ').trim();
     // Checkout extensions can offer a subscription upgrade outside the card
     // form. A non-submit button there is not that form's payment control.
@@ -180,7 +186,14 @@
   const explicit = fixture ? [...document.querySelectorAll('[data-bloom-total-minor][data-bloom-currency]')].filter(visible) : [];
   let total, currency;
   let processorRecurring = null;
-  if (location.origin === 'https://buy.stripe.com' || location.origin === 'https://checkout.stripe.com') {
+  if (hostedForm) {
+    // Every price the page shows, and the currency chosen when Stripe offers
+    // a choice, must be one amount in one currency.
+    const shown = hosted.amounts.map(amount => parseAmount(String(amount)));
+    if (hosted.choices) shown.push(hosted.chosen === null ? null : parseAmount(String(hosted.chosen)));
+    if (!shown.length || shown.some(a => !a || a.total !== shown[0].total || a.currency !== shown[0].currency)) return null;
+    total = shown[0].total; currency = shown[0].currency;
+  } else if (location.origin === 'https://buy.stripe.com' || location.origin === 'https://checkout.stripe.com') {
     const processor = globalThis.__bloomHostedStripeFacts;
     const totalDisplayed = [...document.querySelectorAll('[data-testid="product-summary-total-amount"] .CurrencyAmount')].filter(visible);
     const displayed = totalDisplayed.length ? totalDisplayed : [...document.querySelectorAll('.CurrencyAmount')].filter(visible);

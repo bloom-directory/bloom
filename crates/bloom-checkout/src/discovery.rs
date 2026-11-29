@@ -56,6 +56,48 @@ pub(crate) struct Discovery {
     pub frames: Vec<Frame>,
     pub main_world: i64,
     pub facts_session: String,
+    hosted: Option<HostedPage>,
+}
+
+/// Stripe's newer hosted page (`checkout.stripe.com/g/pay/`): the total is in
+/// the page, while the card form with its pay button, and any currency
+/// choice, are `js.stripe.com` frames. Facts are read in the form frame from
+/// what these two documents show at that moment.
+#[derive(Clone)]
+struct HostedPage {
+    top: (String, i64),
+    choice: Option<(String, i64)>,
+}
+
+impl HostedPage {
+    async fn display(&self, tab: &PrivateTab) -> Result<Value> {
+        let script = || include_str!("hosted-display.js").to_owned();
+        let page = evaluate(tab, &self.top.0, self.top.1, script()).await?;
+        let (choices, chosen) = match &self.choice {
+            Some((session, world)) => {
+                let choice = evaluate(tab, session, *world, script()).await?;
+                (choice["choices"].clone(), choice["chosen"].clone())
+            }
+            None => (json!(0), Value::Null),
+        };
+        Ok(json!({"amounts":page["amounts"],"text":page["text"],"choices":choices,"chosen":chosen}))
+    }
+}
+
+/// A `js.stripe.com/v3/<name>-<hex>.html` frame directly inside `parent`.
+fn hosted_stripe_frame(context: &crate::cdp::FrameContext, parent: &str, name: &str) -> bool {
+    context.parent_id.as_deref() == Some(parent)
+        && url::Url::parse(&context.url).is_ok_and(|url| {
+            url.origin().ascii_serialization() == "https://js.stripe.com"
+                && url
+                    .path()
+                    .strip_prefix("/v3/")
+                    .and_then(|file| file.strip_prefix(name))
+                    .and_then(|file| file.strip_suffix(".html"))
+                    .is_some_and(|hex| {
+                        !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())
+                    })
+        })
 }
 
 /// Card number, expiry and CVC go into documents a payment provider serves,
@@ -320,6 +362,8 @@ pub(crate) enum Script<'a> {
     /// `fixture` honours the test-only total attribute on localhost pages.
     Facts {
         fixture: bool,
+        /// What a hosted Stripe page shows around its form frame.
+        hosted: Option<&'a Value>,
     },
     Fields,
     Submit,
@@ -334,8 +378,13 @@ pub(crate) enum Script<'a> {
 impl Script<'_> {
     fn expression(&self) -> Result<String> {
         Ok(match self {
-            Script::Facts { fixture } => crate::scripts::prepare(include_str!("facts.js"))
-                .replace("BLOOM_FIXTURE_TOTALS", &fixture.to_string()),
+            // Page text goes in last, so nothing in it is taken for a placeholder.
+            Script::Facts { fixture, hosted } => crate::scripts::prepare(include_str!("facts.js"))
+                .replace("BLOOM_FIXTURE_TOTALS", &fixture.to_string())
+                .replace(
+                    "BLOOM_HOSTED_DISPLAY",
+                    &hosted.map_or_else(|| "null".into(), Value::to_string),
+                ),
             Script::Fields => crate::scripts::prepare(include_str!("fields.js")),
             Script::Submit => include_str!("submit.js").into(),
             Script::Valid => format!("({})()", include_str!("payment-valid.js").trim()),
@@ -435,6 +484,8 @@ impl Discovery {
         let mut candidates = Vec::new();
         let mut refusal = PreparationReason::FactsUnreadable;
         let mut top_origin = None;
+        let mut hosted = None;
+        let mut hosted_display = None;
         let contexts = tab.cdp.contexts(&tab.session, "bloom-payment").await?;
         for (position, context) in contexts.iter().enumerate() {
             let url = &context.url;
@@ -447,12 +498,41 @@ impl Discovery {
                     origin.as_str(),
                     "https://buy.stripe.com" | "https://checkout.stripe.com"
                 ) {
-                    let facts =
-                        hosted_stripe_facts(&tab.cdp, &session, &context.frame_id, url).await?;
-                    evaluate(tab,&session,world,format!("(()=>{{const facts={facts};if(globalThis.__bloomHostedStripeFacts){{if(JSON.stringify(globalThis.__bloomHostedStripeFacts)!==JSON.stringify(facts))throw Error('Facts changed');}}else Object.defineProperty(globalThis,'__bloomHostedStripeFacts',{{value:Object.freeze(facts),writable:false,configurable:false}});return true;}})()")).await?;
+                    let form = |c: &&crate::cdp::FrameContext| {
+                        hosted_stripe_frame(c, &context.frame_id, "elements-inner-habanero-")
+                    };
+                    let choice = |c: &&crate::cdp::FrameContext| {
+                        hosted_stripe_frame(
+                            c,
+                            &context.frame_id,
+                            "elements-inner-currency-selector-",
+                        )
+                    };
+                    if origin == "https://checkout.stripe.com"
+                        && contexts.iter().filter(form).count() == 1
+                        && contexts.iter().filter(choice).count() <= 1
+                    {
+                        let page = HostedPage {
+                            top: (session.clone(), world),
+                            choice: contexts
+                                .iter()
+                                .find(choice)
+                                .map(|c| (c.session.clone(), c.world)),
+                        };
+                        hosted_display = Some(page.display(tab).await?);
+                        hosted = Some((page, context.frame_id.clone()));
+                    } else {
+                        let facts =
+                            hosted_stripe_facts(&tab.cdp, &session, &context.frame_id, url).await?;
+                        evaluate(tab,&session,world,format!("(()=>{{const facts={facts};if(globalThis.__bloomHostedStripeFacts){{if(JSON.stringify(globalThis.__bloomHostedStripeFacts)!==JSON.stringify(facts))throw Error('Facts changed');}}else Object.defineProperty(globalThis,'__bloomHostedStripeFacts',{{value:Object.freeze(facts),writable:false,configurable:false}});return true;}})()")).await?;
+                    }
                 }
             }
-            if position == 0
+            let hosted_form = hosted.as_ref().is_some_and(|(_, top)| {
+                hosted_stripe_frame(context, top, "elements-inner-habanero-")
+            });
+            if (position == 0 && hosted.is_none())
+                || hosted_form
                 || (origin == "https://js.stripe.com"
                     && url::Url::parse(url)?.path() == "/v3/embedded-checkout-inner.html")
             {
@@ -462,6 +542,7 @@ impl Discovery {
                     world,
                     Script::Facts {
                         fixture: fixture_totals(tab),
+                        hosted: hosted_display.as_ref().filter(|_| hosted_form),
                     },
                 )
                 .await?;
@@ -596,6 +677,7 @@ impl Discovery {
             frames,
             main_world,
             facts_session,
+            hosted: hosted.map(|(page, _)| page),
         })
     }
 
@@ -611,6 +693,10 @@ impl Discovery {
         if url::Url::parse(&url)?.origin().ascii_serialization() != self.facts.origin {
             bail!("Payment tab origin changed");
         }
+        let display = match &self.hosted {
+            Some(page) => Some(page.display(tab).await.context("Payment facts changed")?),
+            None => None,
+        };
         let mut current: CheckoutFacts = serde_json::from_value(
             run(
                 tab,
@@ -618,6 +704,7 @@ impl Discovery {
                 self.main_world,
                 Script::Facts {
                     fixture: fixture_totals(tab),
+                    hosted: display.as_ref(),
                 },
             )
             .await?,
@@ -2688,6 +2775,7 @@ pub(crate) mod tests {
             let tab = open(&browser, url).await;
             let expression = crate::scripts::prepare(include_str!("facts.js"))
                 .replace("BLOOM_FIXTURE_TOTALS", "false")
+                .replace("BLOOM_HOSTED_DISPLAY", "null")
                 .replacen("(async () => {", "(async () => { const location={origin:'https://buy.stripe.com',hostname:'buy.stripe.com',pathname:'/test_fixture'}; globalThis.__bloomHostedStripeFacts={total_minor:2000,currency:'USD',recurring:false};", 1);
             let result = tab.cdp.evaluate(&tab.session, expression).await.unwrap();
             assert_eq!(
@@ -2697,6 +2785,127 @@ pub(crate) mod tests {
             );
             browser.return_control().await.unwrap();
             server.abort();
+        }
+    }
+
+    /// Stripe's newer hosted page: the form frame reads the total the page
+    /// around it shows, and presses only the form's own submit button.
+    #[tokio::test]
+    async fn hosted_stripe_form_reads_the_shown_total_and_its_own_pay_button() {
+        let browser = browser().await;
+        let form = "<button type=button>Pay with Link</button><form><button type=submit data-testid=payment-form-submit-button>Pay</button></form>";
+        for (display, expected) in [
+            (
+                json!({"amounts":["CHF\u{a0}8.69"],"text":"Pay LightNode","choices":2,"chosen":"CHF\u{a0}8.69"}),
+                Some((869, "CHF")),
+            ),
+            (
+                json!({"amounts":["HK$78.28"],"text":"Pay LightNode","choices":0,"chosen":null}),
+                Some((7828, "HKD")),
+            ),
+            // The chosen currency disagrees with the shown total.
+            (
+                json!({"amounts":["CHF\u{a0}8.69"],"text":"Pay LightNode","choices":2,"chosen":"HK$78.28"}),
+                None,
+            ),
+            // A currency choice with nothing chosen.
+            (
+                json!({"amounts":["CHF\u{a0}8.69"],"text":"Pay LightNode","choices":2,"chosen":null}),
+                None,
+            ),
+            (
+                json!({"amounts":["CHF\u{a0}8.69","CHF\u{a0}9.00"],"text":"","choices":0,"chosen":null}),
+                None,
+            ),
+            (
+                json!({"amounts":[],"text":"","choices":0,"chosen":null}),
+                None,
+            ),
+            // A subscription whose later price the page does not state.
+            (
+                json!({"amounts":["CHF\u{a0}8.69"],"text":"Subscribe to LightNode, billed monthly","choices":0,"chosen":null}),
+                None,
+            ),
+        ] {
+            let (url, server) = fixture(format!("<!doctype html><body>{form}</body>")).await;
+            let tab = open(&browser, url).await;
+            let expression = crate::scripts::prepare(include_str!("facts.js"))
+                .replace("BLOOM_FIXTURE_TOTALS", "false")
+                .replace("BLOOM_HOSTED_DISPLAY", &display.to_string())
+                .replacen("(async () => {", "(async () => { const location={origin:'https://js.stripe.com',hostname:'js.stripe.com',pathname:'/v3/elements-inner-habanero-16b92bff4106e4a98e21dbd48346ada6.html'};", 1);
+            let result = tab.cdp.evaluate(&tab.session, expression).await.unwrap();
+            let read = result["total_minor"]
+                .as_u64()
+                .zip(result["currency"].as_str());
+            assert_eq!(read, expected, "{display}: {result}");
+            if expected.is_some() {
+                let pressed = tab
+                    .cdp
+                    .evaluate(
+                        &tab.session,
+                        "globalThis.__bloomPayButton.dataset.testid".into(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(pressed, "payment-form-submit-button");
+            }
+            browser.return_control().await.unwrap();
+            server.abort();
+        }
+    }
+
+    #[test]
+    fn hosted_stripe_frames_are_stripe_documents_directly_inside_the_page() {
+        let frame = |url: &str, parent: Option<&str>| crate::cdp::FrameContext {
+            session: String::new(),
+            world: 0,
+            frame_id: "child".into(),
+            url: url.into(),
+            parent_id: parent.map(str::to_owned),
+        };
+        let name = "elements-inner-habanero-";
+        for (url, parent, expected) in [
+            (
+                "https://js.stripe.com/v3/elements-inner-habanero-16b92bff.html",
+                Some("top"),
+                true,
+            ),
+            (
+                "https://js.stripe.com/v3/elements-inner-habanero-16b92bff.html",
+                Some("other"),
+                false,
+            ),
+            (
+                "https://js.stripe.com/v3/elements-inner-habanero-16b92bff.html",
+                None,
+                false,
+            ),
+            (
+                "https://js.stripe.com/v3/elements-inner-habanero-.html",
+                Some("top"),
+                false,
+            ),
+            (
+                "https://js.stripe.com/v3/elements-inner-habanero-16b9/x.html",
+                Some("top"),
+                false,
+            ),
+            (
+                "https://js.stripe.com/v3/elements-inner-card-16b92bff.html",
+                Some("top"),
+                false,
+            ),
+            (
+                "https://js.stripe.com.evil.example/v3/elements-inner-habanero-16b92bff.html",
+                Some("top"),
+                false,
+            ),
+        ] {
+            assert_eq!(
+                hosted_stripe_frame(&frame(url, parent), "top", name),
+                expected,
+                "{url}"
+            );
         }
     }
 
@@ -3240,5 +3449,127 @@ pub(crate) mod tests {
         assert!(filled.len() <= 1);
         browser.return_control().await.unwrap();
         server.abort();
+    }
+
+    /// Diagnostic for a live hosted checkout given in BLOOM_CHECKOUT_LIVE_URL.
+    /// Reads only; fills and submits nothing.
+    #[tokio::test]
+    #[ignore = "live hosted checkout probe; needs BLOOM_CHECKOUT_LIVE_URL"]
+    async fn live_hosted_checkout_probe() {
+        let url = std::env::var("BLOOM_CHECKOUT_LIVE_URL").unwrap();
+        let browser = browser().await;
+        browser.browse(BrowseRequest::Open { url }).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        let mut tab = browser.handoff().await.unwrap();
+        tab.fixture_payment_hosts = false;
+        let probe = std::env::var("BLOOM_CHECKOUT_PROBE_JS")
+            .ok()
+            .map(|p| std::fs::read_to_string(p).unwrap());
+        for context in tab
+            .cdp
+            .contexts(&tab.session, "bloom-payment")
+            .await
+            .unwrap()
+        {
+            let parsed = url::Url::parse(&context.url).unwrap();
+            eprintln!(
+                "FRAME {}{} parent={:?}",
+                parsed.origin().ascii_serialization(),
+                parsed.path(),
+                context.parent_id.is_some()
+            );
+            if let Some(probe) = &probe {
+                let out = evaluate(&tab, &context.session, context.world, probe.clone()).await;
+                eprintln!(
+                    "PROBE {}",
+                    out.map(|v| v.to_string())
+                        .unwrap_or_else(|e| format!("ERR {e:#}"))
+                );
+            }
+            let fields = run(&tab, &context.session, context.world, Script::Fields).await;
+            eprintln!(
+                "FIELDS {}",
+                fields
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|e| format!("ERR {e:#}"))
+            );
+        }
+        eprintln!("BOOTSTRAPS {}", tab.cdp.processor_responses.lock().len());
+        let discovery = match Discovery::read(&tab).await {
+            Ok(d) => {
+                eprintln!(
+                    "READ OK {} {} recurring={} frames={:?}",
+                    d.facts.currency,
+                    d.facts.total_minor,
+                    d.facts.recurring,
+                    d.facts.payment_frame_origins
+                );
+                d
+            }
+            Err(e) => {
+                eprintln!("READ ERR {e:#}");
+                browser.return_control().await.unwrap();
+                return;
+            }
+        };
+        if std::env::var_os("BLOOM_CHECKOUT_LIVE_REHEARSE").is_none() {
+            browser.return_control().await.unwrap();
+            return;
+        }
+        // Rehearsal: a made-up card goes into the real form. Nothing is submitted.
+        let would_submit = include_str!("submit.js").replace("e.click();", "");
+        let form = |expression: &str| {
+            evaluate(
+                &tab,
+                &discovery.facts_session,
+                discovery.main_world,
+                expression.to_owned(),
+            )
+        };
+        eprintln!(
+            "RECHECK {:?}",
+            discovery.recheck(&tab).await.map_err(|e| format!("{e:#}"))
+        );
+        let mut filled = Vec::new();
+        let fill = discovery
+            .fill(&tab, &card(), &mut filled)
+            .await
+            .map_err(|e| format!("{e:#}"));
+        eprintln!("FILL {fill:?} {filled:?}");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        eprintln!("AFTER FILL {}", form("(()=>Object.fromEntries(['number','expiry','cvc','name','email','postalCode','linkMobilePhone'].map(n=>{const e=document.querySelector(`input[name=${n}]`);return [n,e?{len:e.value.length,invalid:e.getAttribute('aria-invalid'),shown:!!e.getClientRects().length}:null]})))()").await.unwrap());
+        eprintln!(
+            "RECHECK AFTER FILL {:?}",
+            discovery.recheck(&tab).await.map_err(|e| format!("{e:#}"))
+        );
+        eprintln!(
+            "WOULD SUBMIT (email empty) {}",
+            form(&would_submit).await.unwrap()
+        );
+        form("(()=>{const set=(e,v,p)=>{Object.getOwnPropertyDescriptor(p,'value').set.call(e,v);e.dispatchEvent(new Event('input',{bubbles:true}));e.dispatchEvent(new Event('change',{bubbles:true}));};set(document.querySelector('input[name=email]'),'fixture-buyer@example.com',HTMLInputElement.prototype);set(document.querySelector('select[name=country]'),'AR',HTMLSelectElement.prototype);const o=document.querySelector('input[name=linkOptIn]');if(o?.checked)o.click();return true})()").await.unwrap();
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        eprintln!("AFTER CONTACT {}", form("(()=>({country:document.querySelector('select[name=country]').value,optin:document.querySelector('input[name=linkOptIn]')?.checked,empty:[...document.querySelectorAll('input')].filter(e=>e.getClientRects().length&&!e.disabled&&!e.value&&(e.getAttribute('aria-required')==='true'||e.autocomplete==='email')).map(e=>e.name),dialogs:document.querySelectorAll('[role=dialog]').length}))()").await.unwrap());
+        eprintln!(
+            "RECHECK AFTER CONTACT {:?}",
+            discovery.recheck(&tab).await.map_err(|e| format!("{e:#}"))
+        );
+        eprintln!(
+            "WOULD SUBMIT (complete) {}",
+            form(&would_submit).await.unwrap()
+        );
+        // Choosing the other currency must void the facts that were read.
+        if let Some((session, world)) = discovery.hosted.as_ref().and_then(|h| h.choice.clone()) {
+            evaluate(&tab, &session, world, "(()=>{const o=[...document.querySelectorAll('input[type=radio][name=currency]')].find(e=>!e.checked);o.click();return o.value})()".into()).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            eprintln!(
+                "RECHECK AFTER CURRENCY SWITCH {:?}",
+                discovery.recheck(&tab).await.map_err(|e| format!("{e:#}"))
+            );
+            match Discovery::read(&tab).await {
+                Ok(d) => eprintln!("READ AGAIN OK {} {}", d.facts.currency, d.facts.total_minor),
+                Err(e) => eprintln!("READ AGAIN ERR {e:#}"),
+            }
+        }
+        browser.return_control().await.unwrap();
     }
 }
