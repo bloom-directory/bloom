@@ -295,17 +295,23 @@ pub async fn write(
 
 /// Whether a Petal's refusal says only that the owner has not approved yet.
 /// Petals word it differently: `approval required for exchange: {"action_id":…}`,
-/// `APPROVAL_PENDING action_id=…`, or `Sealed Approval required for action …;
-/// … retry the exact write`.
+/// `APPROVAL_PENDING action_id=…`, `Sealed Approval required for action …;
+/// … retry the exact write`, or `… approve it, then retry the exact write: {"action_id":…}`.
 fn petal_approval_pending(error: &HandlerError) -> bool {
-    let (HandlerError::Denied(message) | HandlerError::Invalid(message)) = error else {
-        return false;
-    };
-    let asks = message.contains("APPROVAL_PENDING")
-        || message.to_ascii_lowercase().contains("approval required");
-    asks && (message.contains("action_id")
-        || message.contains("for action ")
-        || message.contains("retry the exact write"))
+    match error {
+        HandlerError::Backend(message) => {
+            message.contains("APPROVAL_PENDING") && message.contains("action_id")
+        }
+        HandlerError::Denied(message) | HandlerError::Invalid(message) => {
+            let asks = message.contains("APPROVAL_PENDING")
+                || message.to_ascii_lowercase().contains("approval required")
+                || message.contains("retry the exact write");
+            asks && (message.contains("action_id")
+                || message.contains("for action ")
+                || message.contains("retry the exact write"))
+        }
+        _ => false,
+    }
 }
 
 /// Petal requests that answered "approval required" once, so a repeat waits.
@@ -1181,6 +1187,16 @@ mod tests {
             panic!("an unapproved Petal write must say it waits");
         };
         assert!(message.contains("write the same body again"), "{message}");
+
+        assert!(petal_approval_pending(&HandlerError::Backend(
+            "APPROVAL_PENDING action_id=act_1 ceremony_url=http://localhost/c/1".into()
+        )));
+        assert!(petal_approval_pending(&HandlerError::Denied(
+            "review the Relay route and required minimum output, approve it, then retry the exact write: {\"action_id\":\"act_2\"}".into()
+        )));
+        assert!(!petal_approval_pending(&HandlerError::Backend(
+            "rpc timeout".into()
+        )));
     }
 
     /// Staging answers with the plan and the link instead of an error, so the
