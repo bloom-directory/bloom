@@ -22,14 +22,16 @@ Bodies on separate lines go under one approval, in order (an approve, then the
 call that spends it); Bloom simulates them first and names a line that would
 revert. A swap, loan, stake or bridge is an approve and a `call` to the
 protocol's contract. `petals/` holds venue packages; read one's `README.md`
-only when the request names its venue. Nothing signs off-chain messages
-(permits, EIP-712 data).
+only when the request names its venue. Outbox `send.tx` signs only on-chain
+transactions (no permits or EIP-712 data); named-venue petals may sign venue
+payloads after the owner approves.
 
 The write answers with what will be signed, the owner's approval link and the
 confirm path. Write `y` there: it waits for the approval, sends, and answers
 with each receipt and the balance changes. `new.tx` only stages; `cancel` to the
-confirm path discards the entry and the rest of its batch. On a mount a write answers nothing: read
-`latest/plan.md`, then `latest/receipt.json`.
+confirm path discards the entry and the rest of its batch. On a mount a write is
+refused: read `latest/plan.md`, write `y` to `latest/confirm`, then read
+`latest/receipt.json`.
 
 ## Rules
 
