@@ -8,7 +8,7 @@ under Next Actions; `docs/` has one short file per refused or failed write.
 
 To send, approve or call a contract, use the account's outbox,
 `wallets/<wallet>/<n>/chains/<chain>/outbox/`. Write a body to `send.tx`, in
-one of these forms (one form per transaction; no header or comment lines):
+one of these forms (do not mix `send ...` and JSON send in one write; no header or comment lines):
 
 ```text
 send 0.25 ETH to 0x...
@@ -41,7 +41,8 @@ confirm path discards the entry and the rest of its batch. On a mount a write an
   confirm in the same turn: the confirm waits for them.
 - A Petal write that needs the owner's approval also waits (CLI and MCP). If
   it answers that they have not approved yet, tell them and write it again.
-- A refusal (`Operation not permitted`, or `policy denied`) is final. Do not
+- A refusal (`Operation not permitted`, `policy denied`, or `the owner declined`)
+  is final. Do not
   change policy, switch accounts or try another interface to get around it.
   If it refused a contract you chose, such as a router, use one for the same
   action that `wallets/<wallet>/policy.json` allows; never change a payee.

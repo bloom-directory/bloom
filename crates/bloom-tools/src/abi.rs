@@ -167,8 +167,7 @@ pub fn json_to_sol(ty: &DynSolType, v: &serde_json::Value) -> Result<DynSolValue
             if *n == 32
                 && b.len() == 32
                 && b[20..].iter().all(|&x| x == 0)
-                && b[16..20].iter().any(|&x| x != 0)
-                && b[..20].iter().any(|&x| !x.is_ascii_graphic() && x != b' ')
+                && b[..12].iter().any(|&x| x != 0)
             {
                 return Err(
                     "bytes32 looks like a right-padded 20-byte address (12 trailing zero bytes, e.g. from `cast --to-bytes32`); pass the 20-byte 0x address directly or left-pad with 12 leading zero bytes"
@@ -357,23 +356,36 @@ mod tests {
             "000000000000000000000000a0066f3b71efa96d0dc37ce59ccd60ba50b2d7bc";
         assert!(encoded.contains(expected_left_padded), "{encoded}");
 
-        // Right-padded address (what `cast --to-bytes32 <addr>` produces) must be refused.
-        let right_padded = "0xa0066f3b71efa96d0dc37ce59ccd60ba50b2d7bc000000000000000000000000";
-        let err = abi_encode(
-            "depositForBurn(uint256,uint32,bytes32,address)",
-            &serde_json::json!(["2000000000", 6, right_padded, addr]),
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("right-padded"), "{err}");
-
-        // Plain left-padded 32-byte address still works.
-        let left_padded = format!("0x{expected_left_padded}");
-        assert!(
-            abi_encode(
+        // Right-padded address (what `cast --to-bytes32 <addr>` produces) must be refused,
+        // including addresses ending in four zero bytes or made solely of ASCII bytes.
+        for right_padded in [
+            "0xa0066f3b71efa96d0dc37ce59ccd60ba50b2d7bc000000000000000000000000",
+            "0xa0066f3b71efa96d0dc37ce59ccd60ba00000000000000000000000000000000",
+            "0x4142434445464748494a4b4c4d4e4f5051525354000000000000000000000000",
+        ] {
+            let err = abi_encode(
                 "depositForBurn(uint256,uint32,bytes32,address)",
-                &serde_json::json!(["2000000000", 6, left_padded, addr]),
+                &serde_json::json!(["2000000000", 6, right_padded, addr]),
             )
-            .is_ok()
-        );
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("right-padded"),
+                "{right_padded}: {err}"
+            );
+        }
+
+        // Plain left-padded 32-byte address and all-zero bytes32 still work.
+        let left_padded = format!("0x{expected_left_padded}");
+        let all_zero = "0x0000000000000000000000000000000000000000000000000000000000000000";
+        for valid in [left_padded.as_str(), all_zero] {
+            assert!(
+                abi_encode(
+                    "depositForBurn(uint256,uint32,bytes32,address)",
+                    &serde_json::json!(["2000000000", 6, valid, addr]),
+                )
+                .is_ok(),
+                "{valid}"
+            );
+        }
     }
 }

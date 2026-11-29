@@ -571,10 +571,19 @@ impl WalletsHandler {
                     },
                 )
             }
-            Err(error) => (
-                serde_json::json!({"status": "failed", "error": error}),
-                Err(HandlerError::backend(error)),
-            ),
+            Err(error) => {
+                let handler_error = if error.starts_with("approval denied:")
+                    || error.starts_with("policy denied:")
+                {
+                    HandlerError::Refused(error.clone())
+                } else {
+                    HandlerError::backend(error.clone())
+                };
+                (
+                    serde_json::json!({"status": "failed", "error": error}),
+                    Err(handler_error),
+                )
+            }
         };
         if let Some(fields) = status.as_object_mut() {
             fields.insert("entries".into(), refs.into());

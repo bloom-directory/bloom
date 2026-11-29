@@ -1294,6 +1294,12 @@ impl IpcServer {
                 };
                 match service.confirm_batch(request).await {
                     Ok(result) => Response::ok(id, result),
+                    Err(error)
+                        if error.starts_with("approval denied:")
+                            || error.starts_with("policy denied:") =>
+                    {
+                        Response::err(id, -32007, format!("operation not permitted: {error}"))
+                    }
                     Err(error) => Response::err(id, -32000, error),
                 }
             }

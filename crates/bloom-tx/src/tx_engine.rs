@@ -2129,6 +2129,7 @@ impl TxEngine {
             nft: nft_for_plan,
             call: match &intent.body {
                 RawIntentBody::Call { method, args, .. } => {
+                    let name = method.split('(').next().unwrap_or(method);
                     let formatted: Vec<String> = args
                         .iter()
                         .map(|arg| match arg {
@@ -2136,7 +2137,7 @@ impl TxEngine {
                             other => other.to_string(),
                         })
                         .collect();
-                    Some(format!("{method}({})", formatted.join(", ")))
+                    Some(format!("{name}({})", formatted.join(", ")))
                 }
                 _ => None,
             },
@@ -8884,6 +8885,61 @@ mod tests {
         assert!(staged.valuation.is_none());
         assert!(calls.lock().is_empty());
         assert!(!engine.authorization_subject(&staged).calldata_verified);
+    }
+
+    #[tokio::test]
+    async fn stage_call_plan_strips_abi_types_from_method_name() {
+        let url = spawn_stage_rpc(false).await;
+        let oracle = RecordingOracle {
+            calls: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            usd_micro: 0,
+            age_ms: 0,
+            max_age_ms: 60_000,
+        };
+        let (engine, _dir, permit, chain) = stage_fixture(&url, oracle);
+        let addr = "0xa0066f3b71efa96d0dc37ce59ccd60ba50b2d7bc";
+        let intent = RawIntent {
+            body: RawIntentBody::Call {
+                contract: "0x2222222222222222222222222222222222222222".into(),
+                method: "depositForBurn(uint256,uint32,bytes32,address)".into(),
+                args: vec![
+                    serde_json::json!("1"),
+                    serde_json::json!(6),
+                    serde_json::json!(addr),
+                    serde_json::json!(addr),
+                ],
+                value: String::new(),
+            },
+            chain: Some("anvil".into()),
+            gas: bloom_proto::intent::GasStrategy::Auto,
+            nonce: None,
+            gas_limit_hint: None,
+            usd_value_hint: None,
+        };
+        let staged = engine
+            .stage(
+                &permit,
+                "alice",
+                "0x1111111111111111111111111111111111111111"
+                    .parse()
+                    .unwrap(),
+                intent,
+                &chain,
+                &policy_with_usd_cap(),
+                None,
+            )
+            .await
+            .unwrap();
+
+        let expected_call = format!("depositForBurn(1, 6, {addr}, {addr})");
+        assert_eq!(staged.call.as_deref(), Some(expected_call.as_str()));
+        let entry = engine
+            .outbox
+            .read_in_state("alice", "anvil", &staged.id, OutboxState::Pending)
+            .unwrap();
+        let plan = std::fs::read_to_string(entry.dir.join("plan.md")).unwrap();
+        assert!(plan.contains(&format!("Call:   {expected_call}")), "{plan}");
+        assert!(!plan.contains("depositForBurn(uint256"), "{plan}");
     }
 
     #[tokio::test]

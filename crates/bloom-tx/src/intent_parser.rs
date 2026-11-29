@@ -424,7 +424,7 @@ pub fn validate_batch(bodies: &[&str]) -> Result<(), ParseError> {
     }
     if has_shell_send && has_json_send {
         return Err(ParseError::Invalid(
-            "duplicate send in one write (mixed 'send ...' and JSON send forms); write only one form per transaction"
+            "cannot mix 'send ...' and JSON send forms in one write; use one send form for the whole write"
                 .into(),
         ));
     }
@@ -966,12 +966,15 @@ usd_value_hint = "42.5""#,
         assert_eq!(parts.len(), 2);
         let err = validate_batch(&parts).unwrap_err();
         assert!(matches!(err, ParseError::Invalid(_)), "{err}");
-        assert!(err.to_string().contains("duplicate send"), "{err}");
+        assert!(err.to_string().contains("cannot mix"), "{err}");
+        assert!(!err.to_string().contains("duplicate"), "{err}");
 
         let distinct = "send 100 USDC to 0x1111111111111111111111111111111111111111\n{\"kind\":\"send\",\"to\":\"0x2222222222222222222222222222222222222222\",\"token\":\"USDC\",\"amount\":\"100\"}";
         let parts = bodies(distinct);
         let err = validate_batch(&parts).unwrap_err();
         assert!(matches!(err, ParseError::Invalid(_)), "{err}");
+        assert!(err.to_string().contains("cannot mix"), "{err}");
+        assert!(!err.to_string().contains("duplicate"), "{err}");
     }
 
     #[test]

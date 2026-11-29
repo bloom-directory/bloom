@@ -3304,7 +3304,9 @@ fn tx_open_err(e: TxEngineError) -> HandlerError {
         TxEngineError::PolicyDenied(ref m) if m.contains("not on allowlist") => HandlerError::Refused(
             format!("{e}; `wallets/<wallet>/policy.json` lists the destinations it allows"),
         ),
-        TxEngineError::PolicyDenied(_) => HandlerError::Refused(e.to_string()),
+        TxEngineError::PolicyDenied(_) | TxEngineError::ApprovalDenied(_) => {
+            HandlerError::Refused(e.to_string())
+        }
         TxEngineError::DependencyNotSatisfied { .. }
         | TxEngineError::SimulationReverted { .. }
         | TxEngineError::NonceGap { .. }
@@ -5206,6 +5208,9 @@ impl WalletsHandler {
                         .await
                         .map_err(|e| match e {
                             TxEngineError::ApprovalRequired(_) => approval_pending(&outbox, id),
+                            TxEngineError::ApprovalDenied(_) | TxEngineError::PolicyDenied(_) => {
+                                HandlerError::Refused(e.to_string())
+                            }
                             other => err_be(other),
                         })
                 }
@@ -5253,6 +5258,9 @@ impl WalletsHandler {
                             "{outbox}/{state}/{id}/{APPROVAL_CHALLENGE_FILE}"
                         )))
                     }
+                    Err(
+                        e @ (TxEngineError::ApprovalDenied(_) | TxEngineError::PolicyDenied(_)),
+                    ) => Err(HandlerError::Refused(e.to_string())),
                     Err(other) => Err(err_be(other)),
                 }
             }
@@ -5291,6 +5299,9 @@ impl WalletsHandler {
                     .map(|_| ())
                     .map_err(|error| match error {
                         TxEngineError::ApprovalRequired(_) => approval_pending(&outbox, id),
+                        TxEngineError::ApprovalDenied(_) | TxEngineError::PolicyDenied(_) => {
+                            HandlerError::Refused(error.to_string())
+                        }
                         other => err_be(other),
                     })
             }
@@ -5422,6 +5433,15 @@ mod tests {
             refused.to_string(),
             "operation not permitted: policy denied: allowlists.recipients: 0xe592 not on allowlist; \
              `wallets/<wallet>/policy.json` lists the destinations it allows"
+        );
+        let declined = tx_open_err(TxEngineError::ApprovalDenied(
+            "the owner declined this request; the staged transaction was cancelled".into(),
+        ));
+        assert!(matches!(declined, HandlerError::Refused(_)), "{declined:?}");
+        assert!(
+            declined.to_string().contains("operation not permitted")
+                && declined.to_string().contains("the owner declined"),
+            "{declined}"
         );
     }
     use bloom_tx::outbox::Outbox;
@@ -11194,6 +11214,30 @@ value = "0""#,
                 .list(&f.wallet_name, "base", OutboxState::Pending)
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn confirm_batch_owner_decline_is_refused_not_backend() {
+        let f = make_handler_with_chain(true);
+        seed_pending(&f, "0002-declined");
+        f.handler
+            .set_batch_confirm(Arc::new(move |_wallet, _account, _txs, _text| {
+                Box::pin(async move {
+                    Err("approval denied: the owner declined this request; the staged transaction was cancelled".into())
+                })
+            }));
+        let batch = vfs(format!("/{}/0/confirm-batch", f.wallet_name));
+        let err = f
+            .handler
+            .write(&batch, b"anvil:0002-declined")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, HandlerError::Refused(_)), "{err:?}");
+        assert!(
+            err.to_string().contains("operation not permitted")
+                && err.to_string().contains("the owner declined"),
+            "{err}"
         );
     }
 
