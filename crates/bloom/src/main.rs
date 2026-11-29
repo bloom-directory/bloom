@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::AtomicI32;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// A non-failure exit code a command wants `main` to return.
 ///
@@ -3306,12 +3306,39 @@ fn record_first_setup(config: &mut bloom_proto::Config, config_path: &Path) -> R
     Ok(())
 }
 
+/// How long `bloom init` waits for a starting Machine to write its config.
+const MACHINE_CONFIG_WAIT: Duration = Duration::from_secs(30);
+
+/// Load the config a running Machine owns. On first startup Machine holds the
+/// home before it writes `config.toml`, and writes it in place, so a missing
+/// or not-yet-parsable file is retried until `wait` runs out. Any other error,
+/// such as an invalid config, is returned at once.
+fn wait_for_machine_config(path: &Path, wait: Duration) -> Result<bloom_proto::Config> {
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        let error = match bloom_proto::Config::load(path) {
+            Ok(config) => return Ok(config),
+            Err(bloom_proto::ConfigError::Io(error))
+                if error.kind() == std::io::ErrorKind::NotFound =>
+            {
+                anyhow::Error::new(error).context("Machine has not written its config yet")
+            }
+            Err(error @ bloom_proto::ConfigError::Toml(_)) => anyhow::Error::new(error),
+            Err(error) => return Err(error.into()),
+        };
+        if std::time::Instant::now() >= deadline {
+            return Err(error);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// `bloom init` while a running Machine holds the home. Only setup's choices
 /// are recorded; Machine installs the catalog Petals and reads `[setup]` from
 /// disk when it proposes the default policy, so no restart is needed.
 fn init_beside_running_machine(home: &HomeDir) -> Result<()> {
     let config_path = home.config_path();
-    let mut config = bloom_proto::Config::load(&config_path)
+    let mut config = wait_for_machine_config(&config_path, MACHINE_CONFIG_WAIT)
         .with_context(|| format!("read {} for setup", config_path.display()))?;
     record_first_setup(&mut config, &config_path)?;
     println!("home: {}", home.root().display());

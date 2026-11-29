@@ -1967,6 +1967,33 @@ fn init_records_setup_while_machine_holds_the_lock() {
 }
 
 #[test]
+fn init_waits_for_a_starting_machine_to_write_its_config() {
+    let home = fresh_home();
+    let home_dir = bloom_proto::HomeDir::at(home.path());
+    // On first startup Machine holds the home before it writes its config.
+    let _permit = bloom_proto::HomeWritePermit::acquire(&home_dir).expect("hold home write permit");
+    let config_path = home_dir.config_path();
+    let machine = {
+        let config_path = config_path.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(700));
+            bloom_proto::Config::load_or_init(&config_path).expect("write machine's config");
+        })
+    };
+
+    bloom_cmd(home.path())
+        .arg("init")
+        .write_stdin("")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("machine: running"));
+    machine.join().expect("machine thread");
+
+    let config = std::fs::read_to_string(&config_path).expect("read config");
+    assert!(config.contains("complete = true"), "{config}");
+}
+
+#[test]
 fn init_beside_running_machine_keeps_earlier_setup() {
     let home = fresh_home();
     let home_dir = bloom_proto::HomeDir::at(home.path());

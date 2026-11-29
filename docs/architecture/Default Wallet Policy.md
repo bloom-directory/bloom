@@ -37,8 +37,9 @@ created before setup existed, or a packaged install that never runs
 
 A packaged install starts Machine before the owner runs `bloom init`, and
 Machine holds the home's write lock. `bloom init` then records setup's choices
-into the config Machine wrote and skips installing the catalog Petals, which
-Machine installs itself. Machine reads `[setup]` from disk whenever it proposes
+into the config Machine wrote, waiting up to 30 seconds for a starting
+Machine to write it, and skips installing the catalog Petals, which Machine
+installs itself. Machine reads `[setup]` from disk whenever it proposes
 the default policy, so the choices apply without a restart. Running
 `bloom init` again leaves a completed setup as it is.
 
