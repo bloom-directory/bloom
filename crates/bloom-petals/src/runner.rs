@@ -180,9 +180,9 @@ fn host_from_handler(e: HandlerError) -> HostError {
         HandlerError::NotFound(s) => HostError::NotFound(s),
         HandlerError::NotADir(s) | HandlerError::NotAFile(s) => HostError::Invalid(s),
         HandlerError::PermissionDenied
+        | HandlerError::Denied(_)
         | HandlerError::OperationNotPermitted
-        | HandlerError::ApprovalPending(_)
-        | HandlerError::Denied(_) => HostError::Denied("vfs".into()),
+        | HandlerError::ApprovalPending(_) => HostError::Denied("vfs".into()),
         HandlerError::Refused(s) => HostError::Denied(s),
         HandlerError::Invalid(s) => HostError::Invalid(s),
         HandlerError::Unsupported(s) => HostError::Backend(format!("unsupported: {s}")),
