@@ -141,6 +141,9 @@ impl CheckoutService {
                 if !unpaid_checked {
                     bail!("Check the merchant order or your bank before requesting payment");
                 }
+                // Screenshot before the reading; see `Request::Checkout`.
+                let order_preview = crate::discovery::order_preview(&tab).await;
+                let order_fields = crate::discovery::order_fields(&tab).await;
                 let discovery = Discovery::read(&tab).await?;
                 let origin = discovery.facts.origin.clone();
                 if let Some(unresolved) = self.store.unresolved_except(&origin, &parent)? {
@@ -151,8 +154,8 @@ impl CheckoutService {
                 let request = json!({"method":"prepare","operation_id":operation,"card_id":card_id,
                     "facts":discovery.facts,"recipient_key":recipient.public,
                     "agent_description":"Requested in your private browser. You checked the merchant order or your bank and confirmed this order has not been paid.",
-                    "challenge_url":challenge,"order_preview":crate::discovery::order_preview(&tab).await,
-                    "order_fields":crate::discovery::order_fields(&tab).await});
+                    "challenge_url":challenge,"order_preview":order_preview,
+                    "order_fields":order_fields});
                 (Release::Card(discovery, recipient), request, origin, true)
             }
         };
@@ -218,6 +221,7 @@ impl CheckoutService {
         release: Release,
     ) {
         let deadline = tokio::time::Instant::now() + APPROVAL_RESULT_WAIT;
+        let mut held = None;
         let result = loop {
             tokio::time::sleep(Duration::from_millis(300)).await;
             if let Ok(IntakeResponse::Result {
@@ -228,6 +232,22 @@ impl CheckoutService {
                 .intake(json!({"method":"result","operation_id":operation}))
                 .await
             {
+                // The Broker hands the release over once. A poll that overlaps
+                // the approval carries it under a status read just before
+                // the Signer finished: keep it for the poll that succeeds.
+                let has_release = |receipt: &Option<Box<CustodyResult>>| {
+                    receipt
+                        .as_ref()
+                        .is_some_and(|r| r.encrypted_browser_result.is_some())
+                };
+                let (receipt, output_aad) = match held.take() {
+                    Some(kept) if !has_release(&receipt) => kept,
+                    _ => (receipt, output_aad),
+                };
+                if status.state != CardOperationState::Succeeded && has_release(&receipt) {
+                    held = Some((receipt, output_aad));
+                    continue;
+                }
                 match status.state {
                     CardOperationState::Succeeded => break Some((receipt, output_aad)),
                     CardOperationState::Cancelled

@@ -713,6 +713,14 @@ impl CheckoutService {
                 // cancel an approval the Broker already prepared.
                 let mut prepared = false;
                 let setup: Result<(Value, bool)> = async {
+                    // Screenshot first: it can make a page rebuild a frame
+                    // (Stripe's hosted page does), which voids a reading
+                    // taken before it and fails the fill after approval.
+                    let (order_preview, order_fields) = if mode == Mode::TakeOver {
+                        (None, json!([]))
+                    } else {
+                        self.approval_order_details(&tab).await
+                    };
                     let read = match mode {
                         Mode::Card => Some(Discovery::read(&tab).await),
                         Mode::Site => Some(Discovery::read_site(&tab).await),
@@ -766,11 +774,6 @@ impl CheckoutService {
                     let challenge_url = challenge_url(self.view_port, &capability);
                     // The approval URL is available to the agent. A page preview
                     // or field value may contain private traveler information.
-                    let (order_preview, order_fields) = if discovery.is_some() {
-                        self.approval_order_details(&tab).await
-                    } else {
-                        (None, json!([]))
-                    };
                     let request = match (&discovery, &recipient) {
                         (Some(discovery), Some(recipient)) => {
                             json!({"method":"prepare","operation_id":operation_id,"card_id":card_id,
@@ -925,6 +928,7 @@ impl CheckoutService {
 
     async fn finish_approved(self: Arc<Self>, operation_id: String) {
         let deadline = tokio::time::Instant::now() + APPROVAL_RESULT_WAIT;
+        let mut held = None;
         loop {
             tokio::time::sleep(Duration::from_millis(300)).await;
             let mut private = self.private.lock().await;
@@ -939,6 +943,22 @@ impl CheckoutService {
                 .intake(json!({"method":"result","operation_id":operation_id}))
                 .await
             {
+                // The Broker hands the release over once. A poll that overlaps
+                // the approval carries it under a status read just before
+                // the Signer finished: keep it for the poll that succeeds.
+                let has_release = |receipt: &Option<Box<CustodyResult>>| {
+                    receipt
+                        .as_ref()
+                        .is_some_and(|r| r.encrypted_browser_result.is_some())
+                };
+                let (receipt, output_aad) = match held.take() {
+                    Some(kept) if !has_release(&receipt) => kept,
+                    _ => (receipt, output_aad),
+                };
+                if status.state != CardOperationState::Succeeded && has_release(&receipt) {
+                    held = Some((receipt, output_aad));
+                    continue;
+                }
                 match status.state {
                     CardOperationState::Succeeded => {
                         checkout.approved = true;
@@ -1056,8 +1076,9 @@ impl CheckoutService {
             }
             return Ok(());
         }
-        if discovery.recheck(&checkout.tab).await.is_err() {
+        if let Err(error) = discovery.recheck(&checkout.tab).await {
             // No card has been decrypted or filled at this point.
+            eprintln!("payment page changed after approval: {error:#}");
             status.state = "failed_before_release".into();
             self.store.update(&status)?;
             return Ok(());

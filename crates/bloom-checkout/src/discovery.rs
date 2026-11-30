@@ -472,11 +472,22 @@ impl Discovery {
     async fn read_retrying(tab: &PrivateTab, site: bool) -> Result<Self> {
         let mut last_error = None;
         for _ in 0..3 {
-            match Self::read_once(tab, site).await {
-                Ok(discovery) => return Ok(discovery),
+            let read = Self::read_once(tab, site).await;
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            match read {
+                // A reading that does not hold now cannot hold after the
+                // approval: the fill would refuse it and waste the approval.
+                Ok(discovery) => match discovery.recheck(tab).await {
+                    Ok(()) => return Ok(discovery),
+                    Err(error) => {
+                        last_error = Some(
+                            anyhow::Error::new(PreparationReason::FactsUnreadable)
+                                .context(format!("reading did not hold: {error:#}")),
+                        )
+                    }
+                },
                 Err(error) => last_error = Some(error),
             }
-            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         }
         Err(last_error.unwrap())
     }
@@ -3537,6 +3548,9 @@ pub(crate) mod tests {
             );
         }
         eprintln!("BOOTSTRAPS {}", tab.cdp.processor_responses.lock().len());
+        // The service takes the approval screenshot before it reads the page.
+        let preview = order_preview(&tab).await;
+        eprintln!("PREVIEW {:?} bytes", preview.map(|p| p.len()));
         let discovery = match Discovery::read(&tab).await {
             Ok(d) => {
                 eprintln!(
@@ -3554,6 +3568,19 @@ pub(crate) mod tests {
                 return;
             }
         };
+        if let Some(wait) = std::env::var("BLOOM_CHECKOUT_LIVE_APPROVAL_WAIT")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+        {
+            // The approval can come minutes after the request.
+            for elapsed in (0..=wait).step_by(10) {
+                eprintln!(
+                    "RECHECK +{elapsed}s {:?}",
+                    discovery.recheck(&tab).await.map_err(|e| format!("{e:#}"))
+                );
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
+        }
         if std::env::var_os("BLOOM_CHECKOUT_LIVE_REHEARSE").is_none() {
             browser.return_control().await.unwrap();
             return;
