@@ -476,7 +476,13 @@ async fn live_card_request_fills_after_approval() {
             .await
             .unwrap();
         tokio::time::sleep(Duration::from_secs(25)).await;
-        page = browser.browse(BrowseRequest::Snapshot).await.unwrap();
+        // A snapshot fails while a frame reloads; the agent takes another.
+        page = loop {
+            match browser.browse(BrowseRequest::Snapshot).await {
+                Ok(page) => break page,
+                Err(_) => tokio::time::sleep(Duration::from_secs(3)).await,
+            }
+        };
     }
     assert!(find(&page, true, &number).is_some());
     if let Some(element_ref) = find(&page, true, &["Email"]) {

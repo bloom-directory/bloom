@@ -471,25 +471,34 @@ impl Discovery {
 
     async fn read_retrying(tab: &PrivateTab, site: bool) -> Result<Self> {
         let mut last_error = None;
-        for _ in 0..3 {
+        for attempt in 0..8 {
             let read = Self::read_once(tab, site).await;
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-            match read {
+            let error = match read {
                 // A reading that does not hold now cannot hold after the
                 // approval: the fill would refuse it and waste the approval.
                 Ok(discovery) => match discovery.recheck(tab).await {
                     Ok(()) => return Ok(discovery),
-                    Err(error) => {
-                        last_error = Some(
-                            anyhow::Error::new(PreparationReason::FactsUnreadable)
-                                .context(format!("reading did not hold: {error:#}")),
-                        )
-                    }
+                    Err(error) => error.context("reading did not hold"),
                 },
-                Err(error) => last_error = Some(error),
+                Err(error) => error,
+            };
+            // The page gave a clear answer three times. A browser error is
+            // a frame that is still loading (Tiendanube reloads its payment
+            // frames for seconds): give it longer.
+            let refused = error.downcast_ref::<PreparationReason>().is_some();
+            last_error = Some(error);
+            if refused && attempt >= 2 {
+                break;
             }
         }
-        Err(last_error.unwrap())
+        // Every failed reading names a reason the agent can act on.
+        let error = last_error.unwrap();
+        Err(if error.downcast_ref::<PreparationReason>().is_some() {
+            error
+        } else {
+            anyhow::Error::new(PreparationReason::FactsUnreadable).context(format!("{error:#}"))
+        })
     }
 
     async fn read_once(tab: &PrivateTab, site: bool) -> Result<Self> {
