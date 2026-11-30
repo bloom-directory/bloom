@@ -39,10 +39,14 @@ struct FixtureState {
 }
 
 struct BrokerFixture {
+    refuse_cancel: AtomicBool,
     available: AtomicBool,
     complete: AtomicBool,
     lose_prepare_response_once: AtomicBool,
     unavailable_after_commit: AtomicBool,
+    /// Refuse to read the current policy, as an unavailable Broker would,
+    /// while answering everything else.
+    fail_policy_read: AtomicBool,
     prepare_refusal_once: Mutex<Option<ProtocolErrorCode>>,
     ceremony_state_override: parking_lot::Mutex<Option<CeremonyState>>,
     ceremony_expires_at_ms: AtomicU64,
@@ -56,12 +60,13 @@ impl BrokerFixture {
         let state = self.state.lock();
         SignedPolicySnapshot {
             wallet_id: Token::new("alice").unwrap(),
-            version: DecimalU64::new(2),
+            // A commit is the next version after the baseline.
+            version: DecimalU64::new(self.baseline.version.get() + 1),
             canonical_policy: Base64UrlBytes::from_bytes(state.proposed_policy.as_ref().unwrap()),
             policy_digest: state.proposed_digest.clone().unwrap(),
-            policy_signing_key_id: Token::new("policy-key").unwrap(),
-            // A commit re-signs with the wallet's pinned policy key.
-            policy_verifying_key: Base64UrlBytes::from_bytes(&[2; 32]),
+            // A commit keeps the wallet's pinned policy key.
+            policy_signing_key_id: self.baseline.policy_signing_key_id.clone(),
+            policy_verifying_key: self.baseline.policy_verifying_key.clone(),
             signer_signature: Base64UrlBytes::from_bytes(&[5; 64]),
         }
     }
@@ -162,6 +167,14 @@ impl MachineBrokerService for BrokerFixture {
                         },
                     ))
                 }
+                MachineBrokerRequest::PolicyRead(_)
+                    if self.fail_policy_read.load(Ordering::SeqCst) =>
+                {
+                    Err(ProtocolError::new(
+                        ProtocolErrorCode::ServiceUnavailable,
+                        "policy read unavailable",
+                    ))
+                }
                 MachineBrokerRequest::PolicyRead(_) => {
                     let snapshot = if self.complete.load(Ordering::SeqCst)
                         && self.state.lock().proposed_policy.is_some()
@@ -228,6 +241,16 @@ impl MachineBrokerService for BrokerFixture {
                         },
                     ))
                 }
+                MachineBrokerRequest::CeremonyCancel(_)
+                    if self.refuse_cancel.load(Ordering::SeqCst) =>
+                {
+                    // Broker b6c27339 ceremony.rs: a ceremony past AwaitingUser
+                    // (the owner approved it) cannot be cancelled.
+                    Err(ProtocolError::new(
+                        ProtocolErrorCode::OperationIdConflict,
+                        "ceremony is past the point where it can be cancelled",
+                    ))
+                }
                 MachineBrokerRequest::CeremonyCancel(request) => {
                     *self.ceremony_state_override.lock() = Some(CeremonyState::Cancelled);
                     Ok(MachineBrokerResponse::CeremonyCancel(
@@ -273,7 +296,7 @@ impl MachineBrokerService for BrokerFixture {
                         PolicyCommitReceipt {
                             operation_id: request.operation_id,
                             wallet_id: Token::new("alice").unwrap(),
-                            previous_version: DecimalU64::new(1),
+                            previous_version: self.baseline.version.clone(),
                             committed,
                             authority_diff_digest,
                             signer_key_id: Token::new("signer-key").unwrap(),
@@ -317,10 +340,12 @@ fn broker_fixture_with_policy(
 ) -> Arc<BrokerFixture> {
     let baseline_bytes = serde_jcs::to_vec(&baseline_policy).unwrap();
     Arc::new(BrokerFixture {
+        refuse_cancel: AtomicBool::new(false),
         available: AtomicBool::new(true),
         complete: AtomicBool::new(false),
         lose_prepare_response_once: AtomicBool::new(lose_prepare_response_once),
         unavailable_after_commit: AtomicBool::new(false),
+        fail_policy_read: AtomicBool::new(false),
         prepare_refusal_once: Mutex::new(None),
         ceremony_state_override: parking_lot::Mutex::new(None),
         ceremony_expires_at_ms: AtomicU64::new(u64::MAX),
@@ -765,12 +790,13 @@ async fn vfs_policy_write_prepares_then_commits_only_with_completed_custody_rece
             MachineBrokerRequest::CeremonyStatus(_),
             MachineBrokerRequest::CustodyResult(_),
             MachineBrokerRequest::PolicyCommitUpdate(_),
-            // The commit refreshes the wallet so staging sees the new policy.
+            // The commit observes the wallet again ...
             MachineBrokerRequest::WalletGetPublic(_),
             MachineBrokerRequest::KeyListPublic(_),
             MachineBrokerRequest::CredentialListPublic(_),
             MachineBrokerRequest::PolicyRead(_),
             MachineBrokerRequest::WalletAccounts(_),
+            // ... and so does the read, as this reader keeps no max age.
             MachineBrokerRequest::WalletGetPublic(_),
             MachineBrokerRequest::KeyListPublic(_),
             MachineBrokerRequest::CredentialListPublic(_),
@@ -891,6 +917,51 @@ async fn vfs_policy_commit_refresh_failure_does_not_leave_stale_policy_fresh() {
     let after = reader.get_wallet_navigation(&alice).await.unwrap();
     assert_eq!(after.policy.version.get(), 2);
     assert_eq!(after.policy, fixture.committed_snapshot());
+}
+
+#[tokio::test]
+async fn a_committed_policy_update_replaces_a_projection_still_within_its_max_age() {
+    let temp = tempfile::tempdir().unwrap();
+    let fixture = broker_fixture(false);
+    let service: Arc<dyn MachineBrokerService> = fixture.clone();
+    let broker = MachineBrokerClient::new(service);
+    let home = HomeDir::at(temp.path().join("home"));
+    let reader: Arc<dyn WalletProjectionReader> = Arc::new(
+        CachedWalletProjectionReader::new(
+            Some(broker.clone()),
+            FileProjectionStore::new(temp.path().join("cache/wallets.json")),
+        )
+        .unwrap()
+        .with_max_age(std::time::Duration::from_secs(60)),
+    );
+    let handler = WalletsHandler::new(
+        bloom_evm::ChainRegistry::default(),
+        TxEngine::new(Outbox::new(temp.path().join("outbox")).unwrap(), 60_000),
+        AddressBook::default(),
+        reader,
+        temp.path().join("machine-policy-projections"),
+    )
+    .with_broker(Some(broker))
+    .with_home_write_permit(Arc::new(HomeWritePermit::acquire(&home).unwrap()));
+    let policy_path = VfsPath::parse("alice/policy.json").unwrap();
+    let proposed = serde_json::to_vec_pretty(&policy(120_000)).unwrap();
+
+    // Observed before the change, and reused for the next minute.
+    assert_eq!(
+        handler.read(&policy_path).await.unwrap(),
+        serde_jcs::to_vec(&policy(60_000)).unwrap()
+    );
+    assert!(matches!(
+        handler.write(&policy_path, &proposed).await,
+        Err(HandlerError::PermissionDenied)
+    ));
+    fixture.complete.store(true, Ordering::SeqCst);
+    handler.write(&policy_path, &proposed).await.unwrap();
+
+    assert_eq!(
+        handler.read(&policy_path).await.unwrap(),
+        serde_jcs::to_vec(&policy(120_000)).unwrap()
+    );
 }
 
 #[tokio::test]
@@ -1121,6 +1192,7 @@ async fn default_wallet_first_proposal_allows_setup_packages_together() {
                     standing_allowances: false,
                     packages: vec![chosen.clone()],
                     destinations: vec![setup_destination()],
+                    not_installed: Vec::new(),
                 })
             } else {
                 Ok(bloom_vfs::handlers::DefaultPolicySetup::default())
@@ -1235,6 +1307,7 @@ async fn setup_packages_join_only_a_wallets_first_policy_proposal() {
                 standing_allowances: false,
                 packages: vec![chosen.clone()],
                 destinations: vec![setup_destination()],
+                not_installed: Vec::new(),
             })
         })
     };
@@ -1282,6 +1355,7 @@ async fn revoking_every_petal_does_not_bring_the_setup_proposal_back() {
             standing_allowances: false,
             packages: vec![Digest32::from_bytes([8; 32]), Digest32::from_bytes([9; 32])],
             destinations: vec![setup_destination()],
+            not_installed: Vec::new(),
         })
     });
     let handler =
@@ -1307,6 +1381,83 @@ async fn revoking_every_petal_does_not_bring_the_setup_proposal_back() {
     .unwrap();
     assert_eq!(proposed.allowed_petal_packages, vec![requested]);
     assert_eq!(proposed.allowed_destinations, baseline.allowed_destinations);
+}
+
+/// A chosen Petal's owner record that cannot be read stops the wallet's first
+/// proposal instead of leaving that Petal out of it: once the first proposal
+/// commits, later ones add only the requested package, so nothing would put
+/// it back. After the first commit the setup is not used, so it cannot block.
+#[tokio::test]
+async fn an_unreadable_setup_stops_the_first_proposal() {
+    let failing: bloom_vfs::handlers::DefaultPolicyPackages = Arc::new(|_wallet: &str| {
+        Err(HandlerError::backend(
+            "read the installed polymarket Petal: owner record unreadable",
+        ))
+    });
+    let requested = Digest32::from_bytes([7; 32]);
+
+    let temp = tempfile::tempdir().unwrap();
+    let fixture = broker_fixture_with_policy(false, policy(60_000), 1);
+    let handler = eligibility_handler(temp.path(), fixture.clone())
+        .with_default_policy_packages(failing.clone());
+    let error = handler
+        .ensure_petal_eligibility("alice", &requested)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("owner record unreadable"),
+        "{error}"
+    );
+    assert!(
+        fixture.state.lock().proposed_policy.is_none(),
+        "nothing is proposed without the full setup"
+    );
+
+    let temp = tempfile::tempdir().unwrap();
+    let fixture = broker_fixture_with_policy(false, policy(60_000), 2);
+    let handler =
+        eligibility_handler(temp.path(), fixture.clone()).with_default_policy_packages(failing);
+    assert!(matches!(
+        handler
+            .ensure_petal_eligibility("alice", &requested)
+            .await
+            .unwrap(),
+        PetalEligibility::AwaitingPolicyApproval(_)
+    ));
+    let proposed: CanonicalWalletPolicy = serde_json::from_slice(
+        fixture
+            .state
+            .lock()
+            .proposed_policy
+            .as_ref()
+            .expect("the requested package is proposed"),
+    )
+    .unwrap();
+    assert_eq!(proposed.allowed_petal_packages, vec![requested]);
+}
+#[tokio::test]
+async fn the_default_policy_is_not_proposed_once_the_owner_has_changed_the_policy() {
+    let temp = tempfile::tempdir().unwrap();
+    // The owner has committed changes since creation, removing every Petal.
+    let fixture = broker_fixture_with_policy(false, policy(60_000), 3);
+    let packages = [Digest32::from_bytes([7; 32])];
+    let handler = eligibility_handler(temp.path(), fixture.clone());
+
+    let PetalEligibility::ChangedSinceCreation(current) = handler
+        .ensure_petal_packages_allowed("alice", &packages, &[setup_destination()])
+        .await
+        .unwrap()
+    else {
+        panic!("what the owner removed must not be proposed again");
+    };
+    assert_eq!(current.version.get(), 3);
+    assert!(
+        !fixture
+            .requests
+            .lock()
+            .iter()
+            .any(|request| matches!(request, MachineBrokerRequest::PolicyValidateUpdate(_)))
+    );
 }
 
 #[tokio::test]
@@ -1412,48 +1563,12 @@ async fn expired_default_policy_proposal_is_replaced_by_a_new_ceremony() {
     );
 }
 
-#[tokio::test]
-async fn policy_ceremony_past_expiry_is_cancelled_and_replaced() {
-    let temp = tempfile::tempdir().unwrap();
-    let fixture = broker_fixture(false);
-    let packages = [Digest32::from_bytes([7; 32]), Digest32::from_bytes([8; 32])];
-    let handler = eligibility_handler(temp.path(), fixture.clone());
-    let PetalEligibility::AwaitingPolicyApproval(first) = handler
-        .ensure_petal_packages_allowed("alice", &packages, &[])
-        .await
-        .unwrap()
-    else {
-        panic!("owner approval must be required");
-    };
-
-    // The Broker still reports the ceremony as awaiting the owner after expiry.
-    fixture.ceremony_expires_at_ms.store(1, Ordering::SeqCst);
-    let PetalEligibility::AwaitingPolicyApproval(replacement) = handler
-        .ensure_petal_packages_allowed("alice", &packages, &[])
-        .await
-        .unwrap()
-    else {
-        panic!("a ceremony past its expiry must be replaced");
-    };
-    assert_ne!(replacement.operation_id, first.operation_id);
-    assert!(fixture.requests.lock().iter().any(|request| matches!(
-        request,
-        MachineBrokerRequest::CeremonyCancel(cancel)
-            if cancel.id.as_str() == first.operation_id.as_str()
-    )));
-    assert!(
-        temp.path()
-            .join("machine-policy-projections/alice/policy-updates/failed")
-            .join(first.operation_id.as_str())
-            .exists()
-    );
-}
-
-/// A destination the setup Petals contribute, as the catalog does.
+/// A destination the setup Petals contribute, as the catalog does: Enso's
+/// router on Polygon.
 fn setup_destination() -> bloom_broker_api::PolicyDestination {
     bloom_broker_api::PolicyDestination {
         chain: Token::new("polygon").unwrap(),
-        destination: "0xc011a7e12a19f7b1f670d46f03b03f3342e82dfb".into(),
+        destination: "0xf75584ef6673ad213a685a1b58cc0330b8ea22cf".into(),
     }
 }
 
@@ -1534,4 +1649,422 @@ async fn petal_eligibility_recovers_lost_prepare_and_commits_after_restart() {
             .count(),
         1
     );
+}
+
+fn prepare_count(fixture: &BrokerFixture) -> usize {
+    fixture
+        .requests
+        .lock()
+        .iter()
+        .filter(|r| matches!(r, MachineBrokerRequest::PolicyValidateUpdate(_)))
+        .count()
+}
+
+#[tokio::test]
+async fn expired_petal_policy_approval_is_replaced_on_retry() {
+    let temp = tempfile::tempdir().unwrap();
+    let fixture = broker_fixture(false);
+    let hash = Digest32::from_bytes([7; 32]);
+    let handler = eligibility_handler(temp.path(), fixture.clone());
+    let PetalEligibility::AwaitingPolicyApproval(first) = handler
+        .ensure_petal_eligibility("alice", &hash)
+        .await
+        .unwrap()
+    else {
+        panic!("owner approval must be required");
+    };
+
+    // Broker's status sweep retired the unsigned ceremony at its expiry.
+    *fixture.ceremony_state_override.lock() = Some(CeremonyState::Expired);
+    let PetalEligibility::AwaitingPolicyApproval(replacement) = handler
+        .ensure_petal_eligibility("alice", &hash)
+        .await
+        .unwrap()
+    else {
+        panic!("an expired approval must be replaced");
+    };
+    assert_ne!(replacement.operation_id, first.operation_id);
+    assert!(replacement.prepare.is_some());
+    assert_eq!(prepare_count(&fixture), 2);
+    let updates = temp
+        .path()
+        .join("machine-policy-projections/alice/policy-updates");
+    assert!(
+        updates
+            .join("failed")
+            .join(first.operation_id.as_str())
+            .exists()
+    );
+
+    // The replacement is usable: once approved, the retry commits it.
+    *fixture.ceremony_state_override.lock() = None;
+    fixture.complete.store(true, Ordering::SeqCst);
+    let PetalEligibility::Allowed(snapshot) = handler
+        .ensure_petal_eligibility("alice", &hash)
+        .await
+        .unwrap()
+    else {
+        panic!("the approved replacement must commit");
+    };
+    assert_eq!(
+        snapshot.canonical_policy.decode(),
+        serde_jcs::to_vec(&policy_with_packages(
+            &policy(60_000),
+            std::slice::from_ref(&hash)
+        ))
+        .unwrap()
+    );
+    assert!(
+        updates
+            .join("confirmed")
+            .join(replacement.operation_id.as_str())
+            .exists()
+    );
+}
+
+/// While another policy change waits for the owner, Broker keeps one live
+/// ceremony per wallet, so a Petal
+/// operation that would need an approval is pointed at that change: told it
+/// does not allow the operation, and to have it approved or refused first.
+/// Once its ceremony is no longer open, as while the owner's approval is
+/// being verified, the committed policy is still the wallet's and a Petal it
+/// allows proceeds; one it does not allow keeps waiting.
+#[tokio::test]
+async fn a_petal_waits_on_another_change_only_while_its_ceremony_is_open() {
+    let temp = tempfile::tempdir().unwrap();
+    let allowed = Digest32::from_bytes([9; 32]);
+    let mut current = policy(60_000);
+    current.allowed_petal_packages = vec![allowed.clone()];
+    let fixture = broker_fixture_with_policy(false, current, 2);
+    let handler = eligibility_handler(temp.path(), fixture.clone());
+    // Another change, for another Petal.
+    let other = Digest32::from_bytes([7; 32]);
+    let PetalEligibility::AwaitingPolicyApproval(pending) = handler
+        .ensure_petal_eligibility("alice", &other)
+        .await
+        .unwrap()
+    else {
+        panic!("the other change is proposed");
+    };
+
+    let unlisted = Digest32::from_bytes([8; 32]);
+    let refused = handler.require_petal_eligibility("alice", &unlisted).await;
+    let Err(HandlerError::Backend(message)) = refused else {
+        panic!("{refused:?}");
+    };
+    assert!(
+        message.starts_with(
+            "POLICY_APPROVAL_REQUIRED: another policy change for wallet alice is waiting for the owner at "
+        ),
+        "{message}"
+    );
+    assert!(
+        message.contains("it does not allow this operation"),
+        "{message}"
+    );
+    assert!(message.contains(pending.operation_id.as_str()), "{message}");
+
+    // The owner is approving: the ceremony is no longer open.
+    *fixture.ceremony_state_override.lock() = Some(CeremonyState::Verifying);
+    handler
+        .require_petal_eligibility("alice", &allowed)
+        .await
+        .unwrap();
+    let refused = handler.require_petal_eligibility("alice", &unlisted).await;
+    let Err(HandlerError::Backend(message)) = refused else {
+        panic!("{refused:?}");
+    };
+    assert!(message.starts_with("POLICY_APPROVAL_REQUIRED"), "{message}");
+    assert!(message.contains(pending.operation_id.as_str()), "{message}");
+}
+
+/// A read that never proposes, for a default policy that waits while a chosen
+/// Petal is not installed. With nothing pending it proposes nothing, even on
+/// the policy creation installed. With a change waiting it reports it, with
+/// its ceremony and the policy it proposes. Once the owner approves that
+/// change, the read commits it, so an approval is never left uncommitted
+/// while the Petal stays missing.
+#[tokio::test]
+async fn a_reconciled_read_reports_a_waiting_change_and_commits_an_approved_one() {
+    use bloom_vfs::handlers::ReconciledPolicy;
+
+    let temp = tempfile::tempdir().unwrap();
+    let fixture = broker_fixture(false);
+    let handler = eligibility_handler(temp.path(), fixture.clone());
+    let chosen = [Digest32::from_bytes([7; 32])];
+    let validated = || {
+        fixture
+            .requests
+            .lock()
+            .iter()
+            .filter(|request| matches!(request, MachineBrokerRequest::PolicyValidateUpdate(_)))
+            .count()
+    };
+
+    let ReconciledPolicy::Current(current) = handler
+        .reconciled_policy("alice", &chosen, &[], false)
+        .await
+        .unwrap()
+    else {
+        panic!("nothing waits yet");
+    };
+    assert_eq!(
+        current.version.get(),
+        bloom_vfs::handlers::wallets::CREATION_POLICY_VERSION
+    );
+    assert_eq!(validated(), 0, "the read proposes nothing");
+
+    let PetalEligibility::AwaitingPolicyApproval(proposal) = handler
+        .ensure_petal_packages_allowed("alice", &chosen, &[])
+        .await
+        .unwrap()
+    else {
+        panic!("the default policy is proposed");
+    };
+    let ReconciledPolicy::Awaiting { pending } = handler
+        .reconciled_policy("alice", &chosen, &[], false)
+        .await
+        .unwrap()
+    else {
+        panic!("the change waiting for the owner is reported");
+    };
+    assert_eq!(pending.operation_id, proposal.operation_id);
+    assert!(pending.includes_requested);
+    assert!(pending.prepare.is_some(), "with its ceremony");
+    assert_eq!(validated(), 1, "and nothing more is proposed");
+
+    // The owner approves while nothing polls.
+    fixture.complete.store(true, Ordering::SeqCst);
+    let ReconciledPolicy::Current(current) = handler
+        .reconciled_policy("alice", &chosen, &[], false)
+        .await
+        .unwrap()
+    else {
+        panic!("the approved change commits");
+    };
+    let committed: CanonicalWalletPolicy =
+        serde_json::from_slice(&current.canonical_policy.decode()).unwrap();
+    assert_eq!(committed.allowed_petal_packages, chosen);
+    assert!(
+        fixture
+            .requests
+            .lock()
+            .iter()
+            .any(|request| matches!(request, MachineBrokerRequest::PolicyCommitUpdate(_)))
+    );
+}
+
+/// A change waiting for the owner is a default-policy request's own only when
+/// it adds nothing but that request, so a change carrying the default policy
+/// plus more, such as an agent's proposal with a destination of its own, is
+/// never described to the owner as the default policy. A Petal's own use
+/// still waits on it, as its one ceremony covers that Petal.
+#[tokio::test]
+async fn a_waiting_change_carrying_more_than_the_default_policy_is_not_its_own() {
+    use bloom_vfs::handlers::ReconciledPolicy;
+
+    let temp = tempfile::tempdir().unwrap();
+    let fixture = broker_fixture(false);
+    let handler = eligibility_handler(temp.path(), fixture.clone());
+    let chosen = [Digest32::from_bytes([7; 32])];
+    let extra = bloom_broker_api::PolicyDestination {
+        chain: Token::new("ethereum").unwrap(),
+        destination: "0x000000000000000000000000000000000000dead".into(),
+    };
+    // Somebody else proposes the default policy plus a destination.
+    let PetalEligibility::AwaitingPolicyApproval(proposal) = handler
+        .ensure_petal_packages_allowed("alice", &chosen, std::slice::from_ref(&extra))
+        .await
+        .unwrap()
+    else {
+        panic!("the broader change is proposed");
+    };
+
+    let PetalEligibility::AwaitingPolicyApproval(pending) = handler
+        .ensure_petal_packages_allowed("alice", &chosen, &[])
+        .await
+        .unwrap()
+    else {
+        panic!("the broader change waits");
+    };
+    assert_eq!(pending.operation_id, proposal.operation_id);
+    assert!(!pending.includes_requested, "not the default policy");
+    let ReconciledPolicy::Awaiting { pending, .. } = handler
+        .reconciled_policy("alice", &chosen, &[], false)
+        .await
+        .unwrap()
+    else {
+        panic!("the broader change waits");
+    };
+    assert!(!pending.includes_requested, "not the default policy");
+    let PetalEligibility::AwaitingPolicyApproval(pending) = handler
+        .ensure_petal_eligibility("alice", &chosen[0])
+        .await
+        .unwrap()
+    else {
+        panic!("a Petal's own use waits on it");
+    };
+    assert!(pending.includes_requested, "its ceremony covers the Petal");
+}
+
+/// While a Petal chosen during setup is not installed, a Petal's use on the
+/// policy wallet creation installed proposes nothing: the first committed
+/// change ends setup's proposals, so approving one then would leave the
+/// missing Petal out for good. Once it is installed, the whole setup is
+/// proposed together.
+#[tokio::test]
+async fn a_petal_use_waits_while_a_chosen_petal_is_missing() {
+    let temp = tempfile::tempdir().unwrap();
+    let fixture = broker_fixture(false);
+    let requested = Digest32::from_bytes([7; 32]);
+    let chosen = Digest32::from_bytes([8; 32]);
+    let missing = Arc::new(parking_lot::Mutex::new(vec!["hyperliquid".to_owned()]));
+    let defaults: bloom_vfs::handlers::DefaultPolicyPackages = {
+        let (chosen, missing) = (chosen.clone(), missing.clone());
+        Arc::new(move |_: &str| {
+            Ok(bloom_vfs::handlers::DefaultPolicySetup {
+                packages: vec![chosen.clone()],
+                destinations: vec![setup_destination()],
+                not_installed: missing.lock().clone(),
+                standing_allowances: false,
+            })
+        })
+    };
+    let handler =
+        eligibility_handler(temp.path(), fixture.clone()).with_default_policy_packages(defaults);
+    let Err(HandlerError::Backend(message)) =
+        handler.ensure_petal_eligibility("alice", &requested).await
+    else {
+        panic!("a Petal's use waits for the missing Petal");
+    };
+    assert!(
+        message.starts_with(bloom_vfs::handlers::wallets::DEFAULT_POLICY_WAITING),
+        "{message}"
+    );
+    assert!(message.contains("hyperliquid"), "{message}");
+    assert!(
+        !fixture
+            .requests
+            .lock()
+            .iter()
+            .any(|request| matches!(request, MachineBrokerRequest::PolicyValidateUpdate(_))),
+        "nothing is proposed"
+    );
+
+    missing.lock().clear();
+    let PetalEligibility::AwaitingPolicyApproval(pending) = handler
+        .ensure_petal_eligibility("alice", &requested)
+        .await
+        .unwrap()
+    else {
+        panic!("the whole setup is proposed once every chosen Petal is installed");
+    };
+    assert!(pending.includes_requested);
+    let proposed: CanonicalWalletPolicy =
+        serde_json::from_slice(&fixture.state.lock().proposed_policy.clone().unwrap()).unwrap();
+    assert!(proposed.allowed_petal_packages.contains(&chosen));
+
+    // Once the policy has changed since creation, setup's proposals have
+    // ended, so a missing chosen Petal holds nothing up: the Petal in use is
+    // proposed on its own.
+    let temp = tempfile::tempdir().unwrap();
+    let fixture = broker_fixture_with_policy(false, policy(60_000), 2);
+    missing.lock().push("hyperliquid".to_owned());
+    let defaults: bloom_vfs::handlers::DefaultPolicyPackages = {
+        let (chosen, missing) = (chosen.clone(), missing.clone());
+        Arc::new(move |_: &str| {
+            Ok(bloom_vfs::handlers::DefaultPolicySetup {
+                packages: vec![chosen.clone()],
+                destinations: vec![setup_destination()],
+                not_installed: missing.lock().clone(),
+                standing_allowances: false,
+            })
+        })
+    };
+    let handler =
+        eligibility_handler(temp.path(), fixture.clone()).with_default_policy_packages(defaults);
+    assert!(matches!(
+        handler.ensure_petal_eligibility("alice", &requested).await,
+        Ok(PetalEligibility::AwaitingPolicyApproval(_))
+    ));
+    let proposed: CanonicalWalletPolicy =
+        serde_json::from_slice(&fixture.state.lock().proposed_policy.clone().unwrap()).unwrap();
+    assert_eq!(proposed.allowed_petal_packages, [requested]);
+}
+
+/// Whether a waiting change is the default policy is judged against the
+/// current policy, so while that cannot be read the check fails rather than
+/// guess, for a default-policy read and proposal alike. A Petal's own use
+/// still gets the waiting change, since its one ceremony covers that Petal.
+#[tokio::test]
+async fn an_unreadable_policy_never_labels_a_waiting_change() {
+    use bloom_vfs::handlers::ReconciledPolicy;
+
+    let temp = tempfile::tempdir().unwrap();
+    let fixture = broker_fixture(false);
+    let handler = eligibility_handler(temp.path(), fixture.clone());
+    let package = Digest32::from_bytes([7; 32]);
+    let packages = std::slice::from_ref(&package);
+    handler
+        .ensure_petal_packages_allowed("alice", packages, &[])
+        .await
+        .unwrap();
+    assert!(matches!(
+        handler
+            .reconciled_policy("alice", packages, &[], false)
+            .await,
+        Ok(ReconciledPolicy::Awaiting { .. })
+    ));
+
+    fixture.fail_policy_read.store(true, Ordering::SeqCst);
+    let error = handler
+        .reconciled_policy("alice", packages, &[], false)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("SERVICE_UNAVAILABLE"), "{error}");
+    let error = handler
+        .ensure_petal_packages_allowed("alice", packages, &[])
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("SERVICE_UNAVAILABLE"), "{error}");
+    assert!(matches!(
+        handler.ensure_petal_eligibility("alice", &package).await,
+        Ok(PetalEligibility::AwaitingPolicyApproval(_))
+    ));
+}
+
+/// A Petal's use on a wallet whose policy already allows it reads nothing of
+/// the setup: config.toml and the chosen Petals are read only for the
+/// proposal the policy wallet creation installed would need.
+#[tokio::test]
+async fn an_allowed_petal_use_does_not_read_the_setup() {
+    let temp = tempfile::tempdir().unwrap();
+    let requested = Digest32::from_bytes([7; 32]);
+    let mut allowed = policy(60_000);
+    allowed.allowed_petal_packages.push(requested.clone());
+    let fixture = broker_fixture_with_policy(false, allowed, 1);
+    let reads = Arc::new(AtomicU64::new(0));
+    let defaults: bloom_vfs::handlers::DefaultPolicyPackages = {
+        let reads = reads.clone();
+        Arc::new(move |_: &str| {
+            reads.fetch_add(1, Ordering::SeqCst);
+            Ok(bloom_vfs::handlers::DefaultPolicySetup::default())
+        })
+    };
+    let handler =
+        eligibility_handler(temp.path(), fixture.clone()).with_default_policy_packages(defaults);
+    for _ in 0..3 {
+        assert!(matches!(
+            handler.ensure_petal_eligibility("alice", &requested).await,
+            Ok(PetalEligibility::Allowed(_))
+        ));
+    }
+    assert_eq!(reads.load(Ordering::SeqCst), 0);
+    // A Petal the creation policy does not allow reads it, once.
+    let other = Digest32::from_bytes([8; 32]);
+    assert!(matches!(
+        handler.ensure_petal_eligibility("alice", &other).await,
+        Ok(PetalEligibility::AwaitingPolicyApproval(_))
+    ));
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
 }

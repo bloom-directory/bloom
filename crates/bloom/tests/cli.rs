@@ -500,7 +500,9 @@ fn spawn_ipc_server(
         .enable_all()
         .build()
         .expect("build tokio runtime");
-    let server = IpcServer::new(vfs, "ipc-test-version", vec!["ipc-chain".into()]);
+    let server = IpcServer::new(vfs, "ipc-test-version", vec!["ipc-chain".into()])
+        // A repeated confirm waits this long for the owner; no test has one.
+        .with_approval_wait(Duration::from_millis(200));
     let server_for_thread = server.clone();
     let socket_for_thread = socket.clone();
     let server_thread = std::thread::spawn(move || {
@@ -572,6 +574,7 @@ impl bloom_daemon::ipc::BatchConfirmationService for FixedBatchConfirmation {
                 "signer_receipt_digest": "signer-receipt-digest",
                 "broker_receipt_digest": "broker-receipt-digest",
                 "wallet": request.wallet,
+                "account": request.account,
                 "txs": request.txs,
                 "confirmation_text": request.text,
             }))
@@ -957,7 +960,7 @@ fn init_ignores_legacy_preinstalled_opt_out() {
 
 /// Setup is recorded when it finishes, not inferred from the config file:
 /// `bloom serve` writes a default config before any `bloom init`, and an
-/// empty `[petals.setup]` is a valid choice rather than "never asked".
+/// empty `[setup.petals]` is a valid choice rather than "never asked".
 #[test]
 fn init_runs_setup_once_even_when_the_config_already_exists() {
     let home = fresh_home();
@@ -985,38 +988,122 @@ fn init_runs_setup_once_even_when_the_config_already_exists() {
 
     init(home.path());
     let mut config = bloom_proto::Config::load(&home_dir.config_path()).unwrap();
-    assert!(config.petals.setup_complete);
+    assert!(config.setup.complete);
     assert!(
-        config.petals.setup.contains_key("hyperliquid"),
+        config.setup.main().petals.contains_key("hyperliquid"),
         "non-interactive setup records the catalog's suggestions: {:?}",
-        config.petals.setup
+        config.setup.main().petals
     );
 
     // The owner's choice was "none of them"; a later run must keep it.
-    config.petals.setup.clear();
+    config.setup.main_mut().petals.clear();
     config.save(&home_dir.config_path()).unwrap();
     init(home.path());
     let config = bloom_proto::Config::load(&home_dir.config_path()).unwrap();
-    assert!(config.petals.setup_complete);
-    assert!(config.petals.setup.is_empty(), "{:?}", config.petals.setup);
+    assert!(config.setup.complete);
+    assert!(
+        config.setup.main().petals.is_empty(),
+        "{:?}",
+        config.setup.main().petals
+    );
 }
 
-/// A home that recorded choices before `setup_complete` existed (an earlier
-/// build of this setup) keeps them when `bloom init` runs setup again: a
-/// declined Petal stays declined and a custom value stays.
+/// On a home whose config predates setup, `bloom init` adds `[setup]` and
+/// leaves the rest of the owner's config as they wrote it, comments included.
+#[test]
+fn init_keeps_an_existing_hand_edited_config() {
+    let home = fresh_home();
+    let home_dir = bloom_proto::HomeDir::at(home.path());
+    home_dir.ensure().unwrap();
+    bloom_proto::Config::local_default()
+        .save(&home_dir.config_path())
+        .unwrap();
+    let original = std::fs::read_to_string(home_dir.config_path()).unwrap();
+    let edited = format!("# my RPC notes: keep this\n{original}");
+    std::fs::write(home_dir.config_path(), &edited).unwrap();
+    bloom_cmd(home.path())
+        .env("HTTPS_PROXY", "http://127.0.0.1:1")
+        .env("https_proxy", "http://127.0.0.1:1")
+        .env("NO_PROXY", "")
+        .env("no_proxy", "")
+        .arg("init")
+        .arg("--no-browser")
+        .assert()
+        // Setup is saved before Petal provisioning, which is offline here.
+        .failure();
+    let after = std::fs::read_to_string(home_dir.config_path()).unwrap();
+    assert!(after.starts_with(&edited), "{after}");
+    let config = bloom_proto::Config::load(&home_dir.config_path()).unwrap();
+    assert!(config.setup.complete);
+}
+
+/// A config the owner keeps read-only, here symlinked into a read-only
+/// directory as a managed dotfiles setup would, is left alone: `bloom init`
+/// says what to add, says what it chose without a terminal, and still goes on
+/// to install the Petals.
+#[cfg(unix)]
+#[test]
+fn init_with_a_read_only_config_still_installs_the_petals() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let home = fresh_home();
+    let home_dir = bloom_proto::HomeDir::at(home.path());
+    home_dir.ensure().unwrap();
+    let managed = home.path().join("managed");
+    std::fs::create_dir_all(&managed).unwrap();
+    let real = managed.join("config.toml");
+    bloom_proto::Config::local_default().save(&real).unwrap();
+    let original = std::fs::read_to_string(&real).unwrap();
+    std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o444)).unwrap();
+    std::fs::set_permissions(&managed, std::fs::Permissions::from_mode(0o555)).unwrap();
+    std::os::unix::fs::symlink(&real, home_dir.config_path()).unwrap();
+    let output = bloom_cmd(home.path())
+        .env("HTTPS_PROXY", "http://127.0.0.1:1")
+        .env("https_proxy", "http://127.0.0.1:1")
+        .env("NO_PROXY", "")
+        .env("no_proxy", "")
+        .arg("init")
+        .arg("--no-browser")
+        .output()
+        .unwrap();
+    std::fs::set_permissions(&managed, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stdout.contains("main's default policy will allow"),
+        "{stdout}"
+    );
+    assert!(
+        stderr.contains("could not save setup's choices"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("[setup.wallets.main.petals.polymarket]"),
+        "{stderr}"
+    );
+    // Provisioning, offline here, is still attempted.
+    assert!(
+        stderr.contains("provision canonical pre-installed Petals"),
+        "{stderr}"
+    );
+    assert_eq!(std::fs::read_to_string(&real).unwrap(), original);
+}
+
+/// Choices recorded before setup finished, as by a run that stopped
+/// part-way, are kept when `bloom init` runs setup again: a declined Petal
+/// stays declined.
 #[test]
 fn init_setup_on_an_existing_config_keeps_earlier_choices() {
     let home = fresh_home();
     let home_dir = bloom_proto::HomeDir::at(home.path());
     home_dir.ensure().unwrap();
     let mut config = bloom_proto::Config::local_default();
-    config.petals.setup.insert(
-        "polymarket".into(),
-        bloom_proto::config::PetalSetupConfig {
-            values: std::collections::BTreeMap::from([("max_daily_usd".into(), "42.5".into())]),
-        },
-    );
-    assert!(!config.petals.setup_complete);
+    config
+        .setup
+        .main_mut()
+        .petals
+        .insert("polymarket".into(), Default::default());
+    assert!(!config.setup.complete);
     config.save(&home_dir.config_path()).unwrap();
 
     bloom_cmd(home.path())
@@ -1034,16 +1121,12 @@ fn init_setup_on_an_existing_config_keeps_earlier_choices() {
         ));
 
     let config = bloom_proto::Config::load(&home_dir.config_path()).unwrap();
-    assert!(config.petals.setup_complete);
+    assert!(config.setup.complete);
     assert_eq!(
-        config.petals.setup.keys().collect::<Vec<_>>(),
+        config.setup.main().petals.keys().collect::<Vec<_>>(),
         ["polymarket"],
         "declined Petals were added back: {:?}",
-        config.petals.setup
-    );
-    assert_eq!(
-        config.petals.setup["polymarket"].values["max_daily_usd"],
-        "42.5"
+        config.setup.main().petals
     );
 }
 
@@ -1138,12 +1221,12 @@ fn vfs_cat_root_agent_guidance_returns_identical_content() {
     assert_eq!(agents, claude);
     let text = String::from_utf8(agents).expect("guidance is utf-8");
     assert!(
-        text.contains("cat docs/README.md"),
-        "guidance should use mounted filesystem examples"
+        text.contains("`docs/`"),
+        "guidance should point at the docs directory"
     );
     assert!(
-        !text.contains("bloom vfs"),
-        "guidance should not mention the bloom vfs CLI"
+        text.contains("outbox/") && text.contains("`send.tx`") && text.contains("`latest/confirm`"),
+        "guidance should name the outbox files a transaction goes through"
     );
 }
 
@@ -2000,12 +2083,57 @@ fn wallet_stage_routes_via_ipc_when_home_write_lock_is_live() {
         .args(["wallet", "stage", "alice", "anvil", "--intent", intent])
         .assert()
         .success()
+        // stdout stays the bare id for scripts; the next step goes to stderr.
         .stdout(predicate::eq("tx-1\n"))
+        .stderr(predicate::str::contains(
+            "bloom wallet confirm alice anvil tx-1\n",
+        ))
         .stderr(predicate::str::contains("already open for writing").not());
+
+    bloom_cmd(home.path())
+        .args([
+            "wallet",
+            "stage",
+            "alice",
+            "anvil",
+            "--account",
+            "7",
+            "--intent",
+            intent,
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::eq("tx-2\n"))
+        .stderr(predicate::str::contains(
+            "bloom wallet confirm alice anvil tx-2 --account 7",
+        ));
+
+    // --confirm also writes the new entry's confirm file. This handler
+    // records no broadcast, so the result is unknown (exit 4).
+    bloom_cmd(home.path())
+        .args([
+            "wallet",
+            "stage",
+            "alice",
+            "anvil",
+            "--confirm",
+            "--intent",
+            intent,
+        ])
+        .assert()
+        .code(4)
+        .stdout(predicate::str::starts_with("tx-3\nConfirmed;"));
 
     stop_ipc_server(server, server_thread);
     let writes = wallets.writes();
-    assert_eq!(writes.len(), 1, "writes={writes:?}");
+    assert_eq!(writes.len(), 4, "writes={writes:?}");
+    assert_eq!(
+        writes[3].0,
+        "/alice/0/chains/anvil/outbox/pending/tx-3/confirm"
+    );
+    assert_eq!(writes[3].1, b"y");
+    assert_eq!(writes[2].0, "/alice/0/chains/anvil/outbox/new.tx");
+    assert_eq!(writes[1].0, "/alice/7/chains/anvil/outbox/new.tx");
     assert_eq!(writes[0].0, "/alice/0/chains/anvil/outbox/new.tx");
     assert_eq!(String::from_utf8_lossy(&writes[0].1), intent);
 }
@@ -2371,7 +2499,9 @@ fn vfs_routes_via_ipc_when_socket_exists() {
         .enable_all()
         .build()
         .expect("build tokio runtime");
-    let server = IpcServer::new(vfs, "ipc-test-version", vec!["ipc-chain".into()]);
+    let server = IpcServer::new(vfs, "ipc-test-version", vec!["ipc-chain".into()])
+        // A repeated confirm waits this long for the owner; no test has one.
+        .with_approval_wait(Duration::from_millis(200));
     let server_for_thread = server.clone();
     let socket_for_thread = socket.clone();
     let server_thread = std::thread::spawn(move || {
@@ -2615,6 +2745,8 @@ fn wallet_confirm_uses_plain_ipc_write_when_socket_exists() {
             "alice",
             "base",
             "0001-deadbeef",
+            "--account",
+            "7",
             "--text",
             "y",
         ])
@@ -2630,7 +2762,7 @@ fn wallet_confirm_uses_plain_ipc_write_when_socket_exists() {
     assert_eq!(writes.len(), 1, "expected one VFS write, got {writes:?}");
     assert_eq!(
         writes[0].0,
-        "/alice/0/chains/base/outbox/pending/0001-deadbeef/confirm"
+        "/alice/7/chains/base/outbox/pending/0001-deadbeef/confirm"
     );
     assert_eq!(writes[0].1, b"y");
 }
@@ -2645,11 +2777,11 @@ fn wallet_confirm_reports_the_pending_ceremony_url() {
         + 180_000) as u64;
     let mut files = std::collections::HashMap::new();
     files.insert(
-        "/alice/0/chains/base/outbox/pending/0001-cafe/cafe.json".to_string(),
+        "/alice/7/chains/base/outbox/pending/0001-cafe/cafe.json".to_string(),
         Vec::new(),
     );
     files.insert(
-        "/alice/0/chains/base/outbox/pending/0001-cafe/approval_challenge.json".to_string(),
+        "/alice/7/chains/base/outbox/pending/0001-cafe/approval_challenge.json".to_string(),
         format!(
             "{{\"schema\":\"bloom.evm-approval-challenge/1\",\"state\":\"awaiting_ceremony\",\"ceremony_url\":\"http://localhost:18734/c/secret\",\"expiry_ms\":{expires}}}"
         )
@@ -2669,6 +2801,8 @@ fn wallet_confirm_reports_the_pending_ceremony_url() {
             "alice",
             "base",
             "0001-cafe",
+            "--account",
+            "7",
             "--text",
             "y",
         ])
@@ -2677,11 +2811,72 @@ fn wallet_confirm_reports_the_pending_ceremony_url() {
         // ceremony. Distinct from 0 (broadcast recorded) and 1 (failed).
         .code(3)
         .stdout(predicate::str::contains(
-            "Approval required: open http://localhost:18734/c/secret",
+            "Approval required: http://localhost:18734/c/secret",
         ))
         .stdout(predicate::str::contains(
-            "re-run this confirm after approving",
+            "Next: bloom wallet confirm alice base 0001-cafe --account 7 (waits",
         ));
+    // A non-default text is repeated, quoted, so the retry still overrides.
+    bloom_cmd(home.path())
+        .args([
+            "wallet",
+            "confirm",
+            "alice",
+            "base",
+            "0001-cafe",
+            "--account",
+            "7",
+            "--text",
+            "it's override",
+        ])
+        .assert()
+        .code(3)
+        .stdout(predicate::str::contains(
+            r"Next: bloom wallet confirm alice base 0001-cafe --account 7 --text 'it'\''s override' (waits",
+        ));
+
+    stop_ipc_server(server, server_thread);
+}
+
+#[test]
+fn wallet_confirm_points_a_petal_staged_entry_back_to_its_petal() {
+    let home = fresh_home();
+    let expires = (std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis()
+        + 180_000) as u64;
+    let mut files = std::collections::HashMap::new();
+    files.insert(
+        "/alice/0/chains/base/outbox/pending/0001-cafe/approval_challenge.json".to_string(),
+        format!(
+            "{{\"state\":\"awaiting_ceremony\",\"ceremony_url\":\"http://localhost:18734/c/secret\",\"expiry_ms\":{expires},\"staged_by\":\"petals/pendle/\",\"next\":\"After approving, retry through petals/pendle/ (see its README).\"}}"
+        )
+        .into_bytes(),
+    );
+    let handler = Arc::new(ServingHandler {
+        files,
+        ..ServingHandler::default()
+    });
+    let vfs = bloom_vfs::Vfs::builder().mount("wallets", handler).build();
+    let (server, server_thread) = spawn_ipc_server(home.path(), vfs);
+
+    // Re-running this raw confirm is refused for a Petal entry, so the CLI
+    // must give the Petal retry instead.
+    bloom_cmd(home.path())
+        .args([
+            "wallet",
+            "confirm",
+            "alice",
+            "base",
+            "0001-cafe",
+            "--text",
+            "y",
+        ])
+        .assert()
+        .code(3)
+        .stdout(predicate::str::contains("retry through petals/pendle/"))
+        .stdout(predicate::str::contains("bloom wallet confirm").not());
 
     stop_ipc_server(server, server_thread);
 }
@@ -2693,6 +2888,10 @@ fn wallet_confirm_reports_an_already_broadcast_transaction_instead_of_not_found(
     files.insert(
         "/alice/0/chains/base/outbox/sent/0001-beef/intent.json".to_string(),
         b"{\"tx_hash\":\"0xabc123\"}".to_vec(),
+    );
+    files.insert(
+        "/alice/0/chains/base/outbox/sent/0001-beef/receipt.json".to_string(),
+        b"{\"outcome\":\"success\"}\n".to_vec(),
     );
     let handler = Arc::new(ServingHandler {
         files,
@@ -2716,7 +2915,10 @@ fn wallet_confirm_reports_an_already_broadcast_transaction_instead_of_not_found(
         .assert()
         .success()
         .stdout(predicate::str::contains("Already broadcast: 0xabc123"))
-        .stdout(predicate::str::contains("outbox/sent/0001-beef"));
+        .stdout(predicate::str::contains("outbox/sent/0001-beef"))
+        .stdout(predicate::str::contains(
+            "Receipt: {\"outcome\":\"success\"}\n",
+        ));
 
     stop_ipc_server(server, server_thread);
 }
@@ -2841,9 +3043,133 @@ impl Handler for ServingHandler {
         Err(match &self.write_error {
             HandlerError::NotFound(what) => HandlerError::NotFound(what.clone()),
             HandlerError::Backend(what) => HandlerError::Backend(what.clone()),
+            HandlerError::ApprovalPending(what) => HandlerError::ApprovalPending(what.clone()),
+            HandlerError::OperationNotPermitted => HandlerError::OperationNotPermitted,
             _ => HandlerError::PermissionDenied,
         })
     }
+}
+
+/// A confirm refused while owner approval is pending names the challenge to
+/// read over IPC; a hard denial still reads differently.
+#[test]
+fn vfs_write_names_the_approval_challenge_while_owner_approval_is_pending() {
+    let outbox = "wallets/alice/0/chains/base/outbox/pending/0001-feed";
+    for (error, expected) in [
+        (
+            HandlerError::ApprovalPending(format!("{outbox}/approval_challenge.json")),
+            format!(
+                "permission denied: owner approval pending; read {outbox}/approval_challenge.json"
+            ),
+        ),
+        (
+            HandlerError::OperationNotPermitted,
+            "operation not permitted".to_owned(),
+        ),
+    ] {
+        // A home per case: the confirm reads the entry after its write, and
+        // the next server could find the first one's socket still closing.
+        let home = fresh_home();
+        let handler = Arc::new(ServingHandler {
+            write_error: error,
+            ..ServingHandler::default()
+        });
+        let vfs = bloom_vfs::Vfs::builder().mount("wallets", handler).build();
+        let (server, server_thread) = spawn_ipc_server(home.path(), vfs);
+        bloom_cmd(home.path())
+            .args(["vfs", "write", &format!("/{outbox}/confirm"), "--data", "y"])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(expected))
+            .stderr(predicate::str::contains("ceremony_url").not());
+        stop_ipc_server(server, server_thread);
+    }
+}
+
+/// `bloom vfs cat a b` and `bloom vfs ls a b` take several paths, as the
+/// shell commands they stand in for do.
+#[test]
+fn vfs_cat_and_ls_take_several_paths() {
+    let home = fresh_home();
+    let mut files = std::collections::HashMap::new();
+    files.insert("/a".to_string(), b"one\n".to_vec());
+    files.insert("/b".to_string(), b"two\n".to_vec());
+    let handler = Arc::new(ServingHandler {
+        files,
+        ..ServingHandler::default()
+    });
+    let vfs = bloom_vfs::Vfs::builder().mount("wallets", handler).build();
+    let (server, server_thread) = spawn_ipc_server(home.path(), vfs);
+    bloom_cmd(home.path())
+        .args(["vfs", "cat", "/wallets/a", "/wallets/b"])
+        .assert()
+        .success()
+        .stdout(predicate::eq("one\ntwo\n"));
+    // One missing path is reported; the others still print.
+    bloom_cmd(home.path())
+        .args(["vfs", "cat", "/wallets/nope", "/wallets/b"])
+        .assert()
+        .failure()
+        .stdout(predicate::eq("two\n"))
+        .stderr(predicate::str::contains("/wallets/nope"));
+    bloom_cmd(home.path())
+        .args(["vfs", "ls", "/wallets", "/wallets"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("/wallets:").count(2));
+    stop_ipc_server(server, server_thread);
+}
+
+/// Denies every policy write; the update's status appears with the first.
+#[derive(Default)]
+struct PolicyUpdateHandler {
+    written: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl Handler for PolicyUpdateHandler {
+    async fn lookup(&self, p: &VfsPath) -> Result<Entry, HandlerError> {
+        Ok(Entry::read_only_file(
+            p.segments().last().map(String::as_str).unwrap_or("file"),
+        ))
+    }
+
+    async fn list(&self, p: &VfsPath) -> Result<Vec<Entry>, HandlerError> {
+        Err(HandlerError::NotADir(p.to_string_path()))
+    }
+
+    async fn read(&self, p: &VfsPath) -> Result<Vec<u8>, HandlerError> {
+        if !self.written.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(HandlerError::not_found(p.to_string_path()));
+        }
+        Ok(br#"{"state":"pending","status":"awaiting_custody","action_id":"a1","ceremony_url":"http://localhost:18734/c/policy","expiry_ms":99999999999999}"#.to_vec())
+    }
+
+    async fn write(&self, _p: &VfsPath, _data: &[u8]) -> Result<(), HandlerError> {
+        self.written
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        Err(HandlerError::PermissionDenied)
+    }
+}
+
+/// A policy write that needs the owner's approval prints the ceremony link
+/// rather than a bare "permission denied".
+#[test]
+fn vfs_write_of_a_policy_prints_the_approval_link() {
+    let home = fresh_home();
+    let vfs = bloom_vfs::Vfs::builder()
+        .mount("wallets", Arc::new(PolicyUpdateHandler::default()))
+        .build();
+    let (server, server_thread) = spawn_ipc_server(home.path(), vfs);
+    bloom_cmd(home.path())
+        .args(["vfs", "write", "/wallets/alice/policy.json", "{}"])
+        .assert()
+        .code(3)
+        .stdout(predicate::str::contains(
+            "Approval required: http://localhost:18734/c/policy",
+        ))
+        .stdout(predicate::str::contains("Next: the same write again"));
+    stop_ipc_server(server, server_thread);
 }
 
 #[test]
@@ -2920,6 +3246,57 @@ fn wallet_replace_uses_daemon_owned_machine_command_while_home_lock_is_live() {
 }
 
 #[test]
+fn wallet_recovery_commands_preserve_selected_account() {
+    let home = fresh_home();
+    let commands = Arc::new(RecordingMachineCommands::default());
+    let (server, server_thread) = spawn_machine_ipc_server(home.path(), commands.clone());
+    for command in ["cancel", "replace"] {
+        let mut cmd = bloom_cmd(home.path());
+        cmd.args(["wallet", command, "alice", "base", "tx-1", "--account", "7"]);
+        if command == "replace" {
+            cmd.args([
+                "--intent",
+                r#"{"max_fee_per_gas":"100","max_priority_fee_per_gas":"1"}"#,
+            ]);
+        }
+        cmd.assert().success();
+    }
+    stop_ipc_server(server, server_thread);
+    let recorded = serde_json::to_value(commands.commands()).unwrap();
+    assert_eq!(recorded.as_array().unwrap().len(), 2);
+    for command in recorded.as_array().unwrap() {
+        assert_eq!(command["account"], 7);
+        assert_eq!(command["wallet"], "alice");
+        assert_eq!(command["chain"], "base");
+        assert_eq!(command["id"], "tx-1");
+    }
+}
+
+#[test]
+fn wallet_account_range_is_checked_before_ipc() {
+    let home = fresh_home();
+    for command in ["stage", "confirm", "cancel", "replace", "confirm-batch"] {
+        for account in ["2147483648", "4294967295"] {
+            let mut cmd = bloom_cmd(home.path());
+            cmd.args(["wallet", command, "alice"]);
+            if command == "confirm-batch" {
+                cmd.arg("base:tx-1");
+            } else {
+                cmd.arg("base");
+                if command != "stage" {
+                    cmd.arg("tx-1");
+                }
+            }
+            cmd.args(["--account", account])
+                .assert()
+                .code(2)
+                .stderr(predicate::str::contains("invalid value"))
+                .stderr(predicate::str::contains("2147483647"));
+        }
+    }
+}
+
+#[test]
 fn wallet_outbox_machine_command_reports_invalid_path_params_cleanly() {
     let home = fresh_home();
     let _daemon = RunningBloom::start(home.path());
@@ -2975,6 +3352,27 @@ fn wallet_confirm_batch_uses_canonical_ipc_and_prints_authority_receipts() {
         .stdout(predicate::str::contains("broker-receipt-digest"))
         .stdout(predicate::str::contains("\"confirmation_text\": \"y\""));
 
+    stop_ipc_server(server, server_thread);
+}
+
+#[test]
+fn wallet_confirm_batch_preserves_account_including_upper_boundary() {
+    let home = fresh_home();
+    let (server, server_thread) = spawn_batch_ipc_server(home.path());
+    for account in ["7", "2147483647"] {
+        bloom_cmd(home.path())
+            .args([
+                "wallet",
+                "confirm-batch",
+                "alice",
+                "base:tx-1",
+                "--account",
+                account,
+            ])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(format!("\"account\": {account}")));
+    }
     stop_ipc_server(server, server_thread);
 }
 
@@ -3044,7 +3442,7 @@ fn github_source_install_polymarket_dispatches_route_contract() {
         return;
     }
     // Exercise source installation of the current pinned Polymarket release.
-    let petal_ref = "1141037cc840127c48c06f1f4e39da78225ff188";
+    let petal_ref = "b0352659abd53abbf186382803de63d1f8412a98";
     let home = fresh_home();
     let home_dir = bloom_proto::HomeDir::at(home.path());
     let config = bloom_proto::Config::local_default();
@@ -3074,8 +3472,8 @@ fn github_source_install_polymarket_dispatches_route_contract() {
         )))
         .stdout(predicate::str::contains("Building source package..."))
         .stdout(predicate::str::contains("Validating Petal package..."))
-        .stdout(predicate::str::contains("\"routes\": 110"))
-        .stdout(predicate::str::contains("routes: 110"));
+        .stdout(predicate::str::contains("\"routes\": 109"))
+        .stdout(predicate::str::contains("routes: 109"));
 
     bloom_cmd(home.path())
         .args(["petals", "ls"])

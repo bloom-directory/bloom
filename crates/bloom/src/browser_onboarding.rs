@@ -327,7 +327,7 @@ async fn state_snapshot(state: &AppState) -> Result<Value> {
         .as_ref()
         .and_then(|c| c.persona.as_ref())
         .map(|p| json!({"window_secs":p.window_secs.to_string()}));
-    let config = json!({"exists":exists, "persona_limits":persona_limits, "setup_complete":config.as_ref().is_some_and(|c| c.petals.setup_complete), "persona":config.as_ref().and_then(|c| c.persona.as_ref()), "petals":config.as_ref().map(|c| c.petals.setup.keys().cloned().collect::<Vec<_>>()).unwrap_or_default()});
+    let config = json!({"exists":exists, "persona_limits":persona_limits, "setup_complete":config.as_ref().is_some_and(|c| c.setup.complete), "persona":config.as_ref().and_then(|c| c.persona.as_ref()), "petals":config.as_ref().map(|c| c.setup.main().petals.keys().cloned().collect::<Vec<_>>()).unwrap_or_default()});
     let mut wallets = observe(state, MachineCommand::WalletList).await;
     let mut available = wallets["available"].as_bool().unwrap_or(false);
     let choices = if available {
@@ -595,7 +595,10 @@ async fn action(State(state): State<App>, Json(request): Json<ActionRequest>) ->
 
 fn wallet_action_command(wallet: String, request: ActionRequest) -> MachineCommand {
     match request.action {
-        Action::Policy => MachineCommand::WalletDefaultPolicy { name: wallet },
+        Action::Policy => MachineCommand::WalletDefaultPolicy {
+            name: wallet,
+            observe_only: false,
+        },
         Action::Activate => MachineCommand::PersonaSessionActivateConfigured {
             wallet,
             account: request.account.unwrap_or(0),

@@ -191,13 +191,39 @@ impl TriadPolicyUpdateProjection {
 
     /// View a pending policy change. `required` and `destinations` are what
     /// the caller asked to be allowed; a change that does not carry all of
-    /// both is somebody else's, and must never be presented as the caller's
-    /// own. A change with the packages but not their destinations would leave
-    /// those Petals' outbox transactions denied after it commits.
+    /// them is somebody else's, and must never be presented as the caller's
+    /// own. A change with the packages but not their
+    /// destinations would leave those Petals' outbox transactions denied after
+    /// it commits.
     fn pending_view(
         &self,
         required: &[bloom_broker_api::Digest32],
         destinations: &[bloom_broker_api::PolicyDestination],
+    ) -> Result<bloom_machine_client::PetalEligibility, HandlerError> {
+        self.pending_view_where(|proposed| includes(proposed, required, destinations))
+    }
+
+    /// View a pending policy change as [`Self::pending_view`] does, but as
+    /// the caller's own only when it is `current` with nothing but the
+    /// request added: see [`adds_only`].
+    fn pending_view_only(
+        &self,
+        current: &bloom_broker_api::CanonicalWalletPolicy,
+        required: &[bloom_broker_api::Digest32],
+        destinations: &[bloom_broker_api::PolicyDestination],
+        standing: bool,
+    ) -> Result<bloom_machine_client::PetalEligibility, HandlerError> {
+        self.pending_view_where(|proposed| {
+            includes(proposed, required, destinations)
+                && adds_only(current, proposed, required, destinations, standing)
+        })
+    }
+
+    /// View a pending policy change, which is the caller's own when
+    /// `is_requested` holds for the policy it proposes.
+    fn pending_view_where(
+        &self,
+        is_requested: impl FnOnce(&bloom_broker_api::CanonicalWalletPolicy) -> bool,
     ) -> Result<bloom_machine_client::PetalEligibility, HandlerError> {
         let proposed: bloom_broker_api::CanonicalWalletPolicy =
             serde_json::from_slice(&self.retained_policy_bytes()?).map_err(err_be)?;
@@ -234,12 +260,7 @@ impl TriadPolicyUpdateProjection {
                     challenge_path: format!(
                         "/wallets/{wallet}/policy-updates/pending/{operation}/{APPROVAL_CHALLENGE_FILE}"
                     ),
-                    includes_requested: required
-                        .iter()
-                        .all(|package| proposed.allowed_petal_packages.contains(package))
-                        && destinations
-                            .iter()
-                            .all(|destination| proposed.allowed_destinations.contains(destination)),
+                    includes_requested: is_requested(&proposed),
                 },
             ),
         )
@@ -326,19 +347,165 @@ pub trait AccountPetalMount: Send + Sync {
         mount: &str,
         slot: &str,
     ) -> Result<(), HandlerError>;
+
+    /// The installed package hash of the Petal named `petal`, if any.
+    fn installed_package(&self, petal: &str) -> Option<String>;
 }
+/// What a request does once the wallet's policy has changed since wallet
+/// creation. A named type rather than a `bool`, so another flag passed in the
+/// same position does not compile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AfterPolicyChange {
+    /// Report what the policy lacks and propose nothing: the default policy,
+    /// so nothing the owner removed is proposed again.
+    Report,
+    /// Propose it: a Petal's own use, which asks only for its package.
+    Propose,
+}
+
+/// When a policy change already waiting for the owner counts as the
+/// caller's own request.
+#[derive(Debug, Clone, Copy)]
+enum WaitingMatch {
+    /// It carries everything asked for, so its one ceremony covers the
+    /// request, whatever else it changes: a Petal's own use waits on it.
+    Includes,
+    /// It is the current policy with only the request added: a default
+    /// policy is described to the owner as what it allows, so a change
+    /// carrying anything more is not one.
+    Only,
+}
+
 /// What a wallet's first Petal policy proposal also allows: the Petals chosen
-/// during setup and the fixed contracts they transact with. Both are empty for
-/// wallets without a default policy.
+/// during setup and the fixed contracts they transact with. Both are empty
+/// for wallets without a setup.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DefaultPolicySetup {
     pub packages: Vec<bloom_broker_api::Digest32>,
     pub destinations: Vec<bloom_broker_api::PolicyDestination>,
+    /// Chosen Petals with no installed package. While any is missing, a
+    /// Petal's use proposes nothing on the policy wallet creation installed,
+    /// so the owner never approves part of the setup: the first change
+    /// committed ends the setup's own proposals.
+    pub not_installed: Vec<String>,
+    /// The persona chosen during onboarding keeps standing token allowances,
+    /// so the first proposal also raises the policy's approval lifetime to
+    /// [`bloom_broker_api::STANDING_APPROVAL_POLICY_LIFETIME_MS`].
     pub standing_allowances: bool,
 }
 
+/// A wallet's policy once its retained proposals are reconciled, read
+/// without proposing anything.
+#[derive(Debug, Clone)]
+pub enum ReconciledPolicy {
+    /// A change still waits for the owner, viewed against the request.
+    Awaiting {
+        pending: Box<bloom_machine_client::PendingPolicyUpdate>,
+    },
+    /// No change waits: the verified current policy, including any change
+    /// the owner approved meanwhile.
+    Current(bloom_broker_api::SignedPolicySnapshot),
+}
+
+/// Whether `proposed` carries every package and destination asked for.
+fn includes(
+    proposed: &bloom_broker_api::CanonicalWalletPolicy,
+    required: &[bloom_broker_api::Digest32],
+    destinations: &[bloom_broker_api::PolicyDestination],
+) -> bool {
+    required
+        .iter()
+        .all(|package| proposed.allowed_petal_packages.contains(package))
+        && destinations
+            .iter()
+            .all(|destination| proposed.allowed_destinations.contains(destination))
+}
+
+/// Whether `proposed` is `current` with nothing but a default-policy request
+/// added: it keeps everything `current` allows, adds only packages from
+/// `required` and destinations from `destinations`, changes nothing else, and
+/// adds something. A change that also carries anything more, such as an
+/// agent's proposal of the default policy plus a destination of its own, is
+/// somebody else's, and so is one that changes nothing, so neither is ever
+/// presented to the owner as the default policy. With `standing`, the
+/// request also sets the standing approval lifetime a persona's token
+/// allowances need, so that lifetime is the one change allowed beyond them.
+fn adds_only(
+    current: &bloom_broker_api::CanonicalWalletPolicy,
+    proposed: &bloom_broker_api::CanonicalWalletPolicy,
+    required: &[bloom_broker_api::Digest32],
+    destinations: &[bloom_broker_api::PolicyDestination],
+    standing: bool,
+) -> bool {
+    let packages_only = current
+        .allowed_petal_packages
+        .iter()
+        .all(|package| proposed.allowed_petal_packages.contains(package))
+        && proposed.allowed_petal_packages.iter().all(|package| {
+            current.allowed_petal_packages.contains(package) || required.contains(package)
+        });
+    let destinations_only = current
+        .allowed_destinations
+        .iter()
+        .all(|destination| proposed.allowed_destinations.contains(destination))
+        && proposed.allowed_destinations.iter().all(|destination| {
+            current.allowed_destinations.contains(destination) || destinations.contains(destination)
+        });
+    proposed != current
+        && packages_only
+        && destinations_only
+        && if standing {
+            proposed.maximum_approval_lifetime_ms
+                == bloom_broker_api::STANDING_APPROVAL_POLICY_LIFETIME_MS
+        } else {
+            proposed.maximum_approval_lifetime_ms == current.maximum_approval_lifetime_ms
+        }
+        && proposed.wallet_id == current.wallet_id
+        && proposed.required_verifiers == current.required_verifiers
+        && proposed.clear_signing == current.clear_signing
+}
+
+/// The version of the restrictive policy wallet creation installs. Every
+/// committed change increments it, so only a policy at this version is still
+/// the one creation installed. An empty package list is not the same fact:
+/// the owner may have removed every Petal on purpose.
+pub const CREATION_POLICY_VERSION: u64 = 1;
+
+/// Where a wallet's policy stands once its retained proposals are reconciled.
+enum PolicyBaseline {
+    /// A proposal still waits for the owner.
+    Awaiting(TriadPolicyUpdateProjection),
+    /// No proposal waits: the verified current policy.
+    Current(
+        bloom_broker_api::SignedPolicySnapshot,
+        bloom_broker_api::CanonicalWalletPolicy,
+    ),
+}
+
+/// Reads a wallet's [`DefaultPolicySetup`]. A failure, such as an unreadable
+/// Petal owner record, stops the first proposal rather than letting it leave
+/// a chosen Petal out: once that proposal commits, later ones add only the
+/// requested package, so nothing would put the missing Petal back.
 pub type DefaultPolicyPackages =
     Arc<dyn Fn(&str) -> Result<DefaultPolicySetup, HandlerError> + Send + Sync>;
+
+/// Confirms a batch: wallet, account, ordered `chain:id` references and the
+/// confirmation text. Returns the batch status document.
+pub type BatchConfirm = Arc<
+    dyn Fn(
+            String,
+            u32,
+            Vec<String>,
+            String,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<serde_json::Value, String>> + Send>,
+        > + Send
+        + Sync,
+>;
+
+/// Batch status documents per wallet and account, oldest first: every batch
+/// still waiting for the owner, then the latest, which `confirm-batch` shows.
+type BatchResults = std::collections::HashMap<(String, u32), Vec<Vec<u8>>>;
 
 #[derive(Clone)]
 pub struct WalletsHandler {
@@ -382,6 +549,14 @@ pub struct WalletsHandler {
     account_petals: Arc<parking_lot::RwLock<Option<Arc<dyn AccountPetalMount>>>>,
     /// Setup choices proposed together with a wallet's first Petal package.
     default_policy_packages: Option<DefaultPolicyPackages>,
+    /// Sends several staged entries under one owner approval. Set by the
+    /// daemon once its batch service exists; `confirm-batch` is refused until
+    /// then.
+    batch_confirm: Arc<parking_lot::RwLock<Option<BatchConfirm>>>,
+    /// `confirm-batch` results per wallet and account: the last is read back
+    /// from the same file, and each batch waiting for the owner is kept so
+    /// its entries' confirms continue it.
+    batch_results: Arc<parking_lot::Mutex<BatchResults>>,
 }
 
 impl WalletsHandler {
@@ -409,6 +584,8 @@ impl WalletsHandler {
             solana_reads: None,
             account_petals: Arc::new(parking_lot::RwLock::new(None)),
             default_policy_packages: None,
+            batch_confirm: Arc::new(parking_lot::RwLock::new(None)),
+            batch_results: Arc::new(parking_lot::Mutex::new(Default::default())),
         }
     }
 
@@ -418,8 +595,21 @@ impl WalletsHandler {
     }
 
     /// Attach the session seam that serves `wallets/<w>/<n>/sessions/`.
+    pub fn set_batch_confirm(&self, confirm: BatchConfirm) {
+        *self.batch_confirm.write() = Some(confirm);
+    }
+
     pub fn set_account_petals(&self, petals: Arc<dyn AccountPetalMount>) {
         *self.account_petals.write() = Some(petals);
+    }
+
+    /// The installed package hash of the Petal named `petal`; none before the
+    /// Petal runtime is attached.
+    pub fn installed_petal_package(&self, petal: &str) -> Option<String> {
+        self.account_petals
+            .read()
+            .as_ref()?
+            .installed_package(petal)
     }
 
     /// Attach the Solana transfer engines (keyed by chain name). When set,
@@ -1953,26 +2143,26 @@ impl WalletsHandler {
         // is the Broker policy version, not the package list: once the owner
         // has committed any change, later proposals add only the requested
         // package, so a Petal the owner removed is never proposed again behind
-        // another.
-        let setup = self
-            .default_policy_packages
-            .as_ref()
-            .map(|defaults| defaults(wallet))
-            .transpose()?
-            .unwrap_or_default();
+        // another. The setup is read only when that first proposal is made.
         self.ensure_policy_allows(
             wallet,
             std::slice::from_ref(package_hash),
             std::slice::from_ref(package_hash),
             &[],
-            &setup,
+            self.default_policy_packages.as_ref(),
+            AfterPolicyChange::Propose,
+            WaitingMatch::Includes,
+            false,
         )
         .await
     }
 
     /// Drive a wallet's default policy: propose every package and destination
     /// together through the existing policy operation. `Allowed` means the
-    /// policy allows all of them.
+    /// policy allows all of them. Only the policy wallet creation installed
+    /// is added to: once any change has been committed, nothing is proposed,
+    /// so a Petal or destination the owner removed is reported as
+    /// `ChangedSinceCreation` instead of being proposed again.
     pub async fn ensure_petal_packages_allowed(
         &self,
         wallet: &str,
@@ -1983,6 +2173,12 @@ impl WalletsHandler {
             .await
     }
 
+    /// [`Self::ensure_petal_packages_allowed`] for a persona with standing
+    /// token allowances: with `standing`, `Allowed` also needs the policy's
+    /// approval lifetime to be
+    /// [`bloom_broker_api::STANDING_APPROVAL_POLICY_LIFETIME_MS`], and the
+    /// proposal sets it. A persona may need only destinations, such as
+    /// Degen's any-recipient ERC-20 transfers, so either list may be empty.
     pub async fn ensure_petal_packages_allowed_standing(
         &self,
         wallet: &str,
@@ -2000,33 +2196,175 @@ impl WalletsHandler {
             packages,
             packages,
             destinations,
-            &DefaultPolicySetup {
-                standing_allowances: standing,
-                ..Default::default()
-            },
+            None,
+            AfterPolicyChange::Report,
+            WaitingMatch::Only,
+            standing,
         )
         .await
     }
 
+    /// Reconcile `wallet`'s retained policy proposals, committing one the
+    /// owner approved, and report the change still waiting for the owner, or
+    /// else the current policy. The waiting change is the request's own only
+    /// when it is the current policy with nothing added but `required` and
+    /// `destinations`. Unlike
+    /// [`Self::ensure_petal_packages_allowed`], this never proposes anything,
+    /// whatever the policy's version.
+    pub async fn reconciled_policy(
+        &self,
+        wallet: &str,
+        required: &[bloom_broker_api::Digest32],
+        destinations: &[bloom_broker_api::PolicyDestination],
+        standing: bool,
+    ) -> Result<ReconciledPolicy, HandlerError> {
+        self.write_permit()?;
+        let _lock = self.lock_wallet_policy_update(wallet)?;
+        match self.reconcile_policy_updates_locked(wallet).await? {
+            PolicyBaseline::Awaiting(projection) => {
+                // Whether the waiting change is the request's own is judged
+                // against the current policy, so a failed read is reported,
+                // never guessed.
+                let (_, current) = self.current_policy_locked(wallet).await?;
+                match projection.pending_view_only(&current, required, destinations, standing)? {
+                    bloom_machine_client::PetalEligibility::AwaitingPolicyApproval(pending) => {
+                        Ok(ReconciledPolicy::Awaiting {
+                            pending: Box::new(pending),
+                        })
+                    }
+                    _ => Err(HandlerError::backend(
+                        "a pending policy change was not viewed as pending",
+                    )),
+                }
+            }
+            PolicyBaseline::Current(current, _) => Ok(ReconciledPolicy::Current(current)),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn ensure_policy_allows(
         &self,
         wallet: &str,
         required: &[bloom_broker_api::Digest32],
         additions: &[bloom_broker_api::Digest32],
         destinations: &[bloom_broker_api::PolicyDestination],
-        // Added only while the policy is still the one wallet creation
-        // installed, so one ceremony makes every chosen Petal usable instead
-        // of gating each one.
-        first_proposal: &DefaultPolicySetup,
+        // Reads what is added only while the policy is still the one wallet
+        // creation installed and does not allow the request, so one ceremony
+        // makes every chosen Petal usable instead of gating each one. If it
+        // cannot be read, nothing is proposed while that is the case.
+        first_proposal: Option<&DefaultPolicyPackages>,
+        // Whether to propose the request once the policy is no longer the one
+        // wallet creation installed.
+        after_change: AfterPolicyChange,
+        // When a change already waiting for the owner is this request.
+        waiting: WaitingMatch,
+        // Whether the request also needs the standing approval lifetime a
+        // persona's token allowances use.
+        standing: bool,
     ) -> Result<bloom_machine_client::PetalEligibility, HandlerError> {
         use bloom_machine_client::{
             PetalEligibility, policy_with_destinations, policy_with_packages,
         };
-        use sha2::Digest as _;
 
         self.write_permit()?;
         let _lock = self.lock_wallet_policy_update(wallet)?;
-        let broker = self.broker()?;
+        let allows = |policy: &bloom_broker_api::CanonicalWalletPolicy| {
+            (!standing
+                || policy.maximum_approval_lifetime_ms
+                    == bloom_broker_api::STANDING_APPROVAL_POLICY_LIFETIME_MS)
+                && required
+                    .iter()
+                    .all(|package| policy.allowed_petal_packages.contains(package))
+                && destinations
+                    .iter()
+                    .all(|destination| policy.allowed_destinations.contains(destination))
+        };
+        let (current, policy) = match self.reconcile_policy_updates_locked(wallet).await? {
+            PolicyBaseline::Awaiting(projection) => {
+                // Broker keeps one live ceremony per wallet, so while the
+                // waiting change's ceremony is open, any approval this request
+                // needs would be refused: point at that ceremony. Otherwise,
+                // as while the owner's approval is being verified, the
+                // committed policy is still the wallet's, and a request it
+                // already allows proceeds. If it cannot be read, the waiting
+                // change is reported as before.
+                let verifying =
+                    projection.ceremony_state != bloom_broker_api::CeremonyState::AwaitingUser;
+                let current = match waiting {
+                    // Whether the waiting change is this request's own is
+                    // judged against the current policy, so a failed read is
+                    // reported, never guessed.
+                    WaitingMatch::Only => Some(self.current_policy_locked(wallet).await?),
+                    WaitingMatch::Includes if verifying => {
+                        self.current_policy_locked(wallet).await.ok()
+                    }
+                    WaitingMatch::Includes => None,
+                };
+                if verifying
+                    && let Some((current, policy)) = &current
+                    && allows(policy)
+                {
+                    return Ok(PetalEligibility::Allowed(current.clone()));
+                }
+                return match (waiting, &current) {
+                    (WaitingMatch::Only, Some((_, policy))) => {
+                        projection.pending_view_only(policy, required, destinations, standing)
+                    }
+                    _ => projection.pending_view(required, destinations),
+                };
+            }
+            PolicyBaseline::Current(current, policy) => (current, policy),
+        };
+        if allows(&policy) {
+            return Ok(PetalEligibility::Allowed(current));
+        }
+        let creation_policy = current.version.get() == CREATION_POLICY_VERSION;
+        if !creation_policy && after_change == AfterPolicyChange::Report {
+            return Ok(PetalEligibility::ChangedSinceCreation(current));
+        }
+        let mut additions = additions.to_vec();
+        // Kept apart from `destinations`, which stays what the caller asked
+        // for so a pending change is judged against the request alone.
+        let mut proposed_destinations = destinations.to_vec();
+        let mut standing_lifetime = standing;
+        if creation_policy {
+            let first_proposal = first_proposal
+                .map_or_else(|| Ok(DefaultPolicySetup::default()), |read| read(wallet))
+                .map_err(|error| {
+                HandlerError::backend(format!(
+                    "the Petals chosen during setup could not be read, so no policy was proposed for wallet {wallet}: {error}"
+                ))
+            })?;
+            // The first committed change ends setup's proposals, so one made
+            // while a chosen Petal is missing would leave that Petal out for
+            // good: wait for it, as the default policy itself does.
+            if !first_proposal.not_installed.is_empty() {
+                return Err(default_policy_waiting(&first_proposal.not_installed));
+            }
+            additions.extend_from_slice(&first_proposal.packages);
+            proposed_destinations.extend_from_slice(&first_proposal.destinations);
+            standing_lifetime |= first_proposal.standing_allowances;
+        }
+        let mut proposed = policy_with_destinations(
+            &policy_with_packages(&policy, &additions),
+            &proposed_destinations,
+        );
+        if standing_lifetime {
+            proposed.maximum_approval_lifetime_ms =
+                bloom_broker_api::STANDING_APPROVAL_POLICY_LIFETIME_MS;
+        }
+        self.propose_policy_locked(wallet, &proposed, &current)
+            .await?
+            .pending_view(required, destinations)
+    }
+
+    /// Reconcile a wallet's retained policy proposals, then read and verify
+    /// its current policy. The caller holds the wallet's policy lock.
+    async fn reconcile_policy_updates_locked(
+        &self,
+        wallet: &str,
+    ) -> Result<PolicyBaseline, HandlerError> {
+        self.broker()?;
         // Reconcile retained proposals before choosing a baseline. In particular,
         // unrelated pending consent must never be overwritten or silently rebased.
         for operation_id in self.policy_update_action_ids(wallet, "pending") {
@@ -2035,23 +2373,15 @@ impl WalletsHandler {
                 .join(APPROVAL_CHALLENGE_FILE);
             let projection: TriadPolicyUpdateProjection = read_json(&path)?;
             let proposed_bytes = projection.retained_policy_bytes()?;
-            let mut resumed = self
+            // Broker owns a ceremony's expiry: it retires an expired one when
+            // asked its status, and resuming then moves it out of `pending`.
+            let resumed = self
                 .resume_wallet_policy_update(wallet, &operation_id, &proposed_bytes)
                 .await;
-            if matches!(resumed, Err(HandlerError::PermissionDenied))
-                && self
-                    .cancel_expired_policy_ceremony(wallet, &operation_id)
-                    .await?
-            {
-                resumed = self
-                    .resume_wallet_policy_update(wallet, &operation_id, &proposed_bytes)
-                    .await;
-            }
             match resumed {
                 Ok(()) => continue,
                 Err(HandlerError::PermissionDenied) => {
-                    let projection: TriadPolicyUpdateProjection = read_json(&path)?;
-                    return projection.pending_view(required, destinations);
+                    return Ok(PolicyBaseline::Awaiting(read_json(&path)?));
                 }
                 // A cancelled, expired, or failed ceremony has left `pending`;
                 // propose again from the current policy.
@@ -2065,6 +2395,25 @@ impl WalletsHandler {
                 Err(error) => return Err(error),
             }
         }
+        let (current, policy) = self.current_policy_locked(wallet).await?;
+        Ok(PolicyBaseline::Current(current, policy))
+    }
+
+    /// Read and verify `wallet`'s current policy from Broker. The caller
+    /// holds the wallet's policy lock.
+    async fn current_policy_locked(
+        &self,
+        wallet: &str,
+    ) -> Result<
+        (
+            bloom_broker_api::SignedPolicySnapshot,
+            bloom_broker_api::CanonicalWalletPolicy,
+        ),
+        HandlerError,
+    > {
+        use sha2::Digest as _;
+
+        let broker = self.broker()?;
         let wallet_id = bloom_broker_api::Token::new(wallet.to_owned())
             .map_err(|error| HandlerError::invalid(error.to_string()))?;
         let current = broker
@@ -2084,41 +2433,21 @@ impl WalletsHandler {
                 "Broker eligibility policy has invalid wallet, digest, or canonical bytes",
             ));
         }
-        if (!first_proposal.standing_allowances
-            || policy.maximum_approval_lifetime_ms
-                == bloom_broker_api::STANDING_APPROVAL_POLICY_LIFETIME_MS)
-            && required
-                .iter()
-                .all(|package| policy.allowed_petal_packages.contains(package))
-            && destinations
-                .iter()
-                .all(|destination| policy.allowed_destinations.contains(destination))
-        {
-            return Ok(PetalEligibility::Allowed(current));
-        }
-        let mut additions = additions.to_vec();
-        // Kept apart from `destinations`, which stays what the caller asked
-        // for so a pending change is judged against the request alone.
-        let mut proposed_destinations = destinations.to_vec();
-        // Wallet creation installs the restrictive policy at version 1 and
-        // every committed change increments it. An empty package list is not
-        // the same fact: the owner may have removed every Petal on purpose.
-        const CREATION_POLICY_VERSION: u64 = 1;
-        if current.version.get() == CREATION_POLICY_VERSION {
-            additions.extend_from_slice(&first_proposal.packages);
-            proposed_destinations.extend_from_slice(&first_proposal.destinations);
-        }
-        let mut proposed = policy_with_destinations(
-            &policy_with_packages(&policy, &additions),
-            &proposed_destinations,
-        );
-        if first_proposal.standing_allowances {
-            proposed.maximum_approval_lifetime_ms =
-                bloom_broker_api::STANDING_APPROVAL_POLICY_LIFETIME_MS;
-        }
-        let proposed_bytes = serde_jcs::to_vec(&proposed).map_err(err_be)?;
+        Ok((current, policy))
+    }
+
+    /// Propose `proposed` against `current` and return the pending change it
+    /// opened, which waits for the owner. The caller holds the wallet's
+    /// policy lock.
+    async fn propose_policy_locked(
+        &self,
+        wallet: &str,
+        proposed: &bloom_broker_api::CanonicalWalletPolicy,
+        current: &bloom_broker_api::SignedPolicySnapshot,
+    ) -> Result<TriadPolicyUpdateProjection, HandlerError> {
+        let proposed_bytes = serde_jcs::to_vec(proposed).map_err(err_be)?;
         match self
-            .write_wallet_policy_update_locked(wallet, &proposed_bytes, Some(&current))
+            .write_wallet_policy_update_locked(wallet, &proposed_bytes, Some(current))
             .await
         {
             Err(HandlerError::PermissionDenied) => {
@@ -2127,43 +2456,16 @@ impl WalletsHandler {
                         .ok_or_else(|| {
                             HandlerError::backend("prepared policy operation was not persisted")
                         })?;
-                let projection: TriadPolicyUpdateProjection = read_json(
+                read_json(
                     self.policy_update_action_dir(wallet, "pending", &operation_id)
                         .join(APPROVAL_CHALLENGE_FILE),
-                )?;
-                projection.pending_view(required, destinations)
+                )
             }
             Err(error) => Err(error),
             Ok(()) => Err(HandlerError::backend(
                 "fresh policy proposal unexpectedly committed without owner consent",
             )),
         }
-    }
-
-    /// The Broker reports an expired ceremony as awaiting the owner until asked
-    /// to act on it. Cancel a pending policy ceremony past its expiry so the
-    /// next status read is terminal; returns whether the Broker accepted.
-    async fn cancel_expired_policy_ceremony(
-        &self,
-        wallet: &str,
-        operation_id: &str,
-    ) -> Result<bool, HandlerError> {
-        let projection: TriadPolicyUpdateProjection = read_json(
-            self.policy_update_action_dir(wallet, "pending", operation_id)
-                .join(APPROVAL_CHALLENGE_FILE),
-        )?;
-        if projection
-            .ceremony_expires_at_ms
-            .as_ref()
-            .is_none_or(|expires_at_ms| expires_at_ms.get() > now_ms_u64())
-        {
-            return Ok(false);
-        }
-        Ok(self
-            .broker()?
-            .cancel_ceremony(projection.operation_id)
-            .await
-            .is_ok())
     }
 
     /// Gate an explicit caller operation without treating policy completion as submission.
@@ -2174,16 +2476,31 @@ impl WalletsHandler {
     ) -> Result<(), HandlerError> {
         match self.ensure_petal_eligibility(wallet, package_hash).await? {
             bloom_machine_client::PetalEligibility::Allowed(_) => Ok(()),
+            // Not produced here: this request is proposed at any version.
+            bloom_machine_client::PetalEligibility::ChangedSinceCreation(_) => Err(
+                HandlerError::backend("wallet policy does not allow this Petal package"),
+            ),
             bloom_machine_client::PetalEligibility::AwaitingPolicyApproval(pending) => {
-                Err(HandlerError::backend(format!(
-                    "POLICY_APPROVAL_REQUIRED: complete the owner ceremony at {} then retry this operation; status: {}",
-                    pending
-                        .prepare
-                        .as_ref()
-                        .map(|prepare| prepare.ceremony_url.as_str())
-                        .unwrap_or(&pending.status_path),
-                    pending.status_path,
-                )))
+                let ceremony = pending
+                    .prepare
+                    .as_ref()
+                    .map(|prepare| prepare.ceremony_url.as_str())
+                    .unwrap_or(&pending.status_path);
+                Err(HandlerError::backend(if pending.includes_requested {
+                    format!(
+                        "POLICY_APPROVAL_REQUIRED: complete the owner ceremony at {ceremony} then retry this operation; status: {}",
+                        pending.status_path,
+                    )
+                } else {
+                    // Somebody else's change, which may even remove this
+                    // Petal: approving it does not allow this operation, but
+                    // Broker opens one ceremony per wallet at a time, so it
+                    // must finish first.
+                    format!(
+                        "POLICY_APPROVAL_REQUIRED: another policy change for wallet {wallet} is waiting for the owner at {ceremony}; it does not allow this operation, but Broker opens one ceremony per wallet at a time, so the owner must approve or refuse it first, then retry this operation; status: {}",
+                        pending.status_path,
+                    )
+                }))
             }
         }
     }
@@ -2403,10 +2720,8 @@ impl WalletsHandler {
                     "pending",
                     "failed",
                 )?;
-                Err(HandlerError::invalid(format!(
-                    "Broker policy ceremony is terminal: {:?}",
-                    status.state
-                )))
+                // Retired without committing; the caller proposes again.
+                Ok(())
             }
             bloom_broker_api::CeremonyState::Completed => Err(HandlerError::backend(
                 "policy_update ceremony reported the wallet-registration-only COMPLETED state",
@@ -2422,8 +2737,54 @@ impl WalletsHandler {
         data: &[u8],
     ) -> Result<(), HandlerError> {
         let _lock = self.lock_wallet_policy_update(wallet)?;
-        self.write_wallet_policy_update_locked(wallet, data, None)
+        let merged = self.with_added_destinations(wallet, data).await?;
+        self.write_wallet_policy_update_locked(wallet, merged.as_deref().unwrap_or(data), None)
             .await
+    }
+
+    /// `{"add_destinations":[{"chain":..,"destination":..}]}` proposes the
+    /// current policy plus those destinations, so adding a payee needs no
+    /// read and edit of the whole policy. Anything else is a full policy and
+    /// is left as written. The same write repeated proposes the same bytes
+    /// while the policy is unchanged, as the approval wait requires.
+    async fn with_added_destinations(
+        &self,
+        wallet: &str,
+        data: &[u8],
+    ) -> Result<Option<Vec<u8>>, HandlerError> {
+        let Ok(serde_json::Value::Object(body)) = serde_json::from_slice(data) else {
+            return Ok(None);
+        };
+        let Some(added) = body.get("add_destinations").filter(|_| body.len() == 1) else {
+            return Ok(None);
+        };
+        let added = added.as_array().ok_or_else(|| {
+            HandlerError::invalid(
+                r#"add_destinations takes a list: [{"chain":"ethereum","destination":"0x..."}]"#,
+            )
+        })?;
+        let mut policy: serde_json::Value =
+            serde_json::from_slice(&self.read_triad_wallet_policy(wallet).await?)
+                .map_err(|error| HandlerError::backend(format!("parse policy: {error}")))?;
+        let destinations = policy["allowed_destinations"]
+            .as_array_mut()
+            .ok_or_else(|| HandlerError::backend("policy has no allowed_destinations"))?;
+        // An address is the same destination in any letter case.
+        let key = |d: &serde_json::Value| {
+            let field = |name: &str| d[name].as_str().map(str::to_ascii_lowercase);
+            (field("chain"), field("destination"))
+        };
+        for destination in added {
+            if !destinations
+                .iter()
+                .any(|held| key(held) == key(destination))
+            {
+                destinations.push(destination.clone());
+            }
+        }
+        serde_json::to_vec(&policy)
+            .map(Some)
+            .map_err(|error| HandlerError::backend(error.to_string()))
     }
 
     async fn write_wallet_policy_update_locked(
@@ -2873,17 +3234,33 @@ fn err_be(e: impl std::fmt::Display) -> HandlerError {
     HandlerError::backend(e.to_string())
 }
 
+/// The refusal for a write waiting on owner approval, naming the entry's
+/// public challenge. It never carries the ceremony link: errors are logged.
+fn approval_pending(outbox: &str, id: &str) -> HandlerError {
+    HandlerError::ApprovalPending(format!("{outbox}/pending/{id}/{APPROVAL_CHALLENGE_FILE}"))
+}
+
 /// Render the newest pending entry as a `pending/<id>` symlink target.
 ///
 /// Ties on `created_ms` break toward the greater id: outbox ids come from a
 /// monotonically increasing allocation counter, so within one millisecond the
 /// greater id is the later staging. Newest first, deterministically.
 fn newest_pending_target(mut pending: Vec<(u128, String)>) -> Option<String> {
-    pending.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    pending.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| outbox_id_order(&b.1).cmp(&outbox_id_order(&a.1)))
+    });
     pending
         .into_iter()
         .next()
         .map(|(_, id)| format!("pending/{id}"))
+}
+
+/// Allocation order of an outbox id. The counter before the `-` is padded to
+/// four digits only, so past 9,999 it must be compared as a number.
+fn outbox_id_order(id: &str) -> (u64, &str) {
+    let counter = id.split('-').next().and_then(|n| n.parse().ok());
+    (counter.unwrap_or(0), id)
 }
 
 /// Outbox failures, keeping "it is not there" apart from "it broke".
@@ -2914,13 +3291,7 @@ fn outbox_err(e: OutboxError) -> HandlerError {
 /// (path traversal, the `latest` sentinel, or NUL). Real ids are
 /// `policy-update-<blake3-hex>`, so this is defense-in-depth.
 fn validate_policy_action_id(id: &str) -> Result<(), HandlerError> {
-    if id.is_empty()
-        || id == "latest"
-        || id.contains('/')
-        || id.contains('\\')
-        || id.contains('\0')
-        || id.contains("..")
-    {
+    if !bloom_proto::is_valid_action_id(id) {
         return Err(HandlerError::invalid(format!("invalid action id: {id}")));
     }
     Ok(())
@@ -2930,13 +3301,60 @@ fn validate_policy_action_id(id: &str) -> Result<(), HandlerError> {
 /// wallet's policy lock. Waiting commands poll again instead of failing.
 pub const POLICY_COORDINATION_BUSY: &str = "wallet policy coordination busy";
 
+/// Prefix of the error a Petal's use gets while the wallet still has the
+/// policy creation installed and a Petal chosen during setup is not installed:
+/// no policy is proposed until it is, so the owner approves the whole setup
+/// at once.
+pub const DEFAULT_POLICY_WAITING: &str = "DEFAULT_POLICY_WAITING";
+
+/// The error a Petal's use gets while the wallet still has the policy wallet
+/// creation installed and the Petals its setup chose named in
+/// `not_installed` are missing. It is read by agents through the Petal, so
+/// it avoids the words a Petal reads as a refusal, a missing route or a bad
+/// request ("denied", "permission", "invalid", "not found"). It names only
+/// setup's own Petals, never the wallet, whose name the owner chose and
+/// could contain one of them.
+pub fn default_policy_waiting(not_installed: &[String]) -> HandlerError {
+    let names = not_installed.join(", ");
+    let (verb, them, stays) = if not_installed.len() == 1 {
+        ("is", "it", "it stays")
+    } else {
+        ("are", "them", "one stays")
+    };
+    HandlerError::backend(format!(
+        "{DEFAULT_POLICY_WAITING}: this wallet's setup chose {names}, which {verb} not installed yet. Its first policy change allows every chosen Petal at once, so nothing was proposed. Retry once `docs/petals.md` lists {them}; Bloom installs its catalog Petals as it starts. If {stays} missing, tell the owner to restart Bloom, or to leave {them} out of `[setup.wallets.<wallet>.petals]` in Bloom's config"
+    ))
+}
+
+/// The message of a [`default_policy_waiting`] error, which a Petal must show
+/// as it is rather than as a refusal.
+pub fn default_policy_waiting_message(error: &HandlerError) -> Option<&str> {
+    match error {
+        HandlerError::Backend(message) if message.starts_with(DEFAULT_POLICY_WAITING) => {
+            Some(message)
+        }
+        _ => None,
+    }
+}
+
+/// Whether `error` says another command holds the wallet's policy lock, so
+/// the same operation succeeds once it finishes.
+pub fn is_policy_coordination_busy(error: &HandlerError) -> bool {
+    matches!(error, HandlerError::Backend(message) if message.starts_with(POLICY_COORDINATION_BUSY))
+}
+
 fn tx_open_err(e: TxEngineError) -> HandlerError {
     match e {
         TxEngineError::ApprovalRequired(_) => HandlerError::PermissionDenied,
-        TxEngineError::PolicyDenied => HandlerError::OperationNotPermitted,
+        TxEngineError::PolicyDenied(_) => HandlerError::Refused(e.to_string()),
         TxEngineError::DependencyNotSatisfied { .. }
         | TxEngineError::SimulationReverted { .. }
-        | TxEngineError::NonceGap { .. } => HandlerError::invalid(e.to_string()),
+        | TxEngineError::NonceGap { .. }
+        // What the body said, not a Bloom failure.
+        | TxEngineError::Address(_)
+        | TxEngineError::Amount(_)
+        | TxEngineError::Call(_)
+        | TxEngineError::Data(_) => HandlerError::invalid(e.to_string()),
         other => err_be(other),
     }
 }
@@ -3100,7 +3518,7 @@ fn clear_confirm_error(entry_dir: &Path) {
 /// Best effort, and never recreates an entry directory that has moved on:
 /// the temporary file is created inside the existing directory only.
 /// How to reconcile an entry that `cancel` kept because it may be signed.
-fn possibly_signed_next(error: &TxEngineError, chain: &str) -> Option<String> {
+fn possibly_signed_next(error: &TxEngineError, account: u32, chain: &str) -> Option<String> {
     let TxEngineError::Outbox(OutboxError::PossiblySigned {
         wallet,
         id,
@@ -3115,10 +3533,10 @@ fn possibly_signed_next(error: &TxEngineError, chain: &str) -> Option<String> {
         (Some(_), _) => "This entry may already be signed or broadcast, so `cancel` kept it. Do not reuse its nonce. Reconcile it by its recorded hash first; if it is still unmined, replace it with `bloom wallet cancel`, which needs its own owner approval.".to_owned(),
         (None, SigningEvidence::Entry) => "A signing request for this entry may have reached the Broker without its reply being recorded, so `cancel` kept the entry; no transaction hash is recorded yet. Do not reuse its nonce. Write the same confirm again: Bloom asks the Broker for the recorded signing operation's result and broadcasts or reconciles it. If it is still unmined afterwards, replace it with `bloom wallet cancel`, which needs its own owner approval.".to_owned(),
         (None, SigningEvidence::Cancel) => format!(
-            "A cancellation of this entry may have been signed without its reply being recorded, so `cancel` kept the entry; no transaction hash is recorded yet. Do not reuse its nonce. Writing confirm here cannot reconcile a cancellation. Run `bloom wallet cancel {wallet} {chain} {id}` again: Bloom asks the Broker for the recorded cancellation's result and broadcasts or reconciles it."
+            "A cancellation of this entry may have been signed without its reply being recorded, so `cancel` kept the entry; no transaction hash is recorded yet. Do not reuse its nonce. Writing confirm here cannot reconcile a cancellation. Run `bloom wallet cancel {wallet} {chain} {id} --account {account}` again: Bloom asks the Broker for the recorded cancellation's result and broadcasts or reconciles it."
         ),
         (None, SigningEvidence::Batch { ordered_refs }) => format!(
-            "A batch signing request covering this entry may have reached the Broker without its reply being recorded, so `cancel` kept the entry. Do not reuse its nonce. Writing confirm here cannot reconcile a batch. Run `bloom wallet confirm-batch {wallet} {}` with the refs in exactly this order: Bloom asks the Broker for that batch's result and broadcasts or reconciles each entry.",
+            "A batch signing request covering this entry may have reached the Broker without its reply being recorded, so `cancel` kept the entry. Do not reuse its nonce. Writing confirm here cannot reconcile a batch. Run `bloom wallet confirm-batch {wallet} --account {account} {}` with the refs in exactly this order: Bloom asks the Broker for that batch's result and broadcasts or reconciles each entry.",
             ordered_refs.join(" ")
         ),
         (None, SigningEvidence::UnreadableBatch) => "Bloom could not read a batch signing record, and that record could cover any entry, so `cancel` kept this one. Confirm still works. An operator must repair the record named by `outbox.batch_state_unreadable` in the Machine log, or remove it only after the Broker shows that batch never signed; then write cancel again.".to_owned(),
@@ -3142,7 +3560,7 @@ fn record_confirm_error(
         (
             "policy_approval_required",
             format!(
-                "The wallet policy does not yet allow the Petal that staged this transaction. Give the owner the ceremony link in error (pending updates are under wallets/{wallet}/policy-updates/pending/); once they approve, write confirm again."
+                "The wallet policy does not yet allow the Petal that staged this transaction, or another policy change must finish first. Give the owner the ceremony link in error (pending updates are under wallets/{wallet}/policy-updates/pending/); once they have approved or refused it, write confirm again."
             ),
         )
     } else {
@@ -3198,7 +3616,13 @@ fn read_json<T: for<'de> serde::Deserialize<'de>>(
 /// Parse a state segment (`pending` / `sent` / `failed`) into an
 /// [`OutboxState`], rejecting anything else as NotFound.
 fn parse_state_seg(s: &str) -> Result<OutboxState, HandlerError> {
-    OutboxState::parse(s).ok_or_else(|| HandlerError::not_found(format!("outbox state '{}'", s)))
+    OutboxState::parse(s).ok_or_else(|| {
+        HandlerError::not_found(if s == "latest" {
+            "outbox/latest: nothing is staged here yet".to_owned()
+        } else {
+            format!("outbox state '{s}'")
+        })
+    })
 }
 
 fn solana_state(s: &str) -> Option<bloom_solana_tx::outbox::SolanaOutboxState> {
@@ -3548,7 +3972,7 @@ impl Handler for WalletsHandler {
                         "account has no Broker-projected address for chain '{chain}'"
                     ))
                 })?;
-                self.require_staged_by(wallet, chain, id, address)?;
+                self.require_staged_by(wallet, chain, id, address, false)?;
                 let (_, policy) = self.planning_wallet_inputs(wallet, chain).await?;
                 let client = self
                     .chains
@@ -4072,6 +4496,12 @@ impl WalletsHandler {
             .get(1)
             .and_then(|segment| parse_account_segment(segment))
         {
+            // Policy is set per wallet; say where instead of a bare denial.
+            if segs.len() == 3 && segs[2] == "policy.json" {
+                return Err(HandlerError::invalid(format!(
+                    "policy belongs to the wallet, not an account: write `wallets/{wallet}/policy.json`"
+                )));
+            }
             return self.write_account(wallet, number, &segs[2..], data).await;
         }
         if segs.get(1).map(String::as_str) == Some("passkeys") {
@@ -4415,8 +4845,9 @@ impl WalletsHandler {
             }
         };
         match rest {
-            // outbox/new.tx — stage a native transfer.
-            [s] if s == "new.tx" => {
+            // outbox/new.tx — stage a native transfer. outbox/send.tx —
+            // stage it and confirm it in the same write, as on EVM.
+            [s] if s == "new.tx" || s == "send.tx" => {
                 self.write_permit()?;
                 let mut intent: bloom_solana_tx::SolanaTransferIntent =
                     serde_json::from_slice(data).map_err(|e| {
@@ -4452,6 +4883,13 @@ impl WalletsHandler {
                     .await
                     .map_err(|e| HandlerError::backend(e.to_string()))?;
                 tracing::info!(wallet, chain, id = %staged.id, "solana_outbox.staged");
+                if s == "send.tx" {
+                    let confirm = ["pending".to_owned(), staged.id, "confirm".to_owned()];
+                    return Box::pin(self.write_solana_outbox(
+                        wallet, chain, &confirm, b"y", engine, pinned, account,
+                    ))
+                    .await;
+                }
                 Ok(())
             }
             // outbox/pending/<id>/confirm — sign (ceremony) then broadcast.
@@ -4562,7 +5000,7 @@ impl WalletsHandler {
                             .outbox()
                             .write_approval_challenge(&entry, &challenge)
                             .map_err(solana_outbox_err)?;
-                        Err(HandlerError::PermissionDenied)
+                        Err(approval_pending(&outbox_path, id))
                     }
                     bloom_solana_tx::signing::SolanaSignOutcome::Signed { .. } => {
                         engine
@@ -4654,24 +5092,62 @@ impl WalletsHandler {
         }
     }
 
-    /// A pending entry is actionable only when the path's account key staged
-    /// it (`wallets/<w>/<n>/`); another account's entry is not found.
+    /// A pending entry (or, with `sent_ok`, a sent one) is actionable only
+    /// when the path's account key staged it (`wallets/<w>/<n>/`); another
+    /// account's entry is not found.
     fn require_staged_by(
         &self,
         wallet: &str,
         chain: &str,
         id: &str,
         sender: &str,
+        sent_ok: bool,
     ) -> Result<(), HandlerError> {
-        let entry = self
-            .tx_engine
-            .outbox
-            .read_in_state(wallet, chain, id, OutboxState::Pending)
-            .map_err(outbox_err)?;
+        let outbox = &self.tx_engine.outbox;
+        // Cancel also acts on a broadcast entry, which the engine moves to
+        // `sent/`; it is still addressed through `pending/`.
+        let entry = match outbox.read_in_state(wallet, chain, id, OutboxState::Pending) {
+            Err(OutboxError::StateMismatch { actual: "sent", .. }) if sent_ok => {
+                outbox.read_in_state(wallet, chain, id, OutboxState::Sent)
+            }
+            other => other,
+        }
+        .map_err(outbox_err)?;
         if !entry.staged.from.eq_ignore_ascii_case(sender) {
             return Err(HandlerError::not_found(format!("outbox/pending/{id}")));
         }
         Ok(())
+    }
+
+    /// Stage `body` for `from` on `chain` and return the new entry's id.
+    pub(super) async fn stage_from(
+        &self,
+        wallet: &str,
+        chain: &str,
+        from: alloy::primitives::Address,
+        policy: &Policy,
+        body: &str,
+    ) -> Result<String, HandlerError> {
+        let client = self
+            .chains
+            .get(chain)
+            .ok_or_else(|| HandlerError::not_found(format!("chain '{}'", chain)))?;
+        let intent: RawIntent = intent_parser::parse(body).map_err(err_be)?;
+        let staged = self
+            .tx_engine
+            .stage(
+                self.write_permit()?,
+                wallet,
+                from,
+                intent,
+                &client,
+                policy,
+                Some(&self.address_book),
+            )
+            .await
+            .map_err(tx_open_err)?;
+        tracing::info!(wallet, chain, id = %staged.id, "outbox.staged");
+        Ok(staged.id)
     }
 
     /// The EVM outbox write surface for one explicit sender. `from` is the
@@ -4679,6 +5155,8 @@ impl WalletsHandler {
     /// resolved from that address by the transaction engine, so a stage from
     /// account 1 can never be signed by account 0. The pending controls are
     /// fenced to the same sender, so there is no unfenced outbox write.
+    /// `account` is the mounted number a pending-approval error points back at.
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn write_outbox_from(
         &self,
         wallet: &str,
@@ -4687,8 +5165,10 @@ impl WalletsHandler {
         policy: &Policy,
         rest: &[String],
         data: &[u8],
+        account: u32,
     ) -> Result<(), HandlerError> {
         let scope = from.to_string();
+        let outbox = format!("wallets/{wallet}/{account}/chains/{chain}/outbox");
         let client = self
             .chains
             .get(chain)
@@ -4698,28 +5178,15 @@ impl WalletsHandler {
             [s] if s == "new.tx" => {
                 let body = std::str::from_utf8(data)
                     .map_err(|_| HandlerError::invalid("non-utf8 intent"))?;
-                let intent: RawIntent = intent_parser::parse(body).map_err(err_be)?;
-                let staged = self
-                    .tx_engine
-                    .stage(
-                        self.write_permit()?,
-                        wallet,
-                        from,
-                        intent,
-                        &client,
-                        policy,
-                        Some(&self.address_book),
-                    )
+                self.stage_from(wallet, chain, from, policy, body)
                     .await
-                    .map_err(err_be)?;
-                tracing::info!(wallet, chain, id = %staged.id, "outbox.staged");
-                Ok(())
+                    .map(drop)
             }
             // outbox/pending/<id>/confirm — broadcast
             [state, id, fname]
                 if state == "pending" && (fname == "confirm" || fname == "confirm.override") =>
             {
-                self.require_staged_by(wallet, chain, id, &scope)?;
+                self.require_staged_by(wallet, chain, id, &scope, false)?;
                 // Fix #9: confirm must have non-empty content. Quietly
                 // accepting an empty body (the old behaviour) made every
                 // empty `> confirm` a footgun that broadcast a tx.
@@ -4747,7 +5214,7 @@ impl WalletsHandler {
                         .discard_unsigned(permit, wallet, chain, id)
                         .await
                         .map_err(|error| {
-                            let next = possibly_signed_next(&error, chain);
+                            let next = possibly_signed_next(&error, account, chain);
                             let error = err_be(error);
                             record_confirm_error(&entry_dir, wallet, id, &error, next);
                             error
@@ -4780,7 +5247,7 @@ impl WalletsHandler {
                         )
                         .await
                         .map_err(|e| match e {
-                            TxEngineError::ApprovalRequired(_) => HandlerError::PermissionDenied,
+                            TxEngineError::ApprovalRequired(_) => approval_pending(&outbox, id),
                             other => err_be(other),
                         })
                 }
@@ -4789,7 +5256,7 @@ impl WalletsHandler {
                     Ok(_staged) => Ok(()),
                     // A pending owner approval has its own projection,
                     // approval_challenge.json; anything else is recorded.
-                    Err(HandlerError::PermissionDenied) => Err(HandlerError::PermissionDenied),
+                    Err(error @ HandlerError::ApprovalPending(_)) => Err(error),
                     Err(error) => {
                         record_confirm_error(&entry_dir, wallet, id, &error, None);
                         Err(error)
@@ -4799,7 +5266,7 @@ impl WalletsHandler {
             // outbox/pending/<id>/cancel — fire a self-send replacement.
             // Same content rules as confirm (fix #9 / #10).
             [state, id, fname] if state == "pending" && fname == "cancel" => {
-                self.require_staged_by(wallet, chain, id, &scope)?;
+                self.require_staged_by(wallet, chain, id, &scope, true)?;
                 let cancel_text = std::str::from_utf8(data)
                     .map_err(|_| HandlerError::invalid("non-utf8 cancel content"))?
                     .trim();
@@ -4810,17 +5277,31 @@ impl WalletsHandler {
                 }
                 self.require_outbox_petal_eligibility_for_action(wallet, chain, id, true)
                     .await?;
-                let _ = self
+                match self
                     .tx_engine
                     .cancel(self.write_permit()?, wallet, chain, id, &client, 10, policy)
                     .await
-                    .map_err(err_be)?;
-                Ok(())
+                {
+                    Ok(_) => Ok(()),
+                    // The cancellation waits on the owner; its challenge is
+                    // projected wherever the entry now is (usually `sent/`).
+                    Err(TxEngineError::ApprovalRequired(_)) => {
+                        let state = self
+                            .tx_engine
+                            .outbox
+                            .read(wallet, chain, id)
+                            .map_or("pending", |entry| entry.state.dirname());
+                        Err(HandlerError::ApprovalPending(format!(
+                            "{outbox}/{state}/{id}/{APPROVAL_CHALLENGE_FILE}"
+                        )))
+                    }
+                    Err(other) => Err(err_be(other)),
+                }
             }
             // outbox/pending/<id>/replace accepts only an exact EIP-1559 fee
             // pair. Any other body is refused before anything is recorded.
             [state, id, fname] if state == "pending" && fname == "replace" => {
-                self.require_staged_by(wallet, chain, id, &scope)?;
+                self.require_staged_by(wallet, chain, id, &scope, false)?;
                 #[derive(serde::Deserialize)]
                 #[serde(deny_unknown_fields)]
                 struct FeeRepair {
@@ -4851,7 +5332,7 @@ impl WalletsHandler {
                     .await
                     .map(|_| ())
                     .map_err(|error| match error {
-                        TxEngineError::ApprovalRequired(_) => HandlerError::PermissionDenied,
+                        TxEngineError::ApprovalRequired(_) => approval_pending(&outbox, id),
                         other => err_be(other),
                     })
             }
@@ -4861,6 +5342,115 @@ impl WalletsHandler {
 }
 #[cfg(test)]
 mod tests {
+    /// A waiting change is a default-policy request's own only when it is the
+    /// current policy with nothing but the request added: every other
+    /// difference, in any field, makes it somebody else's.
+    #[test]
+    fn only_the_request_added_to_the_current_policy_is_its_own() {
+        use super::adds_only;
+        use bloom_broker_api::{CanonicalWalletPolicy, Digest32, PolicyDestination, Token};
+
+        let destination = |address: &str| PolicyDestination {
+            chain: Token::new("ethereum").unwrap(),
+            destination: address.into(),
+        };
+        let kept = Digest32::from_bytes([1; 32]);
+        let asked = Digest32::from_bytes([2; 32]);
+        let current = CanonicalWalletPolicy {
+            wallet_id: Token::new("main").unwrap(),
+            maximum_approval_lifetime_ms: 60_000,
+            allowed_petal_packages: vec![kept.clone()],
+            allowed_destinations: vec![destination("0x01")],
+            required_verifiers: Vec::new(),
+            clear_signing: None,
+        };
+        let asked_destinations = [destination("0x02")];
+        let own = |proposed: &CanonicalWalletPolicy| {
+            adds_only(
+                &current,
+                proposed,
+                std::slice::from_ref(&asked),
+                &asked_destinations,
+                false,
+            )
+        };
+        let mut request = current.clone();
+        request.allowed_petal_packages.push(asked.clone());
+        request.allowed_destinations.push(destination("0x02"));
+        assert!(own(&request));
+        assert!(
+            !own(&current),
+            "a change that adds nothing is not the request"
+        );
+
+        let mut more = request.clone();
+        more.allowed_petal_packages
+            .push(Digest32::from_bytes([9; 32]));
+        assert!(!own(&more), "another package");
+        let mut more = request.clone();
+        more.allowed_destinations.push(destination("0xdead"));
+        assert!(!own(&more), "another destination");
+        let mut removed = request.clone();
+        removed
+            .allowed_petal_packages
+            .retain(|package| package != &kept);
+        assert!(!own(&removed), "a package removed");
+        let mut removed = request.clone();
+        removed.allowed_destinations.remove(0);
+        assert!(!own(&removed), "a destination removed");
+
+        let mut longer = request.clone();
+        longer.maximum_approval_lifetime_ms = u64::MAX;
+        assert!(!own(&longer), "a lifetime nobody asked for");
+        let standing = |proposed: &CanonicalWalletPolicy| {
+            adds_only(
+                &current,
+                proposed,
+                std::slice::from_ref(&asked),
+                &asked_destinations,
+                true,
+            )
+        };
+        let mut persona = request.clone();
+        persona.maximum_approval_lifetime_ms =
+            bloom_broker_api::STANDING_APPROVAL_POLICY_LIFETIME_MS;
+        assert!(
+            standing(&persona),
+            "a persona's request also sets the standing lifetime"
+        );
+        assert!(!own(&persona), "the standing lifetime only when asked for");
+        assert!(
+            !standing(&request),
+            "a persona's request needs the standing lifetime"
+        );
+
+        let mut other = request.clone();
+        other.wallet_id = Token::new("other").unwrap();
+        assert!(!own(&other), "another wallet");
+        let mut other = request.clone();
+        other
+            .required_verifiers
+            .push(bloom_broker_api::RequiredVerifier {
+                verifier_id: Token::new("human").unwrap(),
+                verifier_digest: Digest32::from_bytes([4; 32]),
+            });
+        assert!(!own(&other), "a verifier");
+        let mut other = request.clone();
+        other.clear_signing = Some(bloom_broker_api::LegacyClearSigningPolicy {
+            catalog_id: Token::new("bloom").unwrap(),
+            trusted_keys: Vec::new(),
+            signature_threshold: 1,
+            maximum_observation_age_ms: 60_000,
+            opaque_exact_allowed: false,
+            unlimited_allowance_allowed: false,
+            verifier: bloom_broker_api::RequiredVerifier {
+                verifier_id: Token::new("clear-signing").unwrap(),
+                verifier_digest: Digest32::from_bytes([5; 32]),
+            },
+        });
+        assert!(!own(&other), "clear-signing rules");
+    }
+
     use super::*;
     use alloy::primitives::Address;
     use bloom_broker_api::{
@@ -4876,6 +5466,20 @@ mod tests {
     };
     use bloom_machine_client::{ProjectionFreshness, ProjectionVerification};
     use bloom_proto::AddressBook;
+
+    /// A policy denial reads as `operation not permitted` and names its rule,
+    /// whether it refuses the stage or the confirm.
+    #[test]
+    fn a_policy_denial_is_refused_with_its_rule() {
+        let refused = tx_open_err(TxEngineError::PolicyDenied(
+            "allowlists.recipients: 0xdead is not on the allowlist".into(),
+        ));
+        assert!(matches!(refused, HandlerError::Refused(_)), "{refused:?}");
+        assert_eq!(
+            refused.to_string(),
+            "operation not permitted: policy denied: allowlists.recipients: 0xdead is not on the allowlist"
+        );
+    }
     use bloom_tx::outbox::Outbox;
     use bloom_tx::tx_engine::TxEngine;
     use std::sync::Mutex;
@@ -6227,6 +6831,64 @@ mod tests {
         assert_eq!(one, ["from-account-one"]);
     }
 
+    #[test]
+    fn possibly_signed_recovery_commands_name_the_account() {
+        for (evidence, command) in [
+            (
+                SigningEvidence::Cancel,
+                "bloom wallet cancel w base tx-1 --account 3",
+            ),
+            (
+                SigningEvidence::Batch {
+                    ordered_refs: vec!["base:tx-1".into()],
+                },
+                "bloom wallet confirm-batch w --account 3 base:tx-1",
+            ),
+        ] {
+            let error = TxEngineError::Outbox(OutboxError::PossiblySigned {
+                wallet: "w".into(),
+                id: "tx-1".into(),
+                tx_hash: None,
+                evidence,
+            });
+            let next = possibly_signed_next(&error, 3, "base").unwrap();
+            assert!(next.contains(command), "{next}");
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_account_fence_checks_sender_and_allows_sent_recovery() {
+        let f = make_handler_with_chain(true);
+        let (projection, _, evm1) = two_account_projection(&f);
+        seed_pending_from(&f, "from-account-one", &evm1, 2_000);
+        let handler = f.handler.clone().with_projection_reader(projection);
+        let w = &f.wallet_name;
+        for sent in [false, true] {
+            if sent {
+                let entry = handler
+                    .tx_engine
+                    .outbox
+                    .read(w, "anvil", "from-account-one")
+                    .unwrap();
+                handler
+                    .tx_engine
+                    .outbox
+                    .transition(&entry, OutboxState::Sent)
+                    .unwrap();
+            }
+            handler
+                .require_outbox_account(w, 1, "anvil", "from-account-one")
+                .await
+                .unwrap();
+            assert!(matches!(
+                handler
+                    .require_outbox_account(w, 0, "anvil", "from-account-one")
+                    .await,
+                Err(HandlerError::NotFound(_))
+            ));
+        }
+    }
+
     /// The S4 regression: a write under account 0 to `confirm`,
     /// `confirm.override`, `replace`, or `cancel` on another account's
     /// entry returns NotFound and issues no Broker request of any kind —
@@ -7516,6 +8178,110 @@ value = "0""#,
         );
     }
 
+    /// A policy written at an account's path names the wallet's path instead
+    /// of a bare denial, which reads as a refusal of the change itself.
+    #[tokio::test]
+    async fn a_policy_written_to_an_account_names_the_wallet_path() {
+        let f = make_handler();
+        let path = VfsPath::parse(&format!("/{}/0/policy.json", f.wallet_name)).unwrap();
+        let error = f.handler.write(&path, b"{}").await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("write `wallets/{}/policy.json`", f.wallet_name)),
+            "{error}"
+        );
+    }
+
+    /// `add_destinations` proposes the current policy plus the new payees,
+    /// once each, whatever their letter case.
+    #[tokio::test]
+    async fn adding_a_destination_proposes_the_current_policy_plus_it() {
+        struct PolicyBroker {
+            baseline: SignedPolicySnapshot,
+            prepared: Mutex<Option<bloom_broker_api::PolicyUpdateRequest>>,
+        }
+        impl bloom_broker_api::MachineBrokerService for PolicyBroker {
+            fn dispatch<'a>(
+                &'a self,
+                request: MachineBrokerRequest,
+            ) -> bloom_broker_api::ServiceFuture<'a, MachineBrokerResponse> {
+                Box::pin(async move {
+                    match request {
+                        MachineBrokerRequest::PolicyRead(_) => {
+                            Ok(MachineBrokerResponse::PolicyRead(self.baseline.clone()))
+                        }
+                        MachineBrokerRequest::PolicyValidateUpdate(request) => {
+                            *self.prepared.lock().unwrap() = Some(request.clone());
+                            Ok(MachineBrokerResponse::PolicyValidateUpdate(
+                                bloom_broker_api::PolicyUpdatePrepareResponse {
+                                    operation_id: request.operation_id,
+                                    ceremony_kind: bloom_broker_api::CeremonyKind::PolicyUpdate,
+                                    ceremony_url: "https://example.invalid/add".into(),
+                                    ceremony_expires_at_ms: DecimalU64::new(u64::MAX),
+                                    review_manifest_digest: digest(90),
+                                },
+                            ))
+                        }
+                        other => panic!("unexpected policy request: {other:?}"),
+                    }
+                })
+            }
+        }
+        let f = make_handler();
+        let mut current: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../bloom-machine-client/tests/fixtures/legacy-policy-removal.json"
+        ))
+        .unwrap();
+        let mut current = current["current"].take();
+        current["wallet_id"] = serde_json::json!(f.wallet_name);
+        let held = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8";
+        current["allowed_destinations"] =
+            serde_json::json!([{"chain": "ethereum", "destination": held}]);
+        let current: CanonicalWalletPolicy = serde_json::from_value(current).unwrap();
+        let bytes = serde_jcs::to_vec(&current).unwrap();
+        let mut projection = static_projection_value(f.wallet_addr);
+        projection.policy.canonical_policy = Base64UrlBytes::from_bytes(&bytes);
+        projection.policy.policy_digest = Digest32::from_bytes(sha2::Sha256::digest(&bytes).into());
+        let broker = Arc::new(PolicyBroker {
+            baseline: projection.policy.clone(),
+            prepared: Mutex::new(None),
+        });
+        let home = bloom_proto::HomeDir::at(f._tmp.path());
+        let handler = f
+            .handler
+            .with_broker(Some(MachineBrokerClient::new(broker.clone())))
+            .with_projection_reader(Arc::new(StaticProjection(projection)))
+            .with_home_write_permit(Arc::new(HomeWritePermit::acquire(&home).unwrap()));
+        let path = VfsPath::parse(&format!("/{}/policy.json", f.wallet_name)).unwrap();
+        let new = "0x54179eb54D8d25B633c825149AB37ac23ab0F101";
+        let body = serde_json::json!({"add_destinations": [
+            {"chain": "ethereum", "destination": new},
+            {"chain": "ethereum", "destination": held.to_ascii_lowercase()},
+        ]});
+        assert!(matches!(
+            handler.write(&path, body.to_string().as_bytes()).await,
+            Err(HandlerError::PermissionDenied)
+        ));
+        let prepared = broker.prepared.lock().unwrap().clone().unwrap();
+        let mut expected = current.clone();
+        let mut value = serde_json::to_value(&expected).unwrap();
+        value["allowed_destinations"] = serde_json::json!([
+            {"chain": "ethereum", "destination": held},
+            {"chain": "ethereum", "destination": new},
+        ]);
+        expected = serde_json::from_value(value).unwrap();
+        assert_eq!(
+            prepared.proposed_canonical_policy.decode(),
+            serde_jcs::to_vec(&expected).unwrap()
+        );
+        let refused = handler.write(&path, br#"{"add_destinations":"0x1"}"#).await;
+        assert!(
+            refused.unwrap_err().to_string().contains("takes a list"),
+            "a wrong shape names the right one"
+        );
+    }
+
     impl bloom_broker_api::MachineBrokerService for StubBroker {
         fn dispatch<'a>(
             &'a self,
@@ -7898,6 +8664,24 @@ value = "0""#,
             .await
             .unwrap();
         assert_eq!(listed.len(), 1);
+        // `send.tx` also confirms, so without live authority it is refused
+        // before anything is staged.
+        let error = handler
+            .write(
+                &VfsPath::parse("/alice/0/chains/solana-devnet/outbox/send.tx").unwrap(),
+                serde_json::to_vec(&intent).unwrap().as_slice(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, HandlerError::Backend(message) if message.contains("authority unavailable")),
+            "{error:?}"
+        );
+        let pending = handler
+            .list(&VfsPath::parse("/alice/0/chains/solana-devnet/outbox/pending").unwrap())
+            .await
+            .unwrap();
+        assert_eq!(pending.len(), 1);
         let error = handler
             .write(
                 &VfsPath::parse(&format!(
@@ -7931,6 +8715,26 @@ value = "0""#,
             bs58::encode(child_pubkey).into_string(),
             "the staged fee payer must be the resolved derived Solana child"
         );
+    }
+
+    /// A chain id resolves to its chain's name only while one configured
+    /// chain has it: a fork shares its network's id, and guessing between
+    /// them could send on the wrong one.
+    #[tokio::test]
+    async fn a_chain_id_shared_by_two_chains_names_neither() {
+        let f = make_handler_with_chain(true);
+        let by_id = VfsPath::parse(&format!("/{}/0/chains/31337", f.wallet_name)).unwrap();
+        let entry = f.handler.lookup(&by_id).await.unwrap();
+        assert_eq!(entry.link_target.as_deref(), Some("anvil"), "{entry:?}");
+        let mut fork = f.handler.chains.get("anvil").unwrap().spec().clone();
+        fork.name = "anvil-fork".into();
+        f.handler
+            .chains
+            .add(bloom_evm::ChainClient::new(fork).unwrap());
+        assert!(matches!(
+            f.handler.lookup(&by_id).await,
+            Err(HandlerError::NotFound(_))
+        ));
     }
 
     #[tokio::test]
@@ -8041,6 +8845,7 @@ value = "0""#,
             .list(&VfsPath::parse("/alice/0/chains/solana-devnet/outbox").unwrap())
             .await
             .unwrap();
+        assert!(outbox_entries.iter().any(|entry| entry.name == "send.tx"));
         assert!(outbox_entries.iter().any(|entry| entry.name == "new.tx"));
         assert_eq!(
             outbox_entries
@@ -8143,6 +8948,29 @@ value = "0""#,
                 .await
                 .is_err()
         );
+
+        // Once the entry is sent, `latest` follows it to the receipt.
+        let engine = handler.solana_engine("solana-devnet").unwrap();
+        let outbox = engine.outbox();
+        let sent = bloom_solana_tx::outbox::SolanaOutboxState::Sent;
+        let pending = outbox
+            .read_in_state(
+                "alice",
+                "solana-devnet",
+                "0001-00001",
+                bloom_solana_tx::outbox::SolanaOutboxState::Pending,
+            )
+            .unwrap();
+        outbox.transition(&pending, sent).unwrap();
+        assert_eq!(
+            handler
+                .lookup(&VfsPath::parse("/alice/0/chains/solana-devnet/outbox/latest").unwrap())
+                .await
+                .unwrap()
+                .link_target
+                .as_deref(),
+            Some("sent/0001-00001")
+        );
     }
 
     // Account chain listings must enumerate both the EVM registry and native
@@ -8202,11 +9030,15 @@ value = "0""#,
     }
 
     fn seed_pending_with_created_ms(f: &Fixture, id: &str, created_ms: u128) {
+        seed_pending_on(f, "anvil", 31337, id, created_ms);
+    }
+
+    fn seed_pending_on(f: &Fixture, chain: &str, chain_id: u64, id: &str, created_ms: u128) {
         let staged = bloom_proto::StagedTx {
             id: id.into(),
             wallet: f.wallet_name.clone(),
-            chain: "anvil".into(),
-            chain_id: 31337,
+            chain: chain.into(),
+            chain_id,
             from: bloom_proto::checksum_address(&f.wallet_addr),
             to: Some("0x0000000000000000000000000000000000000002".into()),
             value_wei: "0".into(),
@@ -9124,6 +9956,82 @@ value = "0""#,
         assert_eq!(request.wallet_id.as_ref(), Some(&token(&name)));
     }
 
+    /// bloom#285: a cancel of a broadcast entry that waits on the owner is
+    /// readable at `sent/<id>/approval_challenge.json`, the path the cancel
+    /// write's approval-pending error names.
+    #[tokio::test]
+    async fn a_waiting_cancel_of_a_sent_entry_is_projected_from_sent() {
+        let mut f = make_handler_with_chain(true);
+        let w = f.wallet_name.clone();
+        let approval = digest(22);
+        let mut waiting = approval_status(
+            approval.clone(),
+            &w,
+            ApprovalLifecycleState::AwaitingCeremony,
+        );
+        waiting.ceremony_url = Some("https://relay.test/ceremony/#cap=cancel".into());
+        waiting.ceremony_expires_at_ms = Some(DecimalU64::new(60_000));
+        f.handler = f
+            .handler
+            .with_broker(Some(MachineBrokerClient::new(approval_broker(vec![
+                waiting,
+            ]))));
+        seed_pending(&f, "sent-cancel");
+        let outbox = &f.handler.tx_engine.outbox;
+        let pending = outbox
+            .read_in_state(&w, "anvil", "sent-cancel", OutboxState::Pending)
+            .unwrap();
+        let sent_dir = outbox.transition(&pending, OutboxState::Sent).unwrap();
+        std::fs::write(
+            sent_dir.join("ceremony.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "schema": "bloom.machine-evm-signing.1",
+                "action_id": "31337:sent-cancel:cancel",
+                "approval_id": approval.as_str(),
+                "ceremony_url": "https://relay.test/ceremony/#cap=cancel",
+                "ceremony_expires_at_ms": "60000",
+                "sign_dispatched": false,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let dir = format!("/{w}/0/chains/anvil/outbox/sent/sent-cancel");
+        let names: Vec<String> = f
+            .handler
+            .list(&vfs(dir.clone()))
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect();
+        assert!(
+            names.contains(&"approval_challenge.json".to_string()),
+            "{names:?}"
+        );
+        let challenge: serde_json::Value = serde_json::from_slice(
+            &f.handler
+                .read(&vfs(format!("{dir}/approval_challenge.json")))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(challenge["state"], "awaiting_ceremony");
+        assert_eq!(
+            challenge["ceremony_url"],
+            "https://relay.test/ceremony/#cap=cancel"
+        );
+        assert!(challenge.get("retry_path").is_none(), "{challenge}");
+        let next = challenge["next"].as_str().unwrap();
+        assert!(
+            next.contains(&format!(
+                "run `bloom wallet cancel {w} anvil sent-cancel --account 0` again"
+            )),
+            "{next}"
+        );
+        assert!(!next.contains("retry_path"), "{next}");
+        assert_eq!(challenge["value_wei"], "0");
+    }
+
     #[tokio::test]
     async fn evm_approval_challenge_is_public_and_tracks_the_live_approval() {
         let mut f = make_handler_with_chain(true);
@@ -9210,6 +10118,14 @@ value = "0""#,
             "https://relay.test/ceremony/#cap=abc"
         );
         assert_eq!(waiting["expiry_ms"], 60_000);
+        // The plan carries the same link, so a caller that only got an error
+        // code from its write (a mount) finds it in one read.
+        let plan = f.handler.read(&vfs(format!("{dir}/plan.md"))).await;
+        let plan = String::from_utf8(plan.unwrap()).unwrap();
+        assert!(
+            plan.contains("https://relay.test/ceremony/#cap=abc"),
+            "{plan}"
+        );
         assert_eq!(
             waiting["retry_path"],
             format!("wallets/{w}/0/chains/anvil/outbox/pending/needs-approval/confirm")
@@ -9227,7 +10143,7 @@ value = "0""#,
             approved["next"]
                 .as_str()
                 .unwrap()
-                .contains("retry_path now"),
+                .contains("Now write retry_body to retry_path"),
             "{approved}"
         );
 
@@ -10145,6 +11061,412 @@ value = "0""#,
         assert_eq!(new_tx.mode, 0o644);
     }
 
+    /// `confirm-batch` is written with the entries and read for the result,
+    /// so a mount reaches what `bloom wallet confirm-batch` does.
+    #[tokio::test]
+    async fn confirm_batch_is_written_with_entries_and_read_for_the_result() {
+        let f = make_handler_with_chain(true);
+        seed_pending(&f, "0001-first");
+        seed_pending(&f, "0002-second");
+        let path = vfs(format!("/{}/0/confirm-batch", f.wallet_name));
+        let account = vfs(format!("/{}/0", f.wallet_name));
+        let listed = f.handler.list(&account).await.unwrap();
+        assert!(listed.iter().any(|entry| entry.name == "confirm-batch"));
+        let help = String::from_utf8(f.handler.read(&path).await.unwrap()).unwrap();
+        assert!(help.contains("chain:id"), "{help}");
+
+        // Without the daemon's batch service the write is refused.
+        let unavailable = f.handler.write(&path, b"anvil:0001-first").await;
+        assert!(matches!(unavailable, Err(HandlerError::Unsupported(_))));
+
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let calls = seen.clone();
+        f.handler.set_batch_confirm(Arc::new(move |_wallet, _account, txs, _text| {
+            let first = calls.lock().is_empty();
+            calls.lock().push(txs);
+            Box::pin(async move {
+                Ok(if first {
+                    serde_json::json!({"status": "awaiting_ceremony", "ceremony_url": "http://localhost:1/c/x"})
+                } else {
+                    serde_json::json!({"status": "succeeded", "transactions": []})
+                })
+            })
+        }));
+
+        // The owner has to approve: the write is denied and the file holds the link.
+        let pending = f
+            .handler
+            .write(&path, b"anvil:0001-first anvil:0002-second\n")
+            .await;
+        assert!(
+            matches!(pending, Err(HandlerError::ApprovalPending(_))),
+            "{pending:?}"
+        );
+        let status = String::from_utf8(f.handler.read(&path).await.unwrap()).unwrap();
+        assert!(status.contains("http://localhost:1/c/x"), "{status}");
+        assert_eq!(
+            f.handler.lookup(&path).await.unwrap().size,
+            status.len() as u64
+        );
+        // `y` after approval repeats the waiting batch, which sends.
+        f.handler.write(&path, b"y\n").await.unwrap();
+        let status = String::from_utf8(f.handler.read(&path).await.unwrap()).unwrap();
+        assert!(status.contains("succeeded"), "{status}");
+        // A batch that is over is not asked for again.
+        let over = f.handler.write(&path, b"y").await.unwrap_err();
+        assert!(over.to_string().contains("no batch is waiting"), "{over}");
+        // Explicit references keep their order.
+        f.handler
+            .write(&path, b"anvil:0002-second anvil:0001-first")
+            .await
+            .unwrap();
+        let both = vec![
+            "anvil:0001-first".to_owned(),
+            "anvil:0002-second".to_owned(),
+        ];
+        let reversed: Vec<String> = both.iter().rev().cloned().collect();
+        assert_eq!(*seen.lock(), [both.clone(), both, reversed]);
+        assert!(f.handler.write(&path, b"not-a-reference").await.is_err());
+    }
+
+    /// `latest/confirm` continues a batch: an entry the owner was asked for
+    /// as part of a batch is confirmed with that batch, not alone.
+    #[tokio::test]
+    async fn confirming_an_entry_of_an_awaited_batch_confirms_the_batch() {
+        let f = make_handler_with_chain(true);
+        seed_pending(&f, "0001-first");
+        seed_pending(&f, "0002-second");
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let calls = seen.clone();
+        f.handler
+            .set_batch_confirm(Arc::new(move |_wallet, _account, txs, _text| {
+                calls.lock().push(txs);
+                Box::pin(async move { Ok(serde_json::json!({"status": "awaiting_ceremony"})) })
+            }));
+        let batch = vfs(format!("/{}/0/confirm-batch", f.wallet_name));
+        assert!(f.handler.write(&batch, b"anvil:0001-first").await.is_err());
+        // A Machine restart while the owner approves: the batch is read back
+        // from disk, so the entry still continues it.
+        f.handler.batch_results.lock().clear();
+        let status = String::from_utf8(f.handler.read(&batch).await.unwrap()).unwrap();
+        assert!(status.contains("awaiting_ceremony"), "{status}");
+        f.handler.batch_results.lock().clear();
+        let confirm = |id: &str| {
+            vfs(format!(
+                "/{}/0/chains/anvil/outbox/pending/{id}/confirm",
+                f.wallet_name
+            ))
+        };
+        let again = f.handler.write(&confirm("0001-first"), b"y\n").await;
+        assert!(
+            matches!(again, Err(HandlerError::ApprovalPending(_))),
+            "{again:?}"
+        );
+        let batched = seen.lock().clone();
+        assert_eq!(batched, vec![vec!["anvil:0001-first".to_owned()]; 2]);
+        // An entry outside that batch is confirmed on its own.
+        let _ = f.handler.write(&confirm("0002-second"), b"y").await;
+        assert_eq!(seen.lock().len(), 2);
+        // A second batch started while the first waits does not take its
+        // place: each entry still continues its own batch.
+        seed_pending(&f, "0003-third");
+        assert!(f.handler.write(&batch, b"anvil:0003-third").await.is_err());
+        let _ = f.handler.write(&confirm("0001-first"), b"y").await;
+        let _ = f.handler.write(&confirm("0003-third"), b"y").await;
+        let one = |id: &str| vec![format!("anvil:{id}")];
+        assert_eq!(
+            seen.lock()[2..],
+            [one("0003-third"), one("0001-first"), one("0003-third")]
+        );
+    }
+
+    /// `cancel` written to one entry of an awaited batch discards the whole
+    /// batch, so no entry is left holding a nonce; others stay pending.
+    #[tokio::test]
+    async fn cancelling_an_entry_of_an_awaited_batch_cancels_the_batch() {
+        let f = cancel_fixture();
+        for id in ["0001-first", "0002-second", "0003-other"] {
+            seed_pending(&f, id);
+        }
+        f.handler
+            .set_batch_confirm(Arc::new(move |_wallet, _account, _txs, _text| {
+                Box::pin(async move { Ok(serde_json::json!({"status": "awaiting_ceremony"})) })
+            }));
+        let batch = vfs(format!("/{}/0/confirm-batch", f.wallet_name));
+        let _ = f
+            .handler
+            .write(&batch, b"anvil:0001-first anvil:0002-second")
+            .await;
+        let confirm = vfs(format!(
+            "/{}/0/chains/anvil/outbox/pending/0002-second/confirm",
+            f.wallet_name
+        ));
+        f.handler.write(&confirm, b"cancel\n").await.unwrap();
+        let pending = f
+            .handler
+            .tx_engine
+            .outbox
+            .list(&f.wallet_name, "anvil", OutboxState::Pending)
+            .unwrap();
+        assert_eq!(pending, ["0001-test", "0003-other"]);
+    }
+
+    /// A batch spanning two chains is cancelled on both: an entry left on
+    /// the other chain would hold its nonce.
+    #[tokio::test]
+    async fn cancelling_a_batch_cancels_its_entries_on_every_chain() {
+        let f = cancel_fixture();
+        f.handler.chains.add(
+            bloom_evm::ChainClient::new(bloom_proto::ChainSpec {
+                name: "base".into(),
+                chain_id: 8453,
+                rpc_urls: vec!["http://127.0.0.1:1".into()],
+                rpc_endpoints: Vec::new(),
+                etherscan_api_url: None,
+                display_name: None,
+                native_symbol: "ETH".into(),
+                native_decimals: 18,
+                legacy_tx: false,
+                op_stack: false,
+            })
+            .unwrap(),
+        );
+        seed_pending(&f, "0002-anvil");
+        seed_pending_on(&f, "base", 8453, "0003-base", 0);
+        f.handler
+            .set_batch_confirm(Arc::new(move |_wallet, _account, _txs, _text| {
+                Box::pin(async move { Ok(serde_json::json!({"status": "awaiting_ceremony"})) })
+            }));
+        let batch = vfs(format!("/{}/0/confirm-batch", f.wallet_name));
+        let _ = f
+            .handler
+            .write(&batch, b"anvil:0002-anvil base:0003-base")
+            .await;
+        let confirm = vfs(format!(
+            "/{}/0/chains/anvil/outbox/pending/0002-anvil/confirm",
+            f.wallet_name
+        ));
+        f.handler.write(&confirm, b"cancel").await.unwrap();
+        let outbox = &f.handler.tx_engine.outbox;
+        assert_eq!(
+            outbox
+                .list(&f.wallet_name, "anvil", OutboxState::Pending)
+                .unwrap(),
+            ["0001-test"]
+        );
+        assert!(
+            outbox
+                .list(&f.wallet_name, "base", OutboxState::Pending)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// The plan of an entry asked for with others names them all, and a
+    /// control written to an entry that already left `pending` says where
+    /// it went.
+    #[tokio::test]
+    async fn a_batched_plan_names_its_batch_and_a_moved_entry_its_place() {
+        let f = make_handler_with_chain(true);
+        seed_pending(&f, "0001-first");
+        seed_pending(&f, "0002-second");
+        f.handler
+            .set_batch_confirm(Arc::new(move |_wallet, _account, _txs, _text| {
+                Box::pin(async move {
+                    Ok(serde_json::json!({"status": "awaiting_ceremony", "ceremony_url": "https://relay.test/c"}))
+                })
+            }));
+        let batch = vfs(format!("/{}/0/confirm-batch", f.wallet_name));
+        let _ = f
+            .handler
+            .write(&batch, b"anvil:0001-first anvil:0002-second")
+            .await;
+        let outbox = format!("/{}/0/chains/anvil/outbox", f.wallet_name);
+        let plan = f
+            .handler
+            .read(&vfs(format!("{outbox}/pending/0002-second/plan.md")))
+            .await
+            .unwrap();
+        let plan = String::from_utf8(plan).unwrap();
+        assert!(
+            plan.contains("one of 2 entries") && plan.contains("0001-first, 0002-second"),
+            "{plan}"
+        );
+        assert!(plan.contains("https://relay.test/c"), "{plan}");
+
+        let outbox_store = &f.handler.tx_engine.outbox;
+        let first = outbox_store
+            .read_in_state(&f.wallet_name, "anvil", "0001-first", OutboxState::Pending)
+            .unwrap();
+        outbox_store.transition(&first, OutboxState::Sent).unwrap();
+        let moved = f
+            .handler
+            .write(&vfs(format!("{outbox}/pending/0001-first/confirm")), b"y")
+            .await
+            .unwrap_err();
+        assert!(moved.to_string().contains("sent/0001-first/"), "{moved}");
+
+        // The batch is over once an entry left `pending`: its file says so,
+        // and the other entry is no longer confirmed as part of it.
+        let status = String::from_utf8(f.handler.read(&batch).await.unwrap()).unwrap();
+        assert!(status.contains("\"ended\""), "{status}");
+        let repeat = f.handler.write(&batch, b"y").await.unwrap_err();
+        assert!(
+            repeat.to_string().contains("no batch is waiting"),
+            "{repeat}"
+        );
+        let plan = f
+            .handler
+            .read(&vfs(format!("{outbox}/pending/0002-second/plan.md")))
+            .await
+            .unwrap();
+        assert!(
+            !String::from_utf8(plan)
+                .unwrap()
+                .contains("one of 2 entries")
+        );
+    }
+
+    /// Several bodies in one `send.tx` write are all checked before any is
+    /// staged, so a mistake in a later line leaves nothing to duplicate.
+    #[tokio::test]
+    async fn a_multi_body_send_with_a_bad_line_stages_nothing() {
+        let f = make_handler_with_chain(true);
+        let (projection, _evm0, _evm1) = two_account_projection(&f);
+        let mut handler = f.handler.clone();
+        handler.wallet_projections = Some(projection);
+        let to = "0x0000000000000000000000000000000000000002";
+        let body = format!(
+            "{{\"kind\":\"send\",\"to\":\"{to}\",\"value\":\"1 wei\"}}\n{{\"kind\":\"approve\",\"token\":\"{to}\",\"amount\":\"1\"}}\n"
+        );
+        let send = vfs(format!("/{}/0/chains/anvil/outbox/send.tx", f.wallet_name));
+        let error = handler.write(&send, body.as_bytes()).await.unwrap_err();
+        assert!(
+            error.to_string().contains("approve needs spender")
+                && error.to_string().contains("nothing was staged"),
+            "{error}"
+        );
+        let pending = handler
+            .tx_engine
+            .outbox
+            .list(&f.wallet_name, "anvil", OutboxState::Pending)
+            .unwrap();
+        assert!(pending.is_empty(), "{pending:?}");
+    }
+
+    /// A line refused while staging is named, and the lines staged before it
+    /// are discarded, so the fix is made to that line and the write repeated.
+    #[tokio::test]
+    async fn a_batch_line_refused_while_staging_is_named() {
+        let f = make_handler_with_chain(true);
+        let (projection, _evm0, _evm1) = two_account_projection(&f);
+        let mut handler = f.handler.clone();
+        handler.wallet_projections = Some(projection);
+        let to = "0x0000000000000000000000000000000000000002";
+        let body = format!(
+            "{{\"kind\":\"send\",\"to\":\"{to}\",\"value\":\"1 wei\"}}\n{{\"kind\":\"raw\",\"to\":\"{to}\",\"data\":\"0xabc\",\"value\":\"0\"}}\n"
+        );
+        let send = vfs(format!("/{}/0/chains/anvil/outbox/send.tx", f.wallet_name));
+        let error = handler.write(&send, body.as_bytes()).await.unwrap_err();
+        let error = error.to_string();
+        assert!(
+            error.contains("line 2 of 2: ")
+                && error.contains("two digits per byte")
+                && error.ends_with("nothing was staged"),
+            "{error}"
+        );
+        let pending = handler
+            .tx_engine
+            .outbox
+            .list(&f.wallet_name, "anvil", OutboxState::Pending)
+            .unwrap();
+        assert!(pending.is_empty(), "{pending:?}");
+    }
+
+    /// `send.tx` is refused before staging when any body names another
+    /// account, or when there are more bodies than one approval covers.
+    #[tokio::test]
+    async fn send_tx_refuses_another_account_and_oversized_batches_before_staging() {
+        let f = make_handler_with_chain(true);
+        let (projection, _evm0, _evm1) = two_account_projection(&f);
+        let mut handler = f.handler.clone();
+        handler.wallet_projections = Some(projection);
+        let send = vfs(format!("/{}/1/chains/anvil/outbox/send.tx", f.wallet_name));
+        let to = "0x0000000000000000000000000000000000000002";
+        let line = format!("{{\"kind\":\"send\",\"to\":\"{to}\",\"value\":\"1 wei\"}}");
+        let other = format!(
+            "{{\"kind\":\"send\",\"to\":\"{to}\",\"value\":\"1 wei\",\"account_fingerprint\":\"{}\"}}",
+            "10".repeat(32)
+        );
+        for (body, refusal) in [
+            (format!("{line}\n{other}\n"), "intent names account"),
+            (format!("{line}\n").repeat(33), "at most 32"),
+        ] {
+            let error = handler.write(&send, body.as_bytes()).await.unwrap_err();
+            assert!(
+                error.to_string().contains(refusal)
+                    && error.to_string().contains("nothing was staged"),
+                "{error}"
+            );
+        }
+        let pending = handler
+            .tx_engine
+            .outbox
+            .list(&f.wallet_name, "anvil", OutboxState::Pending)
+            .unwrap();
+        assert!(pending.is_empty(), "{pending:?}");
+    }
+
+    /// A request usually names a chain by id; `chains/<id>` links to its name.
+    #[tokio::test]
+    async fn a_chain_is_reachable_by_its_numeric_id() {
+        let f = make_handler_with_chain(true);
+        let id = f.handler.chains.get("anvil").unwrap().spec().chain_id;
+        let path = vfs(format!("/{}/0/chains/{id}", f.wallet_name));
+        let entry = f.handler.lookup(&path).await.unwrap();
+        assert_eq!(entry.link_target.as_deref(), Some("anvil"));
+        let unknown = vfs(format!("/{}/0/chains/999999999", f.wallet_name));
+        assert!(f.handler.lookup(&unknown).await.is_err());
+    }
+
+    /// The outbox carries its own instructions, sized so a mount serves them.
+    #[tokio::test]
+    async fn outbox_readme_says_how_to_stage_and_confirm() {
+        let f = make_handler_with_chain(true);
+        let root = format!("/{}/0/chains/anvil/outbox", f.wallet_name);
+        let listed = f
+            .handler
+            .list(&VfsPath::parse(&root).unwrap())
+            .await
+            .unwrap();
+        let readme = listed
+            .iter()
+            .find(|entry| entry.name == "README.md")
+            .unwrap();
+        let path = VfsPath::parse(&format!("{root}/README.md")).unwrap();
+        let text = String::from_utf8(f.handler.read(&path).await.unwrap()).unwrap();
+        assert_eq!(readme.size, text.len() as u64);
+        assert_eq!(f.handler.lookup(&path).await.unwrap().size, readme.size);
+        // `send.tx` (stage and ask the owner in one write) sits beside `new.tx`.
+        assert!(listed.iter().any(|entry| entry.name == "send.tx"));
+        let send = VfsPath::parse(&format!("{root}/send.tx")).unwrap();
+        assert_eq!(f.handler.lookup(&send).await.unwrap().name, "send.tx");
+        for word in [
+            "`send.tx`",
+            "`new.tx`",
+            "`latest/`",
+            "`latest/plan.md`",
+            "`latest/confirm`",
+            "receipt.json",
+        ] {
+            assert!(text.contains(word), "{word} missing from {text}");
+        }
+        // A control written to the outbox itself says where it belongs.
+        let stray = VfsPath::parse(&format!("{root}/confirm")).unwrap();
+        let error = f.handler.write(&stray, b"y").await.unwrap_err();
+        assert!(error.to_string().contains("latest/confirm"), "{error}");
+    }
+
     #[tokio::test]
     async fn outbox_latest_is_advertised_and_resolves_the_pending_identity() {
         let f = make_handler_with_chain(true);
@@ -10196,9 +11518,43 @@ value = "0""#,
             .outbox
             .transition(&entry, OutboxState::Failed)
             .unwrap();
+        // The entry staged last was refused: `latest` follows it, so the
+        // path it was staged through still leads to its outcome.
         let listed = f.handler.list(&root).await.unwrap();
         let latest = listed.iter().find(|entry| entry.name == "latest").unwrap();
-        assert_eq!(latest.link_target.as_deref(), Some("pending/0002-newer"));
+        assert_eq!(latest.link_target.as_deref(), Some("failed/0003-newest"));
+
+        // The id counter restarts with the Machine: an old entry with a
+        // greater id is not newer than one staged since.
+        let latest = || async {
+            let listed = f.handler.list(&root).await.unwrap();
+            let latest = listed.into_iter().find(|entry| entry.name == "latest");
+            latest.unwrap().link_target.unwrap()
+        };
+        seed_pending_with_created_ms(&f, "0042-before-restart", 1_000);
+        let outbox = &f.handler.tx_engine.outbox;
+        let old = outbox
+            .read_in_state(
+                &f.wallet_name,
+                "anvil",
+                "0042-before-restart",
+                OutboxState::Pending,
+            )
+            .unwrap();
+        outbox.transition(&old, OutboxState::Sent).unwrap();
+        assert_eq!(latest().await, "failed/0003-newest");
+        seed_pending_with_created_ms(&f, "0001-after-restart", 20_000);
+        assert_eq!(latest().await, "pending/0001-after-restart");
+    }
+
+    #[test]
+    fn outbox_ids_order_by_their_counter_past_four_digits() {
+        assert!(outbox_id_order("10000-00001") > outbox_id_order("9999-99999"));
+        assert!(outbox_id_order("0002-00001") > outbox_id_order("0001-99999"));
+        assert_eq!(
+            newest_pending_target(vec![(5, "9999-00001".into()), (5, "10000-00001".into())]),
+            Some("pending/10000-00001".into())
+        );
     }
 
     #[tokio::test]
@@ -10240,7 +11596,7 @@ value = "0""#,
         // A confirm renames the entry into `sent` after the listing saw it
         // (StateMismatch on read); a cancel removes one outright (NotFound).
         // Neither is a pending candidate any more, and neither may break the
-        // listing.
+        // listing. The sent entry was staged last, so `latest` follows it.
         std::fs::create_dir_all(outbox.join("sent")).unwrap();
         std::fs::rename(
             outbox.join("pending").join("0003-moved"),
@@ -10259,7 +11615,7 @@ value = "0""#,
             .into_iter()
             .find(|entry| entry.name == "latest")
             .expect("latest is advertised");
-        assert_eq!(latest.link_target.as_deref(), Some("pending/0001-pending"));
+        assert_eq!(latest.link_target.as_deref(), Some("sent/0003-moved"));
     }
 
     #[tokio::test]
@@ -10704,7 +12060,7 @@ value = "0""#,
                     // Single confirm reads only the entry's own state; only
                     // the exact ordered batch reconciles a batch signature.
                     let command = format!(
-                        "bloom wallet confirm-batch {} anvil:0001-test",
+                        "bloom wallet confirm-batch {} --account 0 anvil:0001-test",
                         f.wallet_name
                     );
                     assert!(next.contains(&command), "{next}");
@@ -10714,7 +12070,10 @@ value = "0""#,
                 if matches!(marker, "cancel_raw_tx" | "cancel_dispatched") {
                     // The cancellation holds the evidence; only rerunning it
                     // reconciles it, and confirm would refuse.
-                    let command = format!("bloom wallet cancel {} anvil 0001-test", f.wallet_name);
+                    let command = format!(
+                        "bloom wallet cancel {} anvil 0001-test --account 0",
+                        f.wallet_name
+                    );
                     assert!(next.contains(&command), "{marker}: {next}");
                     assert!(!next.contains("Write the same confirm again"), "{next}");
                     continue;
@@ -10915,6 +12274,44 @@ value = "0""#,
         .unwrap();
         let r = f.handler.write(&p, b"").await;
         assert!(matches!(r, Err(HandlerError::Invalid(_))), "got: {r:?}");
+    }
+
+    /// A broadcast entry is in `sent/` but its cancel control is still
+    /// `pending/<id>/cancel`; the sender fence still hides another account's entry. Replace is refused,
+    /// because its approval is not projected for a sent entry.
+    #[tokio::test]
+    async fn cancel_reaches_a_sent_entry_of_the_same_sender() {
+        let f = make_handler_with_chain(true);
+        let w = f.wallet_name.clone();
+        let hash = format!("{:?}", alloy::primitives::B256::repeat_byte(1));
+        let mine = bloom_proto::checksum_address(&f.wallet_addr);
+        seed_sent_from(&f, "mine", &mine, 0, &hash);
+        seed_sent_from(
+            &f,
+            "theirs",
+            &format!("{:?}", Address::repeat_byte(0xaa)),
+            0,
+            &hash,
+        );
+        let path = |id: &str, control: &str| {
+            vfs(format!("/{w}/0/chains/anvil/outbox/pending/{id}/{control}"))
+        };
+        let cancel = f.handler.write(&path("mine", "cancel"), b"y").await;
+        assert!(
+            !matches!(cancel, Err(HandlerError::NotFound(_))),
+            "cancel of my sent entry: {cancel:?}"
+        );
+        let theirs = f.handler.write(&path("theirs", "cancel"), b"y").await;
+        assert!(
+            matches!(theirs, Err(HandlerError::NotFound(_))),
+            "cancel of another account's sent entry: {theirs:?}"
+        );
+        let fees = br#"{"max_fee_per_gas":"200","max_priority_fee_per_gas":"20"}"#;
+        let replace = f.handler.write(&path("mine", "replace"), fees).await;
+        assert!(
+            matches!(replace, Err(HandlerError::NotFound(_))),
+            "replace of a sent entry: {replace:?}"
+        );
     }
 
     /// `replace` accepts only the exact fee pair; every other body is

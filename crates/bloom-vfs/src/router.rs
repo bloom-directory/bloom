@@ -125,6 +125,16 @@ impl Vfs {
         Self::builder().build()
     }
 
+    /// The guide's size is known only while it is static; once it ends with
+    /// `next.md` it is reported unsized, like the other rendered root files.
+    fn agent_guidance_entry(&self, name: &str) -> Entry {
+        let mut entry = Entry::file(name);
+        if !self.root_dynamic.contains_key("next.md") {
+            entry.size = AGENT_GUIDANCE.len() as u64;
+        }
+        entry
+    }
+
     pub fn builder() -> VfsBuilder {
         VfsBuilder::default()
     }
@@ -466,9 +476,7 @@ impl Handler for Vfs {
             return Err(HandlerError::NotFound(path.to_string_path()));
         }
         if let Some(name) = root_agent_guidance_entry(path) {
-            let mut entry = Entry::file(name);
-            entry.size = AGENT_GUIDANCE.len() as u64;
-            return Ok(entry);
+            return Ok(self.agent_guidance_entry(name));
         }
         if let Some(name) = root_dynamic_entry(path, &self.root_dynamic) {
             return Ok(Entry::file(name));
@@ -493,7 +501,14 @@ impl Handler for Vfs {
             return Err(HandlerError::NotFound(path.to_string_path()));
         }
         if root_agent_guidance_entry(path).is_some() {
-            return Ok(AGENT_GUIDANCE.to_vec());
+            // The guide ends with this machine's wallets and pending work, so
+            // one read is enough to act.
+            let mut body = AGENT_GUIDANCE.to_vec();
+            if let Some(next) = self.root_dynamic.get("next.md") {
+                body.push(b'\n');
+                body.extend(next().await);
+            }
+            return Ok(body);
         }
         if let Some(renderer) = root_dynamic_renderer(path, &self.root_dynamic) {
             return Ok(renderer().await);
@@ -597,9 +612,7 @@ impl Handler for Vfs {
         if path.is_root() {
             let mut out = Vec::new();
             for name in AGENT_GUIDANCE_FILES {
-                let mut entry = Entry::file(name);
-                entry.size = AGENT_GUIDANCE.len() as u64;
-                out.push(entry);
+                out.push(self.agent_guidance_entry(name));
             }
             for name in self.handlers.keys() {
                 out.push(Entry::dir(name));
@@ -914,6 +927,20 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn agent_guidance_ends_with_next_actions() {
+        let vfs = Vfs::builder()
+            .mount("echo", Arc::new(EchoHandler))
+            .with_root_dynamic("next.md", Arc::new(|| b"# Next Actions\n".to_vec()))
+            .build();
+        let agents = vfs
+            .read(&VfsPath::parse("/AGENTS.md").unwrap())
+            .await
+            .unwrap();
+        assert!(agents.starts_with(AGENT_GUIDANCE));
+        assert!(agents.ends_with(b"\n\n# Next Actions\n"));
+    }
+
     #[test]
     fn examples_anvil_config_is_a_valid_chain_config() {
         let example = include_str!("docs/examples.md")
@@ -948,14 +975,22 @@ mod tests {
 
         assert_eq!(agents, expected);
         assert_eq!(claude, expected);
-        let text = std::str::from_utf8(&agents).expect("guidance is utf-8");
+        // The root guide is short; the rest is one file per topic in `docs/`.
+        // These assertions hold for the guide and its topics together.
+        let mut text = String::from_utf8(agents).expect("guidance is utf-8");
+        let topics = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/docs/topics");
+        for entry in std::fs::read_dir(topics).expect("topic docs exist") {
+            text += &std::fs::read_to_string(entry.unwrap().path()).unwrap();
+        }
         assert!(
-            text.contains("cat docs/README.md"),
-            "guidance should use mounted filesystem examples"
+            text.contains("`docs/`"),
+            "guidance should point at the docs directory"
         );
+        // The published skill reads this file through `bloom vfs cat` before
+        // any mount, so the guide also names the CLI path for a transaction.
         assert!(
-            !text.contains("bloom vfs"),
-            "guidance should not mention the bloom vfs CLI"
+            text.contains("outbox/") && text.contains("`new.tx`") && text.contains("`confirm`"),
+            "guidance should name the outbox files a transaction goes through"
         );
         // Documentation assertion (plan:
         // docs/plans/2026-07-21-async-vfs-passkey-registration.md): agent

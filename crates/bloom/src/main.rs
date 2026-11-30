@@ -1316,9 +1316,17 @@ fn machine_command_event_fields(
             Some(operation_id.clone()),
             MachineCommandEventClass::DurableMutation,
         ),
-        MachineCommand::WalletDefaultPolicy { .. } => {
-            ("default_policy", None, MachineCommandEventClass::Prepared)
-        }
+        // A waiting command's poll after its ceremony is announced proposes
+        // nothing, so it is logged as a read, not every two seconds.
+        MachineCommand::WalletDefaultPolicy { observe_only, .. } => (
+            "default_policy",
+            None,
+            if *observe_only {
+                MachineCommandEventClass::Read
+            } else {
+                MachineCommandEventClass::Prepared
+            },
+        ),
         MachineCommand::OnboardingSetup { .. } => (
             "onboarding_setup",
             None,
@@ -1479,7 +1487,10 @@ fn machine_error_from_handler(error: &bloom_vfs::HandlerError, message: String) 
     let kind = match error {
         bloom_vfs::HandlerError::NotFound(_) => MachineErrorKind::NotFound,
         bloom_vfs::HandlerError::PermissionDenied
-        | bloom_vfs::HandlerError::OperationNotPermitted => MachineErrorKind::PermissionDenied,
+        | bloom_vfs::HandlerError::Denied(_)
+        | bloom_vfs::HandlerError::OperationNotPermitted
+        | bloom_vfs::HandlerError::Refused(_)
+        | bloom_vfs::HandlerError::ApprovalPending(_) => MachineErrorKind::PermissionDenied,
         bloom_vfs::HandlerError::Invalid(_)
         | bloom_vfs::HandlerError::NotADir(_)
         | bloom_vfs::HandlerError::NotAFile(_)
@@ -1853,14 +1864,30 @@ async fn execute_machine_command(
         MachineCommand::WalletPolicyCommit { operation_id } => {
             commit_policy_update(home, machine_broker()?, operation_id).await?
         }
-        MachineCommand::WalletDefaultPolicy { name } => {
+        MachineCommand::WalletDefaultPolicy { name, observe_only } => {
             validate_wallet_name(&name).map_err(|error| {
                 machine_error(
                     MachineErrorKind::InvalidParams,
                     format!("wallet name must be a safe single path segment: {error:#}"),
                 )
             })?;
-            let status = default_policy::advance_default_policy(daemon, &name).await?;
+            let status = default_policy::advance_default_policy(
+                daemon,
+                &name,
+                default_policy::DefaultPolicyMode::of_command(observe_only),
+            )
+            .await?;
+            // A waiting command's polls are logged as reads, but the one that
+            // settles its ceremony, by committing an approved change or
+            // finding it ended, is a transition worth an info line.
+            if observe_only && let Some(state) = default_policy::settled_state(&status) {
+                info!(
+                    event = "machine.workflow_transition",
+                    workflow = "default_policy",
+                    operation_id = "",
+                    state
+                );
+            }
             format!("{}\n", serde_json::to_string(&status)?)
         }
         MachineCommand::OnboardingPetals => {
@@ -1985,24 +2012,55 @@ async fn execute_machine_command(
         }
         MachineCommand::WalletOutboxCancel {
             wallet,
+            account,
             chain,
             id,
             text,
         } => {
-            execute_wallet_outbox_action(
-                &daemon.vfs,
-                &wallet,
-                &chain,
-                &id,
-                "cancel",
-                text.as_bytes(),
-            )
-            .await?;
+            let cancel = || {
+                execute_wallet_outbox_action(
+                    &daemon.vfs,
+                    &wallet,
+                    account,
+                    &chain,
+                    &id,
+                    "cancel",
+                    text.as_bytes(),
+                )
+            };
+            let mut result = cancel().await;
+            if let Err(error) = &result
+                && let Some(bloom_vfs::HandlerError::ApprovalPending(challenge)) =
+                    error.downcast_ref::<bloom_vfs::HandlerError>()
+            {
+                match pending_cancel_step(approval_challenge(&daemon.vfs, challenge).await) {
+                    // The cancellation is prepared and waits on the owner;
+                    // this is not a failure. Exit 3, as `wallet confirm` does.
+                    PendingCancelStep::Wait(url, expires_at_ms) => {
+                        return Ok(MachineCommandOutput {
+                            stdout: approval_pending_text(
+                                &url,
+                                expires_at_ms,
+                                None,
+                                "re-run this cancel after the owner approves",
+                            ),
+                            stderr: String::new(),
+                            exit_code: EXIT_APPROVAL_PENDING,
+                        });
+                    }
+                    // The owner approved after the write and before the
+                    // read, so the link is gone: send the cancel now.
+                    PendingCancelStep::Retry => result = cancel().await,
+                    PendingCancelStep::Fail => {}
+                }
+            }
+            result?;
             emit_machine_mutation("wallet_outbox_cancel", Some(&id), "committed");
             format!("cancel submitted for {id}\n")
         }
         MachineCommand::WalletOutboxReplace {
             wallet,
+            account,
             chain,
             id,
             intent,
@@ -2010,6 +2068,7 @@ async fn execute_machine_command(
             execute_wallet_outbox_action(
                 &daemon.vfs,
                 &wallet,
+                account,
                 &chain,
                 &id,
                 "replace",
@@ -2078,11 +2137,19 @@ async fn execute_machine_command(
 async fn execute_wallet_outbox_action(
     vfs: &bloom_vfs::Vfs,
     wallet: &str,
+    account: u32,
     chain: &str,
     id: &str,
     action: &str,
     body: &[u8],
 ) -> Result<()> {
+    if account >= (1_u32 << 31) {
+        return Err(machine_error(
+            MachineErrorKind::InvalidParams,
+            "account must be between 0 and 2147483647",
+        )
+        .into());
+    }
     for (label, value) in [("wallet", wallet), ("chain", chain), ("id", id)] {
         if value.is_empty()
             || value == "."
@@ -2099,7 +2166,7 @@ async fn execute_wallet_outbox_action(
         }
     }
     let path = bloom_vfs::VfsPath::parse(&format!(
-        "/wallets/{wallet}/0/chains/{chain}/outbox/pending/{id}/{action}"
+        "/wallets/{wallet}/{account}/chains/{chain}/outbox/pending/{id}/{action}"
     ))?;
     bloom_vfs::Handler::write(vfs, &path, body).await?;
     Ok(())
@@ -2998,18 +3065,24 @@ enum OperationCmd {
 
 #[derive(Subcommand, Debug)]
 enum VfsCmd {
-    /// `cat /bloom/<path>` — read a file via the VFS.
-    Cat { path: String },
-    /// `ls /bloom/<path>` — list a directory via the VFS.
+    /// `cat /bloom/<path>...` — read files via the VFS.
+    Cat {
+        #[arg(required = true)]
+        paths: Vec<String>,
+    },
+    /// `ls /bloom/<path>...` — list directories via the VFS.
     Ls {
         #[arg(default_value = "/")]
-        path: String,
+        paths: Vec<String>,
     },
     /// `stat /bloom/<path>` — inspect VFS metadata without a kernel mount.
     Stat { path: String },
-    /// Write data to a writable VFS path. Reads from stdin if `--data` is omitted.
+    /// Write data to a writable VFS path. Reads from stdin if no data is given.
     Write {
         path: String,
+        /// The data, as a second argument.
+        #[arg(conflicts_with = "data")]
+        body: Option<String>,
         #[arg(long)]
         data: Option<String>,
     },
@@ -3148,6 +3221,11 @@ enum WalletCmd {
         /// Use a browser on the Bloom host instead of the default surface.
         #[arg(long)]
         local: bool,
+        /// Print the ceremony link and exit, without waiting for the wallet
+        /// and its default policy. For `main`, run `bloom wallet
+        /// default-policy main` once the wallet exists.
+        #[arg(long)]
+        no_wait: bool,
     },
     /// Start a Broker-hosted BIP-39 mnemonic import ceremony. The recovery
     /// phrase is entered only in the browser and never crosses Machine.
@@ -3160,6 +3238,11 @@ enum WalletCmd {
         /// Use the canonical localhost ceremony surface.
         #[arg(long)]
         local: bool,
+        /// Print the ceremony link and exit, without waiting for the wallet
+        /// and its default policy. For `main`, run `bloom wallet
+        /// default-policy main` once the wallet exists.
+        #[arg(long)]
+        no_wait: bool,
     },
     /// Approve the default policy for a wallet: one policy ceremony that allows
     /// the Petals chosen during setup. `new` and `import` run it for `main`.
@@ -3213,10 +3296,17 @@ enum WalletCmd {
     Stage {
         wallet: String,
         chain: String,
+        /// Account index used for staging and the atomic action-ID lookup.
+        #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u32).range(0..=2_147_483_647))]
+        account: u32,
         /// Intent body (JSON, TOML, or shell-style). If omitted, read
         /// from stdin.
         #[arg(long)]
         intent: Option<String>,
+        /// Also confirm the entry: prints the owner's approval link, or the
+        /// broadcast when no approval is needed.
+        #[arg(long)]
+        confirm: bool,
     },
     /// Submit confirmation of a staged transaction through the Machine VFS.
     ///
@@ -3229,6 +3319,9 @@ enum WalletCmd {
         wallet: String,
         chain: String,
         id: String,
+        /// Account used when staging; use the same value on every retry.
+        #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u32).range(0..=2_147_483_647))]
+        account: u32,
         /// Confirmation text (default "y"; "override" bypasses soft
         /// policy warnings).
         #[arg(long, default_value = "y")]
@@ -3240,6 +3333,9 @@ enum WalletCmd {
         wallet: String,
         chain: String,
         id: String,
+        /// Account used when staging.
+        #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u32).range(0..=2_147_483_647))]
+        account: u32,
         /// Confirmation text. Must be non-empty.
         #[arg(long, default_value = "y")]
         text: String,
@@ -3250,6 +3346,9 @@ enum WalletCmd {
         wallet: String,
         chain: String,
         id: String,
+        /// Account used when staging.
+        #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u32).range(0..=2_147_483_647))]
+        account: u32,
         /// Exactly `{"max_fee_per_gas":"<wei>","max_priority_fee_per_gas":"<wei>"}`;
         /// any other body is refused. If omitted, read stdin.
         #[arg(long)]
@@ -3260,6 +3359,9 @@ enum WalletCmd {
     /// Each TX is `chain:id`, for example `base:0001-abc`.
     ConfirmBatch {
         wallet: String,
+        /// Account used when staging every transaction in this batch.
+        #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u32).range(0..=2_147_483_647))]
+        account: u32,
         /// Staged tx references in the exact order to broadcast.
         txs: Vec<String>,
         /// Confirmation text for each tx.
@@ -3614,8 +3716,15 @@ fn print_vfs_stat_json(path: &str, entry: &serde_json::Value) -> Result<()> {
 }
 
 enum ConfirmProjection {
-    Ceremony { url: String, expires_at_ms: u128 },
-    Broadcast { tx_hash: String },
+    Ceremony {
+        url: String,
+        expires_at_ms: u128,
+        /// A Petal-staged entry's retry step; its raw confirm never sends.
+        petal_next: Option<String>,
+    },
+    Broadcast {
+        tx_hash: String,
+    },
 }
 
 fn unix_now_ms() -> u128 {
@@ -3631,38 +3740,33 @@ fn unix_now_ms() -> u128 {
 async fn confirm_projection(
     endpoint: &ResolvedEndpoint,
     wallet: &str,
+    account: u32,
     chain: &str,
     id: &str,
 ) -> Option<ConfirmProjection> {
     // The public approval challenge carries the live ceremony link; the
     // entry's private signing state (`ceremony.json`) is not mounted.
-    let challenge_path =
-        format!("/wallets/{wallet}/0/chains/{chain}/outbox/pending/{id}/approval_challenge.json");
+    let challenge_path = format!(
+        "/wallets/{wallet}/{account}/chains/{chain}/outbox/pending/{id}/approval_challenge.json"
+    );
     if let Ok(bytes) = ipc_read(endpoint, &challenge_path).await {
         let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-        let url = value
-            .get("ceremony_url")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string);
-        let expires_at_ms = value
-            .get("expiry_ms")
-            .and_then(|field| {
-                field
-                    .as_u64()
-                    .or_else(|| field.as_str().and_then(|s| s.parse::<u64>().ok()))
-            })
-            .map(u128::from);
-        if let Some(url) = url
-            && !url.trim().is_empty()
-            && expires_at_ms.is_some_and(|expires| expires > unix_now_ms())
-        {
+        if let Some((url, expires_at_ms)) = live_ceremony(&value) {
+            let petal_next = value
+                .get("staged_by")
+                .is_some_and(serde_json::Value::is_string)
+                .then(|| value.get("next").and_then(serde_json::Value::as_str))
+                .flatten()
+                .map(str::to_string);
             return Some(ConfirmProjection::Ceremony {
                 url,
-                expires_at_ms: expires_at_ms.unwrap_or(0),
+                expires_at_ms,
+                petal_next,
             });
         }
     }
-    let sent_path = format!("/wallets/{wallet}/0/chains/{chain}/outbox/sent/{id}/intent.json");
+    let sent_path =
+        format!("/wallets/{wallet}/{account}/chains/{chain}/outbox/sent/{id}/intent.json");
     if let Ok(bytes) = ipc_read(endpoint, &sent_path).await {
         let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
         if let Some(tx_hash) = value.get("tx_hash").and_then(serde_json::Value::as_str)
@@ -3698,6 +3802,114 @@ async fn try_ipc_coded(
             Err((code, map_ipc_client_error(endpoint, error)))
         }
     }
+}
+
+fn print_approval_pending(url: &str, expires_at_ms: u128, petal_next: Option<&str>, retry: &str) {
+    print!(
+        "{}",
+        approval_pending_text(
+            url,
+            expires_at_ms,
+            petal_next,
+            &format!("{retry} (waits for the owner's approval, then sends)")
+        )
+    );
+}
+
+fn approval_pending_text(
+    url: &str,
+    expires_at_ms: u128,
+    petal_next: Option<&str>,
+    next: &str,
+) -> String {
+    let remaining = expires_at_ms.saturating_sub(unix_now_ms()) / 1000;
+    match petal_next {
+        Some(petal_next) => {
+            format!("Approval required: {url} (expires in {remaining}s)\n{petal_next}\n")
+        }
+        None => format!("Approval required: {url} (expires in {remaining}s)\nNext: {next}\n"),
+    }
+}
+
+/// A projected `approval_challenge.json`, if it can be read.
+async fn approval_challenge(vfs: &bloom_vfs::Vfs, path: &str) -> Option<serde_json::Value> {
+    let path = bloom_vfs::VfsPath::parse(&format!("/{}", path.trim_start_matches('/'))).ok()?;
+    let bytes = bloom_vfs::Handler::read(vfs, &path).await.ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// What a cancel that came back approval-pending does next.
+#[derive(Debug, PartialEq)]
+enum PendingCancelStep {
+    /// The ceremony is open: give the caller its link and exit 3.
+    Wait(String, u128),
+    /// The owner already approved: send the cancel again.
+    Retry,
+    /// The ceremony ended without approval, or cannot be read: report the error.
+    Fail,
+}
+
+fn pending_cancel_step(challenge: Option<serde_json::Value>) -> PendingCancelStep {
+    let Some(challenge) = challenge else {
+        return PendingCancelStep::Fail;
+    };
+    if let Some((url, expires_at_ms)) = live_ceremony(&challenge) {
+        return PendingCancelStep::Wait(url, expires_at_ms);
+    }
+    if challenge.get("state").and_then(serde_json::Value::as_str) == Some("active") {
+        return PendingCancelStep::Retry;
+    }
+    PendingCancelStep::Fail
+}
+
+/// The ceremony link and expiry of an `approval_challenge.json` whose
+/// ceremony has not expired.
+fn live_ceremony(challenge: &serde_json::Value) -> Option<(String, u128)> {
+    let url = challenge.get("ceremony_url")?.as_str()?;
+    let expires_at_ms = challenge.get("expiry_ms").and_then(|field| {
+        field
+            .as_u64()
+            .or_else(|| field.as_str().and_then(|text| text.parse().ok()))
+    })?;
+    let expires_at_ms = u128::from(expires_at_ms);
+    (!url.trim().is_empty() && expires_at_ms > unix_now_ms())
+        .then(|| (url.to_string(), expires_at_ms))
+}
+
+/// Print the mined result, waiting a few seconds for it, so the caller need
+/// not read `sent/<id>/receipt.json` separately. On a chain that has not mined
+/// the transaction by then, say where the receipt will appear. A reverted
+/// transaction is an error, so confirm does not exit 0 for it.
+async fn print_receipt(
+    endpoint: &ResolvedEndpoint,
+    wallet: &str,
+    account: u32,
+    chain: &str,
+    id: &str,
+) -> Result<()> {
+    let path = format!("/wallets/{wallet}/{account}/chains/{chain}/outbox/sent/{id}/receipt.json");
+    // The Machine's read already waits for a receipt that is due, so bound
+    // the two waits together by the clock, not by a count of reads; a read
+    // still running at the deadline is abandoned.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if let Ok(Ok(bytes)) = tokio::time::timeout_at(deadline, ipc_read(endpoint, &path)).await {
+            println!("Receipt: {}", String::from_utf8_lossy(&bytes).trim_end());
+            let reverted = serde_json::from_slice::<serde_json::Value>(&bytes)
+                .is_ok_and(|receipt| receipt["outcome"] == "reverted");
+            anyhow::ensure!(!reverted, "the transaction was mined but reverted");
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep_until(
+            deadline.min(tokio::time::Instant::now() + std::time::Duration::from_millis(250)),
+        )
+        .await;
+    }
+    println!("Receipt: not mined yet; read {}", &path[1..]);
+    Ok(())
 }
 
 fn confirm_context_note(projection: &ConfirmProjection) -> Option<String> {
@@ -3777,7 +3989,7 @@ fn browser_setup_choices_saved(home: &HomeDir) -> Result<bool> {
         return Ok(false);
     }
     let config = bloom_proto::Config::load(&home.config_path())?;
-    Ok(config.petals.setup_complete && config.persona.is_some())
+    Ok(config.setup.complete && config.persona.is_some())
 }
 
 async fn configure_browser_setup(
@@ -3798,17 +4010,6 @@ async fn configure_browser_setup(
     .context("persona setup requires your existing running Bloom installation")?;
     anyhow::ensure!(output.exit_code == 0, "{}", output.stderr);
     serde_json::from_str(output.stdout.trim()).context("decode persona setup result")
-}
-
-fn save_browser_config(home: &HomeDir, config: &bloom_proto::Config) -> Result<()> {
-    let temporary = tempfile::NamedTempFile::new_in(home.root())?;
-    config.save(temporary.path())?;
-    temporary.as_file().sync_all()?;
-    temporary
-        .persist(home.config_path())
-        .map_err(|error| error.error)?;
-    std::fs::File::open(home.root())?.sync_all()?;
-    Ok(())
 }
 
 async fn apply_browser_setup(
@@ -3841,25 +4042,21 @@ async fn apply_browser_setup(
             "unknown or repeated setup Petal"
         );
     }
-    // Preserve owner values; fill only new choices using the same catalog defaults
-    // as terminal setup. A persona change never silently widens venue settings.
-    let mut suggestions = bloom_proto::config::PetalsConfig::default();
-    default_policy::accept_setup_suggestions(&mut suggestions, config.persona.as_ref());
-    config
-        .petals
-        .setup
-        .retain(|name, _| chosen_petals.contains(name));
-    for name in chosen_petals {
-        if !config.petals.setup.contains_key(name) {
-            config.petals.setup.insert(
+    // Setup records only which Petals the wallet's default policy allows, so
+    // the browser's choice replaces the wallet's list. A persona change never
+    // silently widens authority: live persona sessions stop below.
+    config.setup.wallet_mut(wallet).petals = chosen_petals
+        .iter()
+        .map(|name| {
+            (
                 name.clone(),
-                suggestions.setup.remove(name).unwrap_or_default(),
-            );
-        }
-    }
-    config.petals.setup_complete = previous.petals.setup_complete;
+                bloom_proto::config::PetalSetupConfig::default(),
+            )
+        })
+        .collect();
+    config.setup.complete = true;
     config.validate()?;
-    if previous.persona != config.persona || previous.petals.setup != config.petals.setup {
+    if previous.persona != config.persona || previous.setup.wallets != config.setup.wallets {
         for projection in &wallets {
             daemon
                 .stop_persona_sessions(
@@ -3870,12 +4067,15 @@ async fn apply_browser_setup(
         }
     }
     // Persona setup changes suggestions and approval scopes only. Existing
-    // wallet custody, packages and per-wallet venue settings stay with their
-    // normal lifecycle; no first-wallet provisioning or settings are replayed.
-    config.petals.setup_complete = true;
-    save_browser_config(&daemon.home, &config)?;
+    // wallet custody and packages stay with their normal lifecycle; no
+    // first-wallet provisioning is replayed. Only `[persona]` and `[setup]`
+    // are written, so the rest of the owner's config stays as they wrote it.
+    let config_path = daemon.home.config_path();
+    config.save_persona(&config_path)?;
+    config.save_setup(&config_path)?;
+    let petals: Vec<&String> = config.setup.wallet(wallet).petals.keys().collect();
     Ok(
-        serde_json::json!({"setup_complete":true,"wallet":wallet,"persona":config.persona,"petals":config.petals.setup}),
+        serde_json::json!({"setup_complete":true,"wallet":wallet,"persona":config.persona,"petals":petals}),
     )
 }
 
@@ -4005,7 +4205,10 @@ async fn run(cli: Cli) -> Result<()> {
 
     if cli.version {
         let client_protocol = IpcProtocolRange::supported();
-        println!("bloom {}", env!("CARGO_PKG_VERSION"));
+        // Build every line before writing: the daemon round trip must not sit
+        // between writes, or a reader that closes early (`| head -1`) turns
+        // the next write into a broken-pipe panic.
+        let mut out = format!("bloom {}\n", env!("CARGO_PKG_VERSION"));
         match IpcClient::new(&client_endpoint.socket)
             .call_with_protocol("version", serde_json::Value::Null)
             .await
@@ -4015,25 +4218,32 @@ async fn run(cli: Cli) -> Result<()> {
                     .result
                     .as_str()
                     .context("daemon version response is not a string")?;
-                println!("bloom-daemon {daemon_version}");
-                println!(
-                    "bloom-ipc {} (compatible; cli {}, daemon {})",
+                out.push_str(&format!(
+                    "bloom-daemon {daemon_version}\n\
+                     bloom-ipc {} (compatible; cli {}, daemon {})\n",
                     reply.negotiated_protocol, client_protocol, reply.daemon_protocol
-                );
+                ));
             }
             Err(IpcClientError::Transport(_)) => {
-                println!("bloom-daemon unavailable");
-                println!("bloom-ipc {client_protocol} (not negotiated)");
+                out.push_str(&format!(
+                    "bloom-daemon unavailable\nbloom-ipc {client_protocol} (not negotiated)\n"
+                ));
             }
             Err(IpcClientError::Incompatible { client, daemon }) => {
-                println!("bloom-daemon incompatible");
-                println!("bloom-ipc incompatible (cli {client}, daemon {daemon})");
+                out.push_str(&format!(
+                    "bloom-daemon incompatible\n\
+                     bloom-ipc incompatible (cli {client}, daemon {daemon})\n"
+                ));
             }
             Err(error) => {
-                println!("bloom-daemon incompatible");
-                println!("bloom-ipc {client_protocol} (not negotiated: {error})");
+                out.push_str(&format!(
+                    "bloom-daemon incompatible\n\
+                     bloom-ipc {client_protocol} (not negotiated: {error})\n"
+                ));
             }
         }
+        write_ignoring_closed_reader(std::io::stdout().lock(), &out)
+            .context("write version to stdout")?;
         return Ok(());
     }
 
@@ -4156,7 +4366,7 @@ async fn run(cli: Cli) -> Result<()> {
             // Building the daemon writes a default config when none exists, and
             // `bloom serve` does the same, so the file's presence says nothing
             // about setup. The marker is saved only together with the choices.
-            let first_setup = !d.config.petals.setup_complete;
+            let first_setup = !d.config.setup.complete;
             let previous_persona = d.config.persona.clone();
             default_policy::select_persona(
                 &mut d.config.persona,
@@ -4196,36 +4406,46 @@ async fn run(cli: Cli) -> Result<()> {
                     && default_policy::interactive_setup_available()
                 {
                     default_policy::run_setup_menu(
-                        &mut d.config.petals,
-                        d.config.persona.as_ref(),
+                        d.config.setup.main_mut(),
                         &mut std::io::stdin().lock(),
                         &mut std::io::stdout(),
                     )?;
                 } else {
-                    default_policy::accept_setup_suggestions(
-                        &mut d.config.petals,
-                        d.config.persona.as_ref(),
+                    default_policy::accept_setup_suggestions(d.config.setup.main_mut());
+                    println!(
+                        "{}",
+                        default_policy::chosen_without_asking(d.config.setup.main())
                     );
                 }
-                d.config.petals.setup_complete = true;
-                d.config
-                    .save(&d.home.config_path())
-                    .context("save setup choices")?;
+                d.config.setup.complete = true;
+                // Only `[setup]` is written: the rest of the owner's config,
+                // comments included, stays as they wrote it. A config Bloom
+                // cannot write, such as one the owner made read-only, does
+                // not stop the Petals installing: without the choices saved,
+                // no default policy is proposed, and the owner is told what
+                // to add.
+                let config_path = d.home.config_path();
+                if let Err(error) = d.config.save_setup(&config_path) {
+                    let setup = d.config.setup_toml().unwrap_or_default();
+                    eprintln!(
+                        "warning: could not save setup's choices to {}: {error}\n\
+                         Bloom still installs its Petals, but proposes no default policy until \
+                         the config has:\n\n{setup}",
+                        config_path.display()
+                    );
+                }
             }
-            d.config
-                .save(&d.home.config_path())
-                .context("save persona proposal")?;
-            let owners_before = default_policy::petal_owners(&d)?;
-            default_policy::record_setup_settings_obligations(&d, &owners_before, first_setup)
-                .await?;
+            // `[persona]` is saved on its own, like `[setup]`, so the rest of
+            // the owner's config stays as they wrote it. Like `[setup]`, a
+            // config Bloom cannot write does not stop the Petals installing.
+            if let Err(error) = d.config.save_persona(&d.home.config_path()) {
+                eprintln!(
+                    "warning: could not save the persona choice to {}: {error}",
+                    d.home.config_path().display()
+                );
+            }
             let preinstalled = github_source::ensure_preinstalled_petals(&home, &d)
                 .context("provision canonical pre-installed Petals")?;
-            for message in default_policy::apply_setup_settings(&d, &owners_before, first_setup)
-                .await
-                .context("write Petal settings chosen during setup")?
-            {
-                println!("{message}");
-            }
             println!("home: {}", d.home.root().display());
             println!("config: {}", d.home.config_path().display());
             println!("chains: {:?}", d.chains.list_names());
@@ -4266,47 +4486,84 @@ async fn run(cli: Cli) -> Result<()> {
             };
             call_machine_command(&client_endpoint, command).await
         }
-        Cmd::Vfs(VfsCmd::Cat { path }) => {
+        // Like `cat a b` and `ls a b`: every path is tried, a failure is
+        // reported and the rest still print, and the exit code says one failed.
+        Cmd::Vfs(VfsCmd::Cat { paths }) => {
             let client = IpcClient::new(&client_endpoint.socket);
-            let res = try_ipc(
-                &client,
-                &client_endpoint,
-                "read",
-                serde_json::json!({ "path": path }),
-            )
-            .await
-            .with_context(|| format!("ipc read via {}", client_endpoint.display))?;
-            debug!(endpoint = %client_endpoint.display, "cli.vfs.cat.via_ipc");
-            let b64 = res
-                .get("bytes_b64")
-                .and_then(|v| v.as_str())
-                .context("ipc read: missing bytes_b64")?;
-            let bytes = B64.decode(b64).context("ipc read: bad base64")?;
-            std::io::Write::write_all(&mut std::io::stdout(), &bytes)?;
-            Ok(())
-        }
-        Cmd::Vfs(VfsCmd::Ls { path }) => {
-            let client = IpcClient::new(&client_endpoint.socket);
-            let res = try_ipc(
-                &client,
-                &client_endpoint,
-                "list",
-                serde_json::json!({ "path": path }),
-            )
-            .await
-            .with_context(|| format!("ipc list via {}", client_endpoint.display))?;
-            debug!(endpoint = %client_endpoint.display, "cli.vfs.ls.via_ipc");
-            let arr = res.as_array().context("ipc list: expected array")?;
-            for e in arr {
-                let name = e.get("name").and_then(|v| v.as_str()).unwrap_or("?");
-                let kind = match e.get("kind").and_then(|v| v.as_str()).unwrap_or("file") {
-                    "dir" => "Dir",
-                    "symlink" => "Symlink",
-                    _ => "File",
+            let mut failed = None;
+            for path in &paths {
+                let read = async {
+                    let res = try_ipc(
+                        &client,
+                        &client_endpoint,
+                        "read",
+                        serde_json::json!({ "path": path }),
+                    )
+                    .await
+                    .with_context(|| format!("ipc read via {}", client_endpoint.display))?;
+                    let b64 = res
+                        .get("bytes_b64")
+                        .and_then(|v| v.as_str())
+                        .context("ipc read: missing bytes_b64")?;
+                    let bytes = B64.decode(b64).context("ipc read: bad base64")?;
+                    std::io::Write::write_all(&mut std::io::stdout(), &bytes)?;
+                    anyhow::Ok(())
                 };
-                println!("{}\t{}", name, kind);
+                if let Err(error) = read.await {
+                    if paths.len() == 1 {
+                        return Err(error);
+                    }
+                    eprintln!("error: {path}: {error:#}");
+                    failed = Some(path);
+                }
             }
-            Ok(())
+            debug!(endpoint = %client_endpoint.display, "cli.vfs.cat.via_ipc");
+            match failed {
+                Some(path) => bail!("could not read {path}"),
+                None => Ok(()),
+            }
+        }
+        Cmd::Vfs(VfsCmd::Ls { paths }) => {
+            let client = IpcClient::new(&client_endpoint.socket);
+            let mut failed = None;
+            for path in &paths {
+                let list = async {
+                    let res = try_ipc(
+                        &client,
+                        &client_endpoint,
+                        "list",
+                        serde_json::json!({ "path": path }),
+                    )
+                    .await
+                    .with_context(|| format!("ipc list via {}", client_endpoint.display))?;
+                    let arr = res.as_array().context("ipc list: expected array")?;
+                    if paths.len() > 1 {
+                        println!("{path}:");
+                    }
+                    for e in arr {
+                        let name = e.get("name").and_then(|v| v.as_str()).unwrap_or("?");
+                        let kind = match e.get("kind").and_then(|v| v.as_str()).unwrap_or("file") {
+                            "dir" => "Dir",
+                            "symlink" => "Symlink",
+                            _ => "File",
+                        };
+                        println!("{}\t{}", name, kind);
+                    }
+                    anyhow::Ok(())
+                };
+                if let Err(error) = list.await {
+                    if paths.len() == 1 {
+                        return Err(error);
+                    }
+                    eprintln!("error: {path}: {error:#}");
+                    failed = Some(path);
+                }
+            }
+            debug!(endpoint = %client_endpoint.display, "cli.vfs.ls.via_ipc");
+            match failed {
+                Some(path) => bail!("could not list {path}"),
+                None => Ok(()),
+            }
         }
         Cmd::Vfs(VfsCmd::Stat { path }) => {
             let client = IpcClient::new(&client_endpoint.socket);
@@ -4322,8 +4579,8 @@ async fn run(cli: Cli) -> Result<()> {
             print_vfs_stat_json(&path, &res)?;
             Ok(())
         }
-        Cmd::Vfs(VfsCmd::Write { path, data }) => {
-            let body = match data {
+        Cmd::Vfs(VfsCmd::Write { path, body, data }) => {
+            let body = match data.or(body) {
                 Some(s) => s.into_bytes(),
                 None => {
                     let mut buf = Vec::new();
@@ -4331,15 +4588,34 @@ async fn run(cli: Cli) -> Result<()> {
                     buf
                 }
             };
+            let params = serde_json::json!({ "path": path, "bytes_b64": B64.encode(&body) });
+            if let ["wallets", wallet, "policy.json"] = path
+                .trim_matches('/')
+                .split('/')
+                .collect::<Vec<_>>()
+                .as_slice()
+            {
+                return write_policy(&client_endpoint, wallet, params).await;
+            }
             let client = IpcClient::new(&client_endpoint.socket);
-            try_ipc(
-                &client,
-                &client_endpoint,
-                "write",
-                serde_json::json!({ "path": path, "bytes_b64": B64.encode(&body) }),
-            )
-            .await
-            .with_context(|| format!("ipc write via {}", client_endpoint.display))?;
+            let written = try_ipc(&client, &client_endpoint, "write", params)
+                .await
+                .with_context(|| format!("ipc write via {}", client_endpoint.display))?;
+            // A confirm that sent answers with its receipts; a new.tx
+            // write, with what it staged.
+            if let Some(report) = ["sent", "staged"]
+                .into_iter()
+                .find_map(|key| written.get(key).and_then(serde_json::Value::as_str))
+            {
+                println!("{report}");
+            }
+            // A send.tx that staged and waits for the owner sent nothing:
+            // exit as `wallet confirm` does for the same state.
+            if let Some(text) = written["approval_pending"]["text"].as_str() {
+                println!("{text}");
+                EXIT_CODE_OVERRIDE
+                    .store(EXIT_APPROVAL_PENDING, std::sync::atomic::Ordering::SeqCst);
+            }
             debug!(endpoint = %client_endpoint.display, "cli.vfs.write.via_ipc");
             Ok(())
         }
@@ -4426,12 +4702,17 @@ async fn run(cli: Cli) -> Result<()> {
             .await?;
             Ok(())
         }
-        Cmd::Wallet(WalletCmd::New { name, local }) => {
+        Cmd::Wallet(WalletCmd::New {
+            name,
+            local,
+            no_wait,
+        }) => {
             default_policy::create_wallet_then_default_policy(
                 &client_endpoint,
                 name,
                 MachineCustodyKind::New,
                 local,
+                no_wait,
             )
             .await
         }
@@ -4439,12 +4720,14 @@ async fn run(cli: Cli) -> Result<()> {
             name,
             raw_private_key,
             local,
+            no_wait,
         }) => {
             default_policy::create_wallet_then_default_policy(
                 &client_endpoint,
                 name,
                 wallet_import_kind(raw_private_key),
                 local,
+                no_wait,
             )
             .await
         }
@@ -4699,7 +4982,9 @@ async fn run(cli: Cli) -> Result<()> {
         Cmd::Wallet(WalletCmd::Stage {
             wallet,
             chain,
+            account,
             intent,
+            confirm,
         }) => {
             let body = match intent {
                 Some(s) => s,
@@ -4709,7 +4994,7 @@ async fn run(cli: Cli) -> Result<()> {
                     buf
                 }
             };
-            let path = format!("/wallets/{wallet}/0/chains/{chain}/outbox/new.tx");
+            let path = format!("/wallets/{wallet}/{account}/chains/{chain}/outbox/new.tx");
             let client = IpcClient::new(&client_endpoint.socket);
             let projection = try_ipc(
                 &client,
@@ -4718,7 +5003,7 @@ async fn run(cli: Cli) -> Result<()> {
                 serde_json::json!({
                     "path": path,
                     "bytes_b64": B64.encode(body.as_bytes()),
-                    "projection_path": format!("/wallets/{wallet}/0/chains/{chain}/outbox/latest"),
+                    "projection_path": format!("/wallets/{wallet}/{account}/chains/{chain}/outbox/latest"),
                 }),
             )
             .await
@@ -4732,109 +5017,64 @@ async fn run(cli: Cli) -> Result<()> {
                 .strip_prefix("pending/")
                 .context("ipc wallet stage: invalid latest target")?;
             println!("{id}");
+            // stdout stays the bare id for scripts. The review an agent would
+            // otherwise fetch with three more reads goes to stderr.
+            let entry = format!("/wallets/{wallet}/{account}/chains/{chain}/outbox/pending/{id}");
+            // The plan's last section explains the confirm file; the command
+            // printed below replaces it.
+            match ipc_read(&client_endpoint, &format!("{entry}/plan.md")).await {
+                Ok(bytes) => {
+                    let plan = String::from_utf8_lossy(&bytes);
+                    let plan = plan.split("\n## Confirm").next().unwrap_or_default();
+                    eprintln!("{}", plan.trim_end());
+                }
+                Err(_) => eprintln!("plan not available; read {}/plan.md", &entry[1..]),
+            }
+            // The plan lists each policy result. The full check is worth its
+            // lines only when something did not pass.
+            match ipc_read(&client_endpoint, &format!("{entry}/policy_check.json")).await {
+                Ok(bytes) => {
+                    let passed = serde_json::from_slice::<Vec<serde_json::Value>>(&bytes)
+                        .is_ok_and(|checks| checks.iter().all(|check| check["outcome"] == "pass"));
+                    if !passed {
+                        eprintln!(
+                            "--- policy_check.json\n{}",
+                            String::from_utf8_lossy(&bytes).trim_end()
+                        );
+                    }
+                }
+                Err(_) => eprintln!(
+                    "policy check not available; read {}/policy_check.json",
+                    &entry[1..]
+                ),
+            }
+            if confirm {
+                return wallet_confirm(
+                    &client_endpoint,
+                    wallet,
+                    chain,
+                    id.to_owned(),
+                    account,
+                    "y".into(),
+                )
+                .await;
+            }
+            eprintln!(
+                "Next: bloom wallet confirm {wallet} {chain} {id}{}",
+                account_flag(account)
+            );
             Ok(())
         }
         Cmd::Wallet(WalletCmd::Confirm {
             wallet,
             chain,
             id,
+            account,
             text,
-        }) => {
-            let path = format!("/wallets/{wallet}/0/chains/{chain}/outbox/pending/{id}/confirm");
-            let is_cancel = text.trim().eq_ignore_ascii_case("cancel");
-            let body = text.into_bytes();
-            let client = IpcClient::new(&client_endpoint.socket);
-            let outcome = try_ipc_coded(
-                &client,
-                &client_endpoint,
-                "write",
-                serde_json::json!({
-                    "path": path,
-                    "bytes_b64": B64.encode(&body),
-                }),
-            )
-            .await;
-            debug!(endpoint = %client_endpoint.display, "cli.wallet.confirm.via_ipc");
-            // The write's RPC status alone misleads: an approval ceremony
-            // surfaces as "permission denied" and a repeat after broadcast as
-            // "not found". Only those two expected outcomes are translated
-            // into the durable entry's truth; every other failure surfaces,
-            // with the entry's projection offered as context only.
-            let projection = confirm_projection(&client_endpoint, &wallet, &chain, &id).await;
-            match (outcome, &projection) {
-                (Err((code, _)), Some(ConfirmProjection::Ceremony { url, expires_at_ms }))
-                    if code == IPC_ERR_PERMISSION_DENIED =>
-                {
-                    let remaining = expires_at_ms.saturating_sub(unix_now_ms());
-                    println!("Approval required: open {url}");
-                    println!(
-                        "Ceremony expires in {}s; re-run this confirm after approving.",
-                        remaining / 1000
-                    );
-                    // Nothing is signed or broadcast yet, so exit 0 would tell
-                    // a script the transaction went out.
-                    EXIT_CODE_OVERRIDE
-                        .store(EXIT_APPROVAL_PENDING, std::sync::atomic::Ordering::SeqCst);
-                    Ok(())
-                }
-                (Err((code, _)), Some(ConfirmProjection::Broadcast { tx_hash }))
-                    if code == IPC_ERR_NOT_FOUND && !is_cancel =>
-                {
-                    println!("Already broadcast: {tx_hash}");
-                    println!("Entry: wallets/{wallet}/0/chains/{chain}/outbox/sent/{id}");
-                    Ok(())
-                }
-                (Err((_, error)), Some(context)) => {
-                    if let Some(note) = confirm_context_note(context) {
-                        eprintln!("Note: {note}");
-                    }
-                    Err(anyhow::Error::new(error).context(format!(
-                        "ipc wallet confirm via {}",
-                        client_endpoint.display
-                    )))
-                }
-                (Err((_, error)), None) => Err(anyhow::Error::new(error).context(format!(
-                    "ipc wallet confirm via {}",
-                    client_endpoint.display
-                ))),
-                (Ok(_), Some(ConfirmProjection::Ceremony { url, expires_at_ms })) => {
-                    let remaining = expires_at_ms.saturating_sub(unix_now_ms());
-                    println!("Approval required: open {url}");
-                    println!(
-                        "Ceremony expires in {}s; re-run this confirm after approving.",
-                        remaining / 1000
-                    );
-                    EXIT_CODE_OVERRIDE
-                        .store(EXIT_APPROVAL_PENDING, std::sync::atomic::Ordering::SeqCst);
-                    Ok(())
-                }
-                (Ok(_), Some(ConfirmProjection::Broadcast { tx_hash })) => {
-                    anyhow::ensure!(
-                        !is_cancel,
-                        "entry already broadcast; use wallet cancel for an on-chain replacement"
-                    );
-                    println!("Broadcast: {tx_hash}");
-                    println!("Entry: wallets/{wallet}/0/chains/{chain}/outbox/sent/{id}");
-                    Ok(())
-                }
-                (Ok(_), None) => {
-                    if is_cancel {
-                        println!("Discarded entry {id}.");
-                    } else {
-                        println!(
-                            "Confirmed; no broadcast result recorded yet. Inspect wallets/{wallet}/0/chains/{chain}/outbox/"
-                        );
-                        // An accepted cancel is done; an unrecorded broadcast
-                        // is not, and a script must be able to tell.
-                        EXIT_CODE_OVERRIDE
-                            .store(EXIT_RESULT_UNKNOWN, std::sync::atomic::Ordering::SeqCst);
-                    }
-                    Ok(())
-                }
-            }
-        }
+        }) => wallet_confirm(&client_endpoint, wallet, chain, id, account, text).await,
         Cmd::Wallet(WalletCmd::Cancel {
             wallet,
+            account,
             chain,
             id,
             text,
@@ -4843,6 +5083,7 @@ async fn run(cli: Cli) -> Result<()> {
                 &client_endpoint,
                 MachineCommand::WalletOutboxCancel {
                     wallet,
+                    account,
                     chain,
                     id,
                     text,
@@ -4852,6 +5093,7 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Wallet(WalletCmd::Replace {
             wallet,
+            account,
             chain,
             id,
             intent,
@@ -4868,6 +5110,7 @@ async fn run(cli: Cli) -> Result<()> {
                 &client_endpoint,
                 MachineCommand::WalletOutboxReplace {
                     wallet,
+                    account,
                     chain,
                     id,
                     intent: body,
@@ -4875,14 +5118,24 @@ async fn run(cli: Cli) -> Result<()> {
             )
             .await
         }
-        Cmd::Wallet(WalletCmd::ConfirmBatch { wallet, txs, text }) => {
+        Cmd::Wallet(WalletCmd::ConfirmBatch {
+            wallet,
+            account,
+            txs,
+            text,
+        }) => {
             if txs.is_empty() {
                 bail!("confirm-batch needs at least one tx ref like base:0001-abc");
             }
             for tx in &txs {
                 let _ = parse_batch_tx_ref(tx)?;
             }
-            let request = bloom_daemon::ipc::BatchConfirmIpcRequest { wallet, txs, text };
+            let request = bloom_daemon::ipc::BatchConfirmIpcRequest {
+                wallet,
+                account,
+                txs,
+                text,
+            };
             let client = IpcClient::new(&client_endpoint.socket);
             let result = try_ipc(
                 &client,
@@ -5073,9 +5326,11 @@ async fn run(cli: Cli) -> Result<()> {
                 let context = ready_context.clone();
                 *ready_provisioning.lock().expect("provisioning handle") =
                     Some(tokio::task::spawn_blocking(move || {
-                        let results = petal_provisioning::provision(&daemon, &context);
-                        default_policy::apply_provisioned_settings(&daemon, &results);
-                        results
+                        // Machine is already serving, so a Petal's code can be
+                        // running when its update would activate, and a
+                        // download can fail. Those installs are tried again
+                        // rather than left out.
+                        petal_provisioning::provision_and_retry(&daemon, &context)
                     }));
             }));
             // Start audited and durable background effects only after every
@@ -5658,6 +5913,196 @@ fn request_body_with_wallet(mut request: String, wallet: Option<&str>) -> String
     request
 }
 
+fn account_flag(account: u32) -> String {
+    if account == 0 {
+        String::new()
+    } else {
+        format!(" --account {account}")
+    }
+}
+
+/// Confirm a staged entry and print the approval link, or the broadcast hash
+/// and receipt.
+async fn wallet_confirm(
+    client_endpoint: &ResolvedEndpoint,
+    wallet: String,
+    chain: String,
+    id: String,
+    account: u32,
+    text: String,
+) -> Result<()> {
+    let path = format!("/wallets/{wallet}/{account}/chains/{chain}/outbox/pending/{id}/confirm");
+    let is_cancel = text.trim().eq_ignore_ascii_case("cancel");
+    // The retry repeats the text: a bare `y` would refuse warnings the
+    // owner was asked to override.
+    let text_flag = match text.as_str() {
+        "y" => String::new(),
+        _ => format!(" --text '{}'", text.replace('\'', r"'\''")),
+    };
+    let retry = format!(
+        "bloom wallet confirm {wallet} {chain} {id}{}{text_flag}",
+        account_flag(account)
+    );
+    let body = text.into_bytes();
+    let client = IpcClient::new(&client_endpoint.socket);
+    let outcome = try_ipc_coded(
+        &client,
+        client_endpoint,
+        "write",
+        serde_json::json!({
+            "path": path,
+            "bytes_b64": B64.encode(&body),
+        }),
+    )
+    .await;
+    debug!(endpoint = %client_endpoint.display, "cli.wallet.confirm.via_ipc");
+    // The write's RPC status alone misleads: an approval ceremony
+    // surfaces as "permission denied" and a repeat after broadcast as
+    // "not found". Only those two expected outcomes are translated
+    // into the durable entry's truth; every other failure surfaces,
+    // with the entry's projection offered as context only.
+    let projection = confirm_projection(client_endpoint, &wallet, account, &chain, &id).await;
+    match (outcome, &projection) {
+        (
+            Err((code, _)),
+            Some(ConfirmProjection::Ceremony {
+                url,
+                expires_at_ms,
+                petal_next,
+            }),
+        ) if code == IPC_ERR_PERMISSION_DENIED => {
+            print_approval_pending(url, *expires_at_ms, petal_next.as_deref(), &retry);
+            // Nothing is signed or broadcast yet, so exit 0 would tell
+            // a script the transaction went out.
+            EXIT_CODE_OVERRIDE.store(EXIT_APPROVAL_PENDING, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+        (Err((code, _)), Some(ConfirmProjection::Broadcast { tx_hash }))
+            if code == IPC_ERR_NOT_FOUND && !is_cancel =>
+        {
+            println!("Already broadcast: {tx_hash}");
+            println!("Entry: wallets/{wallet}/{account}/chains/{chain}/outbox/sent/{id}");
+            print_receipt(client_endpoint, &wallet, account, &chain, &id).await
+        }
+        (Err((_, error)), Some(context)) => {
+            if let Some(note) = confirm_context_note(context) {
+                eprintln!("Note: {note}");
+            }
+            Err(anyhow::Error::new(error).context(format!(
+                "ipc wallet confirm via {}",
+                client_endpoint.display
+            )))
+        }
+        (Err((_, error)), None) => Err(anyhow::Error::new(error).context(format!(
+            "ipc wallet confirm via {}",
+            client_endpoint.display
+        ))),
+        (
+            Ok(_),
+            Some(ConfirmProjection::Ceremony {
+                url,
+                expires_at_ms,
+                petal_next,
+            }),
+        ) => {
+            print_approval_pending(url, *expires_at_ms, petal_next.as_deref(), &retry);
+            EXIT_CODE_OVERRIDE.store(EXIT_APPROVAL_PENDING, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+        (Ok(_), Some(ConfirmProjection::Broadcast { tx_hash })) => {
+            anyhow::ensure!(
+                !is_cancel,
+                "entry already broadcast; use wallet cancel for an on-chain replacement"
+            );
+            println!("Broadcast: {tx_hash}");
+            println!("Entry: wallets/{wallet}/{account}/chains/{chain}/outbox/sent/{id}");
+            print_receipt(client_endpoint, &wallet, account, &chain, &id).await
+        }
+        (Ok(_), None) => {
+            if is_cancel {
+                println!("Discarded entry {id}.");
+            } else {
+                println!(
+                    "Confirmed; no broadcast result recorded yet. Inspect wallets/{wallet}/{account}/chains/{chain}/outbox/"
+                );
+                // An accepted cancel is done; an unrecorded broadcast
+                // is not, and a script must be able to tell.
+                EXIT_CODE_OVERRIDE.store(EXIT_RESULT_UNKNOWN, std::sync::atomic::Ordering::SeqCst);
+            }
+            Ok(())
+        }
+    }
+}
+
+/// The wallet's most recent policy update, from its status file.
+async fn policy_update(endpoint: &ResolvedEndpoint, wallet: &str) -> Option<serde_json::Value> {
+    let path = format!("/wallets/{wallet}/policy-updates/latest/status.json");
+    serde_json::from_slice(&ipc_read(endpoint, &path).await.ok()?).ok()
+}
+
+/// Write a wallet policy. A policy change needs the owner's approval: print
+/// the ceremony link the Machine answers with. A repeat of the same write
+/// waits there for the owner and installs the policy only if they approved.
+async fn write_policy(
+    endpoint: &ResolvedEndpoint,
+    wallet: &str,
+    params: serde_json::Value,
+) -> Result<()> {
+    let client = IpcClient::new(&endpoint.socket);
+    // Say what changed, so the caller need not read the policy back.
+    let added: Vec<(String, String)> = params["bytes_b64"]
+        .as_str()
+        .and_then(|body| B64.decode(body).ok())
+        .and_then(|body| serde_json::from_slice::<serde_json::Value>(&body).ok())
+        .and_then(|body| body["add_destinations"].as_array().cloned())
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            Some((
+                entry["destination"].as_str()?.to_ascii_lowercase(),
+                entry["chain"].as_str()?.to_owned(),
+            ))
+        })
+        .collect();
+    // The Machine answers a first write with the link and makes a repeat
+    // wait for the owner; this only words the answer for a terminal.
+    let (code, error) = match try_ipc_coded(&client, endpoint, "write", params).await {
+        Ok(_) if added.is_empty() => {
+            println!("Policy updated.");
+            return Ok(());
+        }
+        // The Machine answers Ok only once the policy is installed, so it
+        // holds every added destination. A decline or expiry is an Err.
+        Ok(_) => {
+            let named: Vec<_> = added
+                .iter()
+                .map(|(destination, chain)| format!("{destination} on {chain}"))
+                .collect();
+            println!("Policy updated: sends to {} are allowed.", named.join(", "));
+            return Ok(());
+        }
+        Err(denied) => denied,
+    };
+    let update = policy_update(endpoint, wallet).await.filter(|update| {
+        code == IPC_ERR_PERMISSION_DENIED && update["status"] == "awaiting_custody"
+    });
+    let Some(update) = update else {
+        return Err(
+            anyhow::Error::new(error).context(format!("ipc write via {}", endpoint.display))
+        );
+    };
+    let url = update["ceremony_url"].as_str().unwrap_or_default();
+    let remaining = u128::from(update["expiry_ms"].as_u64().unwrap_or_default())
+        .saturating_sub(unix_now_ms())
+        / 1000;
+    println!("Approval required: {url} (expires in {remaining}s)");
+    println!(
+        "Next: the same write again (waits for the owner's approval, then installs the policy)"
+    );
+    EXIT_CODE_OVERRIDE.store(EXIT_APPROVAL_PENDING, std::sync::atomic::Ordering::SeqCst);
+    Ok(())
+}
+
 fn parse_batch_tx_ref(s: &str) -> Result<(String, String)> {
     let (chain, id) = s
         .split_once(':')
@@ -5766,7 +6211,7 @@ mod tests {
 
     use super::{
         CeremonyCmd, Cli, Cmd, CustodyInputShape, LegacyMigrationReceiptFile,
-        MachineCommandEventClass, WalletCmd, ceremony_cancel_remote_result,
+        MachineCommandEventClass, PendingCancelStep, WalletCmd, ceremony_cancel_remote_result,
         ceremony_projection_path, commit_policy_update, emit_machine_mutation,
         emit_machine_mutation_rejection_if_needed, emit_machine_preparation_rejection_if_needed,
         emit_machine_ready, emit_remote_preparation, endpoint_connection_error,
@@ -5777,9 +6222,10 @@ mod tests {
         launch_passkey_enrollment_via_vfs, launch_wallet_registration_via_vfs,
         load_ceremony_projection, long_running_role, machine_command_event_fields,
         machine_error_from_anyhow, machine_wallet_lookup_error, open_machine_audit_with_history,
-        operation_cancel_remote_result, persist_ceremony_projection, policy_commit_remote_result,
-        request_body_with_wallet, wallet_import_kind,
+        operation_cancel_remote_result, pending_cancel_step, persist_ceremony_projection,
+        policy_commit_remote_result, request_body_with_wallet, wallet_import_kind,
     };
+    use super::{approval_pending_text, live_ceremony, unix_now_ms};
     use bloom_daemon::ipc::{
         MachineCeremonyAction, MachineCommand, MachineCustodyKind, MachineOperationAction,
     };
@@ -6037,12 +6483,13 @@ mod tests {
             .mount("wallets", handler.clone())
             .build();
 
-        execute_wallet_outbox_action(&vfs, "alice", "base", "tx-1", "cancel", b"approve")
+        execute_wallet_outbox_action(&vfs, "alice", 7, "base", "tx-1", "cancel", b"approve")
             .await
             .unwrap();
         execute_wallet_outbox_action(
             &vfs,
             "alice",
+            7,
             "base",
             "tx-1",
             "replace",
@@ -6055,11 +6502,11 @@ mod tests {
             *handler.0.lock().unwrap(),
             vec![
                 (
-                    "/alice/0/chains/base/outbox/pending/tx-1/cancel".into(),
+                    "/alice/7/chains/base/outbox/pending/tx-1/cancel".into(),
                     b"approve".to_vec(),
                 ),
                 (
-                    "/alice/0/chains/base/outbox/pending/tx-1/replace".into(),
+                    "/alice/7/chains/base/outbox/pending/tx-1/replace".into(),
                     b"replacement intent".to_vec(),
                 ),
             ]
@@ -6069,6 +6516,24 @@ mod tests {
     #[tokio::test]
     async fn daemon_owned_wallet_outbox_actions_reject_path_shaping_params() {
         let vfs = bloom_vfs::Vfs::new();
+        let error = execute_wallet_outbox_action(
+            &vfs,
+            "alice",
+            1_u32 << 31,
+            "base",
+            "tx-1",
+            "cancel",
+            b"approve",
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error
+                .downcast_ref::<bloom_daemon::ipc::MachineError>()
+                .unwrap()
+                .kind,
+            bloom_daemon::ipc::MachineErrorKind::InvalidParams,
+        );
         for invalid in ["bad/segment", "bad\\segment", "bad\0segment"] {
             for (wallet, chain, id) in [
                 (invalid, "base", "tx-1"),
@@ -6076,7 +6541,7 @@ mod tests {
                 ("alice", "base", invalid),
             ] {
                 let error =
-                    execute_wallet_outbox_action(&vfs, wallet, chain, id, "cancel", b"approve")
+                    execute_wallet_outbox_action(&vfs, wallet, 0, chain, id, "cancel", b"approve")
                         .await
                         .unwrap_err();
                 let error = error
@@ -6202,6 +6667,12 @@ mod tests {
             new.cmd,
             Some(Cmd::Wallet(WalletCmd::New { local: true, .. }))
         ));
+        assert!(matches!(
+            Cli::try_parse_from(["bloom", "wallet", "new", "main", "--no-wait"])
+                .unwrap()
+                .cmd,
+            Some(Cmd::Wallet(WalletCmd::New { no_wait: true, .. }))
+        ));
         let import = Cli::try_parse_from(["bloom", "wallet", "import", "main", "--local"]).unwrap();
         assert!(matches!(
             import.cmd,
@@ -6258,6 +6729,7 @@ mod tests {
                 name,
                 raw_private_key: false,
                 local: false,
+                no_wait: false,
             })) if name == "recovered"
         ));
         assert_eq!(
@@ -6287,6 +6759,7 @@ mod tests {
                 name,
                 raw_private_key: true,
                 local: false,
+                no_wait: false,
             })) if name == "legacy-local"
         ));
         assert_eq!(
@@ -6937,6 +7410,7 @@ mod tests {
                 name,
                 raw_private_key: false,
                 local: false,
+                no_wait: false,
             })) if name == "wallet"
         ));
 
@@ -7048,5 +7522,113 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("unix:/restricted/bloom.sock"), "{message}");
         assert!(message.contains("bloom serve"), "{message}");
+    }
+
+    /// A waiting cancel tells the agent to re-run the cancel, not a confirm,
+    /// and only a challenge with an open ceremony yields a link.
+    #[test]
+    fn approval_pending_names_the_command_and_needs_a_live_ceremony() {
+        let later = unix_now_ms() + 60_000;
+        let text = approval_pending_text(
+            "https://relay.test/c",
+            later,
+            None,
+            "re-run this cancel after the owner approves",
+        );
+        assert!(
+            text.contains("Approval required: https://relay.test/c"),
+            "{text}"
+        );
+        assert!(text.contains("Next: re-run this cancel after"), "{text}");
+        let challenge = |url: &str, expiry: serde_json::Value| {
+            live_ceremony(&serde_json::json!({"ceremony_url": url, "expiry_ms": expiry}))
+        };
+        assert_eq!(
+            challenge("https://relay.test/c", later.to_string().into()),
+            Some(("https://relay.test/c".into(), later))
+        );
+        assert_eq!(challenge("https://relay.test/c", 1.into()), None);
+        assert_eq!(challenge(" ", later.to_string().into()), None);
+    }
+
+    /// The owner can approve between the cancel write and the challenge read.
+    /// The challenge is then active with no link, and the cancel is resent.
+    #[test]
+    fn a_pending_cancel_resends_once_the_owner_has_approved() {
+        let later = unix_now_ms() + 60_000;
+        let step = |challenge: serde_json::Value| pending_cancel_step(Some(challenge));
+        assert_eq!(
+            step(serde_json::json!({
+                "state": "awaiting_ceremony",
+                "ceremony_url": "https://relay.test/c",
+                "expiry_ms": later
+            })),
+            PendingCancelStep::Wait("https://relay.test/c".into(), later)
+        );
+        assert_eq!(
+            step(serde_json::json!({"state": "active", "next": "The owner approved."})),
+            PendingCancelStep::Retry
+        );
+        assert_eq!(
+            step(serde_json::json!({"state": "expired"})),
+            PendingCancelStep::Fail
+        );
+        assert_eq!(pending_cancel_step(None), PendingCancelStep::Fail);
+    }
+}
+
+/// Writes CLI output, treating a reader that has already closed the pipe
+/// (`bloom --version | head -1`) as a normal end of output rather than an
+/// error.
+fn write_ignoring_closed_reader(mut out: impl std::io::Write, text: &str) -> std::io::Result<()> {
+    match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        result => result,
+    }
+}
+
+#[cfg(test)]
+mod closed_reader_tests {
+    use super::write_ignoring_closed_reader;
+    use std::io::{self, Write};
+
+    struct ClosedReader;
+
+    impl Write for ClosedReader {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::BrokenPipe.into())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct Failing;
+
+    impl Write for Failing {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::PermissionDenied.into())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_closed_reader_ends_output_quietly() {
+        write_ignoring_closed_reader(ClosedReader, "bloom 0.5.1\n").unwrap();
+    }
+
+    #[test]
+    fn other_write_errors_still_surface() {
+        let error = write_ignoring_closed_reader(Failing, "bloom 0.5.1\n").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn output_is_written_whole() {
+        let mut buffer = Vec::new();
+        write_ignoring_closed_reader(&mut buffer, "a\nb\n").unwrap();
+        assert_eq!(buffer, b"a\nb\n");
     }
 }

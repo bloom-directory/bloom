@@ -199,7 +199,7 @@ async fn compile_petal_proposals(
     let mut proposals = Vec::new();
     // One independent allowance per exact package/account. All certified routes
     // within that package share it; discovering more routes cannot refill it.
-    for name in config.petals.setup.keys() {
+    for name in config.setup.wallet(wallet).petals.keys() {
         let Some(installed) = daemon.petals.store().resolve_petal_owner(name)? else {
             continue;
         };

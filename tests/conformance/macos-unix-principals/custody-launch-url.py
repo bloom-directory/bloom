@@ -18,7 +18,8 @@ def custody_launch_url(raw, port=18734):
     if (any(c.isspace() for c in raw) or launch.scheme != "http"
             or launch.netloc != f"localhost:{port}" or "?" in raw.split("#", 1)[0]):
         raise ValueError("invalid local custody origin")
-    fields = parse_qsl(launch.fragment, strict_parsing=True)
+    # Python before 3.10 refuses an empty string under strict parsing.
+    fields = parse_qsl(launch.fragment, strict_parsing=True) if launch.fragment else []
     if launch.path == "/ceremony/" and len(fields) == 1 and fields[0][0] == "cap":
         capability(fields[0][1])
         return raw  # A fragment capability is authority, not UI routing.

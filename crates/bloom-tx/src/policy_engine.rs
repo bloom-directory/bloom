@@ -379,16 +379,19 @@ enum ListMode {
 }
 
 /// The `petal:<name>` allow-list entry covering this transaction, if any.
+/// Petal names are case-sensitive (`Near-Intents` and `near-intents` are two
+/// Petals), and Broker compares the entry byte for byte, so it must name
+/// exactly the Petal that staged it, with nothing trimmed.
 fn petal_destination_entry(policy: &Policy, ctx: &AddressContext) -> Option<String> {
-    let staged_by = ctx.staged_by_petal.as_deref()?.trim();
-    if staged_by.is_empty() || !staged_by.starts_with("petal:") {
+    let staged_by = ctx.staged_by_petal.as_deref()?;
+    if !staged_by.starts_with("petal:") || staged_by == "petal:" {
         return None;
     }
     policy
         .allowlists
         .recipients
         .iter()
-        .find(|entry| entry.trim().eq_ignore_ascii_case(staged_by))
+        .find(|entry| entry.as_str() == staged_by)
         .cloned()
 }
 
@@ -444,6 +447,26 @@ fn check_lists(
 /// Returns true if any check is `Deny`.
 pub fn has_hard_violation(checks: &[PolicyCheck]) -> bool {
     checks.iter().any(|c| c.outcome == PolicyOutcome::Deny)
+}
+
+/// What refused it: each `Deny` check, or failing those each `Warn` check,
+/// which only `override` accepts.
+pub fn denial(checks: &[PolicyCheck]) -> String {
+    let named = |outcome| {
+        checks
+            .iter()
+            .filter(|c| c.outcome == outcome)
+            .map(|c| format!("{}: {}", c.rule, c.message))
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    match named(PolicyOutcome::Deny) {
+        denied if !denied.is_empty() => denied,
+        _ => format!(
+            "{} (a warning; write `override` to confirm to accept it)",
+            named(PolicyOutcome::Warn)
+        ),
+    }
 }
 
 /// Returns true if any check is `Warn`.
@@ -558,6 +581,107 @@ mod tests {
                 18,
                 staged_by(Some(origin), DEPOSIT),
             )));
+        }
+    }
+
+    /// Polymarket's catalog entry names the Petal, not the tokens it calls.
+    /// Machine takes a contract call's `to` as its recipient, so a listed
+    /// token would let any Petal, or the agent, transfer or approve that token
+    /// to anyone with a raw call.
+    #[test]
+    fn only_polymarket_may_call_the_tokens_it_funds_from() {
+        let listed: Vec<&str> = bloom_proto::petal_destinations::for_petal("polymarket")
+            .iter()
+            .map(|destination| destination.destination)
+            .collect();
+        assert_eq!(listed, ["petal:polymarket"]);
+        let policy = policy_allowing(&listed);
+        const PUSD: &str = "0xc011a7e12a19f7b1f670d46f03b03f3342e82dfb";
+        // Polymarket funding its deposit wallet: a call to pUSD it staged.
+        assert!(!has_hard_violation(&evaluate(
+            &policy,
+            "polygon",
+            U256::ZERO,
+            18,
+            staged_by(Some("petal:polymarket"), PUSD),
+        )));
+        // The same call staged by another Petal, or by the agent, is refused.
+        for origin in [Some("petal:enso"), None] {
+            assert!(
+                has_hard_violation(&evaluate(
+                    &policy,
+                    "polygon",
+                    U256::ZERO,
+                    18,
+                    staged_by(origin, PUSD),
+                )),
+                "{origin:?}"
+            );
+        }
+    }
+
+    /// Enso's catalog entry names the Petal, not its router. The router runs
+    /// whatever calldata it is given, so a listed router would let the
+    /// agent's own raw call, or an approval naming it, through on every chain.
+    #[test]
+    fn only_enso_may_call_its_router() {
+        let destinations = bloom_proto::petal_destinations::for_petal("enso");
+        assert!(
+            destinations
+                .iter()
+                .all(|destination| destination.destination == "petal:enso"),
+            "{destinations:?}"
+        );
+        let listed: Vec<&str> = destinations
+            .iter()
+            .filter(|destination| destination.chain == "base")
+            .map(|destination| destination.destination)
+            .collect();
+        assert_eq!(listed, ["petal:enso"]);
+        let policy = policy_allowing(&listed);
+        const ROUTER: &str = "0xf75584ef6673ad213a685a1b58cc0330b8ea22cf";
+        assert!(!has_hard_violation(&evaluate(
+            &policy,
+            "base",
+            U256::ZERO,
+            18,
+            staged_by(Some("petal:enso"), ROUTER),
+        )));
+        for origin in [Some("petal:polymarket"), None] {
+            assert!(
+                has_hard_violation(&evaluate(
+                    &policy,
+                    "base",
+                    U256::ZERO,
+                    18,
+                    staged_by(origin, ROUTER),
+                )),
+                "{origin:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_petal_entry_covers_only_the_petal_it_names_exactly() {
+        // Another Petal whose name differs only in case is a different Petal,
+        // and nothing is trimmed: Broker compares the entry byte for byte.
+        for (entry, origin) in [
+            ("petal:near-intents", "petal:Near-Intents"),
+            ("petal:NEAR-INTENTS", "petal:near-intents"),
+            (" petal:near-intents", "petal:near-intents"),
+            ("petal:near-intents", "petal:near-intents "),
+            ("petal:", "petal:"),
+        ] {
+            assert!(
+                has_hard_violation(&evaluate(
+                    &policy_allowing(&[entry]),
+                    "arbitrum",
+                    U256::ZERO,
+                    18,
+                    staged_by(Some(origin), DEPOSIT),
+                )),
+                "{entry} must not cover {origin}"
+            );
         }
     }
 

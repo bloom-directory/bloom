@@ -53,7 +53,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       # RustSec vulnerabilities and yanked crates, configured in deny.toml.
-      - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
+      - uses: EmbarkStudios/cargo-deny-action@17aeb3c839e42274e2b8adf721c8c65edfdc74dd # v2.1.3
         with:
           command: check advisories
 
@@ -87,13 +87,25 @@ jobs:
       - name: Install Rust toolchain
         run: rustup show
       - name: Install sccache
-        uses: mozilla-actions/sccache-action@v0.0.9
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
         with:
           cache-targets: false
       - name: Run clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+      # Nothing lints the `triad-dev-harness` code: `dev_harness_tests` compiles
+      # it without `-D warnings`, and `locked release build` compiles
+      # `--all-features` without `-D warnings` or `cfg(test)`. A lint inside a
+      # gated function is therefore invisible to CI, which this step fixes.
+      #
+      # It does not catch the inverse case — an ungated item whose only
+      # consumer is gated. That one needs default features, where the consumer
+      # is absent and the item is dead, so the step above catches it and this
+      # one stays green on it. The two configurations cover opposite defects;
+      # neither substitutes for the other, so neither is redundant.
+      - name: Run clippy with the dev harness enabled
+        run: cargo clippy --workspace --all-targets --features triad-dev-harness -- -D warnings
       - name: Show sccache stats
         if: always()
         run: sccache --show-stats
@@ -178,13 +190,45 @@ jobs:
       - name: Install Rust toolchain
         run: rustup show
       - name: Install sccache
-        uses: mozilla-actions/sccache-action@v0.0.9
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
         with:
           cache-targets: false
       - name: Run doctests
         run: cargo test --workspace --doc --no-fail-fast
+      - name: Show sccache stats
+        if: always()
+        run: sccache --show-stats
+
+  dev_harness_tests:
+    # The nextest archive builds with default features, so every test behind
+    # `triad-dev-harness` is neither run nor type-checked by any other job,
+    # including the ones that assert the developer enrollment path catalogues
+    # builder-order classes fee-bearing. Plain `cargo test` rather than nextest
+    # on purpose: several of them serialize a fixture rebuild through a
+    # process-local Mutex, which a process-per-test runner would not honour.
+    # Deliberately not a count: any number here is falsified by the next commit
+    # that adds a test to that module.
+    # `cargo build --all-features` elsewhere does not set `cfg(test)`, so it
+    # does not cover them either. Scoped to `bloom` to keep this cheap.
+    name: dev-harness tests
+    runs-on: ubuntu-latest
+    env:
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install Rust toolchain
+        run: rustup show
+      - name: Install sccache
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-targets: false
+      - name: Run feature-gated bloom tests
+        run: cargo test -p bloom --bins --features triad-dev-harness --locked
       - name: Show sccache stats
         if: always()
         run: sccache --show-stats
@@ -202,7 +246,7 @@ jobs:
       - name: Install cargo-nextest
         uses: taiki-e/install-action@nextest
       - name: Install sccache
-        uses: mozilla-actions/sccache-action@v0.0.9
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
         with:
@@ -390,8 +434,8 @@ jobs:
       github.ref_name == 'triad-architecture'
     uses: ./.github/workflows/macos-unix-conformance.yml
     with:
-      broker_ref: 14ea379e3ce16995dfd721590fae70b9d66fb100
-      signer_ref: dd8717982812affc436bdc23a49fb381caa19039
+      broker_ref: 217556fb6e0df4e853b2bcf9485b66b593a6b037
+      signer_ref: 9f900ddbc73685e54929d1de876015970d88772f
 
   linux_w0_isolation:
     name: Linux W0 principal and socket isolation
@@ -476,7 +520,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [mount]
+        mode: [mount, owner-wait]
     steps:
       - uses: actions/checkout@v6
       - name: Run docker ${{ matrix.mode }} suite
@@ -484,6 +528,9 @@ jobs:
           case "${{ matrix.mode }}" in
             mount)
               bash tests/docker/run.sh --mount
+              ;;
+            owner-wait)
+              bash tests/docker/run.sh --owner-wait
               ;;
           esac
 
@@ -498,7 +545,7 @@ jobs:
       - name: Install Rust toolchain
         run: rustup show
       - name: Install sccache
-        uses: mozilla-actions/sccache-action@v0.0.9
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
         with:

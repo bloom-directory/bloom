@@ -15,6 +15,7 @@ pub mod requests;
 pub mod simulate;
 pub mod status;
 pub mod tools;
+pub mod views;
 pub mod wallets;
 pub mod watch;
 mod well_known_tokens;
@@ -34,8 +35,9 @@ pub use requests::RequestsHandler;
 pub use simulate::SimulateHandler;
 pub use status::StatusHandler;
 pub use tools::ToolsHandler;
+pub use views::ViewsHandler;
 pub use wallets::{
-    DefaultPolicyPackages, DefaultPolicySetup, WalletsHandler, accounts_json_with_numbers,
-    derivation_path_number,
+    DefaultPolicyPackages, DefaultPolicySetup, ReconciledPolicy, WalletsHandler,
+    accounts_json_with_numbers, derivation_path_number,
 };
 pub use watch::WatchHandler;
