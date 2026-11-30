@@ -6036,7 +6036,7 @@ async fn render_wallet_paths(
         let root = format!("wallets/{wallet}/{account}");
         let Some(held) = held else {
             lines.push_str(&format!(
-                "- `{wallet}` account `{account}`: balances `{root}/holdings.json`; outbox `{root}/chains/<chain>/outbox/` on {}\n",
+                "- `{wallet}` account `{account}`: policy `wallets/{wallet}/policy.json`; balances `{root}/holdings.json`; outbox `{root}/chains/<chain>/outbox/` on {}\n",
                 chains.join(", ")
             ));
             continue;
@@ -6044,7 +6044,7 @@ async fn render_wallet_paths(
         // Each funded chain with its balances and outbox, so the send
         // path is known without listing the tree.
         lines.push_str(&format!(
-            "- `{wallet}` account `{account}` (balances `{root}/holdings.json`):\n"
+            "- `{wallet}` account `{account}` (policy `wallets/{wallet}/policy.json`, balances `{root}/holdings.json`):\n"
         ));
         let (funded, empty): (Vec<&String>, Vec<&String>) = chains
             .iter()
@@ -6679,8 +6679,7 @@ fn render_petal_discovery_markdown(installed: &[bloom_petals::package::PetalDisc
              - Directory: `petals/{name}/`\n\
              - Summary: {summary}\n\
              - Declared capabilities: {capabilities}\n\
-             - Package documentation: `petals/{name}/README.md`, \
-             `petals/{name}/AGENTS.md`\n\n",
+             - Package documentation: `petals/{name}/README.md`\n\n",
             name = petal.name,
         ));
     }
@@ -7464,7 +7463,7 @@ mod tests {
         let text = render_wallet_paths(&tree, &["alice".to_owned()], Duration::from_secs(1)).await;
         assert_eq!(
             text,
-            "\n## Wallets\n\n- `alice` account `0` (balances `wallets/alice/0/holdings.json`):\n  \
+            "\n## Wallets\n\n- `alice` account `0` (policy `wallets/alice/policy.json`, balances `wallets/alice/0/holdings.json`):\n  \
              - base: 1.5 ETH; outbox `wallets/alice/0/chains/base/outbox/`\n  \
              - nothing held on arc, solana; outbox `wallets/alice/0/chains/<chain>/outbox/`\n"
         );

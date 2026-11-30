@@ -68,17 +68,17 @@ hint file and no per-directory README duplication of global contracts.
 
 Built-in handlers embed read-only, handler-local documentation, while external
 Petals expose package-defined route documentation under `/petals/<name>/`.
-For example, an installed Polymarket Petal exposes `/petals/polymarket/README.md`,
-`/petals/polymarket/AGENTS.md`, and
-`/petals/polymarket/meta/route-contract.json`. Per-request `plan.md` files under
+For example, an installed Polymarket Petal exposes `/petals/polymarket/README.md`
+and `/petals/polymarket/meta/route-contract.json`. Per-request `plan.md` files under
 `/requests` are per-instance previews rather than static docs.
 
-An installed Petal's `README.md` and `AGENTS.md` come directly from its
-validated, content-addressed package. The Bloom Petal router serves those two
-files read-only at the Petal mount root instead of dispatching them through
-Petal-supplied WASM. This keeps operator and agent guidance available before an
-agent invokes any Petal route and prevents a dynamic route from shadowing the
-packaged documentation.
+An installed Petal's `README.md` comes directly from its
+validated, content-addressed package. The Bloom Petal router serves that file
+read-only at the Petal mount root instead of dispatching it through
+Petal-supplied WASM (package `AGENTS.md` is not exposed at the mount root so
+agents do not read redundant Petal guidance). This keeps package guidance
+available before an agent invokes any Petal route and prevents a dynamic route
+from shadowing the packaged documentation.
 
 The division of labor:
 
@@ -99,8 +99,9 @@ Two mechanisms keep the served documentation truthful:
 **Tests pin the surface.** The router tests assert that the root lists both
 `AGENTS.md` and `CLAUDE.md` as read-only files, that the served bytes are
 byte-identical to the vendored source file, and that the content passes
-sanity checks. Petal router tests assert that package `README.md` and
-`AGENTS.md` files are listed, readable, and immutable. Built-in handlers carry
+sanity checks. Petal router tests assert that package `README.md`
+files are listed, readable, and immutable, and that package `AGENTS.md` is
+hidden from listings and reads. Built-in handlers carry
 similar tests for their retained handler-local documentation. External venue
 guidance is tested as content-addressed Petal package documentation.
 
