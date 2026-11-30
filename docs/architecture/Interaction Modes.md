@@ -79,9 +79,13 @@ subsequent operation with its own operation identity. An IPC confirm (CLI,
 once. A later confirm of that same approval waits up to 50 seconds for Broker
 to report it active, then performs that execution itself. An IPC write to a
 Petal route that the Petal refuses only for owner approval of an action
-returns at once. The same write repeated for that action is written again
-every 2 seconds, for up to 50 seconds, until it succeeds or the Petal answers
-anything else, including a new action. Mounted writes do not wait.
+returns at once, with the ceremony link Machine holds for that action id. The
+same write repeated for that action reads the approval's status every 2
+seconds, up to 50 seconds after the write began, without writing. Once it is
+approved, Machine writes once (twice when Polymarket retires a policy hint)
+and returns that answer. A decline or expiry is reported. Actions whose
+status Machine cannot read live, such as Petal key requests, never wait.
+Mounted writes do not wait.
 
 ## Mode matrix
 
