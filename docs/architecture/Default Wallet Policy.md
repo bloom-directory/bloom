@@ -40,7 +40,11 @@ Machine holds the home's write lock. `bloom init` then records setup's choices
 into the config Machine wrote, waiting up to 30 seconds for a starting
 Machine to write it, and skips installing the catalog Petals, which Machine
 installs itself. Machine reads `[setup]` from disk whenever it proposes
-the default policy, so the choices apply without a restart. Running
+the default policy, so the choices apply without a restart. Beside a running
+Machine the config is only ever replaced in one step, so Machine never reads
+part of `[setup]`; a config that could only be written in place (hard-linked,
+another owner or group, or a directory that cannot take a new file) is left as
+it is, and `bloom init` prints the `[setup]` to add by hand. Running
 `bloom init` again leaves a completed setup as it is.
 
 ## Rules

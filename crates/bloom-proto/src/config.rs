@@ -115,7 +115,7 @@ pub struct PetalsConfig {
 /// off, when it belongs to another user or group, which the replacement would
 /// not, and when its directory cannot take a sibling, as with a config
 /// symlinked into a read-only checkout.
-fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+fn replace_file(path: &Path, bytes: &[u8], in_place: InPlace) -> std::io::Result<()> {
     use std::io::Write as _;
 
     let target = std::fs::canonicalize(path)?;
@@ -125,13 +125,13 @@ fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     std::fs::OpenOptions::new().write(true).open(&target)?;
     #[cfg(unix)]
     if std::os::unix::fs::MetadataExt::nlink(&metadata) > 1 {
-        return write_in_place(&target, bytes);
+        return write_in_place(&target, bytes, in_place);
     }
     let directory = target.parent().unwrap_or_else(|| Path::new("."));
     let mut sibling = match tempfile::NamedTempFile::new_in(directory) {
         Ok(sibling) => sibling,
         Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-            return write_in_place(&target, bytes);
+            return write_in_place(&target, bytes, in_place);
         }
         Err(error) => return Err(error),
     };
@@ -141,7 +141,7 @@ fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         let created = sibling.as_file().metadata()?;
         if created.uid() != metadata.uid() || created.gid() != metadata.gid() {
             drop(sibling);
-            return write_in_place(&target, bytes);
+            return write_in_place(&target, bytes, in_place);
         }
     }
     sibling.as_file().set_permissions(metadata.permissions())?;
@@ -177,10 +177,28 @@ fn create_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Whether [`replace_file`] may overwrite a file where it is when it cannot
+/// rename over it.
+#[derive(Clone, Copy)]
+enum InPlace {
+    Allowed,
+    /// A reader may be looking: a write in place could be seen half done.
+    Refused,
+}
+
 /// Overwrite `target` where it is, for the cases [`replace_file`] cannot
 /// rename over.
-fn write_in_place(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
+fn write_in_place(target: &Path, bytes: &[u8], in_place: InPlace) -> std::io::Result<()> {
     use std::io::Write as _;
+
+    if let InPlace::Refused = in_place {
+        return Err(std::io::Error::other(format!(
+            "{} cannot be replaced in one step (it has other hard links, belongs \
+             to another user or group, or its directory cannot take a new file), \
+             and writing it in place could let the running Bloom read part of it",
+            target.display()
+        )));
+    }
 
     let mut file = std::fs::OpenOptions::new()
         .write(true)
@@ -752,9 +770,28 @@ impl Config {
     /// read-only one is refused. Without a file there, the whole config is
     /// saved.
     pub fn save_setup(&self, path: &Path) -> Result<(), ConfigError> {
+        self.write_setup(path, InPlace::Allowed)
+    }
+
+    /// [`Config::save_setup`] for a config a running Machine reads: the file
+    /// is only ever replaced in one step, so Machine never sees part of
+    /// `[setup]`, such as `complete = true` with only some chosen Petals.
+    /// Where [`replace_file`] would write in place instead, this is refused.
+    pub fn save_setup_atomically(&self, path: &Path) -> Result<(), ConfigError> {
+        self.write_setup(path, InPlace::Refused)
+    }
+
+    fn write_setup(&self, path: &Path, in_place: InPlace) -> Result<(), ConfigError> {
         let existing = match std::fs::read_to_string(path) {
             Ok(existing) => existing,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return self.save(path),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return match in_place {
+                    InPlace::Allowed => self.save(path),
+                    InPlace::Refused => {
+                        Ok(create_file(path, toml::to_string_pretty(self)?.as_bytes())?)
+                    }
+                };
+            }
             Err(error) => return Err(error.into()),
         };
         let byte_order_mark = existing.starts_with('\u{feff}');
@@ -805,7 +842,7 @@ impl Config {
         if byte_order_mark {
             text.insert(0, '\u{feff}');
         }
-        replace_file(path, text.as_bytes())?;
+        replace_file(path, text.as_bytes(), in_place)?;
         Ok(())
     }
 
@@ -2329,6 +2366,37 @@ rpc_urls = ["https://mainnet.optimism.io"]
             std::fs::metadata(&other).unwrap().ino()
         );
         assert!(Config::load(&other).unwrap().setup.complete);
+    }
+
+    /// Beside a running Machine the config is never written in place, where
+    /// Machine could read part of `[setup]`: a hard-linked one is refused and
+    /// left as it was.
+    #[cfg(unix)]
+    #[test]
+    fn saving_setup_atomically_refuses_a_hard_linked_config() {
+        let written = default_config_text();
+        let (td, path) = save_setup_over(written.as_bytes());
+        let other = td.path().join("other.toml");
+        std::fs::hard_link(&path, &other).unwrap();
+        let error = choose_polymarket(&path)
+            .save_setup_atomically(&path)
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("cannot be replaced in one step"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), written);
+    }
+
+    /// Without a hard link or other obstacle, the atomic save is the ordinary
+    /// one.
+    #[test]
+    fn saving_setup_atomically_writes_an_ordinary_config() {
+        let (_td, path) = save_setup_over(default_config_text().as_bytes());
+        choose_polymarket(&path)
+            .save_setup_atomically(&path)
+            .unwrap();
+        assert!(Config::load(&path).unwrap().setup.complete);
     }
 
     /// A config its owner made read-only is refused, as a plain write would

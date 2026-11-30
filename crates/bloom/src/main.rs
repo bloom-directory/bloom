@@ -3271,7 +3271,11 @@ fn structured_service_output() -> bool {
 
 /// Ask for, and save, the default wallet's Petal choices the first time setup
 /// runs. A setup already marked complete is left as the owner saved it.
-fn record_first_setup(config: &mut bloom_proto::Config, config_path: &Path) -> Result<()> {
+fn record_first_setup(
+    config: &mut bloom_proto::Config,
+    config_path: &Path,
+    machine_running: bool,
+) -> Result<()> {
     if config.setup.complete {
         return Ok(());
     }
@@ -3294,7 +3298,14 @@ fn record_first_setup(config: &mut bloom_proto::Config, config_path: &Path) -> R
     // one the owner made read-only, does not stop the Petals installing:
     // without the choices saved, no default policy is proposed, and the owner
     // is told what to add.
-    if let Err(error) = config.save_setup(config_path) {
+    // A running Machine reads `[setup]` from disk for every proposal, so it
+    // must never see the file half written.
+    let saved = if machine_running {
+        config.save_setup_atomically(config_path)
+    } else {
+        config.save_setup(config_path)
+    };
+    if let Err(error) = saved {
         let setup = config.setup_toml().unwrap_or_default();
         eprintln!(
             "warning: could not save setup's choices to {}: {error}\n\
@@ -3340,7 +3351,7 @@ fn init_beside_running_machine(home: &HomeDir) -> Result<()> {
     let config_path = home.config_path();
     let mut config = wait_for_machine_config(&config_path, MACHINE_CONFIG_WAIT)
         .with_context(|| format!("read {} for setup", config_path.display()))?;
-    record_first_setup(&mut config, &config_path)?;
+    record_first_setup(&mut config, &config_path, true)?;
     println!("home: {}", home.root().display());
     println!("config: {}", config_path.display());
     println!("machine: running; it installs Bloom's catalog Petals itself");
@@ -4105,7 +4116,7 @@ async fn run(cli: Cli) -> Result<()> {
             // `bloom serve` does the same, so the file's presence says nothing
             // about setup. The marker is saved only together with the choices.
             let config_path = d.home.config_path();
-            record_first_setup(&mut d.config, &config_path)?;
+            record_first_setup(&mut d.config, &config_path, false)?;
             let preinstalled = github_source::ensure_preinstalled_petals(&home, &d)
                 .context("provision canonical pre-installed Petals")?;
             println!("home: {}", d.home.root().display());

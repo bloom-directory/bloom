@@ -1993,6 +1993,36 @@ fn init_waits_for_a_starting_machine_to_write_its_config() {
     assert!(config.contains("complete = true"), "{config}");
 }
 
+#[cfg(unix)]
+#[test]
+fn init_beside_running_machine_never_writes_the_config_in_place() {
+    let home = fresh_home();
+    let home_dir = bloom_proto::HomeDir::at(home.path());
+    let config_path = home_dir.config_path();
+    bloom_proto::Config::load_or_init(&config_path).expect("write machine's config");
+    // A hard-linked config can only be written in place, where the running
+    // Machine could read part of `[setup]`.
+    std::fs::hard_link(&config_path, home.path().join("config-link.toml"))
+        .expect("hard-link config");
+    let written = std::fs::read_to_string(&config_path).expect("read config");
+    let _permit = bloom_proto::HomeWritePermit::acquire(&home_dir).expect("hold home write permit");
+
+    bloom_cmd(home.path())
+        .arg("init")
+        .write_stdin("")
+        .assert()
+        .success()
+        .stderr(
+            predicate::str::contains("cannot be replaced in one step").and(
+                predicate::str::contains("[setup.wallets.main.petals.polymarket]"),
+            ),
+        );
+    assert_eq!(
+        std::fs::read_to_string(&config_path).expect("read config"),
+        written
+    );
+}
+
 #[test]
 fn init_beside_running_machine_keeps_earlier_setup() {
     let home = fresh_home();
