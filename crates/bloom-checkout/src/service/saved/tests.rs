@@ -97,6 +97,17 @@ async fn fixture() -> (
                 }
                 "result" => match signal.load(Ordering::SeqCst) {
                     1 => sealed_result(&prepared),
+                    // Broker hands over the one-time output while it still
+                    // reports `prepared`; the `succeeded` reply lacks it.
+                    3 => {
+                        signal.store(4, Ordering::SeqCst);
+                        let mut early = sealed_result(&prepared);
+                        early["status"]["state"] = json!("prepared");
+                        early
+                    }
+                    4 => {
+                        json!({"kind":"result","status":{"operation_id":request["operation_id"],"state":"succeeded","receipt":null,"output_aad":null},"receipt":null,"output_aad":null})
+                    }
                     2 => {
                         json!({"kind":"result","status":{"operation_id":request["operation_id"],"state":"cancelled","receipt":null,"output_aad":null},"receipt":null,"output_aad":null})
                     }
@@ -237,6 +248,30 @@ async fn traveler_approval_keeps_private_session_and_never_exposes_review_url() 
 }
 
 #[tokio::test]
+async fn a_release_delivered_before_success_is_kept() {
+    let (service, _, token, decision, tasks) = fixture().await;
+    let status = service
+        .private_saved(
+            &token,
+            SavedAction::Traveler {
+                traveler_id: "self".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let operation = status["operation_id"].as_str().unwrap();
+    decision.store(3, Ordering::SeqCst);
+    idle(&service).await;
+    assert_eq!(
+        service.store.get(operation).unwrap().state,
+        "traveler_filled"
+    );
+    for task in tasks {
+        task.abort();
+    }
+}
+
+#[tokio::test]
 async fn cancelled_payment_preserves_seller_then_changed_price_requires_fresh_approval() {
     let (service, _, token, decision, tasks) = fixture().await;
     assert!(
@@ -320,6 +355,14 @@ async fn cancelled_payment_preserves_seller_then_changed_price_requires_fresh_ap
 #[tokio::test]
 async fn approved_payment_submits_once_and_keeps_confirmation_private() {
     let (service, parent, token, decision, tasks) = fixture().await;
+    // The person asked to stay signed in before paying with a saved card.
+    service
+        .private
+        .lock()
+        .await
+        .as_mut()
+        .unwrap()
+        .stay_signed_in = true;
     let status = service
         .private_saved(
             &token,
@@ -344,6 +387,16 @@ async fn approved_payment_submits_once_and_keeps_confirmation_private() {
     .await
     .unwrap();
     assert_eq!(service.store.get(&parent).unwrap().state, "resolved");
+    // A session that just received the card is not kept by default.
+    assert!(
+        !service
+            .private
+            .lock()
+            .await
+            .as_ref()
+            .unwrap()
+            .stay_signed_in
+    );
     session_intact(&service, &token).await;
     let tab = service.private.lock().await.as_ref().unwrap().tab.clone();
     assert_eq!(

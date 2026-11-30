@@ -1,6 +1,13 @@
 (index, kind, value) => {
   const e = globalThis.__bloomRefs?.[index];
   if (!e || !e.isConnected || e.disabled || e.getAttribute('aria-disabled') === 'true' || !e.getClientRects().length) throw Error('stale');
+  // Order and payment verbs beyond the pay-control list. Labels are a
+  // heuristic: other wording can still order with a shop-saved method.
+  const ORDER_WORDS = /^((place|submit|confirm|complete|finish|finali[sz]e)( (my|your|the))? (order|purchase|booking|reservation|payment)|order now|make (a )?payment|send payment|proceed to pay(ment)?|confirm (and|&) (book|buy|order)|(1|one)-click|donate|(jetzt )?bestellen|bestellung (abschicken|absenden)|yes, charge)(?![\p{L}\p{N}])/iu;
+  const ordering = label => {
+    const words = (label || '').replace(/\s+/g, ' ').trim().replace(/^[^\p{L}\p{N}]+/u, '');
+    return BLOOM_PAY_WORDS.test(words) || ORDER_WORDS.test(words);
+  };
   const guardPayment = () => {
     const targets = [e];
     // Clicking a label can activate its submit/button control, even when that
@@ -12,8 +19,11 @@
         .map(id => target.getRootNode().getElementById(id)?.textContent || '').join(' ');
       const slotted = [...target.querySelectorAll('slot')].flatMap(s => s.assignedNodes({flatten: true}))
         .map(n => n.nodeType === Node.TEXT_NODE ? n.textContent : n.innerText || '').join(' ');
-      const labels = [target.innerText, target.value, target.getAttribute('aria-label'), target.getAttribute('alt'), namedBy, slotted];
-      if (labels.some(label => BLOOM_PAY_WORDS.test((label || '').replace(/\s+/g, ' ').trim()))) throw Error('payment requires approval');
+      // Also test every label source the snapshot shows the agent.
+      const shown = globalThis.__bloomLabels;
+      if (typeof shown !== 'function') throw Error('stale');
+      const labels = [target.innerText, target.value, target.getAttribute('aria-label'), target.getAttribute('alt'), target.title, namedBy, slotted, ...shown(target)];
+      if (labels.some(ordering)) throw Error('payment requires approval');
     }
   };
   if (kind === 'click') {

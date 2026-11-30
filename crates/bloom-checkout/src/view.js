@@ -182,23 +182,26 @@ async function refresh() {
     stayNote.hidden = !canStay;
     if (canStay) {
       stayNote.textContent = state.human_control
-        ? 'When you finish signing in, this view closes by itself. If checked, you stay signed in; the agent can read and click account pages, but cannot press pay buttons or use card or password fields.'
+        ? 'When you finish signing in, this view closes by itself. Check this first to stay signed in: the agent can then read and click account pages. Bloom blocks card and password fields and only the order buttons it recognises, so a payment method saved at this shop can still be charged.'
         : 'Do not save your card in the merchant app. Keeping the session signed in lets the agent act in your account, so only enable this if no payment method is saved there.';
     }
     document.getElementById('task').hidden = !state.agent_description;
     document.getElementById('task-text').textContent = state.agent_description || '';
     showSaved(state.saved);
+    // Label and note follow the current state: a later Pay click must not
+    // leave "Close without paying" on screen.
+    const note = document.getElementById('note');
+    document.getElementById('finish').textContent = 'Close';
+    note.textContent = state.state==='needs_input'
+      ? 'A form error does not prove no payment was sent. Check the merchant and your bank before paying again.'
+      : 'Closing before the site confirms leaves the result unknown. Check your email and bank before paying again.';
+    note.hidden = false;
     if(state.state==='human_control' || (state.human_control && state.state==='uncertain')){
       status.textContent="You're in control. The agent can't see this view.";
       document.getElementById('heading').textContent="Your turn in Bloom's browser";
       document.getElementById('purpose').hidden=true;
       document.getElementById('finish').textContent='Done';
-      document.getElementById('note').hidden=true;
-    }
-    if(state.state==='needs_input') {
-      document.getElementById('finish').textContent='Close without paying';
-      document.getElementById('note').textContent='A form error does not prove no payment was sent. Check the merchant and your bank before paying again.';
-      document.getElementById('note').hidden=false;
+      note.hidden=true;
     }
     if(state.closed) {
       closeView(describe(state) + ' You can close this tab and return to Bloom.');

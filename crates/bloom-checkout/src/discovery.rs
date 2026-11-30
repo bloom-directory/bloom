@@ -506,8 +506,13 @@ impl Discovery {
         }
         let (facts_session, main_world, mut facts) = candidates.remove(0);
         facts.origin = top_origin.context("Missing merchant origin")?;
+        // The cardholder name may stay on the merchant's own page; any other
+        // frame must be a reviewed payment host, as for the card itself.
         if frames.iter().any(|frame| {
-            frame.fields.iter().any(|field| field.kind != "name")
+            frame
+                .fields
+                .iter()
+                .any(|field| field.kind != "name" || frame.origin != facts.origin)
                 && !provider_hosts_card_fields(&frame.origin, &facts.origin, {
                     #[cfg(test)]
                     {

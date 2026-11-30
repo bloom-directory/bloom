@@ -131,15 +131,11 @@
         else if (attempt === null) {
           e.focus(); e.select(); document.execCommand('delete');
           // Open the list one way at a time: some toggle on each event, so
-          // stop as soon as options show.
-          let toggle;
-          for (let a = e.parentElement, depth = 0; a && depth < 4 && !toggle; a = a.parentElement, depth++)
-            toggle = [...a.querySelectorAll('button,[role=button]')].find(b => !b.contains(e) && b.getClientRects().length);
+          // stop as soon as options show. Never press a nearby button: it
+          // may submit the form.
           // Clearing a search box may already list every option.
           for (const open of [() => {}, () => e.click(),
-                              () => e.dispatchEvent(new KeyboardEvent('keydown', {key: 'ArrowDown', code: 'ArrowDown', keyCode: 40, bubbles: true})),
-                              () => toggle?.click(),
-                              () => toggle?.dispatchEvent(new MouseEvent('mousedown', {bubbles: true}))]) {
+                              () => e.dispatchEvent(new KeyboardEvent('keydown', {key: 'ArrowDown', code: 'ArrowDown', keyCode: 40, bubbles: true}))]) {
             open();
             await new Promise(r => setTimeout(r, 300));
             if (candidates().some(o => !before.has(o))) break;

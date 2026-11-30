@@ -37,36 +37,7 @@ const UNREADABLE: &str = "\u{0}";
 /// Approval links last fifteen minutes; allow a short result-delivery grace.
 const APPROVAL_RESULT_WAIT: Duration = Duration::from_secs(15 * 60 + 30);
 
-#[derive(Debug)]
-enum Refusal {
-    Blocked(String),
-    FormErrors,
-    IdUsed,
-}
-impl std::fmt::Display for Refusal {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Blocked(id) => write!(
-                f,
-                "{id}: payment result unknown. Ask the person to check it: request a take-over with \"resolves\": \"{id}\""
-            ),
-            Self::FormErrors => f.write_str("The page shows form errors; fix them before payment"),
-            Self::IdUsed => f.write_str("Operation ID already used; check its status"),
-        }
-    }
-}
-impl std::error::Error for Refusal {}
-impl Refusal {
-    fn response(&self) -> Value {
-        match self {
-            Self::Blocked(operation_id) => {
-                json!({"error_code":"blocked","operation_id":operation_id})
-            }
-            Self::FormErrors => json!({"error_code":"form_errors"}),
-            Self::IdUsed => json!({"error_code":"id_used"}),
-        }
-    }
-}
+use bloom_checkout_api::Refusal;
 
 struct Store(Mutex<Connection>);
 /// The ongoing price, period and start date to keep for a subscription. A
@@ -341,8 +312,7 @@ struct PrivateCheckout {
     /// submission, no page text can make the checkout paid or booked.
     submitted: bool,
     /// Whether the person chose to keep the browser context signed in when
-    /// this view closes. Defaults to true for take-overs (without traveler PII)
-    /// and false for payments.
+    /// this view closes. Always starts false.
     stay_signed_in: bool,
 }
 
@@ -411,7 +381,7 @@ impl CheckoutService {
     async fn resolvable(&self, operation_id: &str) -> Result<Status> {
         OperationId::new(operation_id).map_err(|_| anyhow::anyhow!("Invalid operation ID"))?;
         if !matches!(self.store.kind(operation_id)?.as_str(), "card" | "site") {
-            bail!("That checkout has no unresolved result to check");
+            return Err(Refusal::NotResolvable.into());
         }
         if self
             .private
@@ -420,15 +390,11 @@ impl CheckoutService {
             .as_ref()
             .is_some_and(|checkout| checkout.operation_id == operation_id)
         {
-            bail!(
-                "That checkout's private view is still open; the payment may still finish there. Resolve after the person closes it."
-            );
+            return Err(Refusal::NotResolvable.into());
         }
         let status = self.store.get(operation_id)?;
         if matches!(status.state.as_str(), "requested" | "awaiting_approval") {
-            bail!(
-                "That checkout is still in progress; resolve is for a result the person must check"
-            );
+            return Err(Refusal::NotResolvable.into());
         }
         if !matches!(
             status.state.as_str(),
@@ -440,7 +406,7 @@ impl CheckoutService {
                 | "filled"
                 | "release_started"
         ) {
-            bail!("That checkout has no unresolved result to check");
+            return Err(Refusal::NotResolvable.into());
         }
         Ok(status)
     }
@@ -626,7 +592,7 @@ impl CheckoutService {
                 let agent_description = match &resolves {
                     None => agent_description,
                     Some(_) if !take_over || card_id.is_some() => {
-                        bail!("Only a take-over can check an earlier checkout")
+                        return Err(Refusal::NotResolvable.into());
                     }
                     Some(prior) => {
                         self.resolvable(prior).await?;
@@ -655,7 +621,7 @@ impl CheckoutService {
                 };
                 let mut private = self.private.lock().await;
                 if private.is_some() {
-                    bail!("A checkout already has private control");
+                    return Err(Refusal::PrivateViewBusy.into());
                 }
                 let mut status = Status {
                     operation_id: operation_id.clone(),
@@ -691,9 +657,9 @@ impl CheckoutService {
                 };
                 if matches!(mode, Mode::Card | Mode::Site)
                     && let Ok((_, origin)) = self.browser.shopping_scope().await
-                    && let Some(open) = self.store.unresolved(&origin)?
+                    && let Some(operation_id) = self.store.unresolved(&origin)?
                 {
-                    return Err(Refusal::Blocked(open).into());
+                    return Err(Refusal::Blocked { operation_id }.into());
                 }
                 if self.store.get(&operation_id).is_ok() {
                     return Err(Refusal::IdUsed.into());
@@ -734,8 +700,8 @@ impl CheckoutService {
                         let origin = shop
                             .as_deref()
                             .context("Cannot determine checkout origin")?;
-                        if let Some(open) = self.store.unresolved(origin)? {
-                            return Err(Refusal::Blocked(open).into());
+                        if let Some(operation_id) = self.store.unresolved(origin)? {
+                            return Err(Refusal::Blocked { operation_id }.into());
                         }
                     }
                     self.store.insert(&status, kind, &agent_description)?;
@@ -801,8 +767,8 @@ impl CheckoutService {
                                 approved: false,
                                 manual_submission: false,
                                 submitted: false,
-                                stay_signed_in: mode == Mode::TakeOver
-                                    && !self.browser.has_private_traveler_data(),
+                                // Only the person keeps a session, by ticking the box.
+                                stay_signed_in: false,
                             });
                             let service = self.clone();
                             let operation_id = operation_id.clone();
@@ -811,7 +777,18 @@ impl CheckoutService {
                             });
                             Ok((value, true))
                         }
-                        _ => {
+                        response => {
+                            eprintln!(
+                                "checkout approval was not prepared: {:#}",
+                                response
+                                    .err()
+                                    .unwrap_or_else(|| anyhow::anyhow!("unexpected reply"))
+                            );
+                            // A timed-out reply can follow a prepared approval.
+                            // Cancel it so it does not hold the approval slot.
+                            let _ = self
+                                .intake(json!({"method":"cancel","operation_id":operation_id}))
+                                .await;
                             status.state = "failed_before_release".into();
                             self.store.update(&status)?;
                             Ok((serde_json::to_value(status)?, false))
@@ -912,6 +889,7 @@ impl CheckoutService {
 
     async fn finish_approved(self: Arc<Self>, operation_id: String) {
         let deadline = tokio::time::Instant::now() + APPROVAL_RESULT_WAIT;
+        let mut delivered = (None, None);
         loop {
             tokio::time::sleep(Duration::from_millis(300)).await;
             let mut private = self.private.lock().await;
@@ -926,8 +904,14 @@ impl CheckoutService {
                 .intake(json!({"method":"result","operation_id":operation_id}))
                 .await
             {
+                // Broker can hand over the one-time release while it still
+                // reports `prepared`; the `succeeded` reply then lacks it.
+                if receipt.is_some() {
+                    delivered = (receipt, output_aad);
+                }
                 match status.state {
                     CardOperationState::Succeeded => {
+                        let (receipt, output_aad) = std::mem::take(&mut delivered);
                         checkout.approved = true;
                         let result = self
                             .consume_and_fill(checkout, receipt, output_aad.map(|aad| *aad))
@@ -1108,8 +1092,10 @@ impl CheckoutService {
                 status.state = "needs_input".into();
                 self.store.update(&status)?;
             }
-            Err(_) => {
-                checkout.submitted = true;
+            Err(error) => {
+                // The card was disclosed, so the result stays uncertain. A
+                // stop before the click is not an attempted payment.
+                checkout.submitted = error.downcast_ref::<BeforeSubmit>().is_none();
                 status.state = "uncertain".into();
                 self.store.update(&status)?;
             }
@@ -1391,12 +1377,16 @@ impl CheckoutService {
     }
 
     async fn watch_outcome(&self, id: String) {
-        let started = tokio::time::Instant::now();
+        let mut started = tokio::time::Instant::now();
         let mut copied_contact = false;
+        let mut last_success = None;
         loop {
             tokio::time::sleep(Duration::from_millis(500)).await;
             let _gate = self.action_gate.lock().await;
             if self.require_saved_idle().is_err() {
+                // The time limit counts from the last saved-details approval,
+                // so a late approval is not filled and then discarded.
+                started = tokio::time::Instant::now();
                 continue;
             }
             // Outcome polling must not own the private-view lock while Chromium
@@ -1413,7 +1403,12 @@ impl CheckoutService {
                     checkout.view_session.clone(),
                 )
             };
-            if mode == Mode::TakeOver && self.sign_in_finished(&id, &tab, &view_session).await {
+            // After a saved traveler or card, only Done closes the view.
+            let used_saved = self.saved.lock().as_ref().is_some_and(|s| s.parent == id);
+            if mode == Mode::TakeOver
+                && !used_saved
+                && self.sign_in_finished(&id, &tab, &view_session).await
+            {
                 let stay_signed_in = self
                     .private
                     .lock()
@@ -1513,6 +1508,14 @@ impl CheckoutService {
                             .find(|(_, outcome)| outcome["state"] == "needs_input")
                             .map(|(_, outcome)| ("needs_input", outcome))
                     });
+                // Success counts only when two reads in a row show it.
+                let success = outcome
+                    .map(|(state, _)| state)
+                    .filter(|state| matches!(*state, "paid" | "booked"));
+                let repeated = success.is_some() && success == last_success;
+                last_success = success;
+                let outcome =
+                    outcome.filter(|(state, _)| !matches!(*state, "paid" | "booked") || repeated);
                 if let Some((state, outcome)) = outcome {
                     if state == "needs_input" {
                         // The page needs attention, but may already have sent
@@ -1791,9 +1794,12 @@ impl CheckoutService {
     pub async fn private_action(&self, token: &str, action: ViewAction) -> Result<()> {
         let _gate = self.action_gate.lock().await;
         self.require_saved_idle()?;
+        // Only actions that reach the page can charge a saved method.
         if !matches!(
             action,
-            ViewAction::Finish { .. } | ViewAction::SelectPage { .. }
+            ViewAction::Finish { .. }
+                | ViewAction::SelectPage { .. }
+                | ViewAction::StaySignedIn { .. }
         ) {
             let mut private = self.private.lock().await;
             let checkout = private.as_mut().context("No active private checkout")?;
@@ -2098,9 +2104,10 @@ pub async fn serve_api(service: Arc<CheckoutService>, path: &Path, machine_uid: 
                         // (CDP or page-derived text) stays generic.
                         Err(error) if browse => browse_error(&error),
                         Err(error) if error.downcast_ref::<Refusal>().is_some() => {
-                            error.downcast_ref::<Refusal>().unwrap().response()
+                            json!(error.downcast_ref::<Refusal>())
                         }
-                        Err(_) => {
+                        Err(error) => {
+                            eprintln!("checkout request rejected: {error:#}");
                             json!({"error":"Checkout request rejected or unavailable. Check status before retrying."})
                         }
                     }
@@ -2596,7 +2603,8 @@ mod tests {
                 assert!(service.private_action(&token, finish(true)).await.is_err());
                 assert!(service.private.lock().await.is_some());
             }
-            if mode == Mode::Site {
+            if !traveler {
+                // Ticking the box does not touch the page.
                 service.private_action(&token, stay(true)).await.unwrap();
                 let updated = service.private_state(&token).await.unwrap();
                 assert_eq!(updated["stay_signed_in"], true);
@@ -2722,6 +2730,23 @@ mod tests {
             let blocked = store.unresolved(shop).unwrap();
             assert_eq!(blocked.as_deref(), (kind == "card").then_some(id), "{kind}");
         }
+    }
+
+    #[tokio::test]
+    async fn postal_promo_and_card_codes_are_not_a_sign_in() {
+        let (_service, browser, _, server) = shopping_service(
+            "<label>Postal code <input></label><input placeholder='Promo code'>
+             <label>Security code <input type=password autocomplete=cc-csc></label>",
+        )
+        .await;
+        let tab = browser.handoff().await.unwrap();
+        let page = tab
+            .cdp
+            .evaluate(&tab.session, include_str!("sign-in.js").into())
+            .await
+            .unwrap();
+        assert_eq!(page["secret"], false);
+        server.abort();
     }
 
     #[tokio::test]

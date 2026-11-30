@@ -17,7 +17,7 @@ pub enum SavedAction {
 }
 
 pub(super) struct SavedState {
-    parent: String,
+    pub(super) parent: String,
     pub(super) operation: String,
     busy: bool,
     payment: bool,
@@ -143,8 +143,8 @@ impl CheckoutService {
                 }
                 let discovery = Discovery::read(&tab).await?;
                 let origin = discovery.facts.origin.clone();
-                if let Some(unresolved) = self.store.unresolved_except(&origin, &parent)? {
-                    return Err(Refusal::Blocked(unresolved).into());
+                if let Some(operation_id) = self.store.unresolved_except(&origin, &parent)? {
+                    return Err(Refusal::Blocked { operation_id }.into());
                 }
                 // This acknowledgment concerns only this live navigation
                 // session. It cannot clear an older uncertain payment.
@@ -183,6 +183,10 @@ impl CheckoutService {
         )?;
         let response = self.intake(request).await;
         let Ok(IntakeResponse::Prepared { ceremony_url }) = response else {
+            eprintln!("saved-details approval was not prepared");
+            let _ = self
+                .intake(json!({"method":"cancel","operation_id":operation}))
+                .await;
             self.set_state(&operation, "failed_before_release");
             bail!("Approval unavailable; the seller session is still open");
         };
@@ -218,6 +222,7 @@ impl CheckoutService {
         release: Release,
     ) {
         let deadline = tokio::time::Instant::now() + APPROVAL_RESULT_WAIT;
+        let mut delivered = (None, None);
         let result = loop {
             tokio::time::sleep(Duration::from_millis(300)).await;
             if let Ok(IntakeResponse::Result {
@@ -228,8 +233,13 @@ impl CheckoutService {
                 .intake(json!({"method":"result","operation_id":operation}))
                 .await
             {
+                // Broker can hand over the one-time release while it still
+                // reports `prepared`; the `succeeded` reply then lacks it.
+                if receipt.is_some() {
+                    delivered = (receipt, output_aad);
+                }
                 match status.state {
-                    CardOperationState::Succeeded => break Some((receipt, output_aad)),
+                    CardOperationState::Succeeded => break Some(delivered),
                     CardOperationState::Cancelled
                     | CardOperationState::Expired
                     | CardOperationState::Failed
@@ -260,6 +270,9 @@ impl CheckoutService {
             return;
         };
         let payment = matches!(release, Release::Card(..));
+        // Restored if preparation fails and the take-over resumes.
+        let parent_state = self.store.get(&parent).map(|s| s.state);
+        let stay_signed_in = checkout.stay_signed_in;
         let filled = match release {
             Release::Traveler(discovery, recipient) => {
                 self.fill_saved_traveler(&operation, &tab, discovery, recipient, receipt, aad)
@@ -276,6 +289,8 @@ impl CheckoutService {
                 checkout.recipient = Some(recipient);
                 checkout.manual_submission = false;
                 checkout.submitted = false;
+                // A session that just received the card is never kept by default.
+                checkout.stay_signed_in = false;
                 self.consume_and_fill(checkout, receipt, aad.map(|v| *v))
                     .await
             }
@@ -296,7 +311,9 @@ impl CheckoutService {
             checkout.mode = Mode::TakeOver;
             checkout.discovery = None;
             checkout.recipient = None;
-            self.set_state(&parent, "human_control");
+            checkout.stay_signed_in = stay_signed_in;
+            // Earlier clicks in the view may have charged; keep what they recorded.
+            self.set_state(&parent, parent_state.as_deref().unwrap_or("uncertain"));
             return;
         }
         drop(private);
@@ -335,8 +352,9 @@ impl CheckoutService {
             serde_json::from_slice(&plaintext)?;
         // The discovery's nonce, document and field mapping are rechecked by
         // the fill script. A navigation during approval cannot retarget it.
-        status.filled_fields = discovery.fill(tab, &values).await?;
+        // Mark the session first: a fill that fails part-way leaves values.
         self.browser.remember_private_traveler_use();
+        status.filled_fields = discovery.fill(tab, &values).await?;
         status.state = "traveler_filled".into();
         status.ceremony_url = None;
         self.store.update(&status)

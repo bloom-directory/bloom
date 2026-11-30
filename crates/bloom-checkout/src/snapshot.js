@@ -60,6 +60,8 @@
   // captions beside numeric placeholders, before inserting any public text.
   const privateInput = e => secret(e, /^\d[\d\s]*$/.test(label(e)) ? caption(e) : label(e));
   globalThis.__bloomPrivateInput = privateInput;
+  // The pay guard in act.js tests each label source shown here.
+  globalThis.__bloomLabels = e => [label(e), text(e), pictured(e)];
   // Labels toggle their (often restyled and hidden) radio or checkbox.
   const control = e => e.matches(native) || (e.tagName === 'LABEL' && e.control);
   // Open web components contain ordinary controls outside document selectors.
