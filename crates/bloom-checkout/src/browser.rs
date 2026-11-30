@@ -256,9 +256,9 @@ impl Browser {
                         elements.push(element);
                     }
                 }
-                Ok(
-                    json!({"url":url,"text":text.chars().take(30000).collect::<String>(),"elements":elements}),
-                )
+                let mut snapshot = json!({"url":url,"text":text.chars().take(30000).collect::<String>(),"elements":elements});
+                fit_snapshot(&mut snapshot, SNAPSHOT_BYTES);
+                Ok(snapshot)
             }
             BrowseRequest::Back => {
                 let history = self
@@ -392,8 +392,12 @@ impl Browser {
         }
         // Every action invalidates refs, including same-document replacement.
         tab.generation += 1;
-        if kind == "click" {
-            self.follow_popup(tab).await?;
+        // The click was dispatched: report it even if a popup cannot be
+        // followed, so the agent never repeats it. Snapshot reports the popup.
+        if kind == "click"
+            && let Err(error) = self.follow_popup(tab).await
+        {
+            eprintln!("checkout did not follow a popup after a click: {error:#}");
         }
         Ok(json!({"state":"acted"}))
     }
@@ -468,9 +472,20 @@ impl Browser {
             .filter_map(|page| page["targetId"].as_str())
             .collect::<Vec<_>>();
         let (context, generation, journey) = (tab.context.clone(), tab.generation + 1, tab.journey);
-        *tab = match pages.as_slice() {
-            [page] => attach_tab(&self.cdp, context, (*page).to_owned(), generation).await?,
-            _ => new_tab(&self.cdp, Some(context), generation).await?,
+        let survivor = match pages.as_slice() {
+            [page] => {
+                match attach_tab(&self.cdp, context.clone(), (*page).to_owned(), generation).await {
+                    Ok(survivor) => Some(survivor),
+                    // The last page can close while attaching; open a blank one.
+                    Err(_) if !self.target_exists(page).await => None,
+                    Err(error) => return Err(error),
+                }
+            }
+            _ => None,
+        };
+        *tab = match survivor {
+            Some(survivor) => survivor,
+            None => new_tab(&self.cdp, Some(context), generation).await?,
         };
         tab.journey = journey;
         eprintln!("checkout recovered shopping after its page closed");
@@ -671,6 +686,40 @@ fn shopping_url(url: &str) -> Result<url::Url> {
     Ok(parsed)
 }
 
+/// Machine refuses a reply line (with its newline) over 128 KiB.
+const SNAPSHOT_BYTES: usize = 128 * 1024 - 1;
+
+/// Fits a snapshot into `budget` bytes: drop element context, then select
+/// options, then halve the text, then drop trailing elements. Marks the cut.
+fn fit_snapshot(snapshot: &mut Value, budget: usize) {
+    let size = |s: &Value| serde_json::to_vec(s).map_or(usize::MAX, |b| b.len());
+    for step in 0.. {
+        if size(snapshot) <= budget {
+            return;
+        }
+        snapshot["truncated"] = json!(true);
+        let text = snapshot["text"].as_str().unwrap_or("").to_owned();
+        let chars = text.chars().count();
+        let Some(elements) = snapshot["elements"].as_array_mut() else {
+            return;
+        };
+        match step {
+            0 | 1 => {
+                let field = if step == 0 { "context" } else { "options" };
+                for element in elements.iter_mut().filter_map(Value::as_object_mut) {
+                    element.remove(field);
+                }
+            }
+            _ if chars > 2000 => {
+                snapshot["text"] = json!(text.chars().take(chars / 2).collect::<String>());
+            }
+            _ if !elements.is_empty() => elements.truncate(elements.len() * 9 / 10),
+            _ if chars > 0 => snapshot["text"] = json!(""),
+            _ => return,
+        }
+    }
+}
+
 fn journey_context(tab: &Tab) -> String {
     format!("{}:{}", tab.context, tab.journey)
 }
@@ -742,6 +791,27 @@ fn accessibility_text(tree: &Value) -> Result<String> {
 mod tests {
     use super::*;
     use axum::{Router, response::Html, routing::get};
+
+    #[test]
+    fn dense_snapshots_fit_the_machine_reply_limit() {
+        let small = json!({"url":"https://shop.example/","text":"Basket","elements":[]});
+        let mut fitted = small.clone();
+        fit_snapshot(&mut fitted, SNAPSHOT_BYTES);
+        assert_eq!(fitted, small);
+        let element = |i: usize| {
+            json!({"ref":format!("1:{i}"),"frame_origin":"https://shop.example","role":"select",
+            "label":"é".repeat(200),"context":"x".repeat(240),"type":"select-one",
+            "options":(0..40).map(|o| json!({"value":format!("{o}"),"label":"Country name"})).collect::<Vec<_>>()})
+        };
+        for text in ["ü".repeat(30000), String::new()] {
+            let mut snapshot = json!({"url":"https://shop.example/list","text":text,
+                "elements":(0..400).map(element).collect::<Vec<_>>()});
+            fit_snapshot(&mut snapshot, SNAPSHOT_BYTES);
+            assert!(serde_json::to_vec(&snapshot).unwrap().len() <= SNAPSHOT_BYTES);
+            let parsed: bloom_checkout_api::Snapshot = serde_json::from_value(snapshot).unwrap();
+            assert!(parsed.truncated && !parsed.elements.is_empty());
+        }
+    }
 
     #[test]
     fn page_text_names_each_line_once() {
@@ -880,6 +950,10 @@ mod tests {
                           <input type="image" name="image-payment" alt="Pay now" style="width:40px;height:20px" onclick="document.title='unsafe image payment'">
                           <label for="labelled-image">Continue image payment</label>
                           <input id="labelled-image" type="image" alt="Pay now" style="display:none" onclick="document.title='unsafe labelled image payment'">
+                          <button onclick="document.title='unsafe order'">Place my order</button>
+                          <button onclick="document.title='unsafe icon'">🔒 Pay securely</button>
+                          <button onclick="document.title='unsafe one-click'">1-Click Buy</button>
+                          <button onclick="document.title='unsafe pictured'"><img alt="Confirm purchase" width="20" height="20"></button>
                           <button>Ödeme Sayfasına Devam Et</button>
                           <button>Tiếp theo: Thanh toán &gt;</button>
                           <button>Gå til betaling</button>
@@ -921,6 +995,10 @@ mod tests {
             "Review labelled payment",
             "image-payment",
             "Continue image payment",
+            "Place my order",
+            "🔒 Pay securely",
+            "1-Click Buy",
+            "Confirm purchase",
         ] {
             let error = browser
                 .browse(BrowseRequest::Click {

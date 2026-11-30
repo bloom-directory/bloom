@@ -132,6 +132,48 @@ impl std::fmt::Display for PreparationReason {
 // reading the message.
 impl std::error::Error for PreparationReason {}
 
+/// A checkout request Checkout refused, in its own words. It never carries
+/// page, merchant or card text.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(tag = "error_code", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Refusal {
+    /// An earlier payment at this shop has an unknown result.
+    Blocked {
+        operation_id: String,
+    },
+    FormErrors,
+    IdUsed,
+    /// Another checkout holds the private browser.
+    PrivateViewBusy,
+    /// `resolves` needs a take-over without a card, naming a finished card or
+    /// site checkout whose result is unknown.
+    NotResolvable,
+    /// A take-over needs a shop page; the tab is blank.
+    BlankPage,
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Blocked { operation_id } => write!(
+                f,
+                "{operation_id}: payment result unknown. Ask the person to check it: request a take-over with \"resolves\": \"{operation_id}\""
+            ),
+            Self::FormErrors => f.write_str("The page shows form errors; fix them before payment"),
+            Self::IdUsed => f.write_str("Operation ID already used; check its status"),
+            Self::PrivateViewBusy => f.write_str(
+                "Another checkout is open in the private view; wait until the person closes it",
+            ),
+            Self::NotResolvable => f.write_str(
+                "\"resolves\" needs a take-over without card_id, naming a card or site checkout whose result is unknown and whose private view is closed; read its status",
+            ),
+            Self::BlankPage => f.write_str("Open a shop page before requesting a take-over"),
+        }
+    }
+}
+
+impl std::error::Error for Refusal {}
+
 fn skip_false(value: &bool) -> bool {
     !*value
 }
@@ -164,6 +206,9 @@ pub struct Snapshot {
     pub url: String,
     pub text: String,
     pub elements: Vec<Element>,
+    /// Text, element details or trailing elements were left out to fit the reply.
+    #[serde(default, skip_serializing_if = "skip_false")]
+    pub truncated: bool,
 }
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]

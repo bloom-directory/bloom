@@ -349,7 +349,7 @@ pub(crate) async fn order_fields(tab: &PrivateTab) -> Value {
         .call(
             Some(&tab.session),
             "Runtime.evaluate",
-            json!({"expression":include_str!("order-fields.js"),"returnByValue":true}),
+            json!({"expression":crate::scripts::prepare(include_str!("order-fields.js")),"returnByValue":true}),
         )
         .await
         .ok()
@@ -378,8 +378,9 @@ pub(crate) enum Script<'a> {
 }
 
 impl Script<'_> {
-    fn expression(&self) -> Result<String> {
-        Ok(match self {
+    /// Zeroizing, because a fill expression carries a card value.
+    fn expression(&self) -> Result<zeroize::Zeroizing<String>> {
+        Ok(zeroize::Zeroizing::new(match self {
             // Page text goes in last, so nothing in it is taken for a placeholder.
             Script::Facts { fixture, hosted } => crate::scripts::prepare(include_str!("facts.js"))
                 .replace("BLOOM_FIXTURE_TOTALS", &fixture.to_string())
@@ -403,7 +404,7 @@ impl Script<'_> {
                     encoded_value.as_str()
                 )
             }
-        })
+        }))
     }
 }
 
@@ -414,8 +415,7 @@ pub(crate) async fn run(
     world: i64,
     script: Script<'_>,
 ) -> Result<Value> {
-    // A fill expression carries a card value: wipe it after use.
-    let expression = zeroize::Zeroizing::new(script.expression()?);
+    let expression = script.expression()?;
     let response = tab
         .cdp
         .evaluate_in_world(session, world, &expression)
@@ -635,8 +635,13 @@ impl Discovery {
         }
         let (facts_session, main_world, mut facts) = candidates.remove(0);
         facts.origin = top_origin.context("Missing merchant origin")?;
+        // The cardholder name may stay on the merchant's own page; any other
+        // frame must be a reviewed payment host, as for the card itself.
         if frames.iter().any(|frame| {
-            frame.fields.iter().any(|field| field.kind != "name")
+            frame
+                .fields
+                .iter()
+                .any(|field| field.kind != "name" || frame.origin != facts.origin)
                 && !provider_hosts_card_fields(&frame.origin, &facts.origin, {
                     #[cfg(test)]
                     {
@@ -3172,7 +3177,8 @@ pub(crate) mod tests {
             <div><div>Nombres *</div><input value='Synthetic'></div>
             <div><div>Correo *</div><input value='fixture@example.com'></div><input>
             <div><div>Confirma correo</div><input autocomplete='cc-csc' value='fixture@example.com'></div>
-            <input autocomplete='cc-number' value='4242'><p>Total USD 3.99</p><button>Pay</button>";
+            <input autocomplete='cc-number' value='4242'><input name='cardnumber' value='4242424242424242'>
+            <p>Total USD 3.99</p><button>Pay</button>";
         let browser = browser().await;
         let (url, server) = fixture(html.into()).await;
         let tab = open(&browser, url).await;

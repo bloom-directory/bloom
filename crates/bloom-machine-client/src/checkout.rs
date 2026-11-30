@@ -1,4 +1,4 @@
-use bloom_checkout_api::{BrowseResponse, HistoryEntry, Request, Status};
+use bloom_checkout_api::{BrowseResponse, HistoryEntry, Refusal, Request, Status};
 use serde_json::Value;
 use std::{path::PathBuf, time::Duration};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -88,15 +88,7 @@ struct BrowseError {
     error: String,
 }
 
-#[derive(serde::Deserialize)]
-#[serde(tag = "error_code", rename_all = "snake_case", deny_unknown_fields)]
-enum CheckoutRefusal {
-    Blocked { operation_id: String },
-    FormErrors,
-    IdUsed,
-    BlankPage,
-}
-
+/// Checkout's refusal, re-worded here. Only a 64-hex operation ID is echoed.
 fn checkout_refusal(line: &str) -> Option<String> {
     let value: Value = serde_json::from_str(line).ok()?;
     let fields = value.as_object()?;
@@ -108,23 +100,16 @@ fn checkout_refusal(line: &str) -> Option<String> {
     if fields.len() != expected {
         return None;
     }
-    match serde_json::from_value::<CheckoutRefusal>(value).ok()? {
-        CheckoutRefusal::Blocked { operation_id }
-            if operation_id.len() == 64
-                && operation_id
+    match serde_json::from_value::<Refusal>(value).ok()? {
+        Refusal::Blocked { operation_id }
+            if operation_id.len() != 64
+                || !operation_id
                     .bytes()
                     .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) =>
         {
-            Some(format!(
-                "{operation_id}: payment result unknown. Ask the person to check it: request a take-over with \"resolves\": \"{operation_id}\""
-            ))
+            None
         }
-        CheckoutRefusal::FormErrors => {
-            Some("The page shows form errors; fix them before payment".into())
-        }
-        CheckoutRefusal::IdUsed => Some("Operation ID already used; check its status".into()),
-        CheckoutRefusal::BlankPage => Some("Open a shop page before requesting a take-over".into()),
-        _ => None,
+        refusal => Some(refusal.to_string()),
     }
 }
 
@@ -170,6 +155,16 @@ mod tests {
         assert!(
             checkout_refusal("{\"error_code\":\"blocked\",\"operation_id\":\"private\"}").is_none()
         );
+        // Checkout serializes the same type the agent's text comes from.
+        for refusal in [
+            Refusal::FormErrors,
+            Refusal::IdUsed,
+            Refusal::PrivateViewBusy,
+            Refusal::NotResolvable,
+        ] {
+            let line = serde_json::to_string(&refusal).unwrap();
+            assert_eq!(checkout_refusal(&line), Some(refusal.to_string()));
+        }
     }
 
     async fn response(value: &'static str, uid: u32) -> Result<Value, String> {

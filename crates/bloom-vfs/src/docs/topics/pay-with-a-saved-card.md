@@ -38,10 +38,11 @@ Write `checkout/browse/<slot>/in.json`, then read `out.json` (kept five
 minutes). Reuse the slot. Actions: `open` + `url`, `snapshot`, `back`,
 `click` + `element_ref`, `type` + `element_ref` + `text`, `select` +
 `element_ref` + `value`. Do the browsing, signup forms and configuration
-yourself. Pay buttons and card and password fields are always refused; the
-person handles those in a take-over or a payment. After the person signs in,
-keep going in their account; never press a control that places an order or
-charges, even when it is not labelled Pay.
+yourself. Card and password fields and recognised Pay or order buttons are
+refused; the person handles those in a take-over or a payment. Bloom blocks
+only labels it recognises. After the person signs in, keep going in their
+account; never press a control that places an order or charges, whatever its
+label.
 
 - Take a fresh snapshot after every action; refs expire. Pages load in
   stages: if a control is missing or the page changed, snapshot again before
@@ -107,8 +108,9 @@ Any interaction may charge a shop-saved method, so the result remains
 block later payments at the shop. An untouched
 view can return as `returned`. Shopping restarts on a blank page, without the
 page they left. A sign-in closes the view by itself once its password and
-code fields are done, and keeps the person signed in; you then see
-signed-in pages. Ask for the whole signup or login in one take-over.
+code fields are done. It stays signed in only if the person ticks "Keep me
+signed in"; you then see signed-in pages. Ask for the whole signup or login
+in one take-over.
 If a shop needs a login to browse, say so in `agent_description`. Reopen the
 shop and recheck the basket.
 The first cardless take-over enrolls a passkey without requiring a saved card
@@ -125,7 +127,7 @@ bank charge.
 | `requested`, `preparing`, `awaiting_approval`, `release_started` | The request is in progress. Read status; do not submit another payment. |
 | `restart_cancelling` | Checkout restarted and is reconciling the old approval with Broker. Wait for a definite result; do not request another payment. Checkout remains unavailable while Broker cannot confirm the outcome. |
 | `declined` | A merchant page reported a decline. Have the person check before another checkout. |
-| `filled`, `submitted` | Payment details were filled or a submission was attempted; neither proves payment. The shop remains blocked until the result is checked. |
+| `filled`, `submitted` | Payment details were filled or a submission was attempted; neither proves payment. Bloom refuses another checkout at that shop. |
 | `needs_input` | The page wants more input; payment may already be submitted. The person finishes in the private view. Optional wallet signup can add fields: complete or decline it there. |
 | `partially_filled`, `disclosure_unknown`, `uncertain` | Unknown whether money moved. Bloom refuses another checkout at that shop. A take-over with `"resolves": "<id>"` lets the person inspect it; Done alone does not clear uncertainty, and checking the confirmation box before clicking Done unblocks the shop. |
 | `manual_required`, `human_control` | The person must continue in the private view. |
@@ -155,6 +157,9 @@ When preparation falls back to the person, `reason` says why:
   The person pays privately, or choose another seller.
 
 If the same reason repeats on an unchanged page, use a take-over.
+`failed_before_release` without `reason` means no approval was prepared, for
+example for an unknown card or while another approval is open. Fix or cancel
+that, then retry once.
 
 - Cancel before release by writing the request's `cancel` file.
 - A lost private tab: read `status.json` and send `view_url`. It reopens only

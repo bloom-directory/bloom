@@ -164,10 +164,11 @@ Every session refuses three things: a control with payment wording, a card
 field and a password field. The person handles those in a take-over or an
 approved payment.
 
-A take-over that sees password or code fields done closes by itself and keeps
-the browsing context: cookies, storage and the signed-in page. The person can
-also choose "Close and stay signed in". Either way Machine then reads and acts
-on signed-in pages, which show the person's name, addresses and orders; the
+A take-over that sees password or one-time-code fields done closes by itself,
+unless the person already used a saved traveler or card there. It keeps the
+browsing context (cookies, storage and the signed-in page) only if the person
+ticked "Keep me signed in"; the box starts unticked. Machine then reads and
+acts on signed-in pages, which show the person's name, addresses and orders; the
 private view says so before the person chooses. A payment cancelled before
 approval also keeps the sign-in. Every other handback, and every handback
 after saved traveler values were filled, discards the context and resumes in
@@ -203,8 +204,11 @@ IPv4 address they embed. Two Checkout options change this:
   `64:ff9b:1::/96`. Repeat it for each prefix. Lengths 32, 40, 48, 56, 64 and
   96 are accepted. Addresses inside are judged by their embedded IPv4.
 
-Set both on an IPv6-only host behind NAT64. Add them to Checkout's command
-line in its systemd unit or launchd plist.
+Set both on an IPv6-only host behind NAT64. Every install rewrites Checkout's
+systemd unit and launchd plist. On Linux, put the options in a drop-in under
+`/etc/systemd/system/bloom-checkout@<uid>.service.d/` that clears
+`ExecStart=` and repeats it with them. macOS has no persistent setting: add
+them to the plist again after each install.
 
 ## Durable states and recovery
 
@@ -254,7 +258,6 @@ different operation IDs. Nothing persists a PRF output, CVC, or reusable grant.
 ## Limits
 
 - Card ceremonies share Broker's anonymous quota of four per five minutes.
-- Take-over and site payment need the card passkey, so one card must be saved.
 - The private view is local; phone take-over needs a remote surface.
 - Direct airline booking depends on the site's browser acceptance. Agency
   fallback depends on a listed seller offering the selected itinerary; it
