@@ -95,8 +95,8 @@ jobs:
     runs-on: ubuntu-latest
     env:
       # Candidate fixtures are separate from the immutable shipped catalog.
-      PHASE1_POLYMARKET_REF: ff9590c1bda4a8b0eebfde104a86f19580672cc6
-      PHASE1_GASLESS_REF: 5ffb9c14a4632ef7b59498e6aee217199bdf1c53
+      PHASE1_POLYMARKET_REF: 38eaf97c49cc589d0ed782e62c3db8a6064f4864
+      PHASE1_GASLESS_REF: 272591535b5ac6c9a19b3ab3a9a1eb68fd8b067e
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
       - name: Read shipped signing package revisions
