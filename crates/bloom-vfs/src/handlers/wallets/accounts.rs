@@ -572,8 +572,8 @@ impl WalletsHandler {
                 )
             }
             Err(error) => (
-                serde_json::json!({"status": "failed", "error": error}),
-                Err(HandlerError::backend(error)),
+                serde_json::json!({"status": "failed", "error": error.to_string()}),
+                Err(error),
             ),
         };
         if let Some(fields) = status.as_object_mut() {
@@ -905,8 +905,10 @@ impl WalletsHandler {
         Ok(read)
     }
 
-    /// Fence batch confirmation to the selected account, as single-item controls do.
-    pub async fn require_outbox_account(
+    /// Admit an entry to a batch confirmation only where its own `confirm`
+    /// would be admitted: under the selected account, and not an entry its
+    /// Petal must confirm.
+    pub async fn require_batch_child(
         &self,
         wallet: &str,
         number: u32,
@@ -926,7 +928,7 @@ impl WalletsHandler {
                 "account {number}/outbox/{id}"
             )));
         }
-        Ok(())
+        self.require_direct_confirm_allowed(wallet, number, chain, id)
     }
 
     pub(super) async fn lookup_account(
@@ -1644,6 +1646,27 @@ impl WalletsHandler {
                 let mut file = open_regular_outbox_artifact(&entry.dir, fname)?;
                 let mut bytes = Vec::new();
                 std::io::Read::read_to_end(&mut file, &mut bytes)?;
+                // The stored plan says to write this entry's `confirm`, which
+                // refuses an entry its Petal must confirm.
+                let petal = (fname == "plan.md")
+                    .then(|| self.confirming_petal(&entry))
+                    .flatten();
+                if let Some((petal, can_confirm)) = &petal {
+                    let section = b"\n## Confirm\n";
+                    if let Some(at) = bytes.windows(section.len()).position(|w| w == section) {
+                        bytes.truncate(at + 1);
+                    }
+                    let control = format!(
+                        "wallets/{wallet}/{number}/chains/{chain}/outbox/pending/{id}/confirm"
+                    );
+                    bytes.extend_from_slice(
+                        format!(
+                            "\n## Confirm\n\n{}\n",
+                            crate::handlers::outbox::confirm_through(petal, *can_confirm, &control)
+                        )
+                        .as_bytes(),
+                    );
+                }
                 // A write can only fail with an error code on a mount, so the
                 // plan says where the owner approves once they were asked.
                 let mut link = None;
@@ -1682,11 +1705,18 @@ impl WalletsHandler {
                         .as_bytes(),
                     );
                 } else if let Some(link) = link {
+                    let retry = match &petal {
+                        Some((petal, _)) => format!(
+                            "Once they have approved, confirm again {}.",
+                            crate::handlers::outbox::through_staging_petal(petal)
+                        ),
+                        None => {
+                            "Write `y` to `confirm` again: it sends once they have approved.".into()
+                        }
+                    };
                     bytes.extend_from_slice(
-                        format!(
-                            "\n## Approval\n\nThe owner was asked: {link}\nWrite `y` to `confirm` again: it sends once they have approved.\n"
-                        )
-                        .as_bytes(),
+                        format!("\n## Approval\n\nThe owner was asked: {link}\n{retry}\n")
+                            .as_bytes(),
                     );
                 }
                 Ok(bytes)

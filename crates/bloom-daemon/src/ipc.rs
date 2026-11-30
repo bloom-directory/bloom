@@ -456,7 +456,9 @@ fn is_account_zero(account: &u32) -> bool {
     *account == 0
 }
 
-pub type BatchConfirmFuture<'a> = Pin<Box<dyn Future<Output = Result<Value, String>> + Send + 'a>>;
+/// A refusal stays typed; any other failure is `HandlerError::Backend`.
+pub type BatchConfirmFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<Value, HandlerError>> + Send + 'a>>;
 
 /// Narrow Machine-local execution seam for the CLI batch command. This is
 /// deliberately separate from the VFS and from the authenticated triad wire:
@@ -1294,7 +1296,8 @@ impl IpcServer {
                 };
                 match service.confirm_batch(request).await {
                     Ok(result) => Response::ok(id, result),
-                    Err(error) => Response::err(id, -32000, error),
+                    Err(HandlerError::Backend(error)) => Response::err(id, -32000, error),
+                    Err(error) => map_handler_err(id, error),
                 }
             }
             "sign_hash" => Response::err(
@@ -3074,6 +3077,9 @@ allowed = ["bloom:vfs.read"]
     impl BatchConfirmationService for MockBatchConfirmation {
         fn confirm_batch<'a>(&'a self, request: BatchConfirmIpcRequest) -> BatchConfirmFuture<'a> {
             Box::pin(async move {
+                if request.txs.iter().any(|tx| tx == "base:refused") {
+                    return Err(HandlerError::Refused("confirm it through its Petal".into()));
+                }
                 Ok(json!({
                     "wallet": request.wallet,
                     "txs": request.txs,
@@ -4331,6 +4337,19 @@ summary = "Demo app used by IPC tests."
         assert_eq!(result["signer_receipt_digest"], "signer-receipt");
         assert_eq!(result["broker_receipt_digest"], "broker-receipt");
         assert_eq!(result["txs"], json!(["base:first", "base:second"]));
+
+        // A refused child keeps its class.
+        let refused = server
+            .dispatch(Request {
+                jsonrpc: "2.0".into(),
+                id: json!(2),
+                method: "confirm_batch".into(),
+                params: json!({"wallet": "minnow", "txs": ["base:refused"], "text": "y"}),
+            })
+            .await
+            .error
+            .unwrap();
+        assert_eq!(refused.code, -32007, "{}", refused.message);
     }
 
     #[tokio::test]

@@ -63,6 +63,18 @@ pub fn restage_through(petal: &str) -> String {
     )
 }
 
+/// Why an entry `petal` must confirm is not sent through its own `confirm`
+/// (the full path `control`), and what to do instead.
+pub fn confirm_through(petal: &str, can_confirm: bool, control: &str) -> String {
+    if can_confirm {
+        format!(
+            "{petal} staged this entry and confirms it itself: confirm it through {petal} (see its README), not with {control}. Write `cancel` to {control} to discard it."
+        )
+    } else {
+        format!("{} Its `confirm` is {control}.", restage_through(petal))
+    }
+}
+
 const STATES: &[&str] = &["pending", "sent", "failed"];
 const ACTION_FILES: &[&str] = &[
     "intent.json",
