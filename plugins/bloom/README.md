@@ -24,8 +24,8 @@ or in Codex with
 ## What it runs
 
 - `bloom vfs cat` and `bloom vfs ls`, or `cat` on the mounted `~/bloom`
-  directory, to read Bloom's operating guide (`/AGENTS.md`) and pending actions
-  (`/next.md`).
+  directory, to read Bloom's operating guide (`/AGENTS.md`), which ends with
+  pending actions.
 - Other `bloom` commands and file writes that the mounted guide describes,
   when the user asks for an action.
 

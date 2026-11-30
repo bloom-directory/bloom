@@ -21,7 +21,7 @@ unless the user asks for code.
 Run this first. It prints the operating contract and pending actions:
 
 ```sh
-if command -v bloom >/dev/null; then bloom vfs cat /AGENTS.md && bloom vfs cat /next.md; else cat ~/bloom/AGENTS.md ~/bloom/next.md; fi
+if command -v bloom >/dev/null; then bloom vfs cat /AGENTS.md; else cat ~/bloom/AGENTS.md; fi
 ```
 
 Bloom is a directory, usually mounted at `~/bloom` (or `/bloom`,
