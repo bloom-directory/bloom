@@ -134,6 +134,8 @@ const PROVIDER_FIELD_ORIGINS: &[&str] = &[
     "https://frontend-payments.payment-prod.etraveligroup.net",
     // Jetabroad number/CVC frames, observed 2026-10-24; Spreedly's documented iframe SDK origin.
     "https://core.spreedly.com",
+    // Tiendanube's card frame (Pago Nube), observed on emelint.com.ar's payment step 2026-11-30.
+    "https://checkout-security.ms.tiendanube.com",
 ];
 
 /// Provider-hosted checkout pages whose own document holds the card fields.
@@ -3195,6 +3197,46 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn tiendanube_card_form_names_its_currency_and_document_fields() {
+        // Shaped like Tiendanube's payment step: no page language, the
+        // currency in its state script, and identity fields whose ids say
+        // "cardHolder".
+        let page = |state: &str| {
+            format!(
+                "<!doctype html><html><script type='application/json' id='nube-sdk-state'>{state}</script>
+            <table><tr><td>Total</td><td>$141.529,98</td></tr></table>
+            <label>Número de tarjeta<input id='payment.creditCard.cardNumber' autocomplete='cc-number'></label>
+            <label>Titular de tarjeta<input id='payment.creditCard.cardHolderName' autocomplete='cc-name'></label>
+            <label>Vencimiento (MM/AA)<input autocomplete='cc-exp'></label>
+            <label>CVV<input autocomplete='cc-csc'></label>
+            <label>Tipo de documento<select id='payment.creditCard.cardHolderIdType'><option>DNI</option></select></label>
+            <label>Documento del titular<input id='payment.creditCard.cardHolderIdNumber' value='20123456'></label>
+            <button>Realizar pedido</button></html>"
+            )
+        };
+        let browser = browser().await;
+        let (url, server) = fixture(page(r#"{"store":{"currency":"ARS"}}"#)).await;
+        let tab = open(&browser, url).await;
+        let discovery = Discovery::read(&tab).await.unwrap();
+        assert_eq!(discovery.facts.total_minor, 14152998);
+        assert_eq!(discovery.facts.currency, "ARS");
+        let kinds: Vec<_> = discovery.frames[0]
+            .fields
+            .iter()
+            .map(|f| f.kind.as_str())
+            .collect();
+        assert_eq!(kinds, ["number", "name", "expiry", "cvc"]);
+        browser.return_control().await.unwrap();
+        server.abort();
+        // Without the store's currency a bare "$" stays unreadable.
+        let (url, server) = fixture(page("{}")).await;
+        let tab = open(&browser, url).await;
+        assert!(Discovery::read(&tab).await.is_err());
+        browser.return_control().await.unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn spanish_card_form_captioned_beside_its_fields_is_supported() {
         // Shaped like an airline's own payment page: no autocomplete, captions in divs.
         let html = "<!doctype html><html lang='es-AR'><h1>Pago</h1><p>Total $371.805,17</p>
@@ -3537,6 +3579,23 @@ pub(crate) mod tests {
             .map_err(|e| format!("{e:#}"));
         eprintln!("FILL {fill:?} {filled:?}");
         tokio::time::sleep(Duration::from_secs(2)).await;
+        if discovery.hosted.is_none() {
+            // Any other shop: show what each card document holds after the fill.
+            for frame in &discovery.frames {
+                let state = evaluate(&tab, &frame.session, frame.world, "(()=>[...document.querySelectorAll('input,select')].filter(e=>e.getClientRects().length&&e.type!=='radio').map(e=>[e.name||e.id,e.tagName==='SELECT'?e.selectedOptions[0]?.text.trim():e.value.length,e.getAttribute('aria-invalid')]))()".into()).await;
+                eprintln!(
+                    "AFTER FILL {} {:?}",
+                    frame.origin,
+                    state.map(|v| v.to_string())
+                );
+            }
+            eprintln!(
+                "RECHECK AFTER FILL {:?}",
+                discovery.recheck(&tab).await.map_err(|e| format!("{e:#}"))
+            );
+            browser.return_control().await.unwrap();
+            return;
+        }
         eprintln!("AFTER FILL {}", form("(()=>Object.fromEntries(['number','expiry','cvc','name','email','postalCode','linkMobilePhone'].map(n=>{const e=document.querySelector(`input[name=${n}]`);return [n,e?{len:e.value.length,invalid:e.getAttribute('aria-invalid'),shown:!!e.getClientRects().length}:null]})))()").await.unwrap());
         eprintln!(
             "RECHECK AFTER FILL {:?}",

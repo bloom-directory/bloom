@@ -17,6 +17,12 @@
     for (const script of document.querySelectorAll('script[type="application/ld+json"]')) {
       for (const match of script.textContent.matchAll(/"priceCurrency"\s*:\s*"([A-Za-z]{3})"/g)) codes.add(match[1].toUpperCase());
     }
+    // Tiendanube checkouts set no page language; the store's currency is in
+    // the checkout's own state (seen on emelint.com.ar, 2026-11-30).
+    try {
+      const code = JSON.parse(document.getElementById('nube-sdk-state')?.textContent || 'null')?.store?.currency;
+      if (typeof code === 'string') codes.add(code.toUpperCase());
+    } catch {}
     // Ovago states the currency separately from its bare-dollar total.
     for (const match of document.body.innerText.matchAll(/^Prices quoted in ([A-Z]{3}) incl\. taxes and fees[ \t]*$/gm)) codes.add(match[1]);
     return codes;

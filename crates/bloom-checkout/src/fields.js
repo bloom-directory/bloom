@@ -27,6 +27,9 @@
     if (/expir.*month|month.*expir|vencimiento.*mes|mes.*vencimiento|^mes$/.test(label)) return 'month';
     if (/expir.*year|year.*expir|vencimiento.*ano|ano.*vencimiento|^ano$/.test(label)) return 'year';
     if (/expir|mm.?\/.?(yy|aa)|vencimiento|fecha de expiracion/.test(label)) return 'expiry';
+    // The cardholder's identity document is not the cardholder's name
+    // (Tiendanube: "Documento del titular", id cardHolderIdNumber).
+    if (/documento|\bdni\b|\bcuit\b|cardholderid/.test(label)) return null;
     if (/cardholder|name.?on.?card|titular|nombre (impreso|como figura|en la tarjeta)|\bten chu the\b/.test(label)) return 'name';
     return null;
   };
