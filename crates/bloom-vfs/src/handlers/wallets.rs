@@ -2474,10 +2474,12 @@ impl WalletsHandler {
             .await
     }
 
-    /// Refuse a direct `confirm` of a pending entry whose staging Petal
-    /// confirms its entries itself: that Petal rechecks its quote and venue
-    /// when it confirms, and a direct confirm would skip those checks.
-    /// Petals that only stage (Safe, for one) keep the direct confirm.
+    /// Refuse a direct `confirm` or `replace` of a pending, unsigned entry
+    /// that a Petal staged, unless that Petal's package is known to only
+    /// stage (Safe, for one). A Petal that confirms its own entries rechecks
+    /// its quote and venue when it confirms; a direct write would skip those
+    /// checks. A package that can no longer be read fails closed. An entry
+    /// that may already be signed keeps the direct write, so it can recover.
     pub fn require_direct_confirm_allowed(
         &self,
         wallet: &str,
@@ -2498,17 +2500,30 @@ impl WalletsHandler {
         else {
             return Ok(());
         };
-        let petals = self.account_petals.read().clone();
-        if entry.state != OutboxState::Pending
-            || !petals.is_some_and(|petals| {
-                petals.package_confirms_outbox(&origin.petal_digest) == Some(true)
-            })
-        {
+        if entry.state != OutboxState::Pending {
             return Ok(());
         }
-        Err(HandlerError::Refused(format!(
-            "the {name} Petal staged this entry and confirms it itself; write confirm through petals/{name}/ (see its README), or write cancel here to discard it"
-        )))
+        let petals = self.account_petals.read().clone();
+        let confirms = petals
+            .as_ref()
+            .and_then(|petals| petals.package_confirms_outbox(&origin.petal_digest));
+        let outbox = &self.tx_engine.outbox;
+        if confirms == Some(false) || outbox.possibly_signed(&entry, &outbox.batch_index()) {
+            return Ok(());
+        }
+        let installed = petals.and_then(|petals| petals.installed_package(name));
+        let cancel = format!("write cancel to pending/{id}/confirm");
+        Err(HandlerError::Refused(
+            if confirms.is_some() && installed.as_deref() == Some(origin.petal_digest.as_str()) {
+                format!(
+                    "the {name} Petal staged this entry and confirms it itself; write confirm through petals/{name}/ (see its README), or {cancel} to discard it"
+                )
+            } else {
+                format!(
+                    "the {name} Petal package that staged this entry is no longer installed, so its checks cannot run; {cancel}, then stage it again through petals/{name}/"
+                )
+            },
+        ))
     }
 
     async fn require_outbox_petal_eligibility_for_action(
@@ -5220,6 +5235,9 @@ impl WalletsHandler {
                 } else {
                     first_confirm_line(confirm_text)
                 };
+                // A refusal is final, so it neither replaces nor records
+                // recovery guidance.
+                self.require_direct_confirm_allowed(wallet, chain, id)?;
                 let entry_dir = self
                     .tx_engine
                     .outbox
@@ -5228,7 +5246,6 @@ impl WalletsHandler {
                     .dir;
                 clear_confirm_error(&entry_dir);
                 let result = async {
-                    self.require_direct_confirm_allowed(wallet, chain, id)?;
                     self.require_outbox_petal_eligibility(wallet, chain, id)
                         .await?;
                     self.tx_engine
@@ -5313,6 +5330,7 @@ impl WalletsHandler {
                 )
                 .map_err(err_be)?
                 .expect("complete fee pair");
+                self.require_direct_confirm_allowed(wallet, chain, id)?;
                 self.require_outbox_petal_eligibility_for_action(wallet, chain, id, true)
                     .await?;
                 self.tx_engine
@@ -6831,7 +6849,9 @@ mod tests {
     }
 
     /// Installed packages by whether they confirm their own outbox entries.
-    struct ConfirmingPackages(Vec<String>);
+    /// Package hashes and whether each confirms its own entries; any other
+    /// hash cannot be read.
+    struct ConfirmingPackages(Vec<(String, bool)>);
 
     #[async_trait]
     impl AccountPetalMount for ConfirmingPackages {
@@ -6849,11 +6869,14 @@ mod tests {
         ) -> Result<(), HandlerError> {
             Ok(())
         }
-        fn installed_package(&self, _: &str) -> Option<String> {
-            None
+        fn installed_package(&self, petal: &str) -> Option<String> {
+            (petal == "pendle").then(|| "ab".repeat(32))
         }
         fn package_confirms_outbox(&self, package_hash: &str) -> Option<bool> {
-            Some(self.0.iter().any(|hash| hash == package_hash))
+            self.0
+                .iter()
+                .find(|(hash, _)| hash == package_hash)
+                .map(|(_, confirms)| *confirms)
         }
     }
 
@@ -6888,33 +6911,62 @@ mod tests {
         let pendle = "ab".repeat(32);
         seed("0001-pendle", "pendle", &pendle);
         seed("0002-safe", "safe", &"cd".repeat(32));
+        // Staged by a Pendle package that an upgrade has since removed.
+        seed("0003-old-pendle", "pendle", &"ef".repeat(32));
+        // Its signing request was dispatched, so only a confirm can recover it.
+        seed("0004-signing", "pendle", &pendle);
+        let signing = f
+            .handler
+            .tx_engine
+            .outbox
+            .read(w, "anvil", "0004-signing")
+            .unwrap();
+        std::fs::write(
+            signing.dir.join(bloom_tx::outbox::SIGNING_STATE_FILE),
+            br#"{"sign_dispatched":true,"action_id":"31337:0004-signing:confirm"}"#,
+        )
+        .unwrap();
         f.handler
-            .set_account_petals(Arc::new(ConfirmingPackages(vec![pendle])));
+            .set_account_petals(Arc::new(ConfirmingPackages(vec![
+                (pendle.clone(), true),
+                ("cd".repeat(32), false),
+            ])));
         let control =
             |id: &str, file: &str| vfs(format!("/{w}/0/chains/anvil/outbox/pending/{id}/{file}"));
 
-        for file in ["confirm", "confirm.override"] {
-            let refused = f
-                .handler
-                .write(&control("0001-pendle", file), b"y")
-                .await
-                .unwrap_err();
+        let fees = br#"{"max_fee_per_gas":"1000","max_priority_fee_per_gas":"100"}"#;
+        for (id, file, body, says) in [
+            ("0001-pendle", "confirm", &b"y"[..], "confirms it itself"),
+            (
+                "0001-pendle",
+                "confirm.override",
+                b"y",
+                "confirms it itself",
+            ),
+            ("0001-pendle", "replace", fees, "confirms it itself"),
+            ("0003-old-pendle", "confirm", b"y", "no longer installed"),
+        ] {
+            let refused = f.handler.write(&control(id, file), body).await.unwrap_err();
             assert!(
                 matches!(&refused, HandlerError::Refused(reason)
-                    if reason.contains("the pendle Petal staged this entry")
-                        && reason.contains("through petals/pendle/")
-                        && reason.contains("write cancel here")),
-                "{file}: {refused:?}"
+                    if reason.contains(says)
+                        && reason.contains("petals/pendle/")
+                        && reason.contains(&format!("write cancel to pending/{id}/confirm"))),
+                "{id}/{file}: {refused:?}"
+            );
+            let entry = f.handler.tx_engine.outbox.read(w, "anvil", id).unwrap();
+            assert!(
+                !entry.dir.join(CONFIRM_ERROR_FILE).exists(),
+                "a refusal records no retry guidance"
             );
         }
-        let allowed = f
-            .handler
-            .write(&control("0002-safe", "confirm"), b"y")
-            .await;
-        assert!(
-            !matches!(allowed, Err(HandlerError::Refused(_))),
-            "a Petal that only stages keeps the direct confirm: {allowed:?}"
-        );
+        for id in ["0002-safe", "0004-signing"] {
+            let allowed = f.handler.write(&control(id, "confirm"), b"y").await;
+            assert!(
+                !matches!(allowed, Err(HandlerError::Refused(_))),
+                "{id} keeps the direct confirm: {allowed:?}"
+            );
+        }
         f.handler
             .write(&control("0001-pendle", "confirm"), b"cancel")
             .await

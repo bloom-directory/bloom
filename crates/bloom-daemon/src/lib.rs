@@ -3756,7 +3756,7 @@ impl ipc::BatchConfirmationService for CanonicalBatchConfirmation {
                     .map_err(|error| error.to_string())?;
                 self.wallets
                     .require_direct_confirm_allowed(&request.wallet, chain_name, id)
-                    .map_err(|error| error.to_string())?;
+                    .map_err(|error| format!("{reference}: {error}"))?;
                 self.wallets
                     .require_outbox_petal_eligibility(&request.wallet, chain_name, id)
                     .await
