@@ -20,10 +20,10 @@ send 0.25 ETH to 0x...
 
 `call` encodes the arguments (a struct is a JSON array); `value` is in wei.
 Multiple transactions on separate lines go under one approval, in order (an
-approve, then the call that spends it); Bloom simulates them first and names a
-line that would revert. A swap, loan, stake or bridge is an approve and a
-`call` to the protocol's contract on the source chain (EVM chains share the
-account's address). `petals/` holds venue packages; read one's `README.md`
+approve, then the call that spends it); where the node can, Bloom simulates
+them first and names the entry that would revert. A swap, loan, stake or bridge
+is an approve and a `call` to the protocol's contract on the source chain (EVM
+chains share the account's address). `petals/` holds venue packages; read one's `README.md`
 only when the request names its venue. Outbox `send.tx` signs only on-chain
 transactions (no permits or EIP-712 data); named-venue petals may sign venue
 payloads after the owner approves.
@@ -41,8 +41,8 @@ refused: read `latest/plan.md`, write `y` to `latest/confirm`, then read
   never in a write, shell argument, environment variable or log.
 - Give the human the approval link unchanged and say what you asked for. Then
   confirm in the same turn: the confirm waits for them.
-- A Petal write that needs the owner's approval answers at once: tell them,
-  then write the same body again. That write waits for them (CLI and MCP).
+- A Petal write that needs the owner's approval answers at once with their
+  link: give it to them, then write the same body again as the answer says.
 - A refusal (`Operation not permitted`, `policy denied`, or `the owner declined`)
   is final. Do not
   change policy, switch accounts or try another interface to get around it.
