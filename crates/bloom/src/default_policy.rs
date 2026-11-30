@@ -165,7 +165,7 @@ pub(crate) fn persona_message(persona: Option<&PersonaConfig>) -> String {
     }
 }
 
-/// What the persona chosen during onboarding adds to `main`'s default
+/// What the persona chosen during onboarding adds to a wallet's default
 /// policy: for Degen, ERC-20 transfers to any recipient on the configured
 /// Ethereum and Polygon chains. Machine adds the same destinations to its
 /// first Petal proposal, and sets the standing approval lifetime every
@@ -541,13 +541,13 @@ pub(crate) async fn advance_default_policy(
     let config = bloom_proto::Config::load(&daemon.home.config_path())
         .with_context(|| format!("read {wallet}'s setup"))?;
     let mut request = default_policy_request(daemon, config.setup.wallet(wallet))?;
-    if wallet == DEFAULT_POLICY_WALLET {
-        request.destinations.extend(persona_destinations(&config)?);
-        request.standing = config
-            .persona
-            .as_ref()
-            .is_some_and(|p| p.preset != PersonaPreset::Custodian);
-    }
+    // The persona is one profile for Machine, and `wallet persona set` names
+    // any wallet, so it widens whichever wallet's policy is proposed.
+    request.destinations.extend(persona_destinations(&config)?);
+    request.standing = config
+        .persona
+        .as_ref()
+        .is_some_and(|p| p.preset != PersonaPreset::Custodian);
     if request.petals.is_empty()
         && request.not_installed.is_empty()
         && request.destinations.is_empty()

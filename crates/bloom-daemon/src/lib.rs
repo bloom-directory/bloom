@@ -4395,15 +4395,15 @@ fn saved_default_policy_setup(
         ))
     })?;
     let mut setup = default_policy_setup(store, config.setup.wallet(wallet))?;
-    if wallet == bloom_proto::config::DEFAULT_POLICY_WALLET
-        && let Some(persona) = config.persona.as_ref()
-    {
+    // The persona is one profile for Machine and `wallet persona set` names
+    // any wallet, so it widens every wallet's first proposal, not only main's.
+    if let Some(persona) = config.persona.as_ref() {
         persona_default_policy(&config, persona.preset, &mut setup)?;
     }
     Ok(setup)
 }
 
-/// What the persona chosen during onboarding adds to the main wallet's first
+/// What the persona chosen during onboarding adds to a wallet's first
 /// proposal: standing token allowances for every persona but Custodian, and
 /// for Degen, ERC-20 transfers to any recipient on the configured Ethereum
 /// and Polygon chains.
@@ -7438,6 +7438,25 @@ mod tests {
             bloom_vfs::handlers::DefaultPolicySetup::default(),
             "another wallet's setup is not main's"
         );
+        // A persona widens whichever wallet is proposed, not only main.
+        config.persona = Some(bloom_proto::persona::PersonaConfig::suggested(
+            bloom_proto::persona::PersonaPreset::Degen,
+        ));
+        config.save(&path).unwrap();
+        let setup = saved_default_policy_setup(&store, &path, "trading").unwrap();
+        assert!(setup.standing_allowances);
+        let any_recipient: Vec<_> = setup
+            .destinations
+            .iter()
+            .filter(|d| d.destination == bloom_broker_api::ERC20_ANY_RECIPIENT)
+            .map(|d| d.chain.as_str().to_owned())
+            .collect();
+        let configured: Vec<_> = [1, 137]
+            .into_iter()
+            .filter(|id| config.chains.values().any(|c| c.chain_id == *id))
+            .map(|id| format!("evm-{id}"))
+            .collect();
+        assert_eq!(any_recipient, configured);
         std::fs::write(&path, "not toml").unwrap();
         assert!(saved_default_policy_setup(&store, &path, "trading").is_err());
     }
