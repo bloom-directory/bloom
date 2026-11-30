@@ -253,6 +253,11 @@ mod tests {
             bloom_tx::intent_parser::parse(&body.replace("0x...", to))
                 .unwrap_or_else(|error| panic!("{line}: {error}"));
         }
+        let solana = include_str!("../docs/outbox-solana.md");
+        let (_, body) = solana.split_once("```json\n").expect("a json block");
+        let body = body.split_once("```").expect("closed").0;
+        serde_json::from_str::<bloom_solana_tx::SolanaTransferIntent>(body)
+            .unwrap_or_else(|error| panic!("{body}: {error}"));
     }
 
     #[tokio::test]
