@@ -163,7 +163,7 @@ impl std::fmt::Display for Refusal {
                 "Another checkout is open in the private view; wait until the person closes it",
             ),
             Self::NotResolvable => f.write_str(
-                "\"resolves\" needs a take-over without card_id, naming a closed card or site checkout whose result is unknown; read its status",
+                "\"resolves\" needs a take-over without card_id, naming a card or site checkout whose result is unknown and whose private view is closed; read its status",
             ),
         }
     }

@@ -3907,7 +3907,7 @@ mod tests {
             .await
             .unwrap_err()
             .to_string();
-        assert!(refused.contains("Only a take-over"), "{refused}");
+        assert!(refused.contains("needs a take-over"), "{refused}");
         let unapproved = service
             .request(Request::Checkout {
                 operation_id: "2".repeat(64),
