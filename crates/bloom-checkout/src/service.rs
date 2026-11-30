@@ -315,7 +315,7 @@ struct PrivateCheckout {
     /// submission, no page text can make the checkout paid or booked.
     submitted: bool,
     /// Whether the person chose to keep the browser context signed in when
-    /// this view closes. Always starts false.
+    /// this view closes. Starts true unless saved traveler values were used.
     stay_signed_in: bool,
     /// Earlier unresolved payment the person is inspecting in this take-over.
     resolves: Option<String>,
@@ -781,8 +781,12 @@ impl CheckoutService {
                                 approved: false,
                                 manual_submission: false,
                                 submitted: false,
-                                // Only the person keeps a session, by ticking the box.
-                                stay_signed_in: false,
+                                // Signing in again for every step costs the
+                                // person more than doing the shopping
+                                // themselves, so the session is kept unless
+                                // they untick the box. Saved traveler values
+                                // always discard it.
+                                stay_signed_in: !self.browser.has_private_traveler_data(),
                                 resolves: resolves.clone(),
                                 expires_at: None,
                             });
@@ -3826,6 +3830,62 @@ mod tests {
         assert_eq!(result["error_code"], "blocked");
         assert_eq!(result["operation_id"], prior);
         api.abort();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_new_private_view_keeps_the_sign_in_unless_the_person_unticks_it() {
+        let (_, browser, _, server) = shopping_service("<h1>Account</h1>").await;
+        let root = tempfile::tempdir().unwrap();
+        let socket = root.path().join("broker.sock");
+        let service = CheckoutService::new(
+            browser,
+            &root.path().join("state.db"),
+            socket.clone(),
+            unsafe { libc::geteuid() },
+            47999,
+        )
+        .unwrap();
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let broker = tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (reader, mut writer) = stream.into_split();
+                let mut line = String::new();
+                BufReader::new(reader).read_line(&mut line).await.unwrap();
+                let request: Value = serde_json::from_str(&line).unwrap();
+                let response = if request["method"] == "manual" {
+                    json!({"kind":"prepared","ceremony_url":"http://localhost/approve"})
+                } else {
+                    json!({"kind":"result","status":{"operation_id":request["operation_id"],"state":"prepared"},"receipt":null,"output_aad":null})
+                };
+                writer
+                    .write_all(format!("{response}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+        service
+            .request(Request::Checkout {
+                operation_id: "d".repeat(64),
+                card_id: None,
+                agent_description: "Sign in".into(),
+                take_over: true,
+                resolves: None,
+            })
+            .await
+            .unwrap();
+        // Signing in again for each step is the cost that makes people stop.
+        assert!(
+            service
+                .private
+                .lock()
+                .await
+                .as_ref()
+                .unwrap()
+                .stay_signed_in
+        );
+        broker.abort();
         server.abort();
     }
 

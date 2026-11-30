@@ -108,7 +108,7 @@ Any interaction may charge a shop-saved method, so the result remains
 block later payments at the shop. An untouched
 view can return as `returned`. Shopping restarts on a blank page, without the
 page they left. A sign-in closes the view by itself once its password and
-code fields are done. It stays signed in only if the person ticks "Keep me
+code fields are done. It stays signed in unless the person unticks "Keep me
 signed in"; you then see signed-in pages. Ask for the whole signup or login
 in one take-over.
 If a shop needs a login to browse, say so in `agent_description`. Reopen the

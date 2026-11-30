@@ -191,9 +191,9 @@ async function refresh() {
     if (canStay) {
       stayNote.textContent = state.human_control
         ? (resolving
-          ? 'Check this to stay signed in: the agent can then read and click account pages. Bloom blocks card and password fields and only the order buttons it recognises, so a payment method saved at this shop can still be charged.'
-          : 'When you finish signing in, this view closes by itself. Check this first to stay signed in: the agent can then read and click account pages. Bloom blocks card and password fields and only the order buttons it recognises, so a payment method saved at this shop can still be charged.')
-        : 'Do not save your card in the merchant app. Keeping the session signed in lets the agent act in your account, so only enable this if no payment method is saved there.';
+          ? 'You stay signed in when this view closes: the agent can then read and click account pages. Untick the box to sign out. Bloom blocks card and password fields and only the order buttons it recognises, so a payment method saved at this shop can still be charged.'
+          : 'When you finish signing in, this view closes by itself and you stay signed in: the agent can then read and click account pages. Untick the box to sign out. Bloom blocks card and password fields and only the order buttons it recognises, so a payment method saved at this shop can still be charged.')
+        : 'You stay signed in at this shop when this view closes, so the agent can continue in your account. Do not save your card in the merchant app. Untick the box if a payment method is saved there.';
     }
     document.getElementById('task').hidden = !state.agent_description;
     document.getElementById('task-text').textContent = state.agent_description || '';
