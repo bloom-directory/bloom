@@ -83,9 +83,9 @@ dependencies = [
 
 [[package]]
 name = "alloy"
-version = "2.4.2"
+version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "63c01387073b598705167c9dd88447d39b99306a1f7572b3b7a20ea107ecbb90"
+checksum = "f5a08ebfa51fdc243e0c6a662f5cf3428f04d1ad858e3fe77238cc78063eb86d"
 dependencies = [
  "alloy-consensus 2.6.1",
  "alloy-contract 2.5.0",
@@ -94,14 +94,14 @@ dependencies = [
  "alloy-ens",
  "alloy-genesis 2.6.1",
  "alloy-json-rpc 2.6.1",
- "alloy-network 2.5.0",
+ "alloy-network 2.6.1",
  "alloy-provider 2.5.0",
  "alloy-pubsub 2.6.1",
  "alloy-rpc-client 2.6.1",
  "alloy-rpc-types 2.6.1",
  "alloy-serde 2.6.1",
  "alloy-signer 2.6.1",
- "alloy-signer-local 2.5.0",
+ "alloy-signer-local 2.6.1",
  "alloy-transport 2.6.1",
  "alloy-transport-http 2.6.1",
  "alloy-transport-ipc 2.6.1",
@@ -235,7 +235,7 @@ dependencies = [
  "alloy-consensus 2.6.1",
  "alloy-dyn-abi",
  "alloy-json-abi",
- "alloy-network 2.5.0",
+ "alloy-network 2.6.1",
  "alloy-network-primitives 2.6.1",
  "alloy-primitives",
  "alloy-provider 2.5.0",
@@ -557,9 +557,9 @@ dependencies = [
 
 [[package]]
 name = "alloy-network"
-version = "2.5.0"
+version = "2.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e11dfba13dac9e54576bf41e1b7461491367e0bce6a2a4293b9e40ffa3ebd5e9"
+checksum = "2df9fb43bb3845716490bc5c9dcb86fd88d3ab435eabe451d245a92094b0a63b"
 dependencies = [
  "alloy-consensus 2.6.1",
  "alloy-consensus-any 2.6.1",
@@ -692,7 +692,7 @@ dependencies = [
  "alloy-consensus 2.6.1",
  "alloy-eips 2.6.1",
  "alloy-json-rpc 2.6.1",
- "alloy-network 2.5.0",
+ "alloy-network 2.6.1",
  "alloy-network-primitives 2.6.1",
  "alloy-primitives",
  "alloy-pubsub 2.6.1",
@@ -1157,12 +1157,12 @@ dependencies = [
 
 [[package]]
 name = "alloy-signer-local"
-version = "2.5.0"
+version = "2.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d6909c09d586c7b55eced688754d57dde8a6bcbae2b83e69a9b9250e74cfd79e"
+checksum = "ebed306a72356691d31864a55dfdad6211a79aa03bc6dabe3fefa491fb665754"
 dependencies = [
  "alloy-consensus 2.6.1",
- "alloy-network 2.5.0",
+ "alloy-network 2.6.1",
  "alloy-primitives",
  "alloy-signer 2.6.1",
  "async-trait",
@@ -1494,7 +1494,7 @@ version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "40c48f72fd53cd289104fc64099abca73db4166ad86ea0b4341abe65af83dadc"
 dependencies = [
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1505,14 +1505,14 @@ checksum = "291e6a250ff86cd4a820112fb8898808a366d8f9f58ce16d1f538353ad55747d"
 dependencies = [
  "anstyle",
  "once_cell_polyfill",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "anyhow"
-version = "1.0.104"
+version = "1.0.105"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
+checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
 name = "arbitrary"
@@ -2269,9 +2269,9 @@ dependencies = [
 
 [[package]]
 name = "blake3"
-version = "1.8.7"
+version = "1.8.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6d9e454fc11f76977dc803893aff6304ed33d6a26efae8696573bea74baa27ae"
+checksum = "64c0e36294adc8db531500e3f2b8ec75c4af9177271e9c6d33f93609d56e57cd"
 dependencies = [
  "arrayvec",
  "cc",
@@ -2312,7 +2312,7 @@ dependencies = [
 name = "bloom"
 version = "0.5.2"
 dependencies = [
- "alloy 2.4.2",
+ "alloy 2.5.0",
  "anyhow",
  "assert_cmd",
  "async-trait",
@@ -2395,7 +2395,7 @@ dependencies = [
 name = "bloom-daemon"
 version = "0.5.2"
 dependencies = [
- "alloy 2.4.2",
+ "alloy 2.5.0",
  "anyhow",
  "async-trait",
  "base64 0.22.1",
@@ -2444,7 +2444,7 @@ dependencies = [
 name = "bloom-ens"
 version = "0.5.2"
 dependencies = [
- "alloy 2.4.2",
+ "alloy 2.5.0",
  "bloom-evm",
  "bloom-proto",
  "hex",
@@ -2459,7 +2459,7 @@ dependencies = [
 name = "bloom-etherscan"
 version = "0.5.2"
 dependencies = [
- "alloy 2.4.2",
+ "alloy 2.5.0",
  "async-trait",
  "bloom-proto",
  "hex",
@@ -2477,7 +2477,7 @@ dependencies = [
 name = "bloom-evm"
 version = "0.5.2"
 dependencies = [
- "alloy 2.4.2",
+ "alloy 2.5.0",
  "bloom-proto",
  "bloom-rpc",
  "hex",
@@ -2495,8 +2495,8 @@ dependencies = [
 name = "bloom-it"
 version = "0.5.2"
 dependencies = [
- "alloy 2.4.2",
- "alloy-signer-local 2.5.0",
+ "alloy 2.5.0",
+ "alloy-signer-local 2.6.1",
  "anyhow",
  "async-trait",
  "base64 0.22.1",
@@ -2590,8 +2590,8 @@ dependencies = [
 name = "bloom-mempool"
 version = "0.5.2"
 dependencies = [
- "alloy 2.4.2",
- "alloy-signer-local 2.5.0",
+ "alloy 2.5.0",
+ "alloy-signer-local 2.6.1",
  "anyhow",
  "async-trait",
  "futures",
@@ -2644,7 +2644,7 @@ dependencies = [
 name = "bloom-paid-mpp"
 version = "0.5.2"
 dependencies = [
- "alloy 2.4.2",
+ "alloy 2.5.0",
  "async-trait",
  "bloom-paid-http",
  "bloom-proto",
@@ -2661,7 +2661,7 @@ dependencies = [
 name = "bloom-paid-x402"
 version = "0.5.2"
 dependencies = [
- "alloy 2.4.2",
+ "alloy 2.5.0",
  "alloy-dyn-abi",
  "async-trait",
  "base64 0.22.1",
@@ -2736,7 +2736,7 @@ dependencies = [
 name = "bloom-proto"
 version = "0.5.2"
 dependencies = [
- "alloy 2.4.2",
+ "alloy 2.5.0",
  "blake3",
  "bs58",
  "dirs",
@@ -2759,7 +2759,7 @@ dependencies = [
 name = "bloom-revert"
 version = "0.5.2"
 dependencies = [
- "alloy 2.4.2",
+ "alloy 2.5.0",
  "alloy-dyn-abi",
  "async-trait",
  "bloom-etherscan",
@@ -2781,7 +2781,7 @@ dependencies = [
 name = "bloom-rpc"
 version = "0.5.2"
 dependencies = [
- "alloy 2.4.2",
+ "alloy 2.5.0",
  "bloom-proto",
  "bloom-rpc-common",
  "parking_lot",
@@ -2920,7 +2920,7 @@ dependencies = [
 name = "bloom-tools"
 version = "0.5.2"
 dependencies = [
- "alloy 2.4.2",
+ "alloy 2.5.0",
  "alloy-dyn-abi",
  "base64 0.22.1",
  "blake3",
@@ -2962,8 +2962,8 @@ dependencies = [
 name = "bloom-tx"
 version = "0.5.2"
 dependencies = [
- "alloy 2.4.2",
- "alloy-signer-local 2.5.0",
+ "alloy 2.5.0",
+ "alloy-signer-local 2.6.1",
  "anyhow",
  "async-trait",
  "base64 0.22.1",
@@ -3009,7 +3009,7 @@ dependencies = [
 name = "bloom-vfs"
 version = "0.5.2"
 dependencies = [
- "alloy 2.4.2",
+ "alloy 2.5.0",
  "async-trait",
  "base64 0.22.1",
  "blake3",
@@ -3059,7 +3059,7 @@ dependencies = [
 name = "bloom-watch"
 version = "0.5.2"
 dependencies = [
- "alloy 2.4.2",
+ "alloy 2.5.0",
  "anyhow",
  "bloom-evm",
  "bloom-proto",
@@ -3179,9 +3179,9 @@ checksum = "1fd0f2584146f6f2ef48085050886acf353beff7305ebd1ae69500e27c67f64b"
 
 [[package]]
 name = "bytes"
-version = "1.12.1"
+version = "1.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
+checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 dependencies = [
  "serde",
 ]
@@ -3352,9 +3352,9 @@ dependencies = [
 
 [[package]]
 name = "clap_complete"
-version = "4.6.11"
+version = "4.6.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "037e2a1a92236d0aff7e845093f64661d6df4c02c9fcc61a60e9e1d736fa392f"
+checksum = "6a35200383f20018d41c14d1ab19c1727c697f544492143f7d93aa39f0187848"
 dependencies = [
  "clap",
 ]
@@ -3487,9 +3487,12 @@ dependencies = [
 
 [[package]]
 name = "constant_time_eq"
-version = "0.4.2"
+version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3d52eff69cd5e647efe296129160853a42795992097e8af39800e1060caeea9b"
+checksum = "144e7f1de087984240b7816d47f698b414979faa6f40839c5b86d6bd47db57b7"
+dependencies = [
+ "rustversion",
+]
 
 [[package]]
 name = "convert_case"
@@ -4449,7 +4452,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6063,7 +6066,7 @@ version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "30e72c53d545bed570868bcbb47a6aa8fecf2547fe7f678b154acf60ec1e3913"
 dependencies = [
- "alloy 2.4.2",
+ "alloy 2.5.0",
  "alloy-sol-type-parser",
  "alloy-sol-types",
  "base64 0.22.1",
@@ -6137,7 +6140,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6332,7 +6335,7 @@ checksum = "6ca73133d6cb8d0b1cd042433bca9a394e4eaeb8ec1f96c210adf3f45cb74040"
 dependencies = [
  "alloy-consensus 2.6.1",
  "alloy-eips 2.6.1",
- "alloy-network 2.5.0",
+ "alloy-network 2.6.1",
  "alloy-primitives",
  "alloy-rlp",
  "alloy-rpc-types-eth 2.6.1",
@@ -6353,7 +6356,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed826e61fdc7055162693615128c314b2dc3a57204ca525cb00ba8cc1a7f4ccd"
 dependencies = [
  "alloy-consensus 2.6.1",
- "alloy-network 2.5.0",
+ "alloy-network 2.6.1",
  "alloy-provider 2.5.0",
  "alloy-rpc-types-eth 2.6.1",
  "op-alloy-consensus",
@@ -6366,7 +6369,7 @@ version = "2.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5e6690469bdcee37c638d0e91f4c557e851b9d310ebd2e674704c1f086d69c62"
 dependencies = [
- "alloy-network 2.5.0",
+ "alloy-network 2.6.1",
  "alloy-primitives",
  "alloy-provider 2.5.0",
  "alloy-rpc-types-engine 2.6.1",
@@ -6383,7 +6386,7 @@ checksum = "e322e7437d5fb4aea6d98879046d42516137fe489d867a1b0d53275da76cbd2d"
 dependencies = [
  "alloy-consensus 2.6.1",
  "alloy-eips 2.6.1",
- "alloy-network 2.5.0",
+ "alloy-network 2.6.1",
  "alloy-network-primitives 2.6.1",
  "alloy-primitives",
  "alloy-rpc-types-eth 2.6.1",
@@ -7437,7 +7440,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "706ca5cd7bc99bdf82d89f7f3215242a9f901128ab4c09bb88b0640a0cf40b77"
 dependencies = [
  "alloy-consensus 2.6.1",
- "alloy-network 2.5.0",
+ "alloy-network 2.6.1",
  "alloy-primitives",
  "alloy-rpc-types-eth 2.6.1",
  "alloy-signer 2.6.1",
@@ -8017,7 +8020,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -8085,7 +8088,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -8713,7 +8716,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a766e1110788c36f4fa1c2b71b387a7815aa65f88ce0229841826633d93723e"
 dependencies = [
  "libc",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -9143,10 +9146,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.2",
  "once_cell",
  "rustix 1.1.6",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -9159,13 +9162,13 @@ dependencies = [
  "alloy-contract 2.5.0",
  "alloy-eips 2.6.1",
  "alloy-json-rpc 2.6.1",
- "alloy-network 2.5.0",
+ "alloy-network 2.6.1",
  "alloy-primitives",
  "alloy-provider 2.5.0",
  "alloy-rpc-client 2.6.1",
  "alloy-rpc-types-eth 2.6.1",
  "alloy-serde 2.6.1",
- "alloy-signer-local 2.5.0",
+ "alloy-signer-local 2.6.1",
  "alloy-sol-types",
  "alloy-transport 2.6.1",
  "async-trait",
@@ -10623,7 +10626,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.48.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -11218,7 +11221,7 @@ dependencies = [
  "alloy-primitives",
  "alloy-provider 2.5.0",
  "alloy-signer 2.6.1",
- "alloy-signer-local 2.5.0",
+ "alloy-signer-local 2.6.1",
  "alloy-sol-types",
  "async-trait",
  "rand 0.10.2",
@@ -11335,9 +11338,9 @@ dependencies = [
 
 [[package]]
 name = "zeroize"
-version = "1.9.1"
+version = "1.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e13084392c5e4bc371903e2935a5eaeed24905a7511356b883835e18a78f6879"
+checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
 dependencies = [
  "serde",
  "zeroize_derive",
