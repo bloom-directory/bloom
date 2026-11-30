@@ -572,9 +572,7 @@ impl WalletsHandler {
                 )
             }
             Err(error) => {
-                let handler_error = if error.starts_with("approval denied:")
-                    || error.starts_with("policy denied:")
-                {
+                let handler_error = if bloom_tx::tx_engine::is_refusal_message(&error) {
                     HandlerError::Refused(error.clone())
                 } else {
                     HandlerError::backend(error.clone())

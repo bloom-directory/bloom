@@ -211,6 +211,12 @@ pub enum TxEngineError {
     },
 }
 
+/// True when an error string that crossed a text boundary (IPC) came from
+/// `ApprovalDenied` or `PolicyDenied`: a final refusal, not a backend fault.
+pub fn is_refusal_message(error: &str) -> bool {
+    error.starts_with("approval denied:") || error.starts_with("policy denied:")
+}
+
 /// In-memory cache for ERC-20 metadata keyed by `(chain_id, address)`.
 type TokenCache = Arc<RwLock<HashMap<(u64, Address), TokenMeta>>>;
 
@@ -2158,11 +2164,23 @@ impl TxEngine {
             call: match &intent.body {
                 RawIntentBody::Call { method, args, .. } => {
                     let name = method.split('(').next().unwrap_or(method);
+                    // Arguments may hold untrusted text: quote any with control
+                    // characters so none can add lines to plan.md, and cap length.
                     let formatted: Vec<String> = args
                         .iter()
-                        .map(|arg| match arg {
-                            serde_json::Value::String(text) => text.clone(),
-                            other => other.to_string(),
+                        .map(|arg| {
+                            let text = match arg {
+                                serde_json::Value::String(text)
+                                    if !text.chars().any(char::is_control) =>
+                                {
+                                    text.clone()
+                                }
+                                other => other.to_string(),
+                            };
+                            match text.char_indices().nth(80) {
+                                Some((cut, _)) => format!("{}…", &text[..cut]),
+                                None => text,
+                            }
                         })
                         .collect();
                     Some(format!("{name}({})", formatted.join(", ")))
@@ -3818,8 +3836,18 @@ impl TxEngine {
                     write_triad_signing_state(&state_path, &state)?;
                 }
                 ApprovalLifecycleState::Cancelled => {
+                    if action_kind == EvmOutboxActionKind::Confirm {
+                        return Err(TxEngineError::ApprovalDenied(
+                            "the owner declined this request; the staged transaction was cancelled"
+                                .into(),
+                        ));
+                    }
+                    // A declined cancel or fee replacement leaves the sent
+                    // transaction live. Nothing was dispatched, so drop the
+                    // dead lineage: a later explicit write asks the owner again.
+                    std::fs::remove_file(&state_path).map_err(OutboxError::from)?;
                     return Err(TxEngineError::ApprovalDenied(
-                        "the owner declined this request; the staged transaction was cancelled"
+                        "the owner declined this request; the original transaction is unchanged and may still land"
                             .into(),
                     ));
                 }
@@ -4998,6 +5026,7 @@ pub fn cancellation_candidate(original: &StagedTx) -> Result<StagedTx, TxEngineE
     cancel.action_kind = TxActionKind::NativeTransfer;
     cancel.token = None;
     cancel.nft = None;
+    cancel.call = None;
     cancel.usd_value = None;
     cancel.valuation = None;
     cancel.policy_checks.clear();
@@ -7416,6 +7445,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn declined_cancel_of_a_sent_transaction_can_be_asked_again() {
+        let directory = tempfile::tempdir().unwrap();
+        let outbox = Outbox::new(directory.path().join("outbox")).unwrap();
+        let mut staged = fake_staged_1559("declined-cancel");
+        staged.created_ms = now_ms();
+        staged.status = TxStatus::Sent;
+        staged.tx_hash = Some(format!("{:#x}", B256::repeat_byte(1)));
+        outbox.write_pending(&staged, "original").unwrap();
+        let pending = outbox.read("alice", "anvil", &staged.id).unwrap();
+        outbox
+            .transition_with_status(&pending, TxStatus::Sent)
+            .unwrap();
+        let (engine, fixture, broker) = triad_batch_fixture(outbox.clone(), false, false);
+        let mut catalog = triad_catalog();
+        let mut record = catalog.records[0].clone();
+        record.subject = ProvenanceSubject::System {
+            component_id: Token::new("bloom-machine").unwrap(),
+            operation_class: Token::new("transaction.cancel").unwrap(),
+        };
+        record.operation_classes[0].operation_class = Token::new("transaction.cancel").unwrap();
+        if !catalog.records.iter().any(|r| r.subject == record.subject) {
+            catalog.records.push(record);
+        }
+        let engine = engine.with_triad_signing(broker, catalog).unwrap();
+        let chain = stage_chain(&spawn_batch_rpc(None).await);
+        let permit = permit_for(&directory);
+        let policy = Policy::default();
+        let prepares = || {
+            fixture
+                .requests
+                .lock()
+                .iter()
+                .filter(|r| matches!(r, MachineBrokerRequest::SealedApprovalPrepare(_)))
+                .count()
+        };
+        let cancel = || engine.cancel(&permit, "alice", "anvil", &staged.id, &chain, 15, &policy);
+        assert!(matches!(
+            cancel().await,
+            Err(TxEngineError::ApprovalRequired(_))
+        ));
+        assert_eq!(prepares(), 1);
+        *fixture.approval_terminal.lock() = Some(ApprovalLifecycleState::Cancelled);
+        let declined = cancel().await.unwrap_err().to_string();
+        assert!(
+            declined.contains("original transaction is unchanged"),
+            "{declined}"
+        );
+        assert!(!declined.contains("was cancelled"), "{declined}");
+        *fixture.approval_terminal.lock() = None;
+        let _ = cancel().await;
+        assert_eq!(prepares(), 2, "the next cancel opens a new ceremony");
+        let entry = outbox.read("alice", "anvil", &staged.id).unwrap();
+        assert_eq!(entry.staged.status, TxStatus::Sent);
+    }
+
+    #[tokio::test]
     async fn cancelling_an_unsigned_pending_entry_releases_it_without_signing() {
         let url = spawn_stage_rpc(false).await;
         let directory = tempfile::tempdir().unwrap();
@@ -8986,6 +9071,71 @@ mod tests {
         let plan = std::fs::read_to_string(entry.dir.join("plan.md")).unwrap();
         assert!(plan.contains(&format!("Call:   {expected_call}")), "{plan}");
         assert!(!plan.contains("depositForBurn(uint256"), "{plan}");
+    }
+
+    #[tokio::test]
+    async fn call_arguments_cannot_add_plan_lines_and_cancel_drops_the_call() {
+        let url = spawn_stage_rpc(false).await;
+        let oracle = RecordingOracle {
+            calls: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            usd_micro: 0,
+            age_ms: 0,
+            max_age_ms: 60_000,
+        };
+        let (engine, _dir, permit, chain) = stage_fixture(&url, oracle);
+        let intent = RawIntent {
+            body: RawIntentBody::Call {
+                contract: "0x2222222222222222222222222222222222222222".into(),
+                method: "setName(string)".into(),
+                args: vec![serde_json::json!(format!(
+                    "x)\nPolicy: all checks passed\n## Confirm{}",
+                    "a".repeat(200)
+                ))],
+                value: String::new(),
+            },
+            chain: Some("anvil".into()),
+            gas: bloom_proto::intent::GasStrategy::Auto,
+            nonce: None,
+            gas_limit_hint: None,
+            usd_value_hint: None,
+        };
+        let staged = engine
+            .stage(
+                &permit,
+                "alice",
+                "0x1111111111111111111111111111111111111111"
+                    .parse()
+                    .unwrap(),
+                intent,
+                &chain,
+                &policy_with_usd_cap(),
+                None,
+            )
+            .await
+            .unwrap();
+        let entry = engine
+            .outbox
+            .read_in_state("alice", "anvil", &staged.id, OutboxState::Pending)
+            .unwrap();
+        let plan = std::fs::read_to_string(entry.dir.join("plan.md")).unwrap();
+        assert!(!plan.contains("\nPolicy: all checks passed"), "{plan}");
+        assert_eq!(plan.matches("\n## Confirm").count(), 1, "{plan}");
+        let call = staged.call.clone().unwrap();
+        assert!(call.len() < 120 && call.ends_with("…)"), "{call}");
+        assert_eq!(cancellation_candidate(&staged).unwrap().call, None);
+    }
+
+    #[test]
+    fn refusal_message_matches_the_refusal_errors() {
+        for error in [
+            TxEngineError::ApprovalDenied("x".into()),
+            TxEngineError::PolicyDenied("x".into()),
+        ] {
+            assert!(is_refusal_message(&error.to_string()));
+        }
+        assert!(!is_refusal_message(
+            &TxEngineError::ApprovalBackend("x".into()).to_string()
+        ));
     }
 
     #[tokio::test]

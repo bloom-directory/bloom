@@ -168,6 +168,8 @@ pub fn json_to_sol(ty: &DynSolType, v: &serde_json::Value) -> Result<DynSolValue
                 && b.len() == 32
                 && b[20..].iter().all(|&x| x == 0)
                 && b[..12].iter().any(|&x| x != 0)
+                // A flag or `bytes4` id has no non-zero byte where an address ends.
+                && b[12..20].iter().any(|&x| x != 0)
                 // A right-padded short string (`bytes32("ETH-A")`) is not an address.
                 && !b.iter().all(|&x| x == 0 || x.is_ascii_graphic() || x == b' ')
             {
@@ -379,7 +381,8 @@ mod tests {
         let left_padded = format!("0x{expected_left_padded}");
         let all_zero = "0x0000000000000000000000000000000000000000000000000000000000000000";
         let short_string = "0x4554482d41000000000000000000000000000000000000000000000000000000";
-        for valid in [left_padded.as_str(), all_zero, short_string] {
+        let flag = format!("0x01{}", "00".repeat(31));
+        for valid in [left_padded.as_str(), all_zero, short_string, flag.as_str()] {
             assert!(
                 abi_encode(
                     "depositForBurn(uint256,uint32,bytes32,address)",
