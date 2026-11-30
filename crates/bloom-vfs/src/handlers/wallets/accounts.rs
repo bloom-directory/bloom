@@ -718,25 +718,6 @@ impl WalletsHandler {
 
     /// The configured EVM chain whose chain id is `id`, unless a chain is
     /// already named that.
-    fn chain_named_by_id(&self, id: &str) -> Option<String> {
-        let id: u64 = id.parse().ok()?;
-        let names = self.chains.list_names();
-        if names
-            .iter()
-            .any(|name| name.parse::<u64>().is_ok_and(|n| n == id))
-        {
-            return None;
-        }
-        // A fork and the network it copies share an id: name neither.
-        let mut named = names.into_iter().filter(|name| {
-            self.chains
-                .get(name)
-                .is_some_and(|c| c.spec().chain_id == id)
-        });
-        let only = named.next()?;
-        named.next().is_none().then_some(only)
-    }
-
     fn chain_name_entries(&self, view: &AccountView) -> Vec<Entry> {
         self.chain_names(view)
             .into_iter()
@@ -974,8 +955,8 @@ impl WalletsHandler {
             [dir] if dir == "chains" => Ok(Entry::dir("chains")),
             // A chain is also reachable by its numeric id (`chains/1`), as a
             // link to its name: requests usually give the id.
-            [dir, id] if dir == "chains" && self.chain_named_by_id(id).is_some() => Ok(
-                Entry::symlink(id, &self.chain_named_by_id(id).unwrap_or_default()),
+            [dir, id] if dir == "chains" && self.chains.named_by_id(id).is_some() => Ok(
+                Entry::symlink(id, &self.chains.named_by_id(id).unwrap_or_default()),
             ),
             [dir, chain, chain_rest @ ..] if dir == "chains" => {
                 if self.is_solana_chain(chain) {
@@ -1208,13 +1189,16 @@ impl WalletsHandler {
             crate::advisory_exact_evm_policy(&projection, chain, chain_id).map_err(err_be)?;
         // An entry that already left `pending` (its batch was sent, say) is
         // reported where it now is, so the caller reads the result instead
-        // of guessing what a bare "not found" means.
+        // of guessing what a bare "not found" means. A broadcast entry is
+        // still cancelled through `pending/<id>/cancel` (`bloom wallet cancel`).
         if let [state, id, control] = chain_rest
             && state == "pending"
             && EVM_PENDING_CONTROLS.contains(&control.as_str())
             && let Some(now) = ["sent", "failed"].into_iter().find(|now| {
-                self.evm_outbox_entry(wallet, family, chain, now, id)
-                    .is_ok()
+                !(control == "cancel" && *now == "sent")
+                    && self
+                        .evm_outbox_entry(wallet, family, chain, now, id)
+                        .is_ok()
             })
         {
             return Err(HandlerError::not_found(format!(
@@ -1231,6 +1215,63 @@ impl WalletsHandler {
                 self.awaited_batch_with(wallet, number, &format!("{chain}:{id}"))
         {
             return self.confirm_batch_entries(wallet, number, refs).await;
+        }
+        // `cancel` discards the whole batch: an entry left behind would hold
+        // its nonce and block whatever is staged next.
+        if let [state, id, control] = chain_rest
+            && state == "pending"
+            && control == "confirm"
+            && data.trim_ascii().eq_ignore_ascii_case(b"cancel")
+            && let Some((refs, _)) =
+                self.awaited_batch_with(wallet, number, &format!("{chain}:{id}"))
+        {
+            // A batch may span chains: each entry is cancelled at its own
+            // outbox, under that chain's policy.
+            let mut left = Vec::new();
+            for (entry_chain, entry) in refs.iter().filter_map(|r| r.split_once(':')) {
+                let cancel = ["pending".to_owned(), entry.to_owned(), "confirm".to_owned()];
+                let Some(client) = self.chains.get(entry_chain) else {
+                    left.push(format!("{entry_chain}:{entry}"));
+                    continue;
+                };
+                let still_pending = self
+                    .tx_engine
+                    .outbox
+                    .read_in_state(wallet, entry_chain, entry, OutboxState::Pending)
+                    .is_ok();
+                if !still_pending {
+                    continue;
+                }
+                let other;
+                let policy = if entry_chain == chain {
+                    &policy
+                } else {
+                    other = crate::advisory_exact_evm_policy(
+                        &projection,
+                        entry_chain,
+                        client.spec().chain_id,
+                    )
+                    .map_err(err_be)?;
+                    &other
+                };
+                self.write_outbox_from(
+                    wallet,
+                    entry_chain,
+                    from,
+                    policy,
+                    &cancel,
+                    b"cancel",
+                    number,
+                )
+                .await?;
+            }
+            if !left.is_empty() {
+                return Err(HandlerError::invalid(format!(
+                    "the rest of this batch was cancelled; {} are not on an EVM chain here: cancel each at its own outbox",
+                    left.join(", ")
+                )));
+            }
+            return Ok(());
         }
         if let [control] = chain_rest
             && EVM_PENDING_CONTROLS.contains(&control.as_str())
@@ -1274,16 +1315,29 @@ impl WalletsHandler {
                 bodies.len()
             )));
         }
-        for body in bodies.iter().filter(|_| bodies.len() > 1) {
-            bloom_tx::intent_parser::parse(body)
-                .map_err(|e| HandlerError::invalid(format!("{e}; nothing was staged")))?;
+        for (n, body) in bodies.iter().enumerate().filter(|_| bodies.len() > 1) {
+            bloom_tx::intent_parser::parse(body).map_err(|e| {
+                HandlerError::invalid(format!(
+                    "line {} of {}: {e}; nothing was staged",
+                    n + 1,
+                    bodies.len()
+                ))
+            })?;
         }
-        for body in &bodies {
+        for (n, body) in bodies.iter().enumerate() {
             match self.stage_from(wallet, chain, from, policy, body).await {
                 Ok(id) => staged.push(id),
                 // A body the chain or policy refused: discard the ones
-                // before it, which were only ever meant to go together.
+                // before it, which were only ever meant to go together. The
+                // error names the line, so the fix is made to that one.
                 Err(error) => {
+                    let error = if bodies.len() > 1 {
+                        reworded(error, |m| {
+                            format!("line {} of {}: {m}", n + 1, bodies.len())
+                        })
+                    } else {
+                        error
+                    };
                     return Err(self
                         .discard_staged(wallet, chain, from, policy, &staged, number, error)
                         .await);
@@ -1292,9 +1346,17 @@ impl WalletsHandler {
         }
         if let [id] = staged.as_slice() {
             let confirm = ["pending".to_owned(), id.clone(), "confirm".to_owned()];
-            return self
+            // One that failed (not one waiting for the owner) is discarded,
+            // so a corrected retry is not blocked behind its nonce.
+            return match self
                 .write_outbox_from(wallet, chain, from, policy, &confirm, b"y", number)
-                .await;
+                .await
+            {
+                Err(error @ (HandlerError::Invalid(_) | HandlerError::Backend(_))) => Err(self
+                    .discard_staged(wallet, chain, from, policy, &staged, number, error)
+                    .await),
+                result => result,
+            };
         }
         // Several bodies go under one approval, in the order written. A
         // batch that failed (not one waiting for the owner) is discarded too.
@@ -1322,6 +1384,7 @@ impl WalletsHandler {
         error: HandlerError,
     ) -> HandlerError {
         let mut left = Vec::new();
+        let mut all_discarded = true;
         for id in staged {
             let cancel = ["pending".to_owned(), id.clone(), "confirm".to_owned()];
             let discarded = self
@@ -1332,12 +1395,18 @@ impl WalletsHandler {
                 .outbox
                 .read_in_state(wallet, chain, id, OutboxState::Pending)
                 .is_ok();
+            all_discarded &= discarded.is_ok();
             if discarded.is_err() && pending {
                 left.push(format!("pending/{id}"));
             }
         }
         if left.is_empty() {
-            return error;
+            let discarded = all_discarded && !staged.is_empty();
+            return if discarded {
+                reworded(error, |m| format!("{m}; nothing was staged"))
+            } else {
+                error
+            };
         }
         HandlerError::backend(format!(
             "{error}; still staged, cancel before retrying: {}",
@@ -2065,6 +2134,7 @@ impl WalletsHandler {
             [] => Ok(Entry::dir("outbox")),
             [leaf] if leaf == OUTBOX_README => Ok(outbox_readme_entry(SOLANA_OUTBOX_README)),
             [leaf] if leaf == "new.tx" => Ok(Entry::writable_file("new.tx")),
+            [leaf] if leaf == SEND_TX => Ok(Entry::writable_file(SEND_TX)),
             [leaf] if leaf == "latest" => {
                 let target = self
                     .solana_latest_target(wallet, family, chain)?
@@ -2153,6 +2223,7 @@ impl WalletsHandler {
                 let mut entries = vec![
                     outbox_readme_entry(SOLANA_OUTBOX_README),
                     Entry::writable_file("new.tx"),
+                    Entry::writable_file(SEND_TX),
                     Entry::dir("pending"),
                     Entry::dir("sent"),
                     Entry::dir("failed"),
@@ -2715,19 +2786,33 @@ fn is_private_evm_outbox_artifact(name: &str) -> bool {
     name == EVM_SIGNING_STATE || name.starts_with('.')
 }
 
-/// The pending entry's signing state, when it is waiting on or holds an owner
-/// approval. Sent and failed entries project no challenge.
+/// The entry's signing state, when it is waiting on or holds an owner
+/// approval: a pending entry's own, or a cancellation of a sent entry that
+/// has not been submitted yet (`bloom wallet cancel`). Other sent entries and
+/// failed entries project no challenge.
 fn evm_signing_state(entry: &bloom_tx::outbox::OutboxEntry) -> Option<serde_json::Value> {
-    if entry.state != OutboxState::Pending {
-        return None;
-    }
     let bytes = std::fs::read(entry.dir.join(EVM_SIGNING_STATE)).ok()?;
     let state: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    state
-        .get("approval_id")
-        .and_then(|id| id.as_str())
-        .is_some_and(|id| !id.is_empty())
-        .then_some(state)
+    let cancelling =
+        state.get("action_id").and_then(|id| id.as_str()) == Some(&evm_cancel_action(entry));
+    // A broadcast cancel is no longer awaiting approval, even when its
+    // possibly-signed original stays in pending/.
+    let cancel_sent = cancelling && entry.dir.join("cancel_tx_hash").exists();
+    let live = match entry.state {
+        OutboxState::Pending => !cancel_sent,
+        OutboxState::Sent => cancelling && !cancel_sent,
+        OutboxState::Failed => false,
+    };
+    (live
+        && state
+            .get("approval_id")
+            .and_then(|id| id.as_str())
+            .is_some_and(|id| !id.is_empty()))
+    .then_some(state)
+}
+
+fn evm_cancel_action(entry: &bloom_tx::outbox::OutboxEntry) -> String {
+    bloom_tx::tx_engine::cancel_action_id(&entry.staged)
 }
 
 /// The public approval challenge for a pending EVM entry, in the same shape
@@ -2790,6 +2875,14 @@ fn evm_approval_challenge(
         retry_body = request;
         control = "replace";
         plan = "replacement_plan.md";
+    } else if signing.get("action_id").and_then(|value| value.as_str())
+        == Some(&evm_cancel_action(entry))
+    {
+        // A same-nonce self-send of nothing that replaces the original; the
+        // plan is the original's, which is what gets cancelled.
+        staged = bloom_tx::tx_engine::cancellation_candidate(&staged).map_err(err_be)?;
+        retry_body = serde_json::Value::String("y".into());
+        control = "cancel";
     }
     let expiry_ms = signing.get("ceremony_expires_at_ms").and_then(|value| {
         value
@@ -2810,7 +2903,7 @@ fn evm_approval_challenge(
         "approval_id": signing.get("approval_id"),
         "ceremony_url": signing.get("ceremony_url"),
         "expiry_ms": expiry_ms,
-        "plan_path": format!("{outbox}/pending/{}/{plan}", staged.id),
+        "plan_path": format!("{outbox}/{}/{}/{plan}", entry.state.dirname(), staged.id),
         "retry_path": format!("{outbox}/pending/{}/{control}", staged.id),
         "retry_body": retry_body,
     });
@@ -2828,6 +2921,20 @@ fn evm_approval_challenge(
             object.remove("retry_body");
         }
     }
+    // IPC and the mount refuse writes to `pending/<id>/cancel`, so the only
+    // retry that reaches this approval is the command that started it.
+    if control == "cancel" {
+        let account = outbox.split('/').nth(2).unwrap_or("0");
+        let command = format!(
+            "bloom wallet cancel {} {} {} --account {account}",
+            staged.wallet, staged.chain, staged.id
+        );
+        if let Some(object) = challenge.as_object_mut() {
+            object.remove("retry_path");
+            object.remove("retry_body");
+            object.insert("retry_command".into(), command.into());
+        }
+    }
     Ok(challenge)
 }
 
@@ -2842,15 +2949,18 @@ fn reconcile_approval_challenge(
     live: Option<&bloom_broker_api::ApprovalPublicStatus>,
 ) {
     let petal = challenge["staged_by"].as_str().map(str::to_owned);
-    let retry = match &petal {
-        Some(petal) => format!(
+    let command = challenge["retry_command"].as_str().map(str::to_owned);
+    let retry = match (&petal, &command) {
+        (Some(petal), _) => format!(
             "retry {}",
             crate::handlers::outbox::through_staging_petal(petal)
         ),
-        None => "write retry_body to retry_path".into(),
+        (None, Some(command)) => format!("run `{command}` again"),
+        (None, None) => "write retry_body to retry_path".into(),
     };
+    let direct = petal.is_none() && command.is_none();
     let (state, mut next) = match live {
-        Some(status) => approval_next_step(status.state, &retry, petal.is_none()),
+        Some(status) => approval_next_step(status.state, &retry, direct),
         None => (
             "unknown",
             format!(
@@ -2899,9 +3009,9 @@ fn approval_next_step(
         S::Prepared | S::AwaitingCeremony => (
             "awaiting_ceremony",
             if direct {
-                "Show ceremony_url to the owner. Through bloom vfs write or MCP, write retry_body to retry_path right away, without waiting for their reply: it waits for their approval and sends. On a mount, write retry_body to retry_path after they approve; earlier it is denied. Neither starts a new ceremony. Stop when ceremony_expires_at_ms passes and tell the owner.".into()
+                "Show ceremony_url to the owner. Write retry_body to retry_path right away, without waiting for their reply: it waits for their approval and sends. It starts no new ceremony. Stop when ceremony_expires_at_ms passes and tell the owner.".into()
             } else {
-                format!("Give ceremony_url to the owner. As soon as they approve, {retry}. Retrying earlier is safe: it starts no new ceremony and returns permission denied again.")
+                format!("Give ceremony_url to the owner. As soon as they approve, {retry}. Retrying earlier is safe: it starts no new ceremony and reports the approval as still pending.")
             },
         ),
         S::Active => (
@@ -2958,9 +3068,118 @@ impl WalletsHandler {
     }
 }
 
+/// `error` with its message rewritten, keeping its kind; kinds without a
+/// free-text message pass through unchanged.
+fn reworded(error: HandlerError, f: impl Fn(&str) -> String) -> HandlerError {
+    match error {
+        HandlerError::Invalid(m) => HandlerError::Invalid(f(&m)),
+        HandlerError::Backend(m) => HandlerError::Backend(f(&m)),
+        HandlerError::Refused(m) => HandlerError::Refused(f(&m)),
+        error => error,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A batch line the policy refused keeps its kind (`Operation not
+    /// permitted`) and still names its line and that nothing was staged.
+    #[test]
+    fn a_policy_refusal_in_a_batch_names_its_line() {
+        let refused = HandlerError::Refused("policy denied: allowlists.recipients: 0xdead".into());
+        let refused = reworded(refused, |m| format!("line 2 of 2: {m}"));
+        let refused = reworded(refused, |m| format!("{m}; nothing was staged"));
+        assert_eq!(
+            refused.to_string(),
+            "operation not permitted: line 2 of 2: policy denied: allowlists.recipients: 0xdead; nothing was staged"
+        );
+        assert!(matches!(
+            reworded(HandlerError::OperationNotPermitted, |m| m.to_owned()),
+            HandlerError::OperationNotPermitted
+        ));
+    }
+
+    /// bloom#285: `bloom wallet cancel` on a broadcast entry waits on an owner
+    /// approval. Its challenge is projected from `sent/` and describes the
+    /// cancellation, not the original, until the cancel is submitted.
+    #[test]
+    fn a_waiting_cancel_of_a_sent_entry_projects_a_cancel_challenge() {
+        let directory = tempfile::tempdir().unwrap();
+        let staged: bloom_proto::StagedTx = serde_json::from_value(serde_json::json!({
+            "id": "0005-72611", "wallet": "main", "chain": "base", "chain_id": 8453,
+            "from": "0x1111111111111111111111111111111111111111",
+            "to": "0x2222222222222222222222222222222222222222",
+            "value_wei": "7", "data_hex": "0x12345678", "nonce": 4,
+            "gas_limit": 84000, "max_fee_per_gas": "50000000000",
+            "max_priority_fee_per_gas": "2500000000", "policy_checks": [],
+            "created_ms": 1, "expires_ms": 10000, "status": "sent",
+            "action_kind": "contract_call"
+        }))
+        .unwrap();
+        let entry = bloom_tx::outbox::OutboxEntry {
+            state: OutboxState::Sent,
+            staged,
+            dir: directory.path().to_path_buf(),
+        };
+        let write_signing = |action: &str| {
+            std::fs::write(
+                directory.path().join(EVM_SIGNING_STATE),
+                serde_json::to_vec(&serde_json::json!({
+                    "action_id": action, "approval_id": "ap-1",
+                    "ceremony_url": "https://approve.example/c", "ceremony_expires_at_ms": "99"
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        };
+
+        // The original's completed confirm approval projects nothing once sent.
+        write_signing("8453:0005-72611:confirm");
+        assert!(evm_signing_state(&entry).is_none());
+
+        write_signing("8453:0005-72611:cancel");
+        let signing = evm_signing_state(&entry).expect("waiting cancel is projected");
+        let root = "wallets/main/0/chains/base/outbox";
+        let challenge = evm_approval_challenge(&entry, &signing, root, &|_| None).unwrap();
+        // IPC and the mount refuse cancel writes, so no write is advertised.
+        assert!(challenge.get("retry_path").is_none(), "{challenge}");
+        assert!(challenge.get("retry_body").is_none(), "{challenge}");
+        assert_eq!(
+            challenge["retry_command"],
+            format!(
+                "bloom wallet cancel {} {} 0005-72611 --account 0",
+                entry.staged.wallet, entry.staged.chain
+            )
+        );
+        assert_eq!(
+            challenge["plan_path"],
+            format!("{root}/sent/0005-72611/plan.md")
+        );
+        assert_eq!(challenge["to"], entry.staged.from.as_str());
+        assert_eq!(challenge["value_wei"], "0");
+        assert_eq!(challenge["nonce"], 4);
+        assert_eq!(challenge["ceremony_url"], "https://approve.example/c");
+
+        // Once the cancellation is submitted, nothing waits on the owner.
+        std::fs::write(directory.path().join("cancel_tx_hash"), b"0xabc").unwrap();
+        assert!(evm_signing_state(&entry).is_none());
+        // The same holds for a possibly-signed original kept in pending/.
+        let pending = bloom_tx::outbox::OutboxEntry {
+            state: OutboxState::Pending,
+            ..entry.clone()
+        };
+        assert!(evm_signing_state(&pending).is_none());
+        std::fs::remove_file(directory.path().join("cancel_tx_hash")).unwrap();
+        assert!(evm_signing_state(&pending).is_some());
+
+        // Failed entries never project a challenge.
+        let failed = bloom_tx::outbox::OutboxEntry {
+            state: OutboxState::Failed,
+            ..entry
+        };
+        assert!(evm_signing_state(&failed).is_none());
+    }
 
     #[test]
     fn fee_repair_challenge_binds_the_retry_body_and_unchanged_call() {

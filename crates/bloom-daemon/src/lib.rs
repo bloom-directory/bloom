@@ -68,7 +68,7 @@ use bloom_vfs::handlers::{
     AddressBookHandler, CentralOutbox, ChainsHandler, DocsHandler, EnsHandler, OutboxHandler,
     PETAL_SIGNING_STATE_SCHEMA, PetalKeyRequestsHandler, PetalSigningRequestProjection,
     PetalSigningRequestsHandler, PricesHandler, RequestsHandler, SimulateHandler, StatusHandler,
-    ToolsHandler, WalletsHandler, WatchHandler,
+    ToolsHandler, ViewsHandler, WalletsHandler, WatchHandler,
 };
 use bloom_vfs::{
     BrokerExactPayloadSigner, FileOperationIndex, OperationIndex, PathCache, Vfs, VfsPath,
@@ -2973,7 +2973,7 @@ impl PetalHost for DaemonPetalHost {
                 &outbox_id,
                 Some(requirement),
             ),
-            Err(bloom_tx::TxEngineError::PolicyDenied) => Err(HostError::Backend(
+            Err(bloom_tx::TxEngineError::PolicyDenied(_)) => Err(HostError::Backend(
                 petal_policy_denial(&service.tx_engine, &wallet, &chain_name, &outbox_id),
             )),
             Err(error) => Err(HostError::Backend(format!("confirm EVM outbox: {error}"))),
@@ -5239,6 +5239,15 @@ impl Daemon {
         let petals_doc_renderer: Arc<dyn Fn() -> Vec<u8> + Send + Sync> =
             Arc::new(move || render_installed_petals_doc(&petals_for_docs));
 
+        // The central outbox handler is shared: `/outbox` serves it, and the
+        // views pages read staged and recorded operations back through its own
+        // trait so a page cannot drift from what `/outbox` reports.
+        let central_outbox_handler = Arc::new(OutboxHandler::new(CentralOutbox::new(
+            home.root().join("central_outbox"),
+        )));
+        // Cloned before the prices mount consumes the client.
+        let views_prices = prices.clone();
+
         let mut vfs_builder = Vfs::builder()
             .mount(
                 "petal-key-requests",
@@ -5304,12 +5313,23 @@ impl Daemon {
             )
             .mount("ens", Arc::new(EnsHandler::new(ens_client.clone())) as _)
             .mount("prices", Arc::new(PricesHandler::new(prices)) as _)
+            // views/ — read-only HTML pages a person opens in a browser from
+            // the mount. Observation only: it holds the public wallet
+            // projection and the chain registry, and no write surface.
             .mount(
-                "outbox",
-                Arc::new(OutboxHandler::new(CentralOutbox::new(
-                    home.root().join("central_outbox"),
-                ))) as _,
+                "views",
+                Arc::new(
+                    ViewsHandler::new(
+                        wallet_projections.clone(),
+                        chains.clone(),
+                        views_prices,
+                        central_outbox_handler.clone(),
+                    )
+                    .with_address_book(address_book_arc.clone())
+                    .with_solana_reads(solana_chain_registry.clone()),
+                ) as _,
             )
+            .mount("outbox", central_outbox_handler.clone() as _)
             .mount(
                 "addressbook",
                 Arc::new(
@@ -5922,8 +5942,34 @@ async fn render_next_actions_with_timeout(
     md.into_bytes()
 }
 
+/// The account's nonzero balances as `(chain, display)`, or `None` when
+/// `holdings.json` cannot be read in time.
+async fn held_now(
+    tree: &dyn Handler,
+    wallet: &str,
+    account: &str,
+    limit: Duration,
+) -> Option<Vec<(String, String)>> {
+    let path = VfsPath::parse(&format!("/{wallet}/{account}/holdings.json")).ok()?;
+    let read = tokio::time::timeout(limit.min(Duration::from_secs(3)), tree.read(&path)).await;
+    let holdings: serde_json::Value = serde_json::from_slice(&read.ok()?.ok()?).ok()?;
+    Some(
+        holdings["holdings"]
+            .as_array()?
+            .iter()
+            .filter(|h| h["raw"].as_str() != Some("0"))
+            .filter_map(|h| {
+                Some((
+                    h["chain"].as_str()?.to_owned(),
+                    h["display"].as_str()?.to_owned(),
+                ))
+            })
+            .collect(),
+    )
+}
+
 /// Where each account's balances and outboxes are, so a reader of `next.md`
-/// has real paths without listing the tree first.
+/// has real paths and balances without listing the tree first.
 async fn render_wallet_paths(
     wallet_tree: &dyn Handler,
     wallet_ids: &[String],
@@ -5948,6 +5994,10 @@ async fn render_wallet_paths(
         0 => String::new(),
         n => format!("- and {n} more; list `{what}`\n"),
     };
+    // Rows first, then every account's balances at once: each read is
+    // capped, so one slow chain costs the whole render that cap, not a
+    // multiple of it.
+    let mut rows = Vec::new();
     for wallet in wallet_ids.iter().take(SHOWN) {
         let accounts: Vec<String> = names(format!("/{wallet}"))
             .await
@@ -5959,18 +6009,64 @@ async fn render_wallet_paths(
             let chains = names(format!("/{wallet}/{account}/chains"))
                 .await
                 .unwrap_or_default();
-            if chains.is_empty() {
-                continue;
+            if !chains.is_empty() {
+                rows.push((wallet, account.clone(), Some(chains)));
             }
-            lines.push_str(&format!(
-                "- `{wallet}` account `{account}`: balances `wallets/{wallet}/{account}/holdings.json`; outbox `wallets/{wallet}/{account}/chains/<chain>/outbox/` on {}\n",
-                chains.join(", ")
-            ));
         }
-        lines.push_str(&more(
+        let hidden = more(
             accounts.len().saturating_sub(SHOWN),
             &format!("wallets/{wallet}/"),
+        );
+        if !hidden.is_empty() {
+            rows.push((wallet, hidden, None));
+        }
+    }
+    let held = futures::future::join_all(rows.iter().map(|(wallet, account, chains)| async move {
+        match chains {
+            Some(_) => held_now(wallet_tree, wallet, account, live_timeout).await,
+            None => None,
+        }
+    }))
+    .await;
+    for ((wallet, account, chains), held) in rows.iter().zip(held) {
+        let Some(chains) = chains else {
+            lines.push_str(account);
+            continue;
+        };
+        let root = format!("wallets/{wallet}/{account}");
+        let Some(held) = held else {
+            lines.push_str(&format!(
+                "- `{wallet}` account `{account}`: balances `{root}/holdings.json`; outbox `{root}/chains/<chain>/outbox/` on {}\n",
+                chains.join(", ")
+            ));
+            continue;
+        };
+        // Each funded chain with its balances and outbox, so the send
+        // path is known without listing the tree.
+        lines.push_str(&format!(
+            "- `{wallet}` account `{account}` (balances `{root}/holdings.json`):\n"
         ));
+        let (funded, empty): (Vec<&String>, Vec<&String>) = chains
+            .iter()
+            .partition(|chain| held.iter().any(|(on, _)| on == *chain));
+        for chain in funded {
+            let here: Vec<&str> = held
+                .iter()
+                .filter(|(on, _)| on == chain)
+                .map(|(_, display)| display.as_str())
+                .collect();
+            lines.push_str(&format!(
+                "  - {chain}: {}; outbox `{root}/chains/{chain}/outbox/`\n",
+                here.join(", ")
+            ));
+        }
+        if !empty.is_empty() {
+            let empty: Vec<&str> = empty.iter().map(|c| c.as_str()).collect();
+            lines.push_str(&format!(
+                "  - nothing held on {}; outbox `{root}/chains/<chain>/outbox/`\n",
+                empty.join(", ")
+            ));
+        }
     }
     lines.push_str(&more(wallet_ids.len().saturating_sub(SHOWN), "wallets/"));
     if lines.is_empty() {
@@ -7301,6 +7397,8 @@ mod tests {
         dirs: std::collections::HashMap<&'static str, Vec<&'static str>>,
         files: std::collections::HashMap<&'static str, &'static str>,
         broken: Option<&'static str>,
+        /// How long each file read takes, like a slow chain RPC.
+        read_delay: Duration,
     }
 
     #[async_trait::async_trait]
@@ -7322,6 +7420,7 @@ mod tests {
         }
 
         async fn read(&self, path: &VfsPath) -> Result<Vec<u8>, HandlerError> {
+            tokio::time::sleep(self.read_delay).await;
             let key = path.segments().join("/");
             self.files
                 .get(key.as_str())
@@ -7347,6 +7446,55 @@ mod tests {
         let text = render_wallet_paths(&tree, &["alice".to_owned()], Duration::from_secs(1)).await;
         assert!(text.contains("`alice` account `0`"), "{text}");
         assert!(text.contains("and 2 more; list `wallets/alice/`"), "{text}");
+    }
+
+    /// An account's line carries its nonzero balances, so a reader need not
+    /// open holdings.json before acting.
+    #[tokio::test]
+    async fn next_md_shows_what_each_account_holds() {
+        let tree = WalletTreeFixture {
+            dirs: [("alice", vec!["0"]), ("alice/0/chains", vec!["arc", "base", "solana"])].into(),
+            files: [(
+                "alice/0/holdings.json",
+                r#"{"holdings":[{"chain":"base","raw":"15","display":"1.5 ETH"},{"chain":"base","raw":"0","display":"0 USDC"}]}"#,
+            )]
+            .into(),
+            ..Default::default()
+        };
+        let text = render_wallet_paths(&tree, &["alice".to_owned()], Duration::from_secs(1)).await;
+        assert_eq!(
+            text,
+            "\n## Wallets\n\n- `alice` account `0` (balances `wallets/alice/0/holdings.json`):\n  \
+             - base: 1.5 ETH; outbox `wallets/alice/0/chains/base/outbox/`\n  \
+             - nothing held on arc, solana; outbox `wallets/alice/0/chains/<chain>/outbox/`\n"
+        );
+    }
+
+    /// AGENTS.md ends with this render, so slow chains must not add up:
+    /// every account's balances are read at once.
+    #[tokio::test]
+    async fn next_md_reads_every_accounts_balances_at_once() {
+        let tree = WalletTreeFixture {
+            dirs: [
+                ("alice", vec!["0", "1", "2", "3"]),
+                ("alice/0/chains", vec!["base"]),
+                ("alice/1/chains", vec!["base"]),
+                ("alice/2/chains", vec!["base"]),
+                ("alice/3/chains", vec!["base"]),
+            ]
+            .into(),
+            read_delay: Duration::from_millis(600),
+            ..Default::default()
+        };
+        let started = std::time::Instant::now();
+        let text = render_wallet_paths(&tree, &["alice".to_owned()], Duration::from_secs(10)).await;
+        assert!(text.contains("`alice` account `3`"), "{text}");
+        // One read at a time would take 2.4 s.
+        assert!(
+            started.elapsed() < Duration::from_millis(1500),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     fn alice_tree() -> WalletTreeFixture {
@@ -7390,7 +7538,7 @@ mod tests {
                 ),
             ]
             .into(),
-            broken: None,
+            ..Default::default()
         }
     }
 
@@ -8100,6 +8248,7 @@ mod tests {
         assert!(d.vfs.handler("addressbook").is_some());
         assert!(d.vfs.handler("ens").is_some());
         assert!(d.vfs.handler("petals").is_some());
+        assert!(d.vfs.handler("views").is_some());
         assert!(
             d.vfs.handler("hyperliquid").is_none(),
             "native Hyperliquid must not be mounted; use petals/hyperliquid"
