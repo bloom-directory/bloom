@@ -571,17 +571,17 @@ impl WalletsHandler {
                     },
                 )
             }
-            Err(error) => {
-                let handler_error = if bloom_tx::tx_engine::is_refusal_message(&error) {
-                    HandlerError::Refused(error.clone())
-                } else {
-                    HandlerError::backend(error.clone())
-                };
-                (
-                    serde_json::json!({"status": "failed", "error": error}),
-                    Err(handler_error),
-                )
-            }
+            Err(error) => (
+                serde_json::json!({"status": "failed", "error": error.to_string()}),
+                Err(match error {
+                    bloom_tx::tx_engine::BatchConfirmError::Refused(error) => {
+                        HandlerError::Refused(error)
+                    }
+                    bloom_tx::tx_engine::BatchConfirmError::Failed(error) => {
+                        HandlerError::backend(error)
+                    }
+                }),
+            ),
         };
         if let Some(fields) = status.as_object_mut() {
             fields.insert("entries".into(), refs.into());
@@ -3030,7 +3030,7 @@ fn approval_next_step(
         ),
         S::Cancelled => (
             "cancelled",
-            format!("This approval was cancelled unused. Ask the owner whether to retry; if so, {retry}, which starts over or says why it cannot."),
+            format!("The owner declined this approval, or Bloom cancelled it. Tell the owner. Writing it again only reports the decline: a confirm also discards the staged transaction; a cancel or fee replacement asks the owner again on the write after that, if they want it ({retry})."),
         ),
         S::Orphaned | S::Revoked | S::Failed => (
             "refused",

@@ -329,6 +329,22 @@ pub fn parse(input: &str) -> Result<RawIntent, ParseError> {
             "this write holds {bodies} bodies; `send.tx` takes several, one per line, under one approval"
         )));
     }
+    // A header or comment line beside `send` or JSON bodies, before or after
+    // them: name it, rather than fail inside one form's parser. One
+    // pretty-printed object spans lines and is not checked.
+    let non_empty: Vec<&str> = s.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let opens = |line: &&str| line.starts_with("send ") || line.starts_with('{');
+    let one_object = serde_json::from_str::<serde::de::IgnoredAny>(s).is_ok();
+    if !one_object
+        && non_empty.len() > 1
+        && non_empty.iter().any(opens)
+        && let Some(idx) = non_empty.iter().position(|line| !opens(line))
+    {
+        return Err(ParseError::Invalid(format!(
+            "line {} is not a transaction body; write one JSON object or 'send ...' per line with no header or comment lines",
+            idx + 1
+        )));
+    }
     if s.starts_with('{') {
         let loose: LooseIntent = serde_json::from_str(s)?;
         return loose.into_raw();
@@ -381,19 +397,6 @@ pub fn parse(input: &str) -> Result<RawIntent, ParseError> {
     }
     if s.starts_with("nft ") {
         return parse_nft_shell(s);
-    }
-    // Reject a multi-line write that mixes a non-intent header/description line
-    // with JSON or `send` bodies, rather than failing with a confusing TOML error.
-    let non_empty: Vec<&str> = s.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-    let opens = |line: &&str| line.starts_with("send ") || line.starts_with('{');
-    if non_empty.len() > 1
-        && non_empty.iter().any(opens)
-        && let Some(idx) = non_empty.iter().position(|line| !opens(line))
-    {
-        return Err(ParseError::Invalid(format!(
-            "line {} is not a transaction body; write one JSON object or 'send ...' per line with no header or comment lines",
-            idx + 1
-        )));
     }
     if !s.contains('=') {
         return Err(ParseError::Invalid(format!(
@@ -950,6 +953,24 @@ usd_value_hint = "42.5""#,
         let msg = err.to_string();
         assert!(msg.contains("line 1 is not a transaction body"), "{msg}");
         assert!(!msg.contains("toml"), "{msg}");
+    }
+
+    #[test]
+    fn trailing_comment_after_bodies_reports_invalid() {
+        let send = "send 1 USDC to 0x1111111111111111111111111111111111111111";
+        let json = r#"{"kind":"send","to":"0x1111111111111111111111111111111111111111","token":"USDC","amount":"1"}"#;
+        for input in [
+            format!("{send}\n{send}\n# note"),
+            format!("{json}\n{json}\n# note"),
+        ] {
+            let err = parse(&input).unwrap_err();
+            assert!(
+                err.to_string().contains("line 3 is not a transaction body"),
+                "{err}"
+            );
+        }
+        // One pretty-printed object is a single body.
+        assert!(parse("{\n  \"kind\": \"send\",\n  \"to\": \"0x1111111111111111111111111111111111111111\",\n  \"token\": \"USDC\",\n  \"amount\": \"1\"\n}").is_ok());
     }
 
     #[test]

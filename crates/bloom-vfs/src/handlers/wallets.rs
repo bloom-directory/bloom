@@ -485,7 +485,11 @@ pub type BatchConfirm = Arc<
             Vec<String>,
             String,
         ) -> std::pin::Pin<
-            Box<dyn std::future::Future<Output = Result<serde_json::Value, String>> + Send>,
+            Box<
+                dyn std::future::Future<
+                        Output = Result<serde_json::Value, bloom_tx::tx_engine::BatchConfirmError>,
+                    > + Send,
+            >,
         > + Send
         + Sync,
 >;
@@ -5087,7 +5091,8 @@ impl WalletsHandler {
             .chains
             .get(chain)
             .ok_or_else(|| HandlerError::not_found(format!("chain '{}'", chain)))?;
-        let intent: RawIntent = intent_parser::parse(body).map_err(err_be)?;
+        let intent: RawIntent =
+            intent_parser::parse(body).map_err(|e| HandlerError::invalid(e.to_string()))?;
         let staged = self
             .tx_engine
             .stage(
@@ -5203,7 +5208,8 @@ impl WalletsHandler {
                         .await
                         .map_err(|e| match e {
                             TxEngineError::ApprovalRequired(_) => approval_pending(&outbox, id),
-                            TxEngineError::ApprovalDenied(_) | TxEngineError::PolicyDenied(_) => {
+                            // A policy warning stays a failure: it names `override`.
+                            TxEngineError::ApprovalDenied(_) => {
                                 HandlerError::Refused(e.to_string())
                             }
                             other => err_be(other),
@@ -5216,6 +5222,13 @@ impl WalletsHandler {
                     // approval_challenge.json; anything else is recorded.
                     Err(error @ HandlerError::ApprovalPending(_)) => Err(error),
                     Err(error) => {
+                        // A decline moved the entry to `failed/`: record the
+                        // reason where it is now, so a mount can read it.
+                        let entry_dir = self
+                            .tx_engine
+                            .outbox
+                            .read(wallet, chain, id)
+                            .map_or(entry_dir, |entry| entry.dir);
                         record_confirm_error(&entry_dir, wallet, id, &error, None);
                         Err(error)
                     }
@@ -5253,9 +5266,9 @@ impl WalletsHandler {
                             "{outbox}/{state}/{id}/{APPROVAL_CHALLENGE_FILE}"
                         )))
                     }
-                    Err(
-                        e @ (TxEngineError::ApprovalDenied(_) | TxEngineError::PolicyDenied(_)),
-                    ) => Err(HandlerError::Refused(e.to_string())),
+                    Err(e @ TxEngineError::ApprovalDenied(_)) => {
+                        Err(HandlerError::Refused(e.to_string()))
+                    }
                     Err(other) => Err(err_be(other)),
                 }
             }
@@ -5294,7 +5307,7 @@ impl WalletsHandler {
                     .map(|_| ())
                     .map_err(|error| match error {
                         TxEngineError::ApprovalRequired(_) => approval_pending(&outbox, id),
-                        TxEngineError::ApprovalDenied(_) | TxEngineError::PolicyDenied(_) => {
+                        TxEngineError::ApprovalDenied(_) => {
                             HandlerError::Refused(error.to_string())
                         }
                         other => err_be(other),
@@ -5422,7 +5435,7 @@ mod tests {
             "operation not permitted: policy denied: allowlists.recipients: 0xdead is not on the allowlist"
         );
         let declined = tx_open_err(TxEngineError::ApprovalDenied(
-            "the owner declined this request; the staged transaction was cancelled".into(),
+            "the owner declined this request, or Bloom cancelled its approval; the staged transaction was discarded".into(),
         ));
         assert!(matches!(declined, HandlerError::Refused(_)), "{declined:?}");
         assert!(
@@ -6674,7 +6687,6 @@ mod tests {
             tx_hash: None,
             token: None,
             nft: None,
-            call: None,
             usd_value: None,
             valuation: None,
             depends_on: None,
@@ -8998,7 +9010,6 @@ value = "0""#,
             tx_hash: None,
             token: None,
             nft: None,
-            call: None,
             usd_value: None,
             valuation: None,
             depends_on: None,
@@ -11208,24 +11219,32 @@ value = "0""#,
     async fn confirm_batch_owner_decline_is_refused_not_backend() {
         let f = make_handler_with_chain(true);
         seed_pending(&f, "0002-declined");
-        f.handler
-            .set_batch_confirm(Arc::new(move |_wallet, _account, _txs, _text| {
-                Box::pin(async move {
-                    Err("approval denied: the owner declined this request; the staged transaction was cancelled".into())
-                })
-            }));
         let batch = vfs(format!("/{}/0/confirm-batch", f.wallet_name));
-        let err = f
-            .handler
-            .write(&batch, b"anvil:0002-declined")
-            .await
-            .unwrap_err();
+        let confirm_failing_with = |error: fn() -> TxEngineError| {
+            f.handler
+                .set_batch_confirm(Arc::new(move |_wallet, _account, _txs, _text| {
+                    Box::pin(async move { Err(error().into()) })
+                }));
+            f.handler.write(&batch, b"anvil:0002-declined")
+        };
+        let err = confirm_failing_with(|| {
+            TxEngineError::ApprovalDenied("the owner declined this request".into())
+        })
+        .await
+        .unwrap_err();
         assert!(matches!(err, HandlerError::Refused(_)), "{err:?}");
         assert!(
             err.to_string().contains("operation not permitted")
                 && err.to_string().contains("the owner declined"),
             "{err}"
         );
+        // A policy warning is not final: `override` accepts it.
+        let err = confirm_failing_with(|| {
+            TxEngineError::PolicyDenied("x (a warning; write `override` to confirm)".into())
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(err, HandlerError::Backend(_)), "{err:?}");
     }
 
     /// The plan of an entry asked for with others names them all, and a

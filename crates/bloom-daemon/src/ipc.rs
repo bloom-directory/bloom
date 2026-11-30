@@ -456,7 +456,9 @@ fn is_account_zero(account: &u32) -> bool {
     *account == 0
 }
 
-pub type BatchConfirmFuture<'a> = Pin<Box<dyn Future<Output = Result<Value, String>> + Send + 'a>>;
+pub type BatchConfirmFuture<'a> = Pin<
+    Box<dyn Future<Output = Result<Value, bloom_tx::tx_engine::BatchConfirmError>> + Send + 'a>,
+>;
 
 /// Narrow Machine-local execution seam for the CLI batch command. This is
 /// deliberately separate from the VFS and from the authenticated triad wire:
@@ -1294,10 +1296,10 @@ impl IpcServer {
                 };
                 match service.confirm_batch(request).await {
                     Ok(result) => Response::ok(id, result),
-                    Err(error) if bloom_tx::tx_engine::is_refusal_message(&error) => {
+                    Err(bloom_tx::tx_engine::BatchConfirmError::Refused(error)) => {
                         Response::err(id, -32007, format!("operation not permitted: {error}"))
                     }
-                    Err(error) => Response::err(id, -32000, error),
+                    Err(error) => Response::err(id, -32000, error.to_string()),
                 }
             }
             "sign_hash" => Response::err(
@@ -3209,6 +3211,12 @@ allowed = ["bloom:vfs.read"]
             if state == "exhausted" {
                 return Err(HandlerError::PermissionDenied);
             }
+            if state == "cancelled" {
+                // As the engine answers once the owner declined.
+                return Err(HandlerError::Refused(
+                    "approval denied: the owner declined this request".into(),
+                ));
+            }
             if state != "active" {
                 // The variant the real wallet handler returns.
                 return Err(HandlerError::ApprovalPending(path.to_string_path()));
@@ -3367,10 +3375,15 @@ allowed = ["bloom:vfs.read"]
             let (error, ()) = tokio::join!(confirm(&server), approve_after(&entry, 300, state));
             let error = error.expect("must not succeed");
             assert_eq!(error.code, -32007);
-            assert!(error.message.contains(state), "{}", error.message);
             assert!(started.elapsed() < std::time::Duration::from_secs(5));
-            // Only the two confirms the agent wrote: the wait never repeats one.
-            assert_eq!(entry.writes.load(Ordering::SeqCst), 2, "{state}");
+            // Only the two confirms the agent wrote, and for a decline one
+            // more that reports it (and discards the entry), never a wait.
+            let (writes, says) = match state {
+                "cancelled" => (3, "the owner declined"),
+                _ => (2, state),
+            };
+            assert!(error.message.contains(says), "{}", error.message);
+            assert_eq!(entry.writes.load(Ordering::SeqCst), writes, "{state}");
             assert_eq!(entry.signatures(), 0, "{state}");
         }
     }

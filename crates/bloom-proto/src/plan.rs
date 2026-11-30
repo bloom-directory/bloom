@@ -212,9 +212,6 @@ pub struct StagedTx {
     /// and approval intents. Mutually exclusive with `token`.
     #[serde(default)]
     pub nft: Option<NftRef>,
-    /// Optional contract-call summary (`method(args...)`) for plan rendering.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub call: Option<String>,
     /// USD-denominated value at stage time, when a price oracle was
     /// available. Persisted so the per-day rolling-window enforcement
     /// can sum historical sends without re-querying prices.
@@ -451,9 +448,6 @@ impl PlanRender {
                 "To:     {}\n",
                 staged.to.as_deref().unwrap_or("(none)")
             ));
-            if let Some(call) = &staged.call {
-                s.push_str(&format!("Call:   {call}\n"));
-            }
         }
         s.push_str(&format!(
             "Chain:  {} (id {})\n",
@@ -545,7 +539,6 @@ mod tests {
             tx_hash: None,
             token: None,
             nft: None,
-            call: None,
             usd_value: None,
             valuation: None,
             depends_on: None,
@@ -594,18 +587,6 @@ mod tests {
         );
         staged.to = None;
         assert!(staged.transaction_kind().is_err());
-    }
-
-    #[test]
-    fn plan_renders_call_summary_only_when_present() {
-        let mut staged = base_eth_send();
-        assert!(!PlanRender::render(&staged, "ETH", 18).contains("Call:"));
-        staged.call = Some("depositForBurn(1000, 6, 0x000000000000000000000000abcd)".into());
-        let rendered = PlanRender::render(&staged, "ETH", 18);
-        assert!(
-            rendered.contains("Call:   depositForBurn(1000, 6, 0x000000000000000000000000abcd)\n"),
-            "{rendered}"
-        );
     }
 
     #[test]

@@ -211,10 +211,31 @@ pub enum TxEngineError {
     },
 }
 
-/// True when an error string that crossed a text boundary (IPC) came from
-/// `ApprovalDenied` or `PolicyDenied`: a final refusal, not a backend fault.
-pub fn is_refusal_message(error: &str) -> bool {
-    error.starts_with("approval denied:") || error.starts_with("policy denied:")
+/// Why a batch confirm failed, kept typed across the IPC and VFS seams. A
+/// refusal (`ApprovalDenied`, such as an owner decline) is final, as for a
+/// single confirm; anything else, including a policy warning that `override`
+/// accepts, is a failure.
+#[derive(Debug, thiserror::Error)]
+pub enum BatchConfirmError {
+    #[error("{0}")]
+    Refused(String),
+    #[error("{0}")]
+    Failed(String),
+}
+
+impl From<String> for BatchConfirmError {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
+}
+
+impl From<TxEngineError> for BatchConfirmError {
+    fn from(error: TxEngineError) -> Self {
+        match error {
+            TxEngineError::ApprovalDenied(_) => Self::Refused(error.to_string()),
+            other => Self::Failed(other.to_string()),
+        }
+    }
 }
 
 /// In-memory cache for ERC-20 metadata keyed by `(chain_id, address)`.
@@ -2161,32 +2182,6 @@ impl TxEngine {
             tx_hash: None,
             token: token_for_plan,
             nft: nft_for_plan,
-            call: match &intent.body {
-                RawIntentBody::Call { method, args, .. } => {
-                    let name = method.split('(').next().unwrap_or(method);
-                    // Arguments may hold untrusted text: quote any with control
-                    // characters so none can add lines to plan.md, and cap length.
-                    let formatted: Vec<String> = args
-                        .iter()
-                        .map(|arg| {
-                            let text = match arg {
-                                serde_json::Value::String(text)
-                                    if !text.chars().any(char::is_control) =>
-                                {
-                                    text.clone()
-                                }
-                                other => other.to_string(),
-                            };
-                            match text.char_indices().nth(80) {
-                                Some((cut, _)) => format!("{}…", &text[..cut]),
-                                None => text,
-                            }
-                        })
-                        .collect();
-                    Some(format!("{name}({})", formatted.join(", ")))
-                }
-                _ => None,
-            },
             usd_value: policy_ctx.usd_value,
             valuation,
             depends_on: None,
@@ -2206,6 +2201,14 @@ impl TxEngine {
             bloom_proto::PlanRender::render(&staged, &spec.native_symbol, spec.native_decimals);
         if let Some(action) = approve_action(chain, from, to, &data_hex).await {
             plan = plan.replacen("\nChain:  ", &format!("\n{action}Chain:  "), 1);
+        }
+        // Only plan.md shows the call: a field in intent.json would change
+        // the batch digest an older Bloom recomputes after a rollback.
+        if let RawIntentBody::Call { method, args, .. } = &intent.body {
+            let name = method.split('(').next().unwrap_or(method);
+            let args: Vec<String> = args.iter().map(call_argument).collect();
+            let call = format!("Call:   {name}({})\n", args.join(", "));
+            plan = plan.replacen("\nChain:  ", &format!("\n{call}Chain:  "), 1);
         }
         self.outbox.write_pending(&staged, &plan)?;
         if let Some(body) = conflict_body {
@@ -3838,7 +3841,7 @@ impl TxEngine {
                 ApprovalLifecycleState::Cancelled => {
                     if action_kind == EvmOutboxActionKind::Confirm {
                         return Err(TxEngineError::ApprovalDenied(
-                            "the owner declined this request; the staged transaction was cancelled"
+                            "the owner declined this request, or Bloom cancelled its approval; the staged transaction was discarded"
                                 .into(),
                         ));
                     }
@@ -3847,7 +3850,7 @@ impl TxEngine {
                     // dead lineage: a later explicit write asks the owner again.
                     std::fs::remove_file(&state_path).map_err(OutboxError::from)?;
                     return Err(TxEngineError::ApprovalDenied(
-                        "the owner declined this request; the original transaction is unchanged and may still land"
+                        "the owner declined this request, or Bloom cancelled its approval; the original transaction is unchanged and may still land"
                             .into(),
                     ));
                 }
@@ -4206,10 +4209,10 @@ impl TxEngine {
                     write_triad_batch_signing_state(&state_path, &state)?;
                 }
                 ApprovalLifecycleState::Cancelled => {
-                    return Err(TxEngineError::ApprovalDenied(
-                        "the owner declined this request; the staged transaction was cancelled"
-                            .into(),
-                    ));
+                    return Err(TxEngineError::ApprovalDenied(format!(
+                        "the owner declined this request, or Bloom cancelled its approval; its {} staged transaction(s) were discarded",
+                        ordered_refs.len()
+                    )));
                 }
                 ApprovalLifecycleState::Orphaned
                 | ApprovalLifecycleState::Exhausted
@@ -5026,7 +5029,6 @@ pub fn cancellation_candidate(original: &StagedTx) -> Result<StagedTx, TxEngineE
     cancel.action_kind = TxActionKind::NativeTransfer;
     cancel.token = None;
     cancel.nft = None;
-    cancel.call = None;
     cancel.usd_value = None;
     cancel.valuation = None;
     cancel.policy_checks.clear();
@@ -5927,6 +5929,25 @@ fn parse_approve_amount(s: &str) -> Result<U256, String> {
         return Ok(U256::MAX);
     }
     U256::from_str_radix(t, 10).map_err(|e| format!("invalid uint256 '{s}': {e}"))
+}
+
+/// One `call` argument for the plan's `Call:` line. A struct or array shows
+/// each field, so a long one never hides the recipient or amounts after it.
+/// Each value is capped at 80 characters, and one holding control
+/// characters is quoted, so none can add lines to plan.md.
+fn call_argument(arg: &serde_json::Value) -> String {
+    let text = match arg {
+        serde_json::Value::Array(items) => {
+            let items: Vec<String> = items.iter().map(call_argument).collect();
+            return format!("[{}]", items.join(", "));
+        }
+        serde_json::Value::String(text) if !text.chars().any(char::is_control) => text.clone(),
+        other => other.to_string(),
+    };
+    match text.char_indices().nth(80) {
+        Some((cut, _)) => format!("{}…", &text[..cut]),
+        None => text,
+    }
 }
 
 /// An ERC-20 approve's plan line: the allowance it sets beside the one it
@@ -7119,7 +7140,6 @@ mod tests {
             tx_hash: None,
             token: None,
             nft: None,
-            call: None,
             usd_value: None,
             valuation: None,
             depends_on: None,
@@ -9063,7 +9083,6 @@ mod tests {
             .unwrap();
 
         let expected_call = format!("depositForBurn(1, 6, {addr}, {addr})");
-        assert_eq!(staged.call.as_deref(), Some(expected_call.as_str()));
         let entry = engine
             .outbox
             .read_in_state("alice", "anvil", &staged.id, OutboxState::Pending)
@@ -9074,7 +9093,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn call_arguments_cannot_add_plan_lines_and_cancel_drops_the_call() {
+    async fn call_arguments_cannot_add_plan_lines() {
         let url = spawn_stage_rpc(false).await;
         let oracle = RecordingOracle {
             calls: Arc::new(parking_lot::Mutex::new(Vec::new())),
@@ -9120,22 +9139,43 @@ mod tests {
         let plan = std::fs::read_to_string(entry.dir.join("plan.md")).unwrap();
         assert!(!plan.contains("\nPolicy: all checks passed"), "{plan}");
         assert_eq!(plan.matches("\n## Confirm").count(), 1, "{plan}");
-        let call = staged.call.clone().unwrap();
-        assert!(call.len() < 120 && call.ends_with("…)"), "{call}");
-        assert_eq!(cancellation_candidate(&staged).unwrap().call, None);
+        let call = plan.lines().find(|line| line.starts_with("Call:")).unwrap();
+        assert!(call.len() < 130 && call.ends_with("…)"), "{call}");
+        // The call is shown, never persisted with the entry.
+        assert!(
+            !std::fs::read_to_string(entry.dir.join("intent.json"))
+                .unwrap()
+                .contains("setName")
+        );
+    }
+
+    /// A struct shows each field, capped one by one, so a long first field
+    /// never hides the recipient and amounts after it.
+    #[test]
+    fn a_call_struct_shows_every_field() {
+        let long = format!("0x{}", "ab".repeat(64));
+        let shown = call_argument(&serde_json::json!([long, 500, ["0xrecipient", "1000000"]]));
+        assert!(
+            shown.ends_with("…, 500, [0xrecipient, 1000000]]"),
+            "{shown}"
+        );
     }
 
     #[test]
-    fn refusal_message_matches_the_refusal_errors() {
+    fn only_an_approval_denial_is_a_batch_refusal() {
+        let refused = BatchConfirmError::from(TxEngineError::ApprovalDenied("x".into()));
+        assert!(
+            matches!(refused, BatchConfirmError::Refused(_)),
+            "{refused:?}"
+        );
+        // A policy warning names `override`; it must not read as final.
         for error in [
-            TxEngineError::ApprovalDenied("x".into()),
-            TxEngineError::PolicyDenied("x".into()),
+            TxEngineError::PolicyDenied("x (a warning; write `override` to confirm)".into()),
+            TxEngineError::ApprovalBackend("x".into()),
         ] {
-            assert!(is_refusal_message(&error.to_string()));
+            let failed = BatchConfirmError::from(error);
+            assert!(matches!(failed, BatchConfirmError::Failed(_)), "{failed:?}");
         }
-        assert!(!is_refusal_message(
-            &TxEngineError::ApprovalBackend("x".into()).to_string()
-        ));
     }
 
     #[tokio::test]

@@ -873,6 +873,9 @@ async fn await_approval(
                     result => Ok(result?),
                 };
             }
+            // A decline: the write reports it and discards a staged entry,
+            // so the caller is never invited to ask again for a dead one.
+            "cancelled" => return Ok(vfs.write(path, bytes).await?),
             "awaiting_ceremony" | "unknown" => retried_active = false,
             state => {
                 let next = challenge["next"].as_str().unwrap_or_default();

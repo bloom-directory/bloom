@@ -174,7 +174,7 @@ pub fn json_to_sol(ty: &DynSolType, v: &serde_json::Value) -> Result<DynSolValue
                 && !b.iter().all(|&x| x == 0 || x.is_ascii_graphic() || x == b' ')
             {
                 return Err(
-                    "bytes32 looks like a right-padded 20-byte address (12 trailing zero bytes, e.g. from `cast --to-bytes32`); pass the 20-byte 0x address directly or left-pad with 12 leading zero bytes"
+                    "bytes32 looks like a right-padded 20-byte address (12 trailing zero bytes, e.g. from `cast --to-bytes32`). If this parameter is an address, pass the 20-byte 0x address: it is left-padded. If you mean this exact right-aligned value (a conduit key or salt, say), send the calldata with `kind: raw`"
                         .into(),
                 );
             }
@@ -372,7 +372,7 @@ mod tests {
             )
             .unwrap_err();
             assert!(
-                err.to_string().contains("right-padded"),
+                err.to_string().contains("right-padded") && err.to_string().contains("kind: raw"),
                 "{right_padded}: {err}"
             );
         }
