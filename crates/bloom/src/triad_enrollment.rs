@@ -2088,6 +2088,8 @@ mod tests {
     #[cfg(feature = "triad-dev-harness")]
     fn hyperliquid_derivation_route(classes: &[&str]) -> bloom_petals::package::RouteIndexRecord {
         bloom_petals::package::RouteIndexRecord {
+            zero_spend_classes: vec![],
+            economic_effects_schema: None,
             route_id: "r000026".into(),
             pattern: "agent_sessions/[wallet]/new.json".into(),
             source_path: "petal/fixture/new.json.wasm".into(),
@@ -2803,6 +2805,8 @@ mod tests {
                 ProvenanceOperationClass {
                     operation_class: builder_class.clone(),
                     fee_asset: None,
+                    zero_spend: false,
+                    economic_effects_schema: None,
                 },
             );
             planted += 1;
@@ -2997,6 +3001,8 @@ mod tests {
                 ProvenanceOperationClass {
                     operation_class: builder_class.clone(),
                     fee_asset: None,
+                    zero_spend: false,
+                    economic_effects_schema: None,
                 },
             );
             planted += 1;

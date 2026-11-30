@@ -47,7 +47,7 @@ async fn onboard(
     counter: &mut u64,
 ) -> AuthorizationFixture {
     let mut config = bloom_proto::Config::load(&home.config_path()).unwrap();
-    config.petals.setup.insert(
+    config.setup.wallet_mut(wallet.as_str()).petals.insert(
         name.into(),
         bloom_proto::config::PetalSetupConfig::default(),
     );
