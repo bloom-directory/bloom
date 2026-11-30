@@ -64,6 +64,9 @@ pub struct Config {
     /// What `bloom init` setup chose.
     #[serde(default, skip_serializing_if = "SetupConfig::is_empty")]
     pub setup: SetupConfig,
+    /// Optional onboarding suggestion. Absent on legacy homes; never grants authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persona: Option<crate::persona::PersonaConfig>,
     #[serde(default)]
     pub mempool: BTreeMap<String, MempoolChainConfig>,
     #[serde(default)]
@@ -314,6 +317,11 @@ pub const PETALS_NOT_IN_SETUP: &[&str] = &["safe"];
 /// waited for. A config naming any other Petal, as only a hand edit or a
 /// Petal since dropped from the catalog can, allows nothing more, since no
 /// release installs it and waiting for it would never end.
+/// Petals onboarding offers only once an owner has installed them, outside
+/// Bloom's default install set. One chosen but not installed is ignored
+/// rather than waited for, since nothing installs it automatically.
+pub const OPTIONAL_SETUP_PETALS: &[&str] = &["gasless"];
+
 pub const SETUP_PETALS: &[&str] = &[
     "polymarket",
     "hyperliquid",
@@ -693,6 +701,7 @@ impl Config {
             etherscan: None,
             petals: PetalsConfig::default(),
             setup: SetupConfig::default(),
+            persona: None,
             mempool: BTreeMap::new(),
             private_rpc: BTreeMap::new(),
             backends: BackendsConfig::default(),
@@ -783,6 +792,47 @@ impl Config {
         Ok(())
     }
 
+    /// Save only `[persona]` into the config at `path`, leaving everything
+    /// else in the file as its owner wrote it, as [`Config::save_setup`] does
+    /// for `[setup]`. Without a file there, the whole config is saved.
+    pub fn save_persona(&self, path: &Path) -> Result<(), ConfigError> {
+        let existing = match std::fs::read_to_string(path) {
+            Ok(existing) => existing,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return self.save(path),
+            Err(error) => return Err(error.into()),
+        };
+        let byte_order_mark = existing.starts_with('\u{feff}');
+        let crlf = existing.contains("\r\n");
+        let existing = existing.trim_start_matches('\u{feff}');
+        let mut document: toml_edit::DocumentMut = existing
+            .parse()
+            .map_err(|error| ConfigError::Invalid(format!("{error}")))?;
+        document.remove("persona");
+        let mut text = document.to_string().trim_end().to_owned();
+        text.push('\n');
+        if let Some(persona) = &self.persona {
+            let mut root = toml::Table::new();
+            root.insert("persona".into(), toml::Value::try_from(persona)?);
+            text.push('\n');
+            text.push_str(&toml::to_string_pretty(&root)?);
+        }
+        // What is written must load back as this persona.
+        let saved: Config = toml::from_str(&text)?;
+        if saved.persona != self.persona {
+            return Err(ConfigError::Invalid(
+                "the saved [persona] does not read back as written".into(),
+            ));
+        }
+        if crlf {
+            text = text.replace("\r\n", "\n").replace('\n', "\r\n");
+        }
+        if byte_order_mark {
+            text.insert(0, '\u{feff}');
+        }
+        replace_file(path, text.as_bytes())?;
+        Ok(())
+    }
+
     /// `[setup]` as `bloom init` saves it, for an owner to add by hand when
     /// the config cannot be written.
     pub fn setup_toml(&self) -> Result<String, ConfigError> {
@@ -841,6 +891,9 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
+        if let Some(persona) = &self.persona {
+            persona.validate().map_err(ConfigError::Invalid)?;
+        }
         if self.chains.is_empty() {
             return Err(ConfigError::Invalid(
                 "config.chains must contain at least one entry".into(),
@@ -1454,6 +1507,23 @@ rpc_urls = ["https://ethereum-rpc.publicnode.com"]
         assert!(cfg.solana_chains.contains_key("solana-mainnet"));
         let cfg2 = Config::load_or_init(&path).unwrap();
         assert_configs_equivalent(&cfg, &cfg2);
+    }
+
+    #[test]
+    fn persona_migration_keeps_legacy_absent_and_independent_of_petal_setup() {
+        let mut cfg = Config::local_default();
+        cfg.setup.complete = true;
+        let legacy = toml::to_string(&cfg).unwrap();
+        assert!(!legacy.contains("[persona]"));
+        let mut decoded: Config = toml::from_str(&legacy).unwrap();
+        assert!(decoded.persona.is_none());
+        decoded.persona = Some(crate::persona::PersonaConfig::suggested(
+            crate::persona::PersonaPreset::Trader,
+        ));
+        let encoded = toml::to_string(&decoded).unwrap();
+        let reloaded: Config = toml::from_str(&encoded).unwrap();
+        assert_eq!(reloaded.persona, decoded.persona);
+        assert!(reloaded.setup.complete);
     }
 
     #[test]

@@ -9,16 +9,19 @@
 mod commands {
     pub mod qr;
 }
+mod browser_onboarding;
 mod default_policy;
 mod deploy;
 mod github_source;
 mod macos_runtime;
+mod persona_onboarding;
 mod petal_provisioning;
 mod pf_monitor;
 mod session_sentinel;
 mod triad_enrollment;
 mod triad_relay_setup;
 
+use std::io::Read as _;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -1066,6 +1069,7 @@ struct LegacyMigrationLaunch {
 #[derive(Clone)]
 struct DaemonMachineCommands {
     home: HomeDir,
+    endpoint: ResolvedEndpoint,
     daemon: Daemon,
 }
 
@@ -1154,7 +1158,32 @@ impl MachineCommandService for DaemonMachineCommands {
                 }
                 MachineCommandEventClass::Read => {}
             }
-            let result = execute_machine_command(&self.home, &self.daemon, command).await;
+            let continue_wallet = match &command {
+                MachineCommand::WalletCustody {
+                    name,
+                    kind: MachineCustodyKind::New,
+                    ..
+                } => Some(name.clone()),
+                _ => None,
+            };
+            let mut result = execute_machine_command(&self.home, &self.daemon, command).await;
+            if let (Some(wallet), Ok(output)) = (continue_wallet, &mut result)
+                && output.exit_code == 0
+                && browser_onboarding::attach_wallet_continue(
+                    self.home.clone(),
+                    self.endpoint.clone(),
+                    wallet,
+                    &mut output.stdout,
+                )
+                .await
+                .is_err()
+            {
+                // Creation already succeeded. A UI-link failure must not invite
+                // the caller to repeat the wallet registration operation.
+                output
+                    .stderr
+                    .push_str("Continue setup with `bloom onboard`.\n");
+            }
             match class {
                 MachineCommandEventClass::DurableMutation => {
                     emit_machine_mutation_rejection_if_needed(
@@ -1298,6 +1327,42 @@ fn machine_command_event_fields(
                 MachineCommandEventClass::Prepared
             },
         ),
+        MachineCommand::OnboardingSetup { .. } => (
+            "onboarding_setup",
+            None,
+            MachineCommandEventClass::DurableMutation,
+        ),
+        MachineCommand::OnboardingPetals => {
+            ("onboarding_petals", None, MachineCommandEventClass::Read)
+        }
+        MachineCommand::PersonaPreferencesSet { .. } => (
+            "persona_preferences_set",
+            None,
+            MachineCommandEventClass::DurableMutation,
+        ),
+        MachineCommand::PersonaSessionPrepare { proposal } => (
+            "persona_session_prepare",
+            Some(proposal.prepare_operation_id.as_str().to_owned()),
+            MachineCommandEventClass::Prepared,
+        ),
+        MachineCommand::PersonaSessionActivateConfigured { .. } => (
+            "persona_session_activate",
+            None,
+            MachineCommandEventClass::Prepared,
+        ),
+        MachineCommand::PersonaSessions { .. } => {
+            ("persona_sessions", None, MachineCommandEventClass::Read)
+        }
+        MachineCommand::PersonaSessionsRearm { .. } => (
+            "persona_sessions_rearm",
+            None,
+            MachineCommandEventClass::Prepared,
+        ),
+        MachineCommand::PersonaSessionsStop { .. } => (
+            "persona_sessions_stop",
+            None,
+            MachineCommandEventClass::DurableMutation,
+        ),
         MachineCommand::WalletOutboxCancel { id, .. } => (
             "wallet_outbox_cancel",
             Some(id.clone()),
@@ -1381,6 +1446,9 @@ fn machine_error_from_protocol(
         | Code::BackendUnsupported => MachineErrorKind::Unavailable,
         Code::AmbiguousProviderEffect => MachineErrorKind::Internal,
         Code::UnauthenticatedPeer
+        | Code::AssetUnsupported
+        | Code::EffectsUnsupported
+        | Code::PoolInactive
         | Code::ApprovalExpired
         | Code::ApprovalRevoked
         | Code::ApprovalRearmRequired
@@ -1821,6 +1889,126 @@ async fn execute_machine_command(
                 );
             }
             format!("{}\n", serde_json::to_string(&status)?)
+        }
+        MachineCommand::OnboardingPetals => {
+            let display = persona_onboarding::onboarding_display_data(daemon)?;
+            let catalog = default_policy::onboarding_petals(daemon)?
+                .into_iter()
+                .map(|id| serde_json::json!({"label":default_policy::petal_label(&id),"id":id}))
+                .collect::<Vec<_>>();
+            format!(
+                "{}\n",
+                serde_json::to_string(
+                    &serde_json::json!({"catalog":catalog,"display_data":display})
+                )?
+            )
+        }
+        MachineCommand::OnboardingSetup {
+            wallet,
+            preset,
+            petals,
+        } => {
+            let result = apply_browser_setup(daemon, &wallet, preset, &petals).await?;
+            format!("{}\n", serde_json::to_string(&result)?)
+        }
+        MachineCommand::PersonaPreferencesSet { wallet, preset } => {
+            let _transition = default_policy::PERSONA_TRANSITION.lock().await;
+            validate_wallet_name(&wallet)?;
+            daemon
+                .wallet_projections
+                .get_wallet(&bloom_broker_api::Token::new(wallet.clone())?)
+                .await?;
+            let earlier = bloom_proto::Config::load(&daemon.home.config_path())?.persona;
+            let mut preview = earlier.clone();
+            default_policy::select_persona(&mut preview, Some(preset))?;
+            if earlier != preview || preset == bloom_proto::persona::PersonaPreset::Custodian {
+                daemon
+                    .stop_persona_sessions(&wallet, "owner changed persona profile")
+                    .await?;
+            }
+            let profile = default_policy::save_persona_preferences(&daemon.home, preset)?;
+            format!(
+                "{}\nnext: bloom wallet persona activate {} --account 0\n",
+                default_policy::persona_message(Some(&profile)),
+                wallet
+            )
+        }
+        MachineCommand::PersonaSessionPrepare { proposal } => {
+            let _transition = default_policy::PERSONA_TRANSITION.lock().await;
+            let status = daemon.prepare_persona_session(*proposal).await?;
+            format!("{}\n", serde_json::to_string(&status)?)
+        }
+        MachineCommand::PersonaSessionActivateConfigured {
+            wallet,
+            account,
+            selection,
+        } => {
+            let _transition = default_policy::PERSONA_TRANSITION.lock().await;
+            validate_wallet_name(&wallet)?;
+            let configured = bloom_proto::Config::load(&daemon.home.config_path())?.persona;
+            let Some(profile) = configured else {
+                return Ok(MachineCommandOutput {
+                    stdout: "persona_sessions: legacy choices retained; select a persona explicitly to propose authority changes\n".into(),
+                    stderr: String::new(), exit_code: 0,
+                });
+            };
+            if profile.preset == bloom_proto::persona::PersonaPreset::Custodian {
+                let wallet = bloom_broker_api::Token::new(wallet)?;
+                daemon
+                    .stop_persona_sessions(wallet.as_str(), "institutional selected")
+                    .await?;
+                "persona_sessions: stopped; institutional retains transaction approvals\n".into()
+            } else {
+                let proposals = match selection {
+                    Some(selection) => {
+                        persona_onboarding::compile_selection(daemon, &wallet, selection).await?
+                    }
+                    None => persona_onboarding::compile_proposals(daemon, &wallet, account).await?,
+                };
+                let mut statuses = Vec::new();
+                for proposal in proposals {
+                    let status = daemon.prepare_persona_session(proposal).await?;
+                    let active =
+                        status.authority.state == bloom_broker_api::ApprovalLifecycleState::Active;
+                    statuses.push(status);
+                    // Broker has one owner ceremony slot per wallet. Return its
+                    // current URL before preparing another scope; retries resume.
+                    if !active {
+                        break;
+                    }
+                }
+                format!("{}\n", serde_json::to_string(&statuses)?)
+            }
+        }
+        MachineCommand::PersonaSessions { wallet } => {
+            let wallet = bloom_broker_api::Token::new(wallet)?;
+            format!(
+                "{}\n",
+                serde_json::to_string(&daemon.persona_sessions(wallet.as_str()).await?)?
+            )
+        }
+        MachineCommand::PersonaSessionsRearm { wallet, approval } => {
+            let _transition = default_policy::PERSONA_TRANSITION.lock().await;
+            let wallet = bloom_broker_api::Token::new(wallet)?;
+            let approval = approval.map(bloom_broker_api::Digest32::new).transpose()?;
+            let status = daemon
+                .broker_client()
+                .context("Broker unavailable")?
+                .rearm_persona_session(
+                    &wallet,
+                    approval.as_ref(),
+                    bloom_broker_api::OperationId::from_bytes(rand::random()),
+                )
+                .await?;
+            format!("{}\n", serde_json::to_string(&status)?)
+        }
+        MachineCommand::PersonaSessionsStop { wallet, reason } => {
+            let _transition = default_policy::PERSONA_TRANSITION.lock().await;
+            let wallet = bloom_broker_api::Token::new(wallet)?;
+            daemon
+                .stop_persona_sessions(wallet.as_str(), &reason)
+                .await?;
+            "persona_sessions: stopped\n".into()
         }
         MachineCommand::WalletOutboxCancel {
             wallet,
@@ -2759,14 +2947,74 @@ enum Cmd {
     /// current update-checker state.
     #[command(subcommand)]
     Update(UpdateCmd),
+    /// Open persona configuration for an existing Bloom wallet.
+    Onboard {
+        /// Print the local URL without opening the default browser.
+        #[arg(long)]
+        no_open: bool,
+        /// Skip the automatic welcome once persona and setup choices are saved.
+        #[arg(long)]
+        if_needed: bool,
+    },
     /// Initialise ~/.bloom with default config + dirs.
     Init {
+        /// Use terminal/scripted setup instead of browser onboarding.
+        #[arg(long)]
+        no_browser: bool,
+        /// Explicit onboarding suggestion; saving it does not activate authority.
+        #[arg(long, value_parser = persona_cli_values())]
+        persona: Option<String>,
         #[command(subcommand)]
         internal: Option<InitInternal>,
     },
 
     /// Print a shell completion script.
     Completions { shell: Shell },
+}
+
+fn persona_cli_values() -> clap::builder::PossibleValuesParser {
+    use clap::builder::PossibleValue;
+    clap::builder::PossibleValuesParser::new([
+        PossibleValue::new("institutional").alias("custodian"),
+        PossibleValue::new("trader"),
+        PossibleValue::new("degen"),
+    ])
+}
+
+#[derive(Subcommand, Debug)]
+enum PersonaCmd {
+    /// Save reviewed suggestions; authority changes still require activation.
+    Set {
+        wallet: String,
+        #[arg(value_parser = persona_cli_values())]
+        preset: String,
+    },
+    /// Unlock an unchanged standing permission without resetting token usage.
+    Rearm {
+        wallet: String,
+        #[arg(long)]
+        approval: Option<String>,
+    },
+    /// Compile exact scope from fresh authority and prepare owner activation.
+    Activate {
+        wallet: String,
+        #[arg(long, default_value_t = 0)]
+        account: u32,
+        /// Explicit reviewed frozen terms. For scope compilation use --selection.
+        #[arg(long, conflicts_with = "selection")]
+        proposal: Option<PathBuf>,
+        /// Public member scopes, token identities and exact token allowances.
+        #[arg(long)]
+        selection: Option<PathBuf>,
+    },
+    /// List scopes, expiry and remaining authority from Broker.
+    Status { wallet: String },
+    /// Revoke persona sessions for a wallet.
+    Stop {
+        wallet: String,
+        #[arg(long, default_value = "owner paused persona")]
+        reason: String,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -2999,6 +3247,9 @@ enum WalletCmd {
     /// Approve the default policy for a wallet: one policy ceremony that allows
     /// the Petals chosen during setup. `new` and `import` run it for `main`.
     DefaultPolicy { name: String },
+    /// Activate, inspect or stop owner-approved persona sessions.
+    #[command(subcommand)]
+    Persona(PersonaCmd),
     /// Convert a staged v1 passkey wallet into Signer-owned Triad custody.
     /// The receipt contains public binding data only; Machine never opens the
     /// legacy wallet directory.
@@ -3733,6 +3984,101 @@ async fn ipc_read_to_stdout(endpoint: &ResolvedEndpoint, path: &str, context: &s
     Ok(())
 }
 
+fn browser_setup_choices_saved(home: &HomeDir) -> Result<bool> {
+    if !home.config_path().exists() {
+        return Ok(false);
+    }
+    let config = bloom_proto::Config::load(&home.config_path())?;
+    Ok(config.setup.complete && config.persona.is_some())
+}
+
+async fn configure_browser_setup(
+    _home: &HomeDir,
+    endpoint: &ResolvedEndpoint,
+    wallet: &str,
+    request: browser_onboarding::SetupRequest,
+) -> Result<serde_json::Value> {
+    let output = machine_command(
+        endpoint,
+        MachineCommand::OnboardingSetup {
+            wallet: wallet.to_owned(),
+            preset: request.persona,
+            petals: request.petals,
+        },
+    )
+    .await
+    .context("persona setup requires your existing running Bloom installation")?;
+    anyhow::ensure!(output.exit_code == 0, "{}", output.stderr);
+    serde_json::from_str(output.stdout.trim()).context("decode persona setup result")
+}
+
+async fn apply_browser_setup(
+    daemon: &Daemon,
+    wallet: &str,
+    preset: bloom_proto::persona::PersonaPreset,
+    chosen_petals: &[String],
+) -> Result<serde_json::Value> {
+    let _transition = default_policy::PERSONA_TRANSITION.lock().await;
+    validate_wallet_name(wallet)?;
+    let wallets = daemon.wallet_projections.list_wallets().await?;
+    anyhow::ensure!(
+        wallets
+            .iter()
+            .any(|entry| entry.wallet.wallet_id.as_str() == wallet),
+        "selected Bloom wallet is no longer available"
+    );
+    let mut config = bloom_proto::Config::load(&daemon.home.config_path())?;
+    let previous = config.clone();
+    default_policy::select_persona(&mut config.persona, Some(preset))?;
+    let allowed = default_policy::onboarding_petals(daemon)?;
+    anyhow::ensure!(
+        chosen_petals.len() <= allowed.len(),
+        "too many selected Petals"
+    );
+    let mut unique = std::collections::BTreeSet::new();
+    for name in chosen_petals {
+        anyhow::ensure!(
+            allowed.contains(name) && unique.insert(name),
+            "unknown or repeated setup Petal"
+        );
+    }
+    // Setup records only which Petals the wallet's default policy allows, so
+    // the browser's choice replaces the wallet's list. A persona change never
+    // silently widens authority: live persona sessions stop below.
+    config.setup.wallet_mut(wallet).petals = chosen_petals
+        .iter()
+        .map(|name| {
+            (
+                name.clone(),
+                bloom_proto::config::PetalSetupConfig::default(),
+            )
+        })
+        .collect();
+    config.setup.complete = true;
+    config.validate()?;
+    if previous.persona != config.persona || previous.setup.wallets != config.setup.wallets {
+        for projection in &wallets {
+            daemon
+                .stop_persona_sessions(
+                    projection.wallet.wallet_id.as_str(),
+                    "owner changed persona preferences",
+                )
+                .await?;
+        }
+    }
+    // Persona setup changes suggestions and approval scopes only. Existing
+    // wallet custody and packages stay with their normal lifecycle; no
+    // first-wallet provisioning is replayed. Only `[persona]` and `[setup]`
+    // are written, so the rest of the owner's config stays as they wrote it.
+    let config_path = daemon.home.config_path();
+    config.save_persona(&config_path)?;
+    config.save_setup(&config_path)?;
+    let petals: Vec<&String> = config.setup.wallet(wallet).petals.keys().collect();
+    Ok(
+        serde_json::json!({"setup_complete":true,"wallet":wallet,"persona":config.persona,"petals":petals}),
+    )
+}
+
 async fn machine_command(
     endpoint: &ResolvedEndpoint,
     command: MachineCommand,
@@ -3902,7 +4248,17 @@ async fn run(cli: Cli) -> Result<()> {
     }
 
     match cli.cmd.context("a command is required")? {
-        Cmd::Init { internal } => {
+        Cmd::Onboard { no_open, if_needed } => {
+            if if_needed && browser_setup_choices_saved(&home)? {
+                return Ok(());
+            }
+            browser_onboarding::run(home, client_endpoint, no_open).await
+        }
+        Cmd::Init {
+            no_browser,
+            internal,
+            persona,
+        } => {
             if let Some(internal) = internal {
                 return match internal {
                     #[cfg(feature = "triad-dev-harness")]
@@ -4000,6 +4356,9 @@ async fn run(cli: Cli) -> Result<()> {
                     .context("Bloom macOS identity rotation generation failed"),
                 };
             }
+            if !no_browser && persona.is_none() && !structured_service_output() {
+                return browser_onboarding::run(home, client_endpoint, false).await;
+            }
             if !structured_service_output() {
                 eprintln!("{ALPHA_DISCLOSURE}");
             }
@@ -4008,8 +4367,44 @@ async fn run(cli: Cli) -> Result<()> {
             // `bloom serve` does the same, so the file's presence says nothing
             // about setup. The marker is saved only together with the choices.
             let first_setup = !d.config.setup.complete;
+            let previous_persona = d.config.persona.clone();
+            default_policy::select_persona(
+                &mut d.config.persona,
+                persona
+                    .as_deref()
+                    .map(str::parse)
+                    .transpose()
+                    .map_err(anyhow::Error::msg)?,
+            )?;
+            if persona.is_none() && first_setup && d.config.persona.is_none() {
+                if !no_browser
+                    && !structured_service_output()
+                    && default_policy::interactive_setup_available()
+                {
+                    default_policy::run_persona_menu(
+                        &mut d.config.persona,
+                        &mut std::io::stdin().lock(),
+                        &mut std::io::stdout(),
+                    )?;
+                } else {
+                    d.config.persona = Some(bloom_proto::persona::PersonaConfig::default());
+                }
+            }
+            if persona.is_some()
+                && previous_persona.is_some()
+                && previous_persona != d.config.persona
+            {
+                d.stop_persona_sessions(
+                    bloom_proto::config::DEFAULT_POLICY_WALLET,
+                    "owner changed persona during init",
+                )
+                .await?;
+            }
             if first_setup {
-                if !structured_service_output() && default_policy::interactive_setup_available() {
+                if !no_browser
+                    && !structured_service_output()
+                    && default_policy::interactive_setup_available()
+                {
                     default_policy::run_setup_menu(
                         d.config.setup.main_mut(),
                         &mut std::io::stdin().lock(),
@@ -4040,13 +4435,33 @@ async fn run(cli: Cli) -> Result<()> {
                     );
                 }
             }
+            // `[persona]` is saved on its own, like `[setup]`, so the rest of
+            // the owner's config stays as they wrote it. Like `[setup]`, a
+            // config Bloom cannot write does not stop the Petals installing.
+            if let Err(error) = d.config.save_persona(&d.home.config_path()) {
+                eprintln!(
+                    "warning: could not save the persona choice to {}: {error}",
+                    d.home.config_path().display()
+                );
+            }
             let preinstalled = github_source::ensure_preinstalled_petals(&home, &d)
                 .context("provision canonical pre-installed Petals")?;
             println!("home: {}", d.home.root().display());
             println!("config: {}", d.home.config_path().display());
             println!("chains: {:?}", d.chains.list_names());
             println!("preinstalled_petals: {preinstalled:?}");
+            println!(
+                "{}",
+                default_policy::persona_message(d.config.persona.as_ref())
+            );
             println!("next: bloom wallet new main");
+            if d.config.persona.as_ref().is_some_and(|persona| {
+                persona.preset != bloom_proto::persona::PersonaPreset::Custodian
+            }) {
+                println!(
+                    "after wallet and policy approval: bloom wallet persona activate main --account 0; approve each proposed scope, then repeat until all are active"
+                );
+            }
             println!("then: bloom wallet address main --qr");
             println!("packaged Linux mount: systemctl --user status bloom-machine.service");
             println!("standalone mount: mkdir -p ~/bloom && bloom serve --mount ~/bloom");
@@ -4359,6 +4774,93 @@ async fn run(cli: Cli) -> Result<()> {
                 MachineCommand::WalletMigrate {
                     receipt: serde_json::from_value(serde_json::to_value(receipt)?)?,
                 },
+            )
+            .await
+        }
+        Cmd::Wallet(WalletCmd::Persona(PersonaCmd::Set { wallet, preset })) => {
+            call_machine_command(
+                &client_endpoint,
+                MachineCommand::PersonaPreferencesSet {
+                    wallet,
+                    preset: preset.parse().map_err(anyhow::Error::msg)?,
+                },
+            )
+            .await
+        }
+        Cmd::Wallet(WalletCmd::Persona(PersonaCmd::Activate {
+            wallet,
+            account,
+            proposal,
+            selection,
+        })) => {
+            if let Some(path) = proposal {
+                let mut file =
+                    std::fs::File::open(&path).context("open reviewed persona proposal")?;
+                if !file.metadata()?.is_file() {
+                    anyhow::bail!("persona proposal must be a regular file");
+                }
+                let mut bytes = Vec::new();
+                (&mut file).take(262_145).read_to_end(&mut bytes)?;
+                if bytes.len() > 262_144 {
+                    anyhow::bail!("persona proposal exceeds 256 KiB");
+                }
+                let proposal: bloom_machine_client::PersonaSessionProposal =
+                    serde_json::from_slice(&bytes)
+                        .context("decode reviewed frozen persona proposal")?;
+                if proposal.terms.wallet_id.as_str() != wallet || proposal.account != account {
+                    anyhow::bail!("proposal wallet/account differs from the selected route");
+                }
+                return call_machine_command(
+                    &client_endpoint,
+                    MachineCommand::PersonaSessionPrepare {
+                        proposal: Box::new(proposal),
+                    },
+                )
+                .await;
+            }
+            let selection = selection
+                .map(|path| -> anyhow::Result<_> {
+                    let mut file = std::fs::File::open(path).context("open session selection")?;
+                    if !file.metadata()?.is_file() {
+                        anyhow::bail!("session selection must be a regular file");
+                    }
+                    let mut bytes = Vec::new();
+                    (&mut file).take(262_145).read_to_end(&mut bytes)?;
+                    if bytes.len() > 262_144 {
+                        anyhow::bail!("session selection exceeds 256 KiB");
+                    }
+                    Ok(serde_json::from_slice::<
+                        bloom_machine_client::PersonaSessionSelection,
+                    >(&bytes)?)
+                })
+                .transpose()?;
+            println!(
+                "persona coverage: independent token allowances per Petal/account, with recurring rolling windows. Allowances add together across Petals and accounts. They limit signed volume; cancelling signed orders does not refund usage, and open orders are not limited by the window. Separate venue limits may be lower. Approve each returned scope once; repeated activation resumes existing authority. Unsupported actions retain owner approval."
+            );
+            call_machine_command(
+                &client_endpoint,
+                MachineCommand::PersonaSessionActivateConfigured {
+                    wallet,
+                    account,
+                    selection,
+                },
+            )
+            .await
+        }
+        Cmd::Wallet(WalletCmd::Persona(PersonaCmd::Rearm { wallet, approval })) => {
+            call_machine_command(
+                &client_endpoint,
+                MachineCommand::PersonaSessionsRearm { wallet, approval },
+            )
+            .await
+        }
+        Cmd::Wallet(WalletCmd::Persona(PersonaCmd::Status { wallet })) => {
+            call_machine_command(&client_endpoint, MachineCommand::PersonaSessions { wallet }).await
+        }
+        Cmd::Wallet(WalletCmd::Persona(PersonaCmd::Stop { wallet, reason })) => {
+            call_machine_command(
+                &client_endpoint,
+                MachineCommand::PersonaSessionsStop { wallet, reason },
             )
             .await
         }
@@ -4810,6 +5312,7 @@ async fn run(cli: Cli) -> Result<()> {
                 )
                 .with_machine_commands(Arc::new(DaemonMachineCommands {
                     home: home.clone(),
+                    endpoint: endpoint.clone(),
                     daemon: d.clone(),
                 }));
             let provisioning_context = server.petal_operation_context();
@@ -5677,6 +6180,32 @@ mod tests {
 
     use async_trait::async_trait;
     use clap::Parser as _;
+
+    #[test]
+    fn persona_cli_rejects_retired_usd_flags_and_exposes_lifecycle() {
+        assert!(Cli::try_parse_from(["bloom", "init", "--persona-daily-usd", "500"]).is_err());
+        for preset in ["institutional", "custodian"] {
+            assert!(Cli::try_parse_from(["bloom", "init", "--persona", preset]).is_ok());
+            assert!(
+                Cli::try_parse_from(["bloom", "wallet", "persona", "set", "main", preset]).is_ok()
+            );
+        }
+        assert!(Cli::try_parse_from(["bloom", "init", "--persona", "trader",]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "bloom",
+                "wallet",
+                "persona",
+                "activate",
+                "main",
+                "--account",
+                "0"
+            ])
+            .is_ok()
+        );
+        assert!(Cli::try_parse_from(["bloom", "wallet", "persona", "status", "main"]).is_ok());
+        assert!(Cli::try_parse_from(["bloom", "wallet", "persona", "stop", "main"]).is_ok());
+    }
     use tracing::info;
     use tracing_subscriber::prelude::*;
 

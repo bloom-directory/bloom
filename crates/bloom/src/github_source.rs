@@ -50,11 +50,14 @@ pub(crate) struct PreinstalledPetal {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PetalAuthorityRoute {
+    /// Release-certified generic effects contract; old packages stay ineligible.
+    pub economic_effects_schema: Option<u16>,
     pub route_id: &'static str,
     pub operation_classes: &'static [&'static str],
 }
 
 const SAFE_V0_1_0_AUTHORITY_ROUTES: &[PetalAuthorityRoute] = &[PetalAuthorityRoute {
+    economic_effects_schema: None,
     route_id: "r000020",
     operation_classes: &["safe.transaction.confirm"],
 }];
@@ -63,10 +66,12 @@ const SAFE_V0_1_0_AUTHORITY_ROUTES: &[PetalAuthorityRoute] = &[PetalAuthorityRou
 /// the same operation class as owner confirmations (r000020).
 const SAFE_AUTHORITY_ROUTES: &[PetalAuthorityRoute] = &[
     PetalAuthorityRoute {
+        economic_effects_schema: None,
         route_id: "r000020",
         operation_classes: &["safe.transaction.confirm"],
     },
     PetalAuthorityRoute {
+        economic_effects_schema: None,
         route_id: "r000025",
         operation_classes: &["safe.transaction.confirm"],
     },
@@ -74,22 +79,27 @@ const SAFE_AUTHORITY_ROUTES: &[PetalAuthorityRoute] = &[
 
 const BASELINE_POLYMARKET_AUTHORITY_ROUTES: &[PetalAuthorityRoute] = &[
     PetalAuthorityRoute {
+        economic_effects_schema: None,
         route_id: "r000036",
         operation_classes: &["polymarket.onboard"],
     },
     PetalAuthorityRoute {
+        economic_effects_schema: None,
         route_id: "r000050",
         operation_classes: &["polymarket.relayer_batch"],
     },
     PetalAuthorityRoute {
+        economic_effects_schema: None,
         route_id: "r000058",
         operation_classes: &["polymarket.relayer_batch"],
     },
     PetalAuthorityRoute {
+        economic_effects_schema: None,
         route_id: "r000077",
         operation_classes: &["polymarket.order.poly1271"],
     },
     PetalAuthorityRoute {
+        economic_effects_schema: None,
         route_id: "r000094",
         operation_classes: &["polymarket.relayer_batch"],
     },
@@ -97,66 +107,82 @@ const BASELINE_POLYMARKET_AUTHORITY_ROUTES: &[PetalAuthorityRoute] = &[
 
 const BASELINE_HYPERLIQUID_AUTHORITY_ROUTES: &[PetalAuthorityRoute] = &[
     PetalAuthorityRoute {
+        economic_effects_schema: None,
         route_id: "r000008",
         operation_classes: &["hyperliquid.agent_action"],
     },
     PetalAuthorityRoute {
+        economic_effects_schema: None,
         route_id: "r000009",
         operation_classes: &["hyperliquid.agent_action"],
     },
     PetalAuthorityRoute {
+        economic_effects_schema: None,
         route_id: "r000010",
         operation_classes: &["hyperliquid.agent_action"],
     },
     PetalAuthorityRoute {
+        economic_effects_schema: None,
         route_id: "r000013",
         operation_classes: &["hyperliquid.agent_action"],
     },
     PetalAuthorityRoute {
+        economic_effects_schema: None,
         route_id: "r000019",
         operation_classes: &["hyperliquid.agent_action"],
     },
     PetalAuthorityRoute {
+        economic_effects_schema: None,
         route_id: "r000023",
         operation_classes: &["hyperliquid.agent_action"],
     },
     PetalAuthorityRoute {
+        economic_effects_schema: None,
         route_id: "r000025",
         operation_classes: &["hyperliquid.approve_agent", "hyperliquid.agent_action"],
     },
     PetalAuthorityRoute {
+        economic_effects_schema: None,
         route_id: "r000035",
         operation_classes: &["hyperliquid.cancel"],
     },
     PetalAuthorityRoute {
+        economic_effects_schema: None,
         route_id: "r000036",
         operation_classes: &["hyperliquid.cancel_by_cloid"],
     },
     PetalAuthorityRoute {
+        economic_effects_schema: None,
         route_id: "r000038",
         operation_classes: &["hyperliquid.order"],
     },
     PetalAuthorityRoute {
+        economic_effects_schema: None,
         route_id: "r000040",
         operation_classes: &["hyperliquid.schedule_cancel"],
     },
     PetalAuthorityRoute {
+        economic_effects_schema: None,
         route_id: "r000041",
         operation_classes: &["hyperliquid.usd_send"],
     },
     PetalAuthorityRoute {
+        economic_effects_schema: None,
         route_id: "r000042",
         operation_classes: &["hyperliquid.update_leverage"],
     },
     PetalAuthorityRoute {
+        economic_effects_schema: None,
         route_id: "r000043",
         operation_classes: &["hyperliquid.usd_class_transfer"],
     },
     PetalAuthorityRoute {
+        economic_effects_schema: None,
         route_id: "r000044",
         operation_classes: &["hyperliquid.usd_send"],
     },
     PetalAuthorityRoute {
+        economic_effects_schema: None,
         route_id: "r000045",
         operation_classes: &["hyperliquid.withdraw"],
     },
@@ -167,22 +193,27 @@ const BASELINE_HYPERLIQUID_AUTHORITY_ROUTES: &[PetalAuthorityRoute] = &[
 // Polymarket v0.1.6 and its v0.1.8 patch release share one route layout.
 const POLYMARKET_V0_1_6_AUTHORITY_ROUTES: &[PetalAuthorityRoute] = &[
     PetalAuthorityRoute {
+        economic_effects_schema: None,
         route_id: "r000042",
         operation_classes: &["polymarket.onboard"],
     },
     PetalAuthorityRoute {
+        economic_effects_schema: None,
         route_id: "r000058",
         operation_classes: &["polymarket.relayer_batch"],
     },
     PetalAuthorityRoute {
+        economic_effects_schema: None,
         route_id: "r000067",
         operation_classes: &["polymarket.relayer_batch"],
     },
     PetalAuthorityRoute {
+        economic_effects_schema: None,
         route_id: "r000088",
         operation_classes: &["polymarket.order.poly1271"],
     },
     PetalAuthorityRoute {
+        economic_effects_schema: None,
         route_id: "r000106",
         operation_classes: &["polymarket.relayer_batch"],
     },
@@ -190,26 +221,32 @@ const POLYMARKET_V0_1_6_AUTHORITY_ROUTES: &[PetalAuthorityRoute] = &[
 // Polymarket v0.2.0 and v0.2.1 share one route layout.
 const POLYMARKET_V0_2_0_AUTHORITY_ROUTES: &[PetalAuthorityRoute] = &[
     PetalAuthorityRoute {
+        economic_effects_schema: None,
         route_id: "r000042",
         operation_classes: &["polymarket.clob_auth.v1"],
     },
     PetalAuthorityRoute {
+        economic_effects_schema: None,
         route_id: "r000043",
         operation_classes: &["polymarket.onboard"],
     },
     PetalAuthorityRoute {
+        economic_effects_schema: None,
         route_id: "r000059",
         operation_classes: &["polymarket.relayer_batch"],
     },
     PetalAuthorityRoute {
+        economic_effects_schema: None,
         route_id: "r000068",
         operation_classes: &["polymarket.relayer_batch"],
     },
     PetalAuthorityRoute {
+        economic_effects_schema: None,
         route_id: "r000089",
         operation_classes: &["polymarket.order.poly1271"],
     },
     PetalAuthorityRoute {
+        economic_effects_schema: None,
         route_id: "r000107",
         operation_classes: &["polymarket.relayer_batch"],
     },
@@ -217,158 +254,196 @@ const POLYMARKET_V0_2_0_AUTHORITY_ROUTES: &[PetalAuthorityRoute] = &[
 // v0.2.2 removed `settings/enso-api-key`, so the later routes moved down one.
 const POLYMARKET_AUTHORITY_ROUTES: &[PetalAuthorityRoute] = &[
     PetalAuthorityRoute {
+        economic_effects_schema: None,
         route_id: "r000042",
         operation_classes: &["polymarket.clob_auth.v1"],
     },
     PetalAuthorityRoute {
+        economic_effects_schema: None,
         route_id: "r000043",
         operation_classes: &["polymarket.onboard"],
     },
     PetalAuthorityRoute {
+        economic_effects_schema: None,
         route_id: "r000059",
         operation_classes: &["polymarket.relayer_batch"],
     },
     PetalAuthorityRoute {
+        economic_effects_schema: None,
         route_id: "r000068",
         operation_classes: &["polymarket.relayer_batch"],
     },
     PetalAuthorityRoute {
+        economic_effects_schema: None,
         route_id: "r000088",
         operation_classes: &["polymarket.order.poly1271"],
     },
     PetalAuthorityRoute {
+        economic_effects_schema: None,
         route_id: "r000106",
         operation_classes: &["polymarket.relayer_batch"],
     },
 ];
 const HYPERLIQUID_V0_1_7_AUTHORITY_ROUTES: &[PetalAuthorityRoute] = &[
     PetalAuthorityRoute {
+        economic_effects_schema: None,
         route_id: "r000008",
         operation_classes: &["hyperliquid.agent_action"],
     },
     PetalAuthorityRoute {
+        economic_effects_schema: None,
         route_id: "r000009",
         operation_classes: &["hyperliquid.agent_action"],
     },
     PetalAuthorityRoute {
+        economic_effects_schema: None,
         route_id: "r000010",
         operation_classes: &["hyperliquid.agent_action"],
     },
     PetalAuthorityRoute {
+        economic_effects_schema: None,
         route_id: "r000013",
         operation_classes: &["hyperliquid.agent_action"],
     },
     PetalAuthorityRoute {
+        economic_effects_schema: None,
         route_id: "r000019",
         operation_classes: &["hyperliquid.agent_action"],
     },
     PetalAuthorityRoute {
+        economic_effects_schema: None,
         route_id: "r000023",
         operation_classes: &["hyperliquid.agent_action"],
     },
     PetalAuthorityRoute {
+        economic_effects_schema: None,
         route_id: "r000025",
         operation_classes: &["hyperliquid.agent_action", "hyperliquid.approve_agent"],
     },
     PetalAuthorityRoute {
+        economic_effects_schema: None,
         route_id: "r000036",
         operation_classes: &["hyperliquid.cancel"],
     },
     PetalAuthorityRoute {
+        economic_effects_schema: None,
         route_id: "r000037",
         operation_classes: &["hyperliquid.cancel_by_cloid"],
     },
     PetalAuthorityRoute {
+        economic_effects_schema: None,
         route_id: "r000039",
         operation_classes: &["hyperliquid.order"],
     },
     PetalAuthorityRoute {
+        economic_effects_schema: None,
         route_id: "r000041",
         operation_classes: &["hyperliquid.schedule_cancel"],
     },
     PetalAuthorityRoute {
+        economic_effects_schema: None,
         route_id: "r000042",
         operation_classes: &["hyperliquid.usd_send"],
     },
     PetalAuthorityRoute {
+        economic_effects_schema: None,
         route_id: "r000043",
         operation_classes: &["hyperliquid.update_leverage"],
     },
     PetalAuthorityRoute {
+        economic_effects_schema: None,
         route_id: "r000044",
         operation_classes: &["hyperliquid.usd_class_transfer"],
     },
     PetalAuthorityRoute {
+        economic_effects_schema: None,
         route_id: "r000045",
         operation_classes: &["hyperliquid.usd_send"],
     },
     PetalAuthorityRoute {
+        economic_effects_schema: None,
         route_id: "r000046",
         operation_classes: &["hyperliquid.withdraw"],
     },
 ];
 const HYPERLIQUID_AUTHORITY_ROUTES: &[PetalAuthorityRoute] = &[
     PetalAuthorityRoute {
+        economic_effects_schema: None,
         route_id: "r000008",
         operation_classes: &["hyperliquid.agent_action"],
     },
     PetalAuthorityRoute {
+        economic_effects_schema: None,
         route_id: "r000009",
         operation_classes: &["hyperliquid.agent_action"],
     },
     PetalAuthorityRoute {
+        economic_effects_schema: None,
         route_id: "r000010",
         operation_classes: &["hyperliquid.agent_action"],
     },
     PetalAuthorityRoute {
+        economic_effects_schema: None,
         route_id: "r000013",
         operation_classes: &["hyperliquid.agent_action"],
     },
     PetalAuthorityRoute {
+        economic_effects_schema: None,
         route_id: "r000019",
         operation_classes: &["hyperliquid.agent_action"],
     },
     PetalAuthorityRoute {
+        economic_effects_schema: None,
         route_id: "r000022",
         operation_classes: &["hyperliquid.agent_action"],
     },
     PetalAuthorityRoute {
+        economic_effects_schema: None,
         route_id: "r000024",
         operation_classes: &["hyperliquid.agent_action", "hyperliquid.approve_agent"],
     },
     PetalAuthorityRoute {
+        economic_effects_schema: None,
         route_id: "r000035",
         operation_classes: &["hyperliquid.cancel"],
     },
     PetalAuthorityRoute {
+        economic_effects_schema: None,
         route_id: "r000036",
         operation_classes: &["hyperliquid.cancel_by_cloid"],
     },
     PetalAuthorityRoute {
+        economic_effects_schema: None,
         route_id: "r000038",
         operation_classes: &["hyperliquid.order"],
     },
     PetalAuthorityRoute {
+        economic_effects_schema: None,
         route_id: "r000040",
         operation_classes: &["hyperliquid.schedule_cancel"],
     },
     PetalAuthorityRoute {
+        economic_effects_schema: None,
         route_id: "r000041",
         operation_classes: &["hyperliquid.usd_send"],
     },
     PetalAuthorityRoute {
+        economic_effects_schema: None,
         route_id: "r000042",
         operation_classes: &["hyperliquid.update_leverage"],
     },
     PetalAuthorityRoute {
+        economic_effects_schema: None,
         route_id: "r000043",
         operation_classes: &["hyperliquid.usd_class_transfer"],
     },
     PetalAuthorityRoute {
+        economic_effects_schema: None,
         route_id: "r000044",
         operation_classes: &["hyperliquid.usd_send"],
     },
     PetalAuthorityRoute {
+        economic_effects_schema: None,
         route_id: "r000045",
         operation_classes: &["hyperliquid.withdraw"],
     },
@@ -1621,6 +1696,15 @@ fn validate_release_authority(
                     .collect::<std::collections::BTreeSet<_>>()
             })
             .unwrap_or_default();
+        if let Some(declaration) = declared.get(route.route_id.as_str())
+            && route.economic_effects_schema != declaration.economic_effects_schema
+        {
+            bail!(
+                "pre-installed Petal {} route {} effects schema differs from the release declaration",
+                entry.name,
+                route.route_id
+            );
+        }
         if actual != expected {
             bail!(
                 "pre-installed Petal {} route {} authority differs from the release declaration",
@@ -2512,6 +2596,28 @@ mod tests {
         assert!(error.contains("authority differs"), "{error}");
     }
 
+    #[test]
+    fn release_authority_cannot_certify_an_unsupported_artifact_schema() {
+        let mut release = build_near_release("effects-check");
+        let route = &mut release.package.route_index.routes[0];
+        route.route_id = "r000001".into();
+        route.install_metadata.sign_intent = Some("example.sign".into());
+        let entry = PreinstalledPetal {
+            authority_routes: &[PetalAuthorityRoute {
+                economic_effects_schema: Some(1),
+                route_id: "r000001",
+                operation_classes: &["example.sign"],
+            }],
+            ..*preinstalled_petal("near-intents").unwrap()
+        };
+        let error = validate_release_authority(&entry, &release.package).unwrap_err();
+        assert!(error.to_string().contains("effects schema differs"));
+        release.package.route_index.routes[0].economic_effects_schema = Some(1);
+        validate_release_authority(&entry, &release.package).unwrap();
+        release.package.route_index.routes[0].economic_effects_schema = Some(2);
+        assert!(validate_release_authority(&entry, &release.package).is_err());
+    }
+
     fn near_catalog_entry(
         commit: &'static str,
         release_tag: &'static str,
@@ -2603,6 +2709,7 @@ mod tests {
             ProvenanceOperationClass, ProvenanceRecord, ProvenanceSubject, Token,
         };
         let record = ProvenanceRecord {
+            package_display_name: None,
             subject: ProvenanceSubject::Petal {
                 package_hash: Digest32::new(hash.to_owned()).unwrap(),
                 route: "hello.txt".into(),
@@ -2617,6 +2724,8 @@ mod tests {
                 active: true,
             }),
             operation_classes: vec![ProvenanceOperationClass {
+                zero_spend: false,
+                economic_effects_schema: None,
                 operation_class: Token::new("petal.run").unwrap(),
                 fee_asset: None,
             }],

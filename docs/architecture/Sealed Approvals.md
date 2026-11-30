@@ -77,6 +77,37 @@ The canonical approval is durable in Broker. Signer stores the enforcement
 projection it independently needs. Machine stores only public status and
 launch projections; deleting or altering them cannot authorize a signature.
 
+## Persona session selectors and shared accounting
+
+Persona metadata never confers authority. The Machine session resolver uses
+activated concrete `SealedApprovalTerms` and fresh wallet/key/policy/provenance
+bindings, preserving exact one-operation helpers. Unsupported actions continue
+through exact review. See [Persona Onboarding](Persona%20Onboarding.md) for the
+initial coverage and rollout gates.
+
+`SystemSession` adds typed native/canonical ERC20 transfer scope. Broker decodes
+the entire canonical preimage and checks the chain, recipient, token, amount and
+maximum encoded fee. Signer independently checks the authenticated projection,
+selector and counters without becoming a transaction parser. Current support
+is Ethereum1, Polygon137 and local31337. Other fee models and Solana require
+exact approval until their full fee/cluster facts can be established.
+
+An optional signed `SessionBudget` descriptor binds wallet, policy, epoch,
+member keys, validity, count/rate limits, raw asset ceilings and reviewed nominal
+collateral scales. Its canonical digest identifies a shared budget across
+member grants. Per-action, rolling and lifetime limits reserve atomically in
+both Broker and Signer. Reserved, committed and ambiguous operations remain
+charged; only authoritatively released reservations stop counting. Nominal
+stablecoin units do not establish fiat value, and unknown assets never count
+as free. Signing replays include the accounting digest in operation identity
+and recover the same result without another reservation.
+
+Normal SQLite reopening retains the shared ledger. Selective Signer archive
+restore disables grouped grants and durably blocks unrecovered budget IDs,
+including identical-descriptor renewal. Fresh owner-reviewed authority needs
+a new descriptor; cached completed results remain recoverable. Public proposal
+journals contain no signing secrets, PRF output or decrypted grants.
+
 ## Petal claims and trust boundary
 
 Each reusable Petal signing operation carries a normalized `PetalUseClaim`
@@ -305,12 +336,14 @@ that creates a circular release dependency. Older installations retain their
 pinned packages; upgraded wallets still require owner approval of new identities.
 Bloom #224 must remain unmergeable until the default Polymarket and Hyperliquid
 catalog pins select compatible published packages. Broker #103 landed as
-`e2f55a7e291eff32d3d544f0f94dc770945bafd7`. Bloom pins Broker
-`94c422210e0ec374d461d500ff849e16d40cf30b`, which carries the Hyperliquid
-builder-order fee check (bloom-broker #131). It also includes the ceremony page
-fixes (#128), the Machine x402 and MPP payment review (#125), `e2f55a7`, the
-trusted clock rollback fix that Bloom v0.4.1 ships (#119), and the native SOL
-fee check (#127).
+`e2f55a7e291eff32d3d544f0f94dc770945bafd7`. This branch pins Broker
+`217556fb6e0df4e853b2bcf9485b66b593a6b037`, which merges Broker master
+`220fe8de0c9afb1b2806dee0c1364c2bc93e58e8` with generic sessions. It carries the
+Hyperliquid builder-order fee check (bloom-broker #131), which also bounds
+builder orders and agent actions signed under a reusable grant. It also includes
+the ceremony page fixes (#128), policy presentation (#134), cancelled-approval
+status (#136), the Machine x402 and MPP payment review (#125), the trusted clock
+rollback fix that Bloom v0.4.1 ships (#119), and the native SOL fee check (#127).
 
 Machine's own paid-HTTP payments (System subjects `paid-http.x402` and
 `paid-http.mpp`) send a message review envelope with every signature. Broker
@@ -629,3 +662,19 @@ Broker and Signer methods. A foreground client may deliberately open the
 Broker-provided URL. A mounted write never opens a browser; it projects the URL
 for the expecting client to open or forward. See
 [`Interaction Modes.md`](./Interaction%20Modes.md).
+
+## Broker-owned persona accounting
+
+Reusable persona authority uses the existing Petal Sealed Approval selector.
+Broker alone interprets, reserves and journals session asset amounts, nominal
+conversion conventions and shared spending limits. Signer receives its existing
+structural enforcement projection; no economic session descriptor, ledger or
+native-session selector crosses the south edge. Its existing opaque request
+nonce commits the Broker descriptor, and the signed Broker review displays it.
+
+The first compiler covers fee-free Polymarket BUY orders only. Each signing use
+carries the complete prepared witness. Broker reconstructs the actual preimage
+and matches its gross maker amount to the charged `polygon:pusd` debit before
+reserving. SELLs and other actions do not borrow that authority. These checks
+establish signing terms, not settlement or economic containment of a compromised
+Broker. Machine retains the witness in its immutable retry identity.

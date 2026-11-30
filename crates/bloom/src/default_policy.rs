@@ -11,6 +11,7 @@ use std::ops::ControlFlow;
 use anyhow::{Context, Result, anyhow};
 use bloom_daemon::Daemon;
 use bloom_proto::config::{DEFAULT_POLICY_WALLET, PetalSetupConfig, WalletSetup};
+use bloom_proto::persona::{PersonaConfig, PersonaPreset};
 use serde::{Deserialize, Serialize};
 
 use crate::github_source;
@@ -26,6 +27,10 @@ pub(crate) const POLICY_LOCK_GRACE_MS: u64 = 30_000;
 /// before Broker reports it retired.
 const EXPIRED_CEREMONY_GRACE_MS: u64 = 30_000;
 
+/// Serialize preference changes with the compilation/preparation they govern.
+/// Otherwise an old broader profile could finish preparing after a narrowing.
+pub(crate) static PERSONA_TRANSITION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Name shown in the setup menu and in messages.
 pub(crate) fn petal_label(name: &str) -> &str {
     match name {
@@ -35,6 +40,7 @@ pub(crate) fn petal_label(name: &str) -> &str {
         "near-intents" => "NEAR Intents",
         "feedback" => "Feedback",
         "safe" => "Safe",
+        "gasless" => "Gasless",
         other => other,
     }
 }
@@ -56,6 +62,133 @@ pub(crate) fn menu_petals() -> Vec<String> {
         .filter(|name| !bloom_proto::config::PETALS_NOT_IN_SETUP.contains(name))
         .map(|name| (*name).to_owned())
         .collect()
+}
+
+/// Petals onboarding offers: [`menu_petals`], plus each optional Petal
+/// ([`bloom_proto::config::OPTIONAL_SETUP_PETALS`]) only after an owner
+/// installs it. This never expands the default install set or treats local
+/// ownership as certification.
+pub(crate) fn onboarding_petals(daemon: &Daemon) -> Result<Vec<String>> {
+    let mut names = menu_petals();
+    for name in bloom_proto::config::OPTIONAL_SETUP_PETALS {
+        if daemon.petals.store().resolve_petal_owner(name)?.is_some() {
+            names.push((*name).to_owned());
+        }
+    }
+    Ok(names)
+}
+
+/// Save a proposal only. Existing homes keep their choice unless an explicit
+/// selection is supplied, independently of the setup-complete marker.
+pub(crate) fn select_persona(
+    saved: &mut Option<PersonaConfig>,
+    preset: Option<PersonaPreset>,
+) -> Result<()> {
+    let Some(preset) = preset else {
+        return Ok(());
+    };
+    let proposal = PersonaConfig::suggested(preset);
+    proposal.validate().map_err(anyhow::Error::msg)?;
+    *saved = Some(proposal);
+    Ok(())
+}
+
+pub(crate) fn save_persona_preferences(
+    home: &bloom_proto::HomeDir,
+    preset: PersonaPreset,
+) -> Result<PersonaConfig> {
+    // IPC config edits run inside the sole daemon/home owner. Serialize them
+    // with each other and atomically replace the latest complete config.
+    static EDIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _edit = EDIT
+        .lock()
+        .map_err(|_| anyhow!("persona preference lock poisoned"))?;
+    let path = home.config_path();
+    let mut config = bloom_proto::Config::load(&path)?;
+    select_persona(&mut config.persona, Some(preset))?;
+    config.validate()?;
+    let temporary = tempfile::NamedTempFile::new_in(home.root())?;
+    config.save(temporary.path())?;
+    temporary.as_file().sync_all()?;
+    temporary.persist(&path).map_err(|error| error.error)?;
+    std::fs::File::open(home.root())?.sync_all()?;
+    config
+        .persona
+        .ok_or_else(|| anyhow!("explicit selection records a persona"))
+}
+
+pub(crate) fn run_persona_menu(
+    saved: &mut Option<PersonaConfig>,
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+) -> Result<()> {
+    writeln!(
+        output,
+        "Persona for main/account 0: Institutional reviews each transaction; Trader or Degen proposes an owner-approved reusable session."
+    )?;
+    loop {
+        write!(
+            output,
+            "Choose institutional, trader or degen [institutional]: "
+        )?;
+        output.flush()?;
+        let mut line = String::new();
+        let read = input.read_line(&mut line).context("read persona answer")?;
+        let answer = line.trim();
+        let answer = if read == 0 || answer.is_empty() {
+            "custodian"
+        } else {
+            answer
+        };
+        match answer.parse::<PersonaPreset>() {
+            Ok(preset) => {
+                select_persona(saved, Some(preset))?;
+                writeln!(output, "{}", persona_message(saved.as_ref()))?;
+                return Ok(());
+            }
+            Err(error) => writeln!(output, "{error}")?,
+        }
+    }
+}
+
+pub(crate) fn persona_message(persona: Option<&PersonaConfig>) -> String {
+    let default = PersonaConfig::default();
+    let persona = persona.unwrap_or(&default);
+    if persona.preset == PersonaPreset::Custodian {
+        "persona: institutional; current transaction approval behavior retained".into()
+    } else {
+        format!(
+            "persona: {}; independent token allowances per Petal/account per rolling {} hours, until revoked. Allowances add together across Petals and accounts. They limit signed volume; cancelling signed orders does not refund usage, and open orders are not limited by the window. Separate venue limits may be lower. Approve the exact accounts, apps and token amounts before automatic spending",
+            persona.preset.as_str(),
+            persona.window_secs / 3600
+        )
+    }
+}
+
+/// What the persona chosen during onboarding adds to a wallet's default
+/// policy: for Degen, ERC-20 transfers to any recipient on the configured
+/// Ethereum and Polygon chains. Machine adds the same destinations to its
+/// first Petal proposal, and sets the standing approval lifetime every
+/// persona but Custodian needs.
+fn persona_destinations(
+    config: &bloom_proto::Config,
+) -> Result<Vec<bloom_broker_api::PolicyDestination>> {
+    let mut destinations = Vec::new();
+    if config
+        .persona
+        .as_ref()
+        .is_some_and(|p| p.preset == PersonaPreset::Degen)
+    {
+        for id in [1, 137] {
+            if config.chains.values().any(|c| c.chain_id == id) {
+                destinations.push(bloom_broker_api::PolicyDestination {
+                    chain: bloom_broker_api::Token::new(format!("evm-{id}"))?,
+                    destination: bloom_broker_api::ERC20_ANY_RECIPIENT.into(),
+                });
+            }
+        }
+    }
+    Ok(destinations)
 }
 
 /// Whether `bloom init` can ask the setup questions.
@@ -272,16 +405,22 @@ pub(crate) struct DefaultPolicyRequest {
     /// Chosen Petals not installed yet, so not proposed: one may still be
     /// installing after Machine started, or have failed to.
     pub(crate) not_installed: Vec<String>,
+    /// The persona chosen during onboarding keeps standing token allowances,
+    /// so the policy also needs the standing approval lifetime.
+    pub(crate) standing: bool,
 }
 
 impl DefaultPolicyRequest {
     /// Whether `current` allows every package and destination asked for.
     fn allowed_by(&self, current: &bloom_broker_api::SignedPolicySnapshot) -> Result<bool> {
         let policy = decode_policy(current)?;
-        Ok(self
-            .packages
-            .iter()
-            .all(|package| policy.allowed_petal_packages.contains(package))
+        Ok((!self.standing
+            || policy.maximum_approval_lifetime_ms
+                == bloom_broker_api::STANDING_APPROVAL_POLICY_LIFETIME_MS)
+            && self
+                .packages
+                .iter()
+                .all(|package| policy.allowed_petal_packages.contains(package))
             && self
                 .destinations
                 .iter()
@@ -401,8 +540,18 @@ pub(crate) async fn advance_default_policy(
 ) -> Result<DefaultPolicyStatus> {
     let config = bloom_proto::Config::load(&daemon.home.config_path())
         .with_context(|| format!("read {wallet}'s setup"))?;
-    let request = default_policy_request(daemon, config.setup.wallet(wallet))?;
-    if request.petals.is_empty() && request.not_installed.is_empty() {
+    let mut request = default_policy_request(daemon, config.setup.wallet(wallet))?;
+    // The persona is one profile for Machine, and `wallet persona set` names
+    // any wallet, so it widens whichever wallet's policy is proposed.
+    request.destinations.extend(persona_destinations(&config)?);
+    request.standing = config
+        .persona
+        .as_ref()
+        .is_some_and(|p| p.preset != PersonaPreset::Custodian);
+    if request.petals.is_empty()
+        && request.not_installed.is_empty()
+        && request.destinations.is_empty()
+    {
         return Ok(DefaultPolicyStatus::NothingChosen);
     }
     let wallet_id = bloom_broker_api::Token::new(wallet.to_owned())?;
@@ -956,12 +1105,30 @@ pub(crate) async fn create_wallet_then_default_policy(
     // Without a parseable expiry, wait as long as a wallet ceremony can last.
     let deadline_ms = ceremony_expiry_from_output(&output.stdout)
         .unwrap_or_else(|| crate::current_unix_ms().saturating_add(10 * 60 * 1000));
-    poll_default_policy(
+    let applied = poll_default_policy(
         endpoint,
         &name,
         DefaultPolicyWait::new(&name, deadline_ms).for_new_wallet(),
     )
-    .await
+    .await?;
+    if applied {
+        let session = crate::machine_command(
+            endpoint,
+            bloom_daemon::ipc::MachineCommand::PersonaSessionActivateConfigured {
+                selection: None,
+                wallet: name,
+                account: 0,
+            },
+        )
+        .await?;
+        if session.stdout.trim_start().starts_with('[') {
+            println!(
+                "persona coverage: selected scopes use independent token allowances. Complete the owner ceremonies in the onboarding browser; it reconciles activation automatically."
+            );
+        }
+        crate::print_machine_command_output(&session)?;
+    }
+    Ok(())
 }
 
 /// Poll Machine until the wallet's default policy is applied, the announced
@@ -977,13 +1144,15 @@ pub(crate) async fn wait_for_default_policy(
         DefaultPolicyWait::new(wallet, deadline_ms),
     )
     .await
+    .map(|_| ())
 }
 
+/// Poll until the wait stops; returns whether the default policy is applied.
 async fn poll_default_policy(
     endpoint: &crate::ResolvedEndpoint,
     wallet: &str,
     mut wait: DefaultPolicyWait,
-) -> Result<()> {
+) -> Result<bool> {
     loop {
         let output = crate::machine_command(
             endpoint,
@@ -995,19 +1164,19 @@ async fn poll_default_policy(
         )
         .await?;
         if output.exit_code != 0 {
-            return crate::print_machine_command_output(&output);
+            return crate::print_machine_command_output(&output).map(|()| false);
         }
         let status: DefaultPolicyStatus = serde_json::from_str(output.stdout.trim())
             .context("decode default policy status from Machine")?;
         if wait.observe(&status, crate::current_unix_ms(), &mut std::io::stdout())?
             == WaitStep::Stop
         {
-            return Ok(());
+            return Ok(matches!(status, DefaultPolicyStatus::Applied { .. }));
         }
         // Expiry is judged only after a status read, so a ceremony completed in
         // the last poll interval still commits instead of being called expired.
         if wait.ceremony_expired(crate::current_unix_ms()) {
-            return wait.report_expired(&mut std::io::stderr());
+            return wait.report_expired(&mut std::io::stderr()).map(|()| false);
         }
         tokio::time::sleep(POLL_INTERVAL).await;
     }
@@ -1025,6 +1194,69 @@ pub(crate) fn ceremony_expiry_from_output(output: &str) -> Option<u64> {
 mod tests {
     use super::*;
     use bloom_proto::config::SETUP_PETALS;
+
+    #[test]
+    fn optional_gasless_requires_installation_and_is_never_a_default() {
+        let home = tempfile::tempdir().unwrap();
+        let mut daemon = Daemon::from_home(bloom_proto::HomeDir::at(home.path())).unwrap();
+        daemon
+            .config
+            .setup
+            .main_mut()
+            .petals
+            .insert("gasless".into(), PetalSetupConfig::default());
+        assert!(
+            !onboarding_petals(&daemon)
+                .unwrap()
+                .iter()
+                .any(|name| name == "gasless"),
+            "an edited preference is not an installed owner"
+        );
+        assert!(!menu_petals().iter().any(|name| name == "gasless"));
+        assert!(!SETUP_PETALS.contains(&"gasless"));
+        assert_eq!(petal_label("gasless"), "Gasless");
+        assert!(
+            bloom_daemon::default_policy_destinations("gasless").is_empty(),
+            "gasless signs permits rather than staging transfers; Broker pins its receiver"
+        );
+    }
+
+    #[test]
+    fn persona_selection_preserves_unspecified_choices_and_uses_token_windows() {
+        let mut saved = None;
+        select_persona(&mut saved, None).unwrap();
+        assert_eq!(saved, None);
+        select_persona(&mut saved, Some(PersonaPreset::Trader)).unwrap();
+        let choice = saved.clone();
+        select_persona(&mut saved, None).unwrap();
+        assert_eq!(saved, choice);
+        assert_eq!(saved.as_ref().unwrap().window_secs, 86400);
+        select_persona(&mut saved, Some(PersonaPreset::Degen)).unwrap();
+        assert_eq!(saved.unwrap().window_secs, 604800);
+    }
+
+    #[test]
+    fn a_standing_request_needs_the_standing_lifetime() {
+        let mut request = DefaultPolicyRequest {
+            standing: true,
+            ..DefaultPolicyRequest::default()
+        };
+        let mut policy = bloom_broker_api::CanonicalWalletPolicy {
+            wallet_id: bloom_broker_api::Token::new("main").unwrap(),
+            maximum_approval_lifetime_ms: 60_000,
+            allowed_petal_packages: Vec::new(),
+            allowed_destinations: Vec::new(),
+            required_verifiers: Vec::new(),
+            clear_signing: None,
+        };
+        assert!(!request.allowed_by(&snapshot(&policy, 2)).unwrap());
+        policy.maximum_approval_lifetime_ms =
+            bloom_broker_api::STANDING_APPROVAL_POLICY_LIFETIME_MS;
+        assert!(request.allowed_by(&snapshot(&policy, 2)).unwrap());
+        request.standing = false;
+        policy.maximum_approval_lifetime_ms = 60_000;
+        assert!(request.allowed_by(&snapshot(&policy, 2)).unwrap());
+    }
 
     fn chosen_setup(names: &[&str]) -> WalletSetup {
         let mut setup = WalletSetup::default();
@@ -1171,6 +1403,7 @@ mod tests {
             earlier: Vec::new(),
             destinations: destinations.clone(),
             not_installed: Vec::new(),
+            standing: false,
         };
         let mut policy = bloom_broker_api::CanonicalWalletPolicy {
             wallet_id: bloom_broker_api::Token::new("main").unwrap(),
@@ -1209,6 +1442,7 @@ mod tests {
             earlier: vec![vec![earlier.clone()]],
             destinations: destinations.clone(),
             not_installed: Vec::new(),
+            standing: false,
         };
         let mut policy = bloom_broker_api::CanonicalWalletPolicy {
             wallet_id: bloom_broker_api::Token::new("main").unwrap(),
@@ -1308,6 +1542,7 @@ mod tests {
             } else {
                 Vec::new()
             },
+            standing: false,
         };
         let policy = |allows: bool| bloom_broker_api::CanonicalWalletPolicy {
             wallet_id: bloom_broker_api::Token::new("main").unwrap(),
@@ -1410,6 +1645,7 @@ mod tests {
             earlier: Vec::new(),
             destinations: Vec::new(),
             not_installed: Vec::new(),
+            standing: false,
         };
         let policy = bloom_broker_api::CanonicalWalletPolicy {
             wallet_id: bloom_broker_api::Token::new("main").unwrap(),

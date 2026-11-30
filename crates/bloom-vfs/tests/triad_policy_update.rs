@@ -1189,6 +1189,7 @@ async fn default_wallet_first_proposal_allows_setup_packages_together() {
         Arc::new(move |wallet: &str| {
             if wallet == "alice" {
                 Ok(bloom_vfs::handlers::DefaultPolicySetup {
+                    standing_allowances: false,
                     packages: vec![chosen.clone()],
                     destinations: vec![setup_destination()],
                     not_installed: Vec::new(),
@@ -1303,6 +1304,7 @@ async fn setup_packages_join_only_a_wallets_first_policy_proposal() {
         let chosen = chosen.clone();
         Arc::new(move |_wallet: &str| {
             Ok(bloom_vfs::handlers::DefaultPolicySetup {
+                standing_allowances: false,
                 packages: vec![chosen.clone()],
                 destinations: vec![setup_destination()],
                 not_installed: Vec::new(),
@@ -1350,6 +1352,7 @@ async fn revoking_every_petal_does_not_bring_the_setup_proposal_back() {
     let requested = Digest32::from_bytes([7; 32]);
     let defaults: bloom_vfs::handlers::DefaultPolicyPackages = Arc::new(|_wallet: &str| {
         Ok(bloom_vfs::handlers::DefaultPolicySetup {
+            standing_allowances: false,
             packages: vec![Digest32::from_bytes([8; 32]), Digest32::from_bytes([9; 32])],
             destinations: vec![setup_destination()],
             not_installed: Vec::new(),
@@ -1799,7 +1802,7 @@ async fn a_reconciled_read_reports_a_waiting_change_and_commits_an_approved_one(
     };
 
     let ReconciledPolicy::Current(current) = handler
-        .reconciled_policy("alice", &chosen, &[])
+        .reconciled_policy("alice", &chosen, &[], false)
         .await
         .unwrap()
     else {
@@ -1819,7 +1822,7 @@ async fn a_reconciled_read_reports_a_waiting_change_and_commits_an_approved_one(
         panic!("the default policy is proposed");
     };
     let ReconciledPolicy::Awaiting { pending } = handler
-        .reconciled_policy("alice", &chosen, &[])
+        .reconciled_policy("alice", &chosen, &[], false)
         .await
         .unwrap()
     else {
@@ -1833,7 +1836,7 @@ async fn a_reconciled_read_reports_a_waiting_change_and_commits_an_approved_one(
     // The owner approves while nothing polls.
     fixture.complete.store(true, Ordering::SeqCst);
     let ReconciledPolicy::Current(current) = handler
-        .reconciled_policy("alice", &chosen, &[])
+        .reconciled_policy("alice", &chosen, &[], false)
         .await
         .unwrap()
     else {
@@ -1887,7 +1890,7 @@ async fn a_waiting_change_carrying_more_than_the_default_policy_is_not_its_own()
     assert_eq!(pending.operation_id, proposal.operation_id);
     assert!(!pending.includes_requested, "not the default policy");
     let ReconciledPolicy::Awaiting { pending, .. } = handler
-        .reconciled_policy("alice", &chosen, &[])
+        .reconciled_policy("alice", &chosen, &[], false)
         .await
         .unwrap()
     else {
@@ -1923,6 +1926,7 @@ async fn a_petal_use_waits_while_a_chosen_petal_is_missing() {
                 packages: vec![chosen.clone()],
                 destinations: vec![setup_destination()],
                 not_installed: missing.lock().clone(),
+                standing_allowances: false,
             })
         })
     };
@@ -1973,6 +1977,7 @@ async fn a_petal_use_waits_while_a_chosen_petal_is_missing() {
                 packages: vec![chosen.clone()],
                 destinations: vec![setup_destination()],
                 not_installed: missing.lock().clone(),
+                standing_allowances: false,
             })
         })
     };
@@ -2005,13 +2010,15 @@ async fn an_unreadable_policy_never_labels_a_waiting_change() {
         .await
         .unwrap();
     assert!(matches!(
-        handler.reconciled_policy("alice", packages, &[]).await,
+        handler
+            .reconciled_policy("alice", packages, &[], false)
+            .await,
         Ok(ReconciledPolicy::Awaiting { .. })
     ));
 
     fixture.fail_policy_read.store(true, Ordering::SeqCst);
     let error = handler
-        .reconciled_policy("alice", packages, &[])
+        .reconciled_policy("alice", packages, &[], false)
         .await
         .unwrap_err();
     assert!(error.to_string().contains("SERVICE_UNAVAILABLE"), "{error}");

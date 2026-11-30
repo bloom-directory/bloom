@@ -211,10 +211,11 @@ impl TriadPolicyUpdateProjection {
         current: &bloom_broker_api::CanonicalWalletPolicy,
         required: &[bloom_broker_api::Digest32],
         destinations: &[bloom_broker_api::PolicyDestination],
+        standing: bool,
     ) -> Result<bloom_machine_client::PetalEligibility, HandlerError> {
         self.pending_view_where(|proposed| {
             includes(proposed, required, destinations)
-                && adds_only(current, proposed, required, destinations)
+                && adds_only(current, proposed, required, destinations, standing)
         })
     }
 
@@ -387,6 +388,10 @@ pub struct DefaultPolicySetup {
     /// so the owner never approves part of the setup: the first change
     /// committed ends the setup's own proposals.
     pub not_installed: Vec<String>,
+    /// The persona chosen during onboarding keeps standing token allowances,
+    /// so the first proposal also raises the policy's approval lifetime to
+    /// [`bloom_broker_api::STANDING_APPROVAL_POLICY_LIFETIME_MS`].
+    pub standing_allowances: bool,
 }
 
 /// A wallet's policy once its retained proposals are reconciled, read
@@ -422,12 +427,15 @@ fn includes(
 /// adds something. A change that also carries anything more, such as an
 /// agent's proposal of the default policy plus a destination of its own, is
 /// somebody else's, and so is one that changes nothing, so neither is ever
-/// presented to the owner as the default policy.
+/// presented to the owner as the default policy. With `standing`, the
+/// request also sets the standing approval lifetime a persona's token
+/// allowances need, so that lifetime is the one change allowed beyond them.
 fn adds_only(
     current: &bloom_broker_api::CanonicalWalletPolicy,
     proposed: &bloom_broker_api::CanonicalWalletPolicy,
     required: &[bloom_broker_api::Digest32],
     destinations: &[bloom_broker_api::PolicyDestination],
+    standing: bool,
 ) -> bool {
     let packages_only = current
         .allowed_petal_packages
@@ -446,7 +454,12 @@ fn adds_only(
     proposed != current
         && packages_only
         && destinations_only
-        && proposed.maximum_approval_lifetime_ms == current.maximum_approval_lifetime_ms
+        && if standing {
+            proposed.maximum_approval_lifetime_ms
+                == bloom_broker_api::STANDING_APPROVAL_POLICY_LIFETIME_MS
+        } else {
+            proposed.maximum_approval_lifetime_ms == current.maximum_approval_lifetime_ms
+        }
         && proposed.wallet_id == current.wallet_id
         && proposed.required_verifiers == current.required_verifiers
         && proposed.clear_signing == current.clear_signing
@@ -2139,6 +2152,7 @@ impl WalletsHandler {
             self.default_policy_packages.as_ref(),
             AfterPolicyChange::Propose,
             WaitingMatch::Includes,
+            false,
         )
         .await
     }
@@ -2155,8 +2169,27 @@ impl WalletsHandler {
         packages: &[bloom_broker_api::Digest32],
         destinations: &[bloom_broker_api::PolicyDestination],
     ) -> Result<bloom_machine_client::PetalEligibility, HandlerError> {
-        if packages.is_empty() {
-            return Err(HandlerError::invalid("no packages to allow"));
+        self.ensure_petal_packages_allowed_standing(wallet, packages, destinations, false)
+            .await
+    }
+
+    /// [`Self::ensure_petal_packages_allowed`] for a persona with standing
+    /// token allowances: with `standing`, `Allowed` also needs the policy's
+    /// approval lifetime to be
+    /// [`bloom_broker_api::STANDING_APPROVAL_POLICY_LIFETIME_MS`], and the
+    /// proposal sets it. A persona may need only destinations, such as
+    /// Degen's any-recipient ERC-20 transfers, so either list may be empty.
+    pub async fn ensure_petal_packages_allowed_standing(
+        &self,
+        wallet: &str,
+        packages: &[bloom_broker_api::Digest32],
+        destinations: &[bloom_broker_api::PolicyDestination],
+        standing: bool,
+    ) -> Result<bloom_machine_client::PetalEligibility, HandlerError> {
+        if packages.is_empty() && destinations.is_empty() {
+            return Err(HandlerError::invalid(
+                "no packages or destinations to allow",
+            ));
         }
         self.ensure_policy_allows(
             wallet,
@@ -2166,6 +2199,7 @@ impl WalletsHandler {
             None,
             AfterPolicyChange::Report,
             WaitingMatch::Only,
+            standing,
         )
         .await
     }
@@ -2182,6 +2216,7 @@ impl WalletsHandler {
         wallet: &str,
         required: &[bloom_broker_api::Digest32],
         destinations: &[bloom_broker_api::PolicyDestination],
+        standing: bool,
     ) -> Result<ReconciledPolicy, HandlerError> {
         self.write_permit()?;
         let _lock = self.lock_wallet_policy_update(wallet)?;
@@ -2191,7 +2226,7 @@ impl WalletsHandler {
                 // against the current policy, so a failed read is reported,
                 // never guessed.
                 let (_, current) = self.current_policy_locked(wallet).await?;
-                match projection.pending_view_only(&current, required, destinations)? {
+                match projection.pending_view_only(&current, required, destinations, standing)? {
                     bloom_machine_client::PetalEligibility::AwaitingPolicyApproval(pending) => {
                         Ok(ReconciledPolicy::Awaiting {
                             pending: Box::new(pending),
@@ -2223,6 +2258,9 @@ impl WalletsHandler {
         after_change: AfterPolicyChange,
         // When a change already waiting for the owner is this request.
         waiting: WaitingMatch,
+        // Whether the request also needs the standing approval lifetime a
+        // persona's token allowances use.
+        standing: bool,
     ) -> Result<bloom_machine_client::PetalEligibility, HandlerError> {
         use bloom_machine_client::{
             PetalEligibility, policy_with_destinations, policy_with_packages,
@@ -2231,9 +2269,12 @@ impl WalletsHandler {
         self.write_permit()?;
         let _lock = self.lock_wallet_policy_update(wallet)?;
         let allows = |policy: &bloom_broker_api::CanonicalWalletPolicy| {
-            required
-                .iter()
-                .all(|package| policy.allowed_petal_packages.contains(package))
+            (!standing
+                || policy.maximum_approval_lifetime_ms
+                    == bloom_broker_api::STANDING_APPROVAL_POLICY_LIFETIME_MS)
+                && required
+                    .iter()
+                    .all(|package| policy.allowed_petal_packages.contains(package))
                 && destinations
                     .iter()
                     .all(|destination| policy.allowed_destinations.contains(destination))
@@ -2267,7 +2308,7 @@ impl WalletsHandler {
                 }
                 return match (waiting, &current) {
                     (WaitingMatch::Only, Some((_, policy))) => {
-                        projection.pending_view_only(policy, required, destinations)
+                        projection.pending_view_only(policy, required, destinations, standing)
                     }
                     _ => projection.pending_view(required, destinations),
                 };
@@ -2285,6 +2326,7 @@ impl WalletsHandler {
         // Kept apart from `destinations`, which stays what the caller asked
         // for so a pending change is judged against the request alone.
         let mut proposed_destinations = destinations.to_vec();
+        let mut standing_lifetime = standing;
         if creation_policy {
             let first_proposal = first_proposal
                 .map_or_else(|| Ok(DefaultPolicySetup::default()), |read| read(wallet))
@@ -2301,11 +2343,16 @@ impl WalletsHandler {
             }
             additions.extend_from_slice(&first_proposal.packages);
             proposed_destinations.extend_from_slice(&first_proposal.destinations);
+            standing_lifetime |= first_proposal.standing_allowances;
         }
-        let proposed = policy_with_destinations(
+        let mut proposed = policy_with_destinations(
             &policy_with_packages(&policy, &additions),
             &proposed_destinations,
         );
+        if standing_lifetime {
+            proposed.maximum_approval_lifetime_ms =
+                bloom_broker_api::STANDING_APPROVAL_POLICY_LIFETIME_MS;
+        }
         self.propose_policy_locked(wallet, &proposed, &current)
             .await?
             .pending_view(required, destinations)
@@ -5324,6 +5371,7 @@ mod tests {
                 proposed,
                 std::slice::from_ref(&asked),
                 &asked_destinations,
+                false,
             )
         };
         let mut request = current.clone();
@@ -5354,6 +5402,27 @@ mod tests {
         let mut longer = request.clone();
         longer.maximum_approval_lifetime_ms = u64::MAX;
         assert!(!own(&longer), "a lifetime nobody asked for");
+        let standing = |proposed: &CanonicalWalletPolicy| {
+            adds_only(
+                &current,
+                proposed,
+                std::slice::from_ref(&asked),
+                &asked_destinations,
+                true,
+            )
+        };
+        let mut persona = request.clone();
+        persona.maximum_approval_lifetime_ms =
+            bloom_broker_api::STANDING_APPROVAL_POLICY_LIFETIME_MS;
+        assert!(
+            standing(&persona),
+            "a persona's request also sets the standing lifetime"
+        );
+        assert!(!own(&persona), "the standing lifetime only when asked for");
+        assert!(
+            !standing(&request),
+            "a persona's request needs the standing lifetime"
+        );
 
         let mut other = request.clone();
         other.wallet_id = Token::new("other").unwrap();
@@ -6857,6 +6926,7 @@ mod tests {
                     bloom_broker_api::ProvenanceCatalog {
                         schema: bloom_broker_api::PROVENANCE_CATALOG_SCHEMA.into(),
                         records: vec![bloom_broker_api::ProvenanceRecord {
+                            package_display_name: None,
                             subject: bloom_broker_api::ProvenanceSubject::System {
                                 component_id: bloom_broker_api::Token::new("bloom-machine")
                                     .unwrap(),
@@ -6868,6 +6938,8 @@ mod tests {
                             publisher: bloom_broker_api::Token::new("bloom-installer").unwrap(),
                             petal_lineage: None,
                             operation_classes: vec![bloom_broker_api::ProvenanceOperationClass {
+                                zero_spend: false,
+                                economic_effects_schema: None,
                                 operation_class: bloom_broker_api::Token::new(
                                     "transaction.confirm",
                                 )
@@ -7830,6 +7902,7 @@ value = "0""#,
                     }
                     MachineBrokerRequest::SealedApprovalLimitState(request) => Ok(
                         MachineBrokerResponse::SealedApprovalLimitState(ApprovalLimitState {
+                            session_budget_state: None,
                             approval_id: request.id,
                             committed_operations: DecimalU64::new(1),
                             reserved_operations: DecimalU64::new(2),
@@ -7900,6 +7973,7 @@ value = "0""#,
 
     fn approval_terms(wallet: &str, renewal_of: Option<Digest32>) -> SealedApprovalTerms {
         SealedApprovalTerms {
+            session_budget: None,
             subject: ApprovalSubject::Cli {
                 client_id: token("bloom-cli"),
                 command_class: token("vfs.test"),
@@ -8452,6 +8526,7 @@ value = "0""#,
         let catalog = bloom_broker_api::ProvenanceCatalog {
             schema: bloom_broker_api::PROVENANCE_CATALOG_SCHEMA.into(),
             records: vec![bloom_broker_api::ProvenanceRecord {
+                package_display_name: None,
                 subject: bloom_broker_api::ProvenanceSubject::System {
                     component_id: bloom_broker_api::Token::new("bloom-machine").unwrap(),
                     operation_class: bloom_broker_api::Token::new("solana.transfer.confirm")
@@ -8460,6 +8535,8 @@ value = "0""#,
                 publisher: bloom_broker_api::Token::new("bloom-installer").unwrap(),
                 petal_lineage: None,
                 operation_classes: vec![bloom_broker_api::ProvenanceOperationClass {
+                    zero_spend: false,
+                    economic_effects_schema: None,
                     operation_class: bloom_broker_api::Token::new("solana.native-transfer")
                         .unwrap(),
                     fee_asset: Some(bloom_broker_api::ProvenanceFeeAsset {
@@ -8507,6 +8584,7 @@ value = "0""#,
         let catalog = bloom_broker_api::ProvenanceCatalog {
             schema: bloom_broker_api::PROVENANCE_CATALOG_SCHEMA.into(),
             records: vec![bloom_broker_api::ProvenanceRecord {
+                package_display_name: None,
                 subject: bloom_broker_api::ProvenanceSubject::System {
                     component_id: bloom_broker_api::Token::new("bloom-machine").unwrap(),
                     operation_class: bloom_broker_api::Token::new("solana.transfer.confirm")
@@ -8515,6 +8593,8 @@ value = "0""#,
                 publisher: bloom_broker_api::Token::new("bloom-installer").unwrap(),
                 petal_lineage: None,
                 operation_classes: vec![bloom_broker_api::ProvenanceOperationClass {
+                    zero_spend: false,
+                    economic_effects_schema: None,
                     operation_class: bloom_broker_api::Token::new("solana.native-transfer")
                         .unwrap(),
                     fee_asset: Some(bloom_broker_api::ProvenanceFeeAsset {

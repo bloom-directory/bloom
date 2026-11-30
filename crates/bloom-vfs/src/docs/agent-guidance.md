@@ -59,3 +59,6 @@ approve, then the call that spends it).
   outcome is unknown.
 - Report a failed or partly completed request as a failure, and say which
   steps did not complete.
+- A persona (Institutional, Trader or Degen) is an onboarding preference and
+  grants nothing. `docs/persona-sessions.md` says what an owner-approved
+  session covers and what to do when it does not.

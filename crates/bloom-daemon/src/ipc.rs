@@ -839,6 +839,37 @@ pub enum MachineCommand {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         observe_only: bool,
     },
+    /// Save browser onboarding choices through the sole Machine home owner.
+    OnboardingPetals,
+    OnboardingSetup {
+        wallet: String,
+        preset: bloom_proto::persona::PersonaPreset,
+        petals: Vec<String>,
+    },
+    PersonaPreferencesSet {
+        wallet: String,
+        preset: bloom_proto::persona::PersonaPreset,
+    },
+    PersonaSessionActivateConfigured {
+        wallet: String,
+        account: u32,
+        #[serde(default)]
+        selection: Option<bloom_machine_client::PersonaSessionSelection>,
+    },
+    PersonaSessionPrepare {
+        proposal: Box<bloom_machine_client::PersonaSessionProposal>,
+    },
+    PersonaSessions {
+        wallet: String,
+    },
+    PersonaSessionsRearm {
+        wallet: String,
+        approval: Option<String>,
+    },
+    PersonaSessionsStop {
+        wallet: String,
+        reason: String,
+    },
     WalletOutboxCancel {
         wallet: String,
         #[serde(default, skip_serializing_if = "is_account_zero")]
