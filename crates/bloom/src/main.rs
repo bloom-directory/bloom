@@ -3310,9 +3310,10 @@ fn record_first_setup(config: &mut bloom_proto::Config, config_path: &Path) -> R
 const MACHINE_CONFIG_WAIT: Duration = Duration::from_secs(30);
 
 /// Load the config a running Machine owns. On first startup Machine holds the
-/// home before it writes `config.toml`, and writes it in place, so a missing
-/// or not-yet-parsable file is retried until `wait` runs out. Any other error,
-/// such as an invalid config, is returned at once.
+/// home before it creates `config.toml`, so a missing file is retried until
+/// `wait` runs out. Machine creates the file whole (`Config::load_or_init`),
+/// so any other error, a parse error included, is the config's and returned
+/// at once.
 fn wait_for_machine_config(path: &Path, wait: Duration) -> Result<bloom_proto::Config> {
     let deadline = std::time::Instant::now() + wait;
     loop {
@@ -3323,7 +3324,6 @@ fn wait_for_machine_config(path: &Path, wait: Duration) -> Result<bloom_proto::C
             {
                 anyhow::Error::new(error).context("Machine has not written its config yet")
             }
-            Err(error @ bloom_proto::ConfigError::Toml(_)) => anyhow::Error::new(error),
             Err(error) => return Err(error.into()),
         };
         if std::time::Instant::now() >= deadline {

@@ -151,6 +151,32 @@ fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Create the file at `path` with `bytes` in one step: a synced sibling is
+/// moved into place, so a reader such as `bloom init` beside a starting Machine
+/// sees no file or the whole file, never part of one. An existing file is left
+/// alone and reported as `AlreadyExists`.
+fn create_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    let directory = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(directory)?;
+    let mut builder = tempfile::Builder::new();
+    // The mode `std::fs::write` would give, after the umask, not a temporary
+    // file's owner-only one.
+    #[cfg(unix)]
+    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666));
+    let mut sibling = builder.tempfile_in(directory)?;
+    sibling.write_all(bytes)?;
+    sibling.as_file().sync_all()?;
+    sibling
+        .persist_noclobber(path)
+        .map_err(|error| error.error)?;
+    Ok(())
+}
+
 /// Overwrite `target` where it is, for the cases [`replace_file`] cannot
 /// rename over.
 fn write_in_place(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -796,11 +822,14 @@ impl Config {
 
     pub fn load_or_init(path: &Path) -> Result<Self, ConfigError> {
         if path.exists() {
-            Self::load(path)
-        } else {
-            let cfg = Self::local_default();
-            cfg.save(path)?;
-            Ok(cfg)
+            return Self::load(path);
+        }
+        let cfg = Self::local_default();
+        match create_file(path, toml::to_string_pretty(&cfg)?.as_bytes()) {
+            Ok(()) => Ok(cfg),
+            // Another process created it first; theirs stands.
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Self::load(path),
+            Err(error) => Err(error.into()),
         }
     }
 
@@ -1454,6 +1483,30 @@ rpc_urls = ["https://ethereum-rpc.publicnode.com"]
         assert!(cfg.solana_chains.contains_key("solana-mainnet"));
         let cfg2 = Config::load_or_init(&path).unwrap();
         assert_configs_equivalent(&cfg, &cfg2);
+    }
+
+    #[test]
+    fn load_or_init_creates_the_config_whole_with_a_plain_files_mode() {
+        let td = tempdir().unwrap();
+        let path = td.path().join("config.toml");
+        Config::load_or_init(&path).unwrap();
+        // Only the config is left: the sibling it was written to was moved
+        // into place, so no reader saw a partial file.
+        let names: Vec<_> = std::fs::read_dir(td.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("config.toml")]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let plain = td.path().join("plain");
+            std::fs::write(&plain, b"").unwrap();
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                std::fs::metadata(&plain).unwrap().permissions().mode() & 0o777,
+            );
+        }
     }
 
     #[test]
