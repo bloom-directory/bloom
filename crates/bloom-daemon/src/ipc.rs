@@ -2405,8 +2405,8 @@ fn map_handler_err(id: Value, e: HandlerError) -> Response {
         HandlerError::PermissionDenied => (-32007, "permission denied".into()),
         HandlerError::OperationNotPermitted => (-32007, "operation not permitted".into()),
         e @ (HandlerError::ApprovalPending(_)
-        | HandlerError::Refused(_)
-        | HandlerError::Denied(_)) => (-32007, e.to_string()),
+        | HandlerError::Denied(_)
+        | HandlerError::Refused(_)) => (-32007, e.to_string()),
         HandlerError::Invalid(s) => (-32602, format!("invalid: {s}")),
         HandlerError::Unsupported(s) => (-32008, format!("unsupported: {s}")),
         HandlerError::Backend(s) => (-32000, format!("backend: {s}")),
