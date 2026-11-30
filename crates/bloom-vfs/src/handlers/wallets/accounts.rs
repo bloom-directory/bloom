@@ -572,8 +572,8 @@ impl WalletsHandler {
                 )
             }
             Err(error) => (
-                serde_json::json!({"status": "failed", "error": error.to_string()}),
-                Err(error),
+                serde_json::json!({"status": "failed", "error": error}),
+                Err(HandlerError::backend(error)),
             ),
         };
         if let Some(fields) = status.as_object_mut() {
@@ -905,10 +905,9 @@ impl WalletsHandler {
         Ok(read)
     }
 
-    /// Admit an entry to a batch confirmation only where its own `confirm`
-    /// would be admitted: under the selected account, and not an entry its
-    /// Petal must confirm.
-    pub async fn require_batch_child(
+    /// Fence batch confirmation to the selected account, as single-item
+    /// controls do, and refuse an entry its Petal must confirm.
+    pub async fn require_outbox_account(
         &self,
         wallet: &str,
         number: u32,

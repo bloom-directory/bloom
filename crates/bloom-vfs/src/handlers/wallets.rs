@@ -489,7 +489,7 @@ pub type BatchConfirm = Arc<
             Vec<String>,
             String,
         ) -> std::pin::Pin<
-            Box<dyn std::future::Future<Output = Result<serde_json::Value, HandlerError>> + Send>,
+            Box<dyn std::future::Future<Output = Result<serde_json::Value, String>> + Send>,
         > + Send
         + Sync,
 >;
@@ -6927,21 +6927,6 @@ mod tests {
                 ("pendle", pendle.clone(), true),
                 ("safe", "cd".repeat(32), false),
             ])));
-        // The batch service admits each child as the daemon's does.
-        let batch = f.handler.clone();
-        f.handler
-            .set_batch_confirm(Arc::new(move |wallet, account, txs, _text| {
-                let batch = batch.clone();
-                Box::pin(async move {
-                    for tx in txs {
-                        let (chain, id) = tx.split_once(':').unwrap();
-                        batch
-                            .require_batch_child(&wallet, account, chain, id)
-                            .await?;
-                    }
-                    Ok(serde_json::json!({"status": "succeeded", "transactions": []}))
-                })
-            }));
         let control =
             |id: &str, file: &str| vfs(format!("/{w}/0/chains/anvil/outbox/pending/{id}/{file}"));
         let plan = async |id: &str| {
@@ -6958,28 +6943,25 @@ mod tests {
                 "confirms it itself",
             ),
             ("0001-pendle", "replace", fees, "confirms it itself"),
-            (
-                "0001-pendle",
-                "confirm-batch",
-                b"anvil:0001-pendle",
-                "confirms it itself",
-            ),
             ("0003-old-pendle", "confirm", b"y", "can no longer confirm"),
         ] {
-            let path = if file == "confirm-batch" {
-                vfs(format!("/{w}/0/confirm-batch"))
-            } else {
-                control(id, file)
-            };
-            let refused = f.handler.write(&path, body).await.unwrap_err();
+            let refused = f.handler.write(&control(id, file), body).await.unwrap_err();
+            // The batch service admits a child through the same fence.
+            let batch = f
+                .handler
+                .require_outbox_account(w, 0, "anvil", id)
+                .await
+                .unwrap_err();
             let full = format!("wallets/{w}/0/chains/anvil/outbox/pending/{id}/confirm");
-            assert!(
-                matches!(&refused, HandlerError::Refused(reason)
-                    if reason.contains(says)
-                        && reason.contains("petals/pendle/")
-                        && reason.contains(&full)),
-                "{id}/{file}: {refused:?}"
-            );
+            for refused in [refused, batch] {
+                assert!(
+                    matches!(&refused, HandlerError::Refused(reason)
+                        if reason.contains(says)
+                            && reason.contains("petals/pendle/")
+                            && reason.contains(&full)),
+                    "{id}/{file}: {refused:?}"
+                );
+            }
             let entry = f.handler.tx_engine.outbox.read(w, "anvil", id).unwrap();
             assert!(
                 !entry.dir.join(CONFIRM_ERROR_FILE).exists(),
@@ -6992,7 +6974,7 @@ mod tests {
         for id in ["0002-safe", "0004-signing"] {
             assert!(plan(id).await.contains("Write `y` to `confirm`."));
             f.handler
-                .require_batch_child(w, 0, "anvil", id)
+                .require_outbox_account(w, 0, "anvil", id)
                 .await
                 .unwrap();
             let allowed = f.handler.write(&control(id, "confirm"), b"y").await;
@@ -7036,12 +7018,12 @@ mod tests {
                     .unwrap();
             }
             handler
-                .require_batch_child(w, 1, "anvil", "from-account-one")
+                .require_outbox_account(w, 1, "anvil", "from-account-one")
                 .await
                 .unwrap();
             assert!(matches!(
                 handler
-                    .require_batch_child(w, 0, "anvil", "from-account-one")
+                    .require_outbox_account(w, 0, "anvil", "from-account-one")
                     .await,
                 Err(HandlerError::NotFound(_))
             ));

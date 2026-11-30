@@ -3715,55 +3715,55 @@ impl ipc::BatchConfirmationService for CanonicalBatchConfirmation {
         &'a self,
         request: ipc::BatchConfirmIpcRequest,
     ) -> ipc::BatchConfirmFuture<'a> {
-        // Only a child's own refusal stays typed.
-        let fail = HandlerError::Backend;
         Box::pin(async move {
             let max = bloom_tx::tx_engine::MAX_BATCH_CHILDREN;
             if !(1..=max).contains(&request.txs.len()) {
-                return Err(fail(format!(
+                return Err(format!(
                     "transaction batch must contain 1 to {max} children"
-                )));
+                ));
             }
             if request.account >= (1_u32 << 31) {
-                return Err(fail("account must be between 0 and 2147483647".into()));
+                return Err("account must be between 0 and 2147483647".into());
             }
             let wallet_id = bloom_broker_api::Token::new(request.wallet.clone())
-                .map_err(|error| fail(format!("invalid wallet ID: {error}")))?;
+                .map_err(|error| format!("invalid wallet ID: {error}"))?;
             let projection = self
                 .wallet_projections
                 .get_wallet(&wallet_id)
                 .await
-                .map_err(|error| fail(format!("load public wallet projection: {error}")))?;
+                .map_err(|error| format!("load public wallet projection: {error}"))?;
             let mut targets = Vec::with_capacity(request.txs.len());
             let mut unique_refs = std::collections::BTreeSet::new();
             for reference in &request.txs {
                 let (chain_name, id) = reference
                     .split_once(':')
-                    .ok_or_else(|| fail(format!("tx ref '{reference}' must be chain:id")))?;
+                    .ok_or_else(|| format!("tx ref '{reference}' must be chain:id"))?;
                 let chain_name = chain_name.trim();
                 let id = id.trim();
                 if chain_name.is_empty() || id.is_empty() {
-                    return Err(fail(format!(
+                    return Err(format!(
                         "tx ref '{reference}' must include non-empty chain and id"
-                    )));
+                    ));
                 }
                 if !unique_refs.insert((chain_name.to_owned(), id.to_owned())) {
-                    return Err(fail(format!(
+                    return Err(format!(
                         "transaction batch contains duplicate ref '{reference}'"
-                    )));
+                    ));
                 }
                 self.wallets
-                    .require_batch_child(&request.wallet, request.account, chain_name, id)
-                    .await?;
+                    .require_outbox_account(&request.wallet, request.account, chain_name, id)
+                    .await
+                    .map_err(|error| error.to_string())?;
                 self.wallets
                     .require_outbox_petal_eligibility(&request.wallet, chain_name, id)
-                    .await?;
+                    .await
+                    .map_err(|error| error.to_string())?;
                 let chain = self
                     .chains
                     .get(chain_name)
-                    .ok_or_else(|| fail(format!("chain '{chain_name}' is not configured")))?;
+                    .ok_or_else(|| format!("chain '{chain_name}' is not configured"))?;
                 let policy = bloom_vfs::advisory_evm_policy(&projection, chain_name)
-                    .map_err(|error| fail(format!("derive key-free advisory policy: {error}")))?;
+                    .map_err(|error| format!("derive key-free advisory policy: {error}"))?;
                 targets.push(ConfirmBatchTarget {
                     chain_name: chain_name.to_owned(),
                     id: id.to_owned(),
@@ -3778,7 +3778,7 @@ impl ipc::BatchConfirmationService for CanonicalBatchConfirmation {
                     .eq_ignore_ascii_case(target.policy.override_sentinel())
             });
             let request_bytes = serde_jcs::to_vec(&request)
-                .map_err(|error| fail(format!("canonicalize batch execution intent: {error}")))?;
+                .map_err(|error| format!("canonicalize batch execution intent: {error}"))?;
             let payload_digest = bloom_tools::sha256_hex(&request_bytes);
             let operation_id = bloom_tools::sha256_hex(
                 format!(
@@ -3806,9 +3806,7 @@ impl ipc::BatchConfirmationService for CanonicalBatchConfirmation {
                     digest: String::new(),
                 })
                 .map_err(|error| {
-                    fail(format!(
-                        "Machine audit unavailable before batch dispatch: {error}"
-                    ))
+                    format!("Machine audit unavailable before batch dispatch: {error}")
                 })?;
             let result = self
                 .tx_engine
@@ -3840,11 +3838,9 @@ impl ipc::BatchConfirmationService for CanonicalBatchConfirmation {
                     digest: String::new(),
                 })
                 .map_err(|error| {
-                    fail(format!(
-                        "Machine audit unavailable after batch dispatch: {error}"
-                    ))
+                    format!("Machine audit unavailable after batch dispatch: {error}")
                 })?;
-            projected.map_err(fail)
+            projected
         })
     }
 }
@@ -4581,9 +4577,8 @@ impl Daemon {
             .set_batch_confirm(Arc::new(move |wallet, account, txs, text| {
                 let service = weak.upgrade();
                 Box::pin(async move {
-                    let service = service.ok_or_else(|| {
-                        HandlerError::backend("batch confirmation service has stopped")
-                    })?;
+                    let service = service
+                        .ok_or_else(|| "batch confirmation service has stopped".to_owned())?;
                     let request = ipc::BatchConfirmIpcRequest {
                         wallet,
                         account,
