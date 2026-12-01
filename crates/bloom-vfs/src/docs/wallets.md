@@ -149,9 +149,10 @@ still revokes them.
 
 ## Outbox recovery
 
-`bloom wallet confirm` and `bloom wallet cancel`, and `bloom vfs write` to
-`send.tx`, exit 3 when owner approval is pending and print its link; confirm
-exits 4 when confirmation has no recorded result yet; `--text cancel` discards an unsigned
+`bloom vfs write` to `send.tx` exits 0 once staged and prints the plan, approval
+link and confirm path. `bloom wallet confirm` and `bloom wallet cancel` exit 3
+when owner approval is pending and print its link; confirm exits 4 when
+confirmation has no recorded result yet; `--text cancel` discards an unsigned
 entry. Discard is refused while another operation is active, and an expired
 entry that may be signed stays pending.
 

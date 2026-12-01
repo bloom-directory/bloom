@@ -2976,6 +2976,10 @@ impl PetalHost for DaemonPetalHost {
             Err(bloom_tx::TxEngineError::PolicyDenied(_)) => Err(HostError::Backend(
                 petal_policy_denial(&service.tx_engine, &wallet, &chain_name, &outbox_id),
             )),
+            // The owner declined: final, as for a direct confirm.
+            Err(error @ bloom_tx::TxEngineError::ApprovalDenied(_)) => {
+                Err(HostError::Denied(format!("confirm EVM outbox: {error}")))
+            }
             Err(error) => Err(HostError::Backend(format!("confirm EVM outbox: {error}"))),
         }
     }
@@ -3685,7 +3689,7 @@ struct CanonicalBatchConfirmation {
 
 fn batch_confirmation_result_json(
     result: Result<ConfirmBatchResult, TxEngineError>,
-) -> Result<serde_json::Value, String> {
+) -> Result<serde_json::Value, bloom_tx::tx_engine::BatchConfirmError> {
     match result {
         Ok(result) => Ok(serde_json::json!({
             "status": "succeeded",
@@ -3706,7 +3710,7 @@ fn batch_confirmation_result_json(
             "ceremony_expires_at": requirement.expires_ms,
             "reason": requirement.reason,
         })),
-        Err(error) => Err(error.to_string()),
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -3718,12 +3722,10 @@ impl ipc::BatchConfirmationService for CanonicalBatchConfirmation {
         Box::pin(async move {
             let max = bloom_tx::tx_engine::MAX_BATCH_CHILDREN;
             if !(1..=max).contains(&request.txs.len()) {
-                return Err(format!(
-                    "transaction batch must contain 1 to {max} children"
-                ));
+                return Err(format!("transaction batch must contain 1 to {max} children").into());
             }
             if request.account >= (1_u32 << 31) {
-                return Err("account must be between 0 and 2147483647".into());
+                return Err("account must be between 0 and 2147483647".to_owned().into());
             }
             let wallet_id = bloom_broker_api::Token::new(request.wallet.clone())
                 .map_err(|error| format!("invalid wallet ID: {error}"))?;
@@ -3743,12 +3745,13 @@ impl ipc::BatchConfirmationService for CanonicalBatchConfirmation {
                 if chain_name.is_empty() || id.is_empty() {
                     return Err(format!(
                         "tx ref '{reference}' must include non-empty chain and id"
-                    ));
+                    )
+                    .into());
                 }
                 if !unique_refs.insert((chain_name.to_owned(), id.to_owned())) {
-                    return Err(format!(
-                        "transaction batch contains duplicate ref '{reference}'"
-                    ));
+                    return Err(
+                        format!("transaction batch contains duplicate ref '{reference}'").into(),
+                    );
                 }
                 self.wallets
                     .require_outbox_account(&request.wallet, request.account, chain_name, id)
@@ -3820,7 +3823,7 @@ impl ipc::BatchConfirmationService for CanonicalBatchConfirmation {
             let projected = batch_confirmation_result_json(result);
             let (outcome, result_data) = match &projected {
                 Ok(value) => ("ok", value.clone()),
-                Err(error) => ("error", serde_json::json!({"error": error})),
+                Err(error) => ("error", serde_json::json!({"error": error.to_string()})),
             };
             self.audit
                 .append(AuditRecord {
@@ -4090,6 +4093,10 @@ impl AccountPetalMount for AccountPetals {
             .resolve_petal_owner(petal)
             .ok()
             .flatten()
+    }
+
+    fn package_confirms_outbox(&self, package_hash: &str) -> Option<bool> {
+        self.runner.package_confirms_outbox(package_hash).ok()
     }
 
     async fn stop_session(
@@ -5867,8 +5874,9 @@ fn configured_mount(
     })
 }
 
-/// The installed package hash of a Petal by name.
-type InstalledPetals = dyn Fn(&str) -> Option<String> + Send + Sync;
+/// The installed package hash of a Petal by name, and whether that package
+/// confirms its own outbox entries.
+type InstalledPetals = dyn Fn(&str) -> Option<(String, bool)> + Send + Sync;
 
 async fn render_next_actions(
     projections: &dyn WalletProjectionReader,
@@ -6036,7 +6044,7 @@ async fn render_wallet_paths(
         let root = format!("wallets/{wallet}/{account}");
         let Some(held) = held else {
             lines.push_str(&format!(
-                "- `{wallet}` account `{account}`: balances `{root}/holdings.json`; outbox `{root}/chains/<chain>/outbox/` on {}\n",
+                "- `{wallet}` account `{account}`: policy `wallets/{wallet}/policy.json`; balances `{root}/holdings.json`; outbox `{root}/chains/<chain>/outbox/` on {}\n",
                 chains.join(", ")
             ));
             continue;
@@ -6044,7 +6052,7 @@ async fn render_wallet_paths(
         // Each funded chain with its balances and outbox, so the send
         // path is known without listing the tree.
         lines.push_str(&format!(
-            "- `{wallet}` account `{account}` (balances `{root}/holdings.json`):\n"
+            "- `{wallet}` account `{account}` (policy `wallets/{wallet}/policy.json`, balances `{root}/holdings.json`):\n"
         ));
         let (funded, empty): (Vec<&String>, Vec<&String>) = chains
             .iter()
@@ -6679,8 +6687,7 @@ fn render_petal_discovery_markdown(installed: &[bloom_petals::package::PetalDisc
              - Directory: `petals/{name}/`\n\
              - Summary: {summary}\n\
              - Declared capabilities: {capabilities}\n\
-             - Package documentation: `petals/{name}/README.md`, \
-             `petals/{name}/AGENTS.md`\n\n",
+             - Package documentation: `petals/{name}/README.md`\n\n",
             name = petal.name,
         ));
     }
@@ -7464,7 +7471,7 @@ mod tests {
         let text = render_wallet_paths(&tree, &["alice".to_owned()], Duration::from_secs(1)).await;
         assert_eq!(
             text,
-            "\n## Wallets\n\n- `alice` account `0` (balances `wallets/alice/0/holdings.json`):\n  \
+            "\n## Wallets\n\n- `alice` account `0` (policy `wallets/alice/policy.json`, balances `wallets/alice/0/holdings.json`):\n  \
              - base: 1.5 ETH; outbox `wallets/alice/0/chains/base/outbox/`\n  \
              - nothing held on arc, solana; outbox `wallets/alice/0/chains/<chain>/outbox/`\n"
         );
@@ -7544,7 +7551,7 @@ mod tests {
 
     #[tokio::test]
     async fn next_actions_lists_pending_entries_and_approvals() {
-        let pendle = |petal: &str| (petal == "pendle").then(|| "aa".to_owned());
+        let pendle = |petal: &str| (petal == "pendle").then(|| ("aa".to_owned(), true));
         let md = render_pending_actions(
             &alice_tree(),
             &pendle,

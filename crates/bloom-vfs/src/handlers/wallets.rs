@@ -349,6 +349,10 @@ pub trait AccountPetalMount: Send + Sync {
 
     /// The installed package hash of the Petal named `petal`, if any.
     fn installed_package(&self, petal: &str) -> Option<String>;
+
+    /// Whether the package with this hash confirms the outbox entries it
+    /// stages itself. None when the package cannot be read.
+    fn package_confirms_outbox(&self, package_hash: &str) -> Option<bool>;
 }
 /// What a request does once the wallet's policy has changed since wallet
 /// creation. A named type rather than a `bool`, so another flag passed in the
@@ -485,7 +489,11 @@ pub type BatchConfirm = Arc<
             Vec<String>,
             String,
         ) -> std::pin::Pin<
-            Box<dyn std::future::Future<Output = Result<serde_json::Value, String>> + Send>,
+            Box<
+                dyn std::future::Future<
+                        Output = Result<serde_json::Value, bloom_tx::tx_engine::BatchConfirmError>,
+                    > + Send,
+            >,
         > + Send
         + Sync,
 >;
@@ -590,13 +598,14 @@ impl WalletsHandler {
         *self.account_petals.write() = Some(petals);
     }
 
-    /// The installed package hash of the Petal named `petal`; none before the
-    /// Petal runtime is attached.
-    pub fn installed_petal_package(&self, petal: &str) -> Option<String> {
-        self.account_petals
-            .read()
-            .as_ref()?
-            .installed_package(petal)
+    /// The installed package hash of the Petal named `petal`, and whether it
+    /// confirms its own outbox entries (assumed when unreadable); none before
+    /// the Petal runtime is attached.
+    pub fn installed_petal_package(&self, petal: &str) -> Option<(String, bool)> {
+        let petals = self.account_petals.read().clone()?;
+        let hash = petals.installed_package(petal)?;
+        let confirms = petals.package_confirms_outbox(&hash).unwrap_or(true);
+        Some((hash, confirms))
     }
 
     /// Attach the Solana transfer engines (keyed by chain name). When set,
@@ -2469,6 +2478,52 @@ impl WalletsHandler {
             .await
     }
 
+    /// The Petal that must confirm `entry`, as `petals/<name>/`, and whether
+    /// it still can: a pending, unsigned entry that a Petal staged, unless
+    /// that Petal only stages (Safe, for one). A Petal that confirms its own
+    /// entries rechecks its quote and venue when it confirms; the entry's own
+    /// `confirm` would skip those checks. None when that `confirm` sends it,
+    /// including an entry that may already be signed, so it can recover.
+    fn confirming_petal(&self, entry: &bloom_tx::outbox::OutboxEntry) -> Option<(String, bool)> {
+        let outbox = &self.tx_engine.outbox;
+        if entry.state != OutboxState::Pending
+            || outbox.possibly_signed(entry, &outbox.batch_index())
+        {
+            return None;
+        }
+        crate::handlers::outbox::staging_petal(entry.staged.execution_origin.as_ref()?, &|petal| {
+            self.installed_petal_package(petal)
+        })
+    }
+
+    /// Refuse a direct `confirm` or `replace` of an entry that a Petal must
+    /// confirm (see [`Self::confirming_petal`]).
+    fn require_direct_confirm_allowed(
+        &self,
+        wallet: &str,
+        account: u32,
+        chain: &str,
+        id: &str,
+    ) -> Result<(), HandlerError> {
+        let entry = self
+            .tx_engine
+            .outbox
+            .read(wallet, chain, id)
+            .map_err(err_be)?;
+        match self.confirming_petal(&entry) {
+            Some((petal, can_confirm)) => Err(HandlerError::Refused(
+                crate::handlers::outbox::confirm_through(
+                    &petal,
+                    can_confirm,
+                    &format!(
+                        "wallets/{wallet}/{account}/chains/{chain}/outbox/pending/{id}/confirm"
+                    ),
+                ),
+            )),
+            None => Ok(()),
+        }
+    }
+
     async fn require_outbox_petal_eligibility_for_action(
         &self,
         wallet: &str,
@@ -3299,7 +3354,9 @@ pub fn is_policy_coordination_busy(error: &HandlerError) -> bool {
 fn tx_open_err(e: TxEngineError) -> HandlerError {
     match e {
         TxEngineError::ApprovalRequired(_) => HandlerError::PermissionDenied,
-        TxEngineError::PolicyDenied(_) => HandlerError::Refused(e.to_string()),
+        TxEngineError::PolicyDenied(_) | TxEngineError::ApprovalDenied(_) => {
+            HandlerError::Refused(e.to_string())
+        }
         TxEngineError::DependencyNotSatisfied { .. }
         | TxEngineError::SimulationReverted { .. }
         | TxEngineError::NonceGap { .. }
@@ -3905,6 +3962,13 @@ impl Handler for WalletsHandler {
     fn is_async_write_command(&self, path: &VfsPath) -> bool {
         let segs = path.segments();
         matches!(segs, [_, leaf] if leaf == "policy.json")
+    }
+
+    /// `<w>/<n>/chains/<c>/outbox/send.tx` and `new.tx` read as the outbox
+    /// README.
+    fn is_write_sink(&self, path: &VfsPath) -> bool {
+        matches!(path.segments(), [_, _, chains, _, outbox, leaf]
+            if chains == "chains" && outbox == "outbox" && (leaf == "new.tx" || leaf == "send.tx"))
     }
 
     async fn prepare_write_open(&self, path: &VfsPath) -> Result<(), HandlerError> {
@@ -5085,7 +5149,8 @@ impl WalletsHandler {
             .chains
             .get(chain)
             .ok_or_else(|| HandlerError::not_found(format!("chain '{}'", chain)))?;
-        let intent: RawIntent = intent_parser::parse(body).map_err(err_be)?;
+        let intent: RawIntent =
+            intent_parser::parse(body).map_err(|e| HandlerError::invalid(e.to_string()))?;
         let staged = self
             .tx_engine
             .stage(
@@ -5178,6 +5243,9 @@ impl WalletsHandler {
                 } else {
                     first_confirm_line(confirm_text)
                 };
+                // A refusal is final, so it neither replaces nor records
+                // recovery guidance.
+                self.require_direct_confirm_allowed(wallet, account, chain, id)?;
                 let entry_dir = self
                     .tx_engine
                     .outbox
@@ -5201,6 +5269,10 @@ impl WalletsHandler {
                         .await
                         .map_err(|e| match e {
                             TxEngineError::ApprovalRequired(_) => approval_pending(&outbox, id),
+                            // A policy warning stays a failure: it names `override`.
+                            TxEngineError::ApprovalDenied(_) => {
+                                HandlerError::Refused(e.to_string())
+                            }
                             other => err_be(other),
                         })
                 }
@@ -5211,6 +5283,13 @@ impl WalletsHandler {
                     // approval_challenge.json; anything else is recorded.
                     Err(error @ HandlerError::ApprovalPending(_)) => Err(error),
                     Err(error) => {
+                        // A decline moved the entry to `failed/`: record the
+                        // reason where it is now, so a mount can read it.
+                        let entry_dir = self
+                            .tx_engine
+                            .outbox
+                            .read(wallet, chain, id)
+                            .map_or(entry_dir, |entry| entry.dir);
                         record_confirm_error(&entry_dir, wallet, id, &error, None);
                         Err(error)
                     }
@@ -5248,6 +5327,9 @@ impl WalletsHandler {
                             "{outbox}/{state}/{id}/{APPROVAL_CHALLENGE_FILE}"
                         )))
                     }
+                    Err(e @ TxEngineError::ApprovalDenied(_)) => {
+                        Err(HandlerError::Refused(e.to_string()))
+                    }
                     Err(other) => Err(err_be(other)),
                 }
             }
@@ -5270,6 +5352,7 @@ impl WalletsHandler {
                 )
                 .map_err(err_be)?
                 .expect("complete fee pair");
+                self.require_direct_confirm_allowed(wallet, account, chain, id)?;
                 self.require_outbox_petal_eligibility_for_action(wallet, chain, id, true)
                     .await?;
                 self.tx_engine
@@ -5286,6 +5369,9 @@ impl WalletsHandler {
                     .map(|_| ())
                     .map_err(|error| match error {
                         TxEngineError::ApprovalRequired(_) => approval_pending(&outbox, id),
+                        TxEngineError::ApprovalDenied(_) => {
+                            HandlerError::Refused(error.to_string())
+                        }
                         other => err_be(other),
                     })
             }
@@ -5409,6 +5495,15 @@ mod tests {
         assert_eq!(
             refused.to_string(),
             "operation not permitted: policy denied: allowlists.recipients: 0xdead is not on the allowlist"
+        );
+        let declined = tx_open_err(TxEngineError::ApprovalDenied(
+            "the owner declined this request, or Bloom cancelled its approval; the staged transaction was discarded".into(),
+        ));
+        assert!(matches!(declined, HandlerError::Refused(_)), "{declined:?}");
+        assert!(
+            declined.to_string().contains("operation not permitted")
+                && declined.to_string().contains("the owner declined"),
+            "{declined}"
         );
     }
     use bloom_tx::outbox::Outbox;
@@ -6787,6 +6882,161 @@ mod tests {
         }
     }
 
+    /// Installed Petals: name, package hash, and whether it confirms its own
+    /// outbox entries.
+    struct ConfirmingPackages(Vec<(&'static str, String, bool)>);
+
+    #[async_trait]
+    impl AccountPetalMount for ConfirmingPackages {
+        fn sessions(
+            &self,
+            _: &AccountPetalContext,
+        ) -> Result<Vec<AccountSessionEntry>, HandlerError> {
+            Ok(Vec::new())
+        }
+        async fn stop_session(
+            &self,
+            _: &AccountPetalContext,
+            _: &str,
+            _: &str,
+        ) -> Result<(), HandlerError> {
+            Ok(())
+        }
+        fn installed_package(&self, petal: &str) -> Option<String> {
+            self.0
+                .iter()
+                .find(|(name, ..)| *name == petal)
+                .map(|(_, hash, _)| hash.clone())
+        }
+        fn package_confirms_outbox(&self, package_hash: &str) -> Option<bool> {
+            self.0
+                .iter()
+                .find(|(_, hash, _)| hash == package_hash)
+                .map(|(.., confirms)| *confirms)
+        }
+    }
+
+    /// A Petal that confirms its own entries rechecks its quote when it
+    /// does; a direct confirm of its entry would skip that check. A Petal
+    /// that only stages leaves the direct confirm to its agent.
+    #[tokio::test]
+    async fn direct_confirm_is_refused_only_for_self_confirming_petals() {
+        let f = cancel_fixture();
+        let w = &f.wallet_name;
+        let seed = |id: &str, petal: &str, digest: &str| {
+            let staged: bloom_proto::StagedTx = serde_json::from_value(serde_json::json!({
+                "id": id, "wallet": w, "chain": "anvil", "chain_id": 31337,
+                "from": bloom_proto::checksum_address(&f.wallet_addr),
+                "to": "0x0000000000000000000000000000000000000002",
+                "value_wei": "0", "data_hex": "0x", "gas_limit": 21000,
+                "max_fee_per_gas": "100", "max_priority_fee_per_gas": "10",
+                "nonce": 0, "policy_checks": [], "created_ms": 1,
+                "expires_ms": 99999999999999u64, "status": "pending",
+                "execution_origin": {
+                    "petal_id": format!("petal:{petal}"), "petal_digest": digest,
+                    "petal_version": "v1-package", "route_id": "r000001"
+                }
+            }))
+            .unwrap();
+            f.handler
+                .tx_engine
+                .outbox
+                .write_pending(&staged, "# Plan\n\n## Confirm\nWrite `y` to `confirm`.\n")
+                .unwrap();
+        };
+        let pendle = "ab".repeat(32);
+        seed("0001-pendle", "pendle", &pendle);
+        seed("0002-safe", "safe", &"cd".repeat(32));
+        // Staged by a Pendle package that an upgrade has since removed.
+        seed("0003-old-pendle", "pendle", &"ef".repeat(32));
+        // Its signing request was dispatched, so only a confirm can recover it.
+        seed("0004-signing", "pendle", &pendle);
+        let signing = f
+            .handler
+            .tx_engine
+            .outbox
+            .read(w, "anvil", "0004-signing")
+            .unwrap();
+        std::fs::write(
+            signing.dir.join(bloom_tx::outbox::SIGNING_STATE_FILE),
+            br#"{"sign_dispatched":true,"action_id":"31337:0004-signing:confirm"}"#,
+        )
+        .unwrap();
+        f.handler
+            .set_account_petals(Arc::new(ConfirmingPackages(vec![
+                ("pendle", pendle.clone(), true),
+                ("safe", "cd".repeat(32), false),
+            ])));
+        let control =
+            |id: &str, file: &str| vfs(format!("/{w}/0/chains/anvil/outbox/pending/{id}/{file}"));
+        let plan = async |id: &str| {
+            String::from_utf8(f.handler.read(&control(id, "plan.md")).await.unwrap()).unwrap()
+        };
+
+        let fees = br#"{"max_fee_per_gas":"1000","max_priority_fee_per_gas":"100"}"#;
+        for (id, file, body, says) in [
+            ("0001-pendle", "confirm", &b"y"[..], "confirms it itself"),
+            (
+                "0001-pendle",
+                "confirm.override",
+                b"y",
+                "confirms it itself",
+            ),
+            ("0001-pendle", "replace", fees, "confirms it itself"),
+            ("0003-old-pendle", "confirm", b"y", "can no longer confirm"),
+        ] {
+            let refused = f.handler.write(&control(id, file), body).await.unwrap_err();
+            // The batch service admits a child through the same fence.
+            let batch = f
+                .handler
+                .require_outbox_account(w, 0, "anvil", id)
+                .await
+                .unwrap_err();
+            let full = format!("wallets/{w}/0/chains/anvil/outbox/pending/{id}/confirm");
+            for refused in [refused, batch] {
+                assert!(
+                    matches!(&refused, HandlerError::Refused(reason)
+                        if reason.contains(says)
+                            && reason.contains("petals/pendle/")
+                            && reason.contains(&full)),
+                    "{id}/{file}: {refused:?}"
+                );
+            }
+            let entry = f.handler.tx_engine.outbox.read(w, "anvil", id).unwrap();
+            assert!(
+                !entry.dir.join(CONFIRM_ERROR_FILE).exists(),
+                "a refusal records no retry guidance"
+            );
+            // Its plan names the Petal instead of the refused write.
+            let plan = plan(id).await;
+            assert!(plan.contains(says) && !plan.contains("Write `y`"), "{plan}");
+        }
+        for id in ["0002-safe", "0004-signing"] {
+            assert!(plan(id).await.contains("Write `y` to `confirm`."));
+            f.handler
+                .require_outbox_account(w, 0, "anvil", id)
+                .await
+                .unwrap();
+            let allowed = f.handler.write(&control(id, "confirm"), b"y").await;
+            assert!(
+                !matches!(allowed, Err(HandlerError::Refused(_))),
+                "{id} keeps the direct confirm: {allowed:?}"
+            );
+        }
+        f.handler
+            .write(&control("0001-pendle", "confirm"), b"cancel")
+            .await
+            .unwrap();
+        assert!(
+            f.handler
+                .tx_engine
+                .outbox
+                .read(w, "anvil", "0001-pendle")
+                .is_ok_and(|entry| entry.state != OutboxState::Pending),
+            "cancel discards the self-confirming Petal's entry"
+        );
+    }
+
     #[tokio::test]
     async fn batch_account_fence_checks_sender_and_allows_sent_recovery() {
         let f = make_handler_with_chain(true);
@@ -7061,6 +7311,15 @@ value = "0""#
             std::sync::Arc::new(engine),
         )]));
         let w = &f.wallet_name;
+
+        // Its sinks read as its README, whose body the Solana parser takes.
+        for sink in ["send.tx", "new.tx"] {
+            let text = handler
+                .read(&vfs(format!("/{w}/0/chains/solana-devnet/outbox/{sink}")))
+                .await
+                .unwrap();
+            assert_eq!(text, include_bytes!("../docs/outbox-solana.md"));
+        }
 
         // Account 0 lists only its own entries, in both states.
         let pending: Vec<String> = handler
@@ -11182,6 +11441,38 @@ value = "0""#,
         );
     }
 
+    #[tokio::test]
+    async fn confirm_batch_owner_decline_is_refused_not_backend() {
+        let f = make_handler_with_chain(true);
+        seed_pending(&f, "0002-declined");
+        let batch = vfs(format!("/{}/0/confirm-batch", f.wallet_name));
+        let confirm_failing_with = |error: fn() -> TxEngineError| {
+            f.handler
+                .set_batch_confirm(Arc::new(move |_wallet, _account, _txs, _text| {
+                    Box::pin(async move { Err(error().into()) })
+                }));
+            f.handler.write(&batch, b"anvil:0002-declined")
+        };
+        let err = confirm_failing_with(|| {
+            TxEngineError::ApprovalDenied("the owner declined this request".into())
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(err, HandlerError::Refused(_)), "{err:?}");
+        assert!(
+            err.to_string().contains("operation not permitted")
+                && err.to_string().contains("the owner declined"),
+            "{err}"
+        );
+        // A policy warning is not final: `override` accepts it.
+        let err = confirm_failing_with(|| {
+            TxEngineError::PolicyDenied("x (a warning; write `override` to confirm)".into())
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(err, HandlerError::Backend(_)), "{err:?}");
+    }
+
     /// The plan of an entry asked for with others names them all, and a
     /// control written to an entry that already left `pending` says where
     /// it went.
@@ -11371,6 +11662,13 @@ value = "0""#,
         assert!(listed.iter().any(|entry| entry.name == "send.tx"));
         let send = VfsPath::parse(&format!("{root}/send.tx")).unwrap();
         assert_eq!(f.handler.lookup(&send).await.unwrap().name, "send.tx");
+        // Reading either sink gives this README; a mount reports them empty.
+        let new_tx = VfsPath::parse(&format!("{root}/new.tx")).unwrap();
+        for sink in [&send, &new_tx] {
+            assert_eq!(f.handler.read(sink).await.unwrap(), text.as_bytes());
+            assert!(f.handler.is_write_sink(sink));
+        }
+        assert!(!f.handler.is_write_sink(&path));
         for word in [
             "`send.tx`",
             "`new.tx`",
