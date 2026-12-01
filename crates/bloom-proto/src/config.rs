@@ -364,6 +364,7 @@ pub const SETUP_PETALS: &[&str] = &[
     "enso",
     "near-intents",
     "feedback",
+    "pendle",
 ];
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
