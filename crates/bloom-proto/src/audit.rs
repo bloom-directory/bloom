@@ -106,9 +106,14 @@ thread_local! {
     /// taken, before the path is read back for the commit check.
     static AFTER_APPEND_SYNC_FOR_TEST: std::cell::Cell<Option<fn(&Path)>> =
         const { std::cell::Cell::new(None) };
+    /// Runs once inside `metadata_only_drift`, after the snapshots show a
+    /// change-time-only move and before the journal is opened to re-verify
+    /// it, so a test can put a different file at the path for that read.
+    static BEFORE_DRIFT_REVERIFICATION_FOR_TEST: std::cell::Cell<Option<fn(&Path)>> =
+        const { std::cell::Cell::new(None) };
     /// Runs once inside `metadata_only_drift`, after the whole journal has
-    /// re-verified and right before the drift is accepted: the last point at
-    /// which an edit can land behind an acceptance.
+    /// re-verified and before its metadata is checked again: the last point
+    /// at which an edit can land behind an acceptance.
     static AFTER_DRIFT_REVERIFICATION_FOR_TEST: std::cell::Cell<Option<fn(&Path)>> =
         const { std::cell::Cell::new(None) };
 }
@@ -119,11 +124,13 @@ thread_local! {
 ///
 /// Both timestamps are kept. A content write moves mtime; mtime can also be
 /// reset by a writer, which ctime cannot, so ctime is what makes an in-place
-/// edit evident. ctime alone over-reports, though: chmod, chown and extended
-/// attributes move it without touching a byte (macOS stamps a
-/// `com.apple.provenance` xattr on files a newly built binary touches). A
-/// mismatch confined to ctime is therefore not taken at face value either way;
-/// `metadata_only_drift` settles it by re-verifying the journal.
+/// edit evident. ctime alone over-reports, though: extended attributes move it
+/// without touching a byte (macOS stamps a `com.apple.provenance` xattr on
+/// files a newly built binary touches). A mismatch confined to ctime is
+/// therefore not taken at face value either way; `metadata_only_drift` settles
+/// it by re-verifying the journal. Mode, owner and link count are kept so that
+/// a chmod, a chown or a new hard link, which also move only ctime, are not
+/// mistaken for that drift: each changes who can reach the journal.
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct JournalSnapshot {
     len: u64,
@@ -131,6 +138,14 @@ struct JournalSnapshot {
     device: u64,
     #[cfg(unix)]
     inode: u64,
+    #[cfg(unix)]
+    mode: u32,
+    #[cfg(unix)]
+    uid: u32,
+    #[cfg(unix)]
+    gid: u32,
+    #[cfg(unix)]
+    links: u64,
     #[cfg(unix)]
     modified_secs: i64,
     #[cfg(unix)]
@@ -819,21 +834,22 @@ impl AuditLog {
             fs2::FileExt::lock_exclusive(&f)?;
             let opened_snapshot = snapshot_from_metadata(&f.metadata()?);
             if file_existed && Some(&opened_snapshot) != g.journal_snapshot.as_ref() {
-                let accepted = metadata_only_drift(
+                // The re-verification reads the whole journal, and a writer
+                // that does not take this lock can edit it during that read.
+                // Such an edit would be in the file but not in
+                // `opened_snapshot`, and the snapshot taken after the write
+                // below would absorb it as trusted. `metadata_only_drift`
+                // reads the file this handle has open (same device and inode)
+                // and requires its metadata to be unchanged after the read,
+                // so such an edit fails the append closed.
+                if !metadata_only_drift(
                     g.journal_snapshot.as_ref(),
                     Some(&opened_snapshot),
                     &g.path,
                     verifier.as_ref(),
                     &g.last_digest,
                     g.sequence,
-                );
-                // The re-verification read the whole journal, and a writer
-                // that does not take this lock can edit it during that read.
-                // Such an edit is in the file but not in `opened_snapshot`,
-                // and the snapshot taken after the write below would absorb
-                // it as trusted. So the metadata must still be what was
-                // verified against, or the append fails closed.
-                if !accepted || snapshot_from_metadata(&f.metadata()?) != opened_snapshot {
+                ) {
                     return Err(std::io::Error::other(
                         "journal changed while opening it for append",
                     ));
@@ -1773,6 +1789,10 @@ fn snapshot_from_metadata(metadata: &std::fs::Metadata) -> JournalSnapshot {
             len: metadata.len(),
             device: metadata.dev(),
             inode: metadata.ino(),
+            mode: metadata.mode(),
+            uid: metadata.uid(),
+            gid: metadata.gid(),
+            links: metadata.nlink(),
             modified_secs: metadata.mtime(),
             modified_nanos: metadata.mtime_nsec(),
             change_time_secs: metadata.ctime(),
@@ -1789,19 +1809,21 @@ fn snapshot_from_metadata(metadata: &std::fs::Metadata) -> JournalSnapshot {
 }
 
 /// Whether `observed` differs from `expected` in its change time alone: same
-/// length, same file, same mtime, different ctime. That is the signature of a
-/// metadata operation rather than a content write, but mtime is forgeable, so
-/// this is evidence to be checked, not a verdict; see `metadata_only_drift`.
+/// length, file, mode, owner, link count and mtime, different ctime. That is
+/// the signature of a metadata operation rather than a content write, but
+/// mtime is forgeable, so this is evidence to be checked, not a verdict; see
+/// `metadata_only_drift`.
 fn differs_only_in_change_time(expected: &JournalSnapshot, observed: &JournalSnapshot) -> bool {
     #[cfg(unix)]
     {
-        expected.len == observed.len
-            && expected.device == observed.device
-            && expected.inode == observed.inode
-            && expected.modified_secs == observed.modified_secs
-            && expected.modified_nanos == observed.modified_nanos
-            && (expected.change_time_secs, expected.change_time_nanos)
-                != (observed.change_time_secs, observed.change_time_nanos)
+        // Every other field must match, including any added to the snapshot
+        // later, without having to be listed here.
+        let expected_with_observed_change_time = JournalSnapshot {
+            change_time_secs: observed.change_time_secs,
+            change_time_nanos: observed.change_time_nanos,
+            ..expected.clone()
+        };
+        expected_with_observed_change_time == *observed && expected != observed
     }
     #[cfg(not(unix))]
     {
@@ -1817,6 +1839,14 @@ fn differs_only_in_change_time(expected: &JournalSnapshot, observed: &JournalSna
 /// is what keeps the ordinary append path cheap: it runs once per metadata
 /// event, not once per append. A read or verification failure answers false,
 /// so every caller fails closed exactly as it would for a changed file.
+///
+/// The path names whatever file is there when it is opened, and someone who
+/// can write the journal's directory can swap a clean copy in for the read
+/// and put an edited file back afterwards. So the journal is opened once and
+/// verified through that handle, and only if the handle, and the path itself
+/// rather than a link at it, are the file `observed` describes. The handle
+/// must still match after the read: a write during it moves ctime even when
+/// mtime is put back.
 fn metadata_only_drift(
     expected: Option<&JournalSnapshot>,
     observed: Option<&JournalSnapshot>,
@@ -1831,19 +1861,32 @@ fn metadata_only_drift(
     if !differs_only_in_change_time(expected, observed) {
         return false;
     }
+    #[cfg(test)]
+    if let Some(hook) = BEFORE_DRIFT_REVERIFICATION_FOR_TEST.with(|hook| hook.take()) {
+        hook(path);
+    }
+    let is_observed = |metadata: std::io::Result<std::fs::Metadata>| {
+        metadata.is_ok_and(|metadata| snapshot_from_metadata(&metadata) == *observed)
+    };
+    let Ok(journal) = std::fs::File::open(path) else {
+        return false;
+    };
+    if !is_observed(journal.metadata()) || !is_observed(std::fs::symlink_metadata(path)) {
+        return false;
+    }
     let reverified = matches!(
-        inspect(path, identity),
+        inspect_file(&journal, identity),
         Ok((digest, tail)) if digest == last_digest && tail.sequence == sequence
     );
     #[cfg(test)]
     if reverified && let Some(hook) = AFTER_DRIFT_REVERIFICATION_FOR_TEST.with(|hook| hook.take()) {
         hook(path);
     }
-    reverified
+    reverified && is_observed(journal.metadata())
 }
 
 /// An accepted drift is still a change to the journal's inode that Machine
-/// did not make — a chmod, a chown, an xattr, a move behind a link. The bytes
+/// did not make, such as an xattr, or a chmod that was put back. The bytes
 /// re-verified, so the log goes on, but an operator reading the Machine log
 /// must be able to see that it happened and where.
 fn warn_accepted_drift(
@@ -1874,7 +1917,17 @@ fn inspect(
             },
         ));
     }
-    let mut f = std::fs::File::open(path)?;
+    inspect_file(&std::fs::File::open(path)?, expected_identity)
+}
+
+/// Verifies the journal behind an open handle, from its first byte. A caller
+/// holding the handle can bind what was verified to that handle's metadata,
+/// which a second open of the path cannot.
+fn inspect_file(
+    journal: &std::fs::File,
+    expected_identity: Option<&AuditVerifierIdentity>,
+) -> Result<(String, VerifiedTail), AuditError> {
+    let mut f = journal;
     let len = f.metadata()?.len();
     if len != 0 {
         f.seek(SeekFrom::End(-1))?;
@@ -1885,8 +1938,8 @@ fn inspect(
                 "audit journal is not newline-terminated".to_owned(),
             ));
         }
-        f.seek(SeekFrom::Start(0))?;
     }
+    f.seek(SeekFrom::Start(0))?;
     let mut prev = String::new();
     let mut sequence = 0_u64;
     let mut pending_effects = std::collections::BTreeSet::new();
@@ -2417,35 +2470,51 @@ mod tests {
     fn runtime_snapshot_rejects_an_in_place_edit_behind_a_restored_mtime() {
         let (_dir, path, identity) = signed_fixture(2);
         let running = AuditLog::open_signed(&path, identity).unwrap();
-        let before = journal_snapshot(&path).unwrap().unwrap();
-        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
-        let original = std::fs::read(&path).unwrap();
-        let edited = String::from_utf8(original.clone()).unwrap().replacen(
-            r#""value":1"#,
-            r#""value":2"#,
-            1,
-        );
-        assert_eq!(edited.len(), original.len());
-        assert_ne!(edited.as_bytes(), original.as_slice());
-        // The edit must land in a later ctime tick than the fixture write,
+        overwrite_in_place_keeping_mtime(&path, &edit_value_one(&path));
+        assert_latched_as_changed(&running);
+    }
+
+    /// The journal at `path` with its record of value 1 changed to value 2:
+    /// same length, and no longer validly signed.
+    #[cfg(unix)]
+    fn edit_value_one(path: &Path) -> Vec<u8> {
+        let original = std::fs::read_to_string(path).unwrap();
+        let edited = original.replacen(r#""value":1"#, r#""value":2"#, 1);
+        assert_ne!(edited, original);
+        edited.into_bytes()
+    }
+
+    /// Writes `bytes` over the journal in place and puts its mtime back, so
+    /// that only its change time shows the write.
+    #[cfg(unix)]
+    fn overwrite_in_place_keeping_mtime(path: &Path, bytes: &[u8]) {
+        let before = journal_snapshot(path).unwrap().unwrap();
+        assert_eq!(bytes.len() as u64, before.len);
+        let modified = std::fs::metadata(path).unwrap().modified().unwrap();
+        // The write must land in a later ctime tick than the fixture write,
         // or on a coarse-timestamp filesystem it presents as no change at
         // all; rewriting the same bytes moves ctime each time.
-        let after = loop {
-            let mut file = OpenOptions::new().write(true).open(&path).unwrap();
-            file.write_all(edited.as_bytes()).unwrap();
+        for _ in 0..2_000 {
+            let mut file = OpenOptions::new().write(true).open(path).unwrap();
+            file.write_all(bytes).unwrap();
             file.sync_all().unwrap();
             file.set_modified(modified).unwrap();
             drop(file);
-            let after = journal_snapshot(&path).unwrap().unwrap();
+            let after = journal_snapshot(path).unwrap().unwrap();
             if after != before {
-                break after;
+                assert!(
+                    differs_only_in_change_time(&before, &after),
+                    "the write must present as a change-time-only move for the test to mean anything"
+                );
+                return;
             }
             std::thread::sleep(std::time::Duration::from_millis(2));
-        };
-        assert!(
-            differs_only_in_change_time(&before, &after),
-            "the edit must present as a change-time-only move for this test to mean anything"
-        );
+        }
+        panic!("the journal's change time did not move in four seconds");
+    }
+
+    #[cfg(unix)]
+    fn assert_latched_as_changed(running: &AuditLog) {
         assert!(matches!(
             running.append(record("blocked", 2)),
             Err(AuditError::Degraded(_))
@@ -2454,6 +2523,93 @@ mod tests {
             running.mutation_degradation().as_deref(),
             Some("journal changed since its last verified mutation")
         );
+    }
+
+    /// Re-verifying is not enough: it must end at the record and sequence
+    /// the log last trusted. Here a different, validly signed history of the
+    /// same length and sequence is written over the journal in place with
+    /// mtime put back. Every signature checks, and the next append would
+    /// chain from a digest that is no longer in the file.
+    #[cfg(unix)]
+    #[test]
+    fn runtime_snapshot_rejects_another_signed_history_written_in_place() {
+        let (_dir, path, identity) = signed_fixture(2);
+        let running = AuditLog::open_signed(&path, identity.clone()).unwrap();
+        let other_dir = tempfile::tempdir().unwrap();
+        let other_path = other_dir.path().join("audit.jsonl");
+        let other = AuditLog::open_signed(&other_path, identity.clone()).unwrap();
+        other.append(record("test", 0)).unwrap();
+        other.append(record("test", 2)).unwrap();
+        assert_eq!(other.sequence(), running.sequence());
+        assert_ne!(other.head_hash(), running.head_hash());
+        overwrite_in_place_keeping_mtime(&path, &std::fs::read(&other_path).unwrap());
+        AuditLog::verify_signed(&path, &identity)
+            .expect("the history written in place must verify for the test to mean anything");
+        assert_latched_as_changed(&running);
+    }
+
+    /// A chmod, a new hard link, and a move that leaves a symlink at the
+    /// path each move only the journal's change time, but each changes who
+    /// can reach it, so none is a drift a running log accepts.
+    #[cfg(unix)]
+    #[test]
+    fn runtime_snapshot_rejects_a_mode_change_a_hard_link_and_a_symlink() {
+        use std::os::unix::fs::PermissionsExt as _;
+        for mutation in ["mode", "hard link", "symlink"] {
+            let (_dir, path, identity) = signed_fixture(2);
+            let running = AuditLog::open_signed(&path, identity).unwrap();
+            let before = journal_snapshot(&path).unwrap().unwrap();
+            match mutation {
+                "mode" => {
+                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666))
+                        .unwrap();
+                }
+                "hard link" => {
+                    std::fs::hard_link(&path, path.with_extension("linked.jsonl")).unwrap();
+                }
+                "symlink" => {
+                    let moved = path.with_extension("moved.jsonl");
+                    std::fs::rename(&path, &moved).unwrap();
+                    std::os::unix::fs::symlink(&moved, &path).unwrap();
+                    // A rename need not move ctime; make sure it has moved, so
+                    // that through the link this is a change-time-only move
+                    // and only the link itself is left to refuse it.
+                    touch_change_time_only(&path);
+                    let after = journal_snapshot(&path).unwrap().unwrap();
+                    assert!(differs_only_in_change_time(&before, &after));
+                }
+                _ => unreachable!(),
+            }
+            assert_ne!(
+                journal_snapshot(&path).unwrap().unwrap(),
+                before,
+                "{mutation}"
+            );
+            assert_latched_as_changed(&running);
+        }
+    }
+
+    /// A path names whatever file is there when it is opened. Someone who
+    /// can write the journal's directory could show the re-verification a
+    /// clean copy and put the edited file back afterwards; the drift must be
+    /// re-verified on the file whose metadata it then trusts.
+    #[cfg(unix)]
+    #[test]
+    fn drift_is_reverified_on_the_file_its_metadata_describes() {
+        fn swap_in_a_clean_copy(path: &Path) {
+            std::fs::rename(path, path.with_extension("edited.jsonl")).unwrap();
+            std::fs::copy(path.with_extension("clean.jsonl"), path).unwrap();
+        }
+        fn swap_the_edit_back(path: &Path) {
+            std::fs::rename(path.with_extension("edited.jsonl"), path).unwrap();
+        }
+        let (_dir, path, identity) = signed_fixture(2);
+        let running = AuditLog::open_signed(&path, identity).unwrap();
+        std::fs::copy(&path, path.with_extension("clean.jsonl")).unwrap();
+        overwrite_in_place_keeping_mtime(&path, &edit_value_one(&path));
+        BEFORE_DRIFT_REVERIFICATION_FOR_TEST.with(|hook| hook.set(Some(swap_in_a_clean_copy)));
+        AFTER_DRIFT_REVERIFICATION_FOR_TEST.with(|hook| hook.set(Some(swap_the_edit_back)));
+        assert_latched_as_changed(&running);
     }
 
     #[test]
