@@ -25,6 +25,7 @@ use tower::Service;
 use tracing::{Instrument, debug, debug_span};
 use url::Url;
 
+use crate::pool::is_submission;
 use crate::reply::is_revert_reply;
 
 /// The URL as safe to show: scheme, host and port, without userinfo, path,
@@ -80,6 +81,7 @@ impl EndpointHttp {
     }
 
     async fn request(self, req: RequestPacket) -> TransportResult<ResponsePacket> {
+        let broadcast = req.method_names().any(is_submission);
         let failed = |err: reqwest::Error| {
             TransportErrorKind::custom(EndpointFailure::new(err, self.url.as_str(), &self.origin))
         };
@@ -104,10 +106,18 @@ impl EndpointHttp {
             {
                 return Ok(reply);
             }
-            return Err(TransportErrorKind::http_error(
-                status.as_u16(),
-                String::from_utf8_lossy(&body).into_owned(),
-            ));
+            let body = String::from_utf8_lossy(&body).into_owned();
+            // A gateway may have forwarded a broadcast before it failed. The
+            // retry layer passes up only its last attempt's error, so a
+            // retry that then failed to connect would hide this one behind
+            // proof that nothing was sent, and another node's refusal would
+            // read as definite. Fail without a retry instead.
+            if broadcast && (status.is_server_error() || status.as_u16() == 408) {
+                return Err(TransportErrorKind::custom(
+                    EndpointFailure::after_gateway_error(status.as_u16(), &body),
+                ));
+            }
+            return Err(TransportErrorKind::http_error(status.as_u16(), body));
         }
         serde_json::from_slice(&body)
             .map_err(|err| TransportError::deser_err(err, String::from_utf8_lossy(&body)))
@@ -126,8 +136,8 @@ impl EndpointHttp {
 /// - 408 and 429, like a 5xx, say the server failed or wants the request
 ///   later, whatever the body says. A gateway in front of the node may
 ///   have forwarded a transaction before it failed, so a broadcast's
-///   outcome is unknown, and the retry rules for these statuses must still
-///   apply.
+///   outcome is unknown. A read is still retried on these statuses; a
+///   broadcast is not retried on 408 or a 5xx (see [`EndpointHttp::request`]).
 ///
 /// A revert is the contract's answer whatever the status.
 fn answers_despite_status<E>(status: reqwest::StatusCode, payload: &ErrorPayload<E>) -> bool {
@@ -147,15 +157,34 @@ const REFUSED_ENDPOINT: [u16; 3] = [401, 402, 403];
 /// machine, and when the provider refused the endpoint with 401, 402 or
 /// 403. Every other transport error, a timeout above all, may have
 /// followed delivery, and is not proof of anything.
+///
+/// The error is the last attempt's: the retry layer passes up no other.
+/// That speaks for the whole call because a broadcast is retried only
+/// after errors that also prove nothing was accepted, such as a rate
+/// limit. A gateway's 408 or 5xx, which may follow delivery, ends a
+/// broadcast without a retry (see [`EndpointHttp`]).
 pub(crate) fn never_reached_a_node(err: &TransportError) -> bool {
     match err {
-        TransportError::Transport(TransportErrorKind::Custom(failure)) => failure
-            .downcast_ref::<EndpointFailure>()
-            .is_some_and(|failure| !failure.sent),
         TransportError::Transport(TransportErrorKind::HttpError(http)) => {
             REFUSED_ENDPOINT.contains(&http.status)
         }
-        _ => false,
+        _ => endpoint_failure(err).is_some_and(|failure| !failure.sent),
+    }
+}
+
+/// Whether a call failed in [`EndpointHttp`] without an HTTP answer it can
+/// pass on: a failed connection, a timeout, a body that could not be read,
+/// or a broadcast's gateway error.
+pub(crate) fn is_endpoint_failure(err: &TransportError) -> bool {
+    endpoint_failure(err).is_some()
+}
+
+fn endpoint_failure(err: &TransportError) -> Option<&EndpointFailure> {
+    match err {
+        TransportError::Transport(TransportErrorKind::Custom(failure)) => {
+            failure.downcast_ref::<EndpointFailure>()
+        }
+        _ => None,
     }
 }
 
@@ -195,6 +224,26 @@ impl EndpointFailure {
             message: format!("connection failed ({origin})"),
             sent: false,
         })
+    }
+
+    /// [`Self::after_gateway_error`], as a transport error.
+    #[cfg(test)]
+    pub(crate) fn gateway_error_for_test(status: u16, body: &str) -> TransportError {
+        TransportErrorKind::custom(Self::after_gateway_error(status, body))
+    }
+
+    /// A gateway's 408 or 5xx to a broadcast, worded as alloy words an HTTP
+    /// error. The gateway may have forwarded the transaction first.
+    fn after_gateway_error(status: u16, body: &str) -> Self {
+        let body = if body.is_empty() {
+            "empty body".to_owned()
+        } else {
+            format!("body: {body}")
+        };
+        Self {
+            message: format!("HTTP error {status} with {body}"),
+            sent: true,
+        }
     }
 
     fn new(err: reqwest::Error, url: &str, origin: &str) -> Self {

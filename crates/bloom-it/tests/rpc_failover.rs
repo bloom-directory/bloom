@@ -177,46 +177,48 @@ async fn read_moves_past_an_endpoint_that_never_answers() -> Result<()> {
 /// Runtime code that always reverts: `PUSH1 0 PUSH1 0 REVERT`.
 const ALWAYS_REVERTS: &str = "0x60006000fd";
 
-/// Two live endpoints report a revert and a third is down. The caller must
-/// see the revert, not the third endpoint's connection error: a
+/// A live endpoint reports a revert while the other endpoint is down. The
+/// caller must see the revert, not the dead endpoint's connection error: a
 /// pre-broadcast simulation reads a transport error as "simulation
 /// unavailable" and would let a reverting transaction through to signing.
+/// With two endpoints the pool races both on every call, so every call
+/// here races the revert against the connection error, with the dead
+/// endpoint configured first and then second.
 #[tokio::test(flavor = "multi_thread")]
-async fn revert_is_reported_when_a_later_endpoint_is_down() -> Result<()> {
-    let anvil_a = spawn_anvil().await.context("spawn anvil A")?;
-    let anvil_b = spawn_anvil().await.context("spawn anvil B")?;
+async fn revert_is_reported_when_the_other_endpoint_is_down() -> Result<()> {
+    let anvil = spawn_anvil().await.context("spawn anvil")?;
     let reverter = Address::repeat_byte(0xde);
-    for anvil in [&anvil_a, &anvil_b] {
-        let mut spec = ChainSpec::anvil_default();
-        spec.rpc_urls = vec![anvil.rpc_url()];
-        spec.rpc_endpoints.clear();
-        let single = ChainClient::new(spec).map_err(|e| anyhow!("build chain client: {e}"))?;
-        let _: serde_json::Value = single
-            .provider()
-            .raw_request("anvil_setCode".into(), (reverter, ALWAYS_REVERTS))
-            .await
-            .context("install reverting code")?;
-    }
+    let mut spec = ChainSpec::anvil_default();
+    spec.rpc_urls = vec![anvil.rpc_url()];
+    spec.rpc_endpoints.clear();
+    let single = ChainClient::new(spec).map_err(|e| anyhow!("build chain client: {e}"))?;
+    let _: serde_json::Value = single
+        .provider()
+        .raw_request("anvil_setCode".into(), (reverter, ALWAYS_REVERTS))
+        .await
+        .context("install reverting code")?;
 
     let dead = format!("http://127.0.0.1:{}", pick_free_port()?);
-    let mut spec = ChainSpec::anvil_default();
-    spec.rpc_urls = vec![anvil_a.rpc_url(), anvil_b.rpc_url(), dead];
-    spec.rpc_endpoints.clear();
-    let client = ChainClient::new(spec).map_err(|e| anyhow!("build chain client: {e}"))?;
-
-    // Repeated, so a revert that wrongly damaged endpoint health would
-    // push a later call onto the dead endpoint.
-    for i in 0..6 {
-        let call = TransactionRequest::default().to(reverter);
-        let outcome = timeout(
-            Duration::from_secs(5),
-            client.eth_call_capture_revert(call, None),
-        )
-        .await
-        .map_err(|_| anyhow!("call {i} timed out"))?;
-        match outcome {
-            Ok(Err(_revert)) => {}
-            other => bail!("call {i}: expected the revert, got {other:?}"),
+    for urls in [
+        vec![dead.clone(), anvil.rpc_url()],
+        vec![anvil.rpc_url(), dead.clone()],
+    ] {
+        let mut spec = ChainSpec::anvil_default();
+        spec.rpc_urls = urls;
+        spec.rpc_endpoints.clear();
+        let client = ChainClient::new(spec).map_err(|e| anyhow!("build chain client: {e}"))?;
+        for i in 0..3 {
+            let call = TransactionRequest::default().to(reverter);
+            let outcome = timeout(
+                Duration::from_secs(5),
+                client.eth_call_capture_revert(call, None),
+            )
+            .await
+            .map_err(|_| anyhow!("call {i} timed out"))?;
+            match outcome {
+                Ok(Err(_revert)) => {}
+                other => bail!("call {i}: expected the revert, got {other:?}"),
+            }
         }
     }
     Ok(())

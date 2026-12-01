@@ -29,6 +29,7 @@ use alloy::transports::TransportError;
 use alloy::transports::layers::{RateLimitRetryPolicy, RetryPolicy};
 use bloom_rpc_common::retry::{RetrySignal, should_retry as shared_should_retry};
 
+use crate::redact::is_endpoint_failure;
 use crate::reply::is_revert_reply;
 
 /// The longest retry delay a server can choose, through a JSON-RPC
@@ -49,6 +50,14 @@ pub struct BloomRetryPolicy {
 impl RetryPolicy for BloomRetryPolicy {
     fn should_retry(&self, error: &TransportError) -> bool {
         if is_revert(error) {
+            return false;
+        }
+        // A failed connection, a timeout, or a broadcast's gateway error is
+        // never retried on the same endpoint, even if its text happens to
+        // quote "429 Too Many Requests", which alloy would otherwise retry.
+        // A retried broadcast reports only its last attempt, and that must
+        // not hide one that may have been delivered.
+        if is_endpoint_failure(error) {
             return false;
         }
         if self.inner.should_retry(error) {
@@ -117,6 +126,20 @@ mod tests {
         ))
         .unwrap();
         TransportError::ErrorResp(payload)
+    }
+
+    #[test]
+    fn an_endpoint_failure_is_not_retried_whatever_its_text() {
+        let policy = BloomRetryPolicy::default();
+        let gateway = crate::redact::EndpointFailure::gateway_error_for_test(
+            503,
+            "upstream said 429 Too Many Requests",
+        );
+        assert!(!policy.should_retry(&gateway));
+        // The same text in a plain custom error is what alloy retries.
+        assert!(policy.should_retry(&TransportErrorKind::custom_str(
+            "upstream said 429 Too Many Requests"
+        )));
     }
 
     #[test]

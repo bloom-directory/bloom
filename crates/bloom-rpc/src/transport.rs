@@ -525,7 +525,9 @@ async fn run_probe_round(chain: &str, targets: &[ProbeTarget], health: &HealthRe
 
 /// The retry layer every HTTP endpoint sits behind. It retries what
 /// [`BloomRetryPolicy`] classifies as transient (rate limits, 5xx) and
-/// passes any other JSON-RPC error reply up to the pool as a response.
+/// passes any other JSON-RPC error reply up to the pool as a response. A
+/// broadcast's 408 or 5xx reaches it as a failure it does not retry, since
+/// the gateway may have forwarded the transaction (see `EndpointHttp`).
 pub(crate) fn retry_layer(cu_per_sec: u64) -> RetryBackoffLayer<BloomRetryPolicy> {
     RetryBackoffLayer::new_with_policy(
         MAX_RETRIES,
@@ -660,47 +662,63 @@ mod tests {
     /// A local HTTP endpoint that reads each request and answers it with
     /// `status` and `body`.
     async fn endpoint_answering(status: &'static str, body: &'static str) -> String {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move {
-            while let Ok((mut socket, _)) = listener.accept().await {
-                tokio::spawn(async move {
-                    // Read the whole request first, so the client sees the
-                    // answer rather than a reset connection.
-                    let mut request = Vec::new();
-                    let mut buf = [0u8; 4096];
-                    loop {
-                        match socket.read(&mut buf).await {
-                            Ok(0) | Err(_) => return,
-                            Ok(n) => request.extend_from_slice(&buf[..n]),
-                        }
-                        let Some(head) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
-                            continue;
-                        };
-                        let length = String::from_utf8_lossy(&request[..head])
-                            .to_ascii_lowercase()
-                            .lines()
-                            .find_map(|line| {
-                                line.strip_prefix("content-length:")?.trim().parse().ok()
-                            })
-                            .unwrap_or(0usize);
-                        if request.len() >= head + 4 + length {
-                            break;
-                        }
-                    }
-                    let response = format!(
-                        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n\
-                         content-length: {}\r\nconnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                    let _ = socket.write_all(response.as_bytes()).await;
-                    let _ = socket.shutdown().await;
-                });
+            while let Ok((socket, _)) = listener.accept().await {
+                tokio::spawn(answer(socket, status, body));
             }
         });
         url
+    }
+
+    /// A local HTTP endpoint that answers the first request with `status`
+    /// and `body` and then stops listening, like a gateway that fails and
+    /// goes away. A second request to it fails to connect.
+    async fn endpoint_answering_once(status: &'static str, body: &'static str) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            if let Ok((socket, _)) = listener.accept().await {
+                drop(listener);
+                answer(socket, status, body).await;
+            }
+        });
+        url
+    }
+
+    /// Read one whole request from `socket`, so the client sees the answer
+    /// rather than a reset connection, and answer it with `status` and
+    /// `body`.
+    async fn answer(mut socket: tokio::net::TcpStream, status: &str, body: &str) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut request = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match socket.read(&mut buf).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => request.extend_from_slice(&buf[..n]),
+            }
+            let Some(head) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
+                continue;
+            };
+            let length = String::from_utf8_lossy(&request[..head])
+                .to_ascii_lowercase()
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:")?.trim().parse().ok())
+                .unwrap_or(0usize);
+            if request.len() >= head + 4 + length {
+                break;
+            }
+        }
+        let response = format!(
+            "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n\
+             content-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = socket.write_all(response.as_bytes()).await;
+        let _ = socket.shutdown().await;
     }
 
     /// An engine over `urls`, with no configured endpoint overrides.
@@ -854,6 +872,67 @@ mod tests {
                 assert_eq!(payload.message, "replacement transaction underpriced");
             }
         }
+    }
+
+    /// A gateway's 408 or 5xx to a broadcast may follow delivery. The
+    /// broadcast is not retried on that endpoint: a retry that then failed
+    /// to connect would be the only error passed up, proof that nothing
+    /// was sent, and the other node's refusal would read as definite. Fee
+    /// repair would set aside a replacement that may be pending.
+    #[tokio::test]
+    async fn a_broadcast_is_not_retried_after_a_gateway_error() {
+        use alloy::providers::Provider;
+
+        let refuses = endpoint_answering(
+            "200 OK",
+            r#"{"jsonrpc":"2.0","id":0,"error":{"code":-32000,"message":"replacement transaction underpriced"}}"#,
+        )
+        .await;
+        for status in [
+            "504 Gateway Timeout",
+            "502 Bad Gateway",
+            "503 Service Unavailable",
+            "408 Request Timeout",
+        ] {
+            for gateway_first in [true, false] {
+                let gateway = endpoint_answering_once(
+                    status,
+                    r#"{"jsonrpc":"2.0","id":0,"error":{"code":-32603,"message":"upstream request timeout"}}"#,
+                )
+                .await;
+                let urls = if gateway_first {
+                    vec![gateway, refuses.clone()]
+                } else {
+                    vec![refuses.clone(), gateway]
+                };
+                let err = engine_over(urls)
+                    .provider()
+                    .raw_request::<_, alloy::primitives::B256>(
+                        "eth_sendRawTransaction".into(),
+                        ("0x0201",),
+                    )
+                    .await
+                    .unwrap_err();
+                assert!(
+                    err.as_error_resp().is_none(),
+                    "{status}: a refusal hid a send that may have been delivered: {err}"
+                );
+                assert!(err.to_string().contains(&status[..3]), "{status}: {err}");
+            }
+        }
+
+        // A read is still retried on the same endpoint: here the retry
+        // finds the gateway gone.
+        let gateway = endpoint_answering_once("503 Service Unavailable", "").await;
+        let err = engine_over(vec![gateway])
+            .provider()
+            .get_block_number()
+            .await
+            .unwrap_err();
+        assert!(
+            crate::redact::never_reached_a_node(&err),
+            "the read was not retried: {err}"
+        );
     }
 
     #[tokio::test]

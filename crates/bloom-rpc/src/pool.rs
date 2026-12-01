@@ -20,8 +20,9 @@
 //!   `eth_sendRawTransaction`) stay in the first window. They are offered
 //!   to at most [`RACE_WIDTH`] endpoints, the same count as before this
 //!   pool existed, so a failed broadcast is never re-sent to further
-//!   endpoints. Reconciliation after an ambiguous send stays the caller's
-//!   job.
+//!   endpoints, nor retried on an endpoint whose gateway answered 408 or a
+//!   5xx (see `EndpointHttp`). Reconciliation after an ambiguous send stays
+//!   the caller's job.
 //!
 //! A batch containing any submission is dispatched as a submission.
 //!
@@ -119,7 +120,7 @@ impl Dispatch {
 /// True for methods that submit something to the network rather than read
 /// from it: `eth_sendRawTransaction`, `eth_sendBundle`,
 /// `personal_sendTransaction` and the like.
-fn is_submission(method: &str) -> bool {
+pub(crate) fn is_submission(method: &str) -> bool {
     method
         .split_once('_')
         .is_some_and(|(_, name)| name.starts_with("send"))
