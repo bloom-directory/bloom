@@ -19,7 +19,7 @@ as they are. The normative security and wire contracts remain
 ```text
 bloom init  (once)
   -> setup menu        choose which Petals main's policy allows: Polymarket,
-                       Hyperliquid, Enso, NEAR Intents, Feedback
+                       Hyperliquid, Enso, NEAR Intents, Feedback, Pendle
   -> saves             the choices as [setup.wallets.main.petals] in config.toml
   -> installs          Bloom's catalog Petals, pinned by its catalog
 
@@ -115,13 +115,13 @@ For a wallet, Machine reads its setup from the config on disk, not the copy
 loaded at startup, and resolves each chosen Petal's installed package from the
 Petal store. The request is every installed chosen Petal's package plus the
 destinations its transactions need, from Bloom's own table
-(`bloom_proto::petal_destinations`), never from config. Polymarket, Enso and
-NEAR Intents are allowed through Petal-scoped entries (`petal:polymarket`,
-`petal:enso`, `petal:near-intents`) on the chains they use: the policy engine
-lets a transaction through to a destination the Petal chose only when the
-Petal that staged it is exactly the one the entry names. Listing their token
-contracts or Enso's router instead would let any Petal, or the agent, move
-funds anywhere with a raw call.
+(`bloom_proto::petal_destinations`), never from config. Polymarket, Enso,
+NEAR Intents and Pendle are allowed through Petal-scoped entries
+(`petal:polymarket`, `petal:enso`, `petal:near-intents`, `petal:pendle`) on the
+chains they use: the policy engine lets a transaction through to a destination
+the Petal chose only when the Petal that staged it is exactly the one the entry
+names. Listing their token contracts or Enso's and Pendle's routers instead
+would let any Petal, or the agent, move funds anywhere with a raw call.
 
 ### Proposing and waiting
 

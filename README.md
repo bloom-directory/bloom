@@ -223,8 +223,9 @@ A fresh Bloom VFS root exposes these default entries:
   [Hyperliquid](https://github.com/bloom-directory/bloom-petal-hyperliquid),
   [Enso](https://github.com/bloom-directory/bloom-petal-enso),
   [Near Intents](https://github.com/bloom-directory/bloom-petal-near),
-  [Feedback](https://github.com/bloom-directory/bloom-petal-feedback), and
-  [Safe](https://github.com/bloom-directory/bloom-petal-safe) releases.
+  [Feedback](https://github.com/bloom-directory/bloom-petal-feedback),
+  [Safe](https://github.com/bloom-directory/bloom-petal-safe), and
+  [Pendle](https://github.com/bloom-directory/bloom-petal-pendle) releases.
   Tolly is excluded until its explicit-account release is available.
   Read `docs/petals.md` in the VFS for the exact installed set, mount
   directories, summaries, and declared capabilities.
