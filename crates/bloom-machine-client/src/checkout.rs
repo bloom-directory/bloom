@@ -244,4 +244,12 @@ mod tests {
             .await;
         assert!(result.is_ok(), "{result:?}");
     }
+
+    #[test]
+    fn blank_page_refusal_message_reaches_caller() {
+        assert_eq!(
+            checkout_refusal("{\"error_code\":\"blank_page\"}").as_deref(),
+            Some("Open a shop page before requesting a take-over")
+        );
+    }
 }

@@ -199,6 +199,7 @@ async fn traveler_approval_keeps_private_session_and_never_exposes_review_url() 
                 &token,
                 ViewAction::Finish {
                     stay_signed_in: false,
+                    resolve_prior: false,
                 }
             )
             .await
@@ -429,6 +430,7 @@ async fn approved_payment_submits_once_and_keeps_confirmation_private() {
             &token,
             ViewAction::Finish {
                 stay_signed_in: false,
+                resolve_prior: false,
             },
         )
         .await
@@ -440,4 +442,147 @@ async fn approved_payment_submits_once_and_keeps_confirmation_private() {
     for task in tasks {
         task.abort();
     }
+}
+
+/// The whole agent-requested card path on a real payment page, with a
+/// made-up card and nothing submitted: request, wait as a person would
+/// before approving, release, fill.
+///
+/// `BLOOM_CHECKOUT_LIVE_URL=<payment page> BLOOM_CHECKOUT_REHEARSAL_NO_SUBMIT=1
+/// cargo test -p bloom-checkout --features triad-dev-harness --lib
+/// live_card_request_fills_after_approval -- --ignored --nocapture`
+#[cfg(feature = "triad-dev-harness")]
+#[tokio::test]
+#[ignore = "real payment page; requires network"]
+async fn live_card_request_fills_after_approval() {
+    assert!(std::env::var_os("BLOOM_CHECKOUT_REHEARSAL_NO_SUBMIT").is_some());
+    let url = std::env::var("BLOOM_CHECKOUT_LIVE_URL").unwrap();
+    let wait = std::env::var("BLOOM_CHECKOUT_LIVE_APPROVAL_WAIT")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(60);
+    let root = tempfile::tempdir().unwrap().keep();
+    let browser = Browser::launch(
+        &crate::test_chromium(),
+        &root.join("profile"),
+        &["--no-sandbox".into()],
+    )
+    .await
+    .unwrap();
+    browser.browse(BrowseRequest::Open { url }).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(25)).await;
+    // What the agent does first: open the card form if the page lists
+    // payment methods instead, and type the contact email if it is asked.
+    let find = |page: &Value, input: bool, labels: &[&str]| {
+        page["elements"].as_array().unwrap().iter().find_map(|e| {
+            ((e["role"] == "input") == input
+                && e["label"]
+                    .as_str()
+                    .is_some_and(|l| labels.iter().any(|p| l.starts_with(p))))
+            .then(|| e["ref"].as_str().unwrap().to_owned())
+        })
+    };
+    let number = ["Card number", "Número de tarjeta"];
+    let mut page = browser.browse(BrowseRequest::Snapshot).await.unwrap();
+    if find(&page, true, &number).is_none() {
+        let element_ref = find(&page, false, &["Card", "Tarjeta de crédito"]).unwrap();
+        browser
+            .browse(BrowseRequest::Click { element_ref })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(25)).await;
+        // A snapshot fails while a frame reloads; the agent takes another.
+        page = loop {
+            match browser.browse(BrowseRequest::Snapshot).await {
+                Ok(page) => break page,
+                Err(_) => tokio::time::sleep(Duration::from_secs(3)).await,
+            }
+        };
+    }
+    assert!(find(&page, true, &number).is_some());
+    if let Some(element_ref) = find(&page, true, &["Email"]) {
+        browser
+            .browse(BrowseRequest::Type {
+                element_ref,
+                text: "rehearsal@example.com".into(),
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    }
+    let socket = root.join("broker.sock");
+    let service = CheckoutService::new(
+        browser,
+        &root.join("state.db"),
+        socket.clone(),
+        unsafe { libc::geteuid() },
+        47998,
+    )
+    .unwrap();
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let approved = Arc::new(AtomicU8::new(0));
+    let signal = approved.clone();
+    let broker = tokio::spawn(async move {
+        let mut prepared = Value::Null;
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = stream.into_split();
+            let mut line = String::new();
+            BufReader::new(reader).read_line(&mut line).await.unwrap();
+            let request: Value = serde_json::from_str(&line).unwrap();
+            let response = match request["method"].as_str().unwrap() {
+                "prepare" => {
+                    prepared = request;
+                    json!({"kind":"prepared","ceremony_url":"http://localhost:28735/review"})
+                }
+                "result" if signal.load(Ordering::SeqCst) == 1 => sealed_result(&prepared),
+                "result" => {
+                    json!({"kind":"result","status":{"operation_id":request["operation_id"],"state":"prepared","receipt":null,"output_aad":null},"receipt":null,"output_aad":null})
+                }
+                _ => json!({"kind":"error"}),
+            };
+            let mut encoded = serde_json::to_vec(&response).unwrap();
+            encoded.push(b'\n');
+            writer.write_all(&encoded).await.unwrap();
+        }
+    });
+    let id = "e".repeat(64);
+    let requested = service
+        .request(Request::Checkout {
+            operation_id: id.clone(),
+            card_id: Some("c".repeat(64)),
+            agent_description: "Live rehearsal".into(),
+            take_over: false,
+            resolves: None,
+        })
+        .await
+        .unwrap();
+    eprintln!(
+        "REQUEST state={} reason={}",
+        requested["state"], requested["reason"]
+    );
+    assert_eq!(requested["state"], "awaiting_approval");
+    assert!(requested.get("reason").is_none_or(Value::is_null));
+    tokio::time::sleep(Duration::from_secs(wait)).await;
+    approved.store(1, Ordering::SeqCst);
+    let status = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let status = service.store.get(&id).unwrap();
+            if !matches!(
+                status.state.as_str(),
+                "awaiting_approval" | "release_started"
+            ) {
+                break status;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .unwrap();
+    eprintln!(
+        "AFTER APPROVAL state={} filled={:?}",
+        status.state, status.filled_fields
+    );
+    assert_eq!(status.state, "filled");
+    broker.abort();
 }

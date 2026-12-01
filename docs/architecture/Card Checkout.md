@@ -177,8 +177,9 @@ approved payment, or an approved saved login.
 
 A take-over that sees password or one-time-code fields done closes by itself,
 unless the person already used a saved traveler or card there. It keeps the
-browsing context (cookies, storage and the signed-in page) only if the person
-ticked "Keep me signed in"; the box starts unticked. Machine then reads and
+browsing context (cookies, storage and the signed-in page) while "Keep me
+signed in" is ticked; the box starts ticked, because a sign-in for every step
+costs the person more than shopping alone. Machine then reads and
 acts on signed-in pages, which show the person's name, addresses and orders; the
 private view says so before the person chooses. A payment cancelled before
 approval also keeps the sign-in. Every other handback, and every handback

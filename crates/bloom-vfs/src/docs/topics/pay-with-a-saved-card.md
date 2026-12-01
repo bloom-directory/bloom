@@ -78,8 +78,14 @@ Use a take-over for passport fields, codes and unlisted logins.
 
 1. Finish everything first: contact, delivery and billing (choose "same as
    delivery" when it matches), a named shipping rate, and the site's
-   credit/debit card option so its card fields show. Fix any form errors the
-   snapshot marks. A total beside "Enter shipping address" is not final.
+   credit/debit card option so its card fields (or hosted Stripe Checkout)
+   actually show on screen. Fix any form errors the snapshot marks. A total
+   beside "Enter shipping address" is not final. If a deploy/order page
+   requires a private field before opening payment, check whether the site has
+   a separate wallet/balance top-up page that opens payment directly; do not
+   request a saved-card payment before card fields exist, because `Close` on a
+   `manual_required` fallback abandons the payment (`uncertain`) and resets the
+   tab to `about:blank`.
 2. Tell the person the shop, total and anything that changes the price. For a
    subscription, say what it costs after any trial and how often.
 3. Write `checkout/requests/<id>/in.json` with `card_id` and
@@ -102,15 +108,20 @@ take-over for that step; never bypass the guard.
 
 ## Blocks: take-over
 
-For a code, captcha, bot check or unsaved login, write a request with
-`"take_over": true` and an `agent_description` telling the person what to do.
-Send the ceremony URL. They work in Bloom's browser and click Done.
+Before requesting a take-over, `open` the shop page and `snapshot` it to verify
+its controls loaded; Bloom refuses a take-over on a blank page. Combine
+sign-in, unblock (`resolves`), and account forms into one take-over when
+possible so the person approves one ceremony. For a code, captcha, bot check
+or unsaved login, write a request with `"take_over": true` and an `agent_description`
+telling the person what to do. Send the ceremony URL with short numbered steps:
+open the link, approve with the passkey first, complete the task in the private
+view, and click Done. They work in Bloom's browser and click Done.
 Any interaction may charge a shop-saved method, so the result remains
 `uncertain` unless merchant evidence establishes an outcome; that does not
 block later payments at the shop. An untouched
 view can return as `returned`. Shopping restarts on a blank page, without the
 page they left. A sign-in closes the view by itself once its password and
-code fields are done. It stays signed in only if the person ticks "Keep me
+code fields are done. It stays signed in unless the person unticks "Keep me
 signed in"; you then see signed-in pages. Ask for the whole signup or login
 in one take-over.
 If a shop needs a login to browse, say so in `agent_description`. Reopen the
@@ -133,7 +144,7 @@ bank charge.
 | `declined` | A merchant page reported a decline. Have the person check before another checkout. |
 | `filled`, `submitted` | Payment details were filled or a submission was attempted; neither proves payment. Bloom refuses another checkout at that shop. |
 | `needs_input` | The page wants more input; payment may already be submitted. The person finishes in the private view. Optional wallet signup can add fields: complete or decline it there. |
-| `partially_filled`, `disclosure_unknown`, `uncertain` | Unknown whether money moved. Bloom refuses another checkout at that shop. A take-over with `"resolves": "<id>"` lets the person inspect it; Done alone does not clear uncertainty or permit a duplicate attempt. |
+| `partially_filled`, `disclosure_unknown`, `uncertain` | Unknown whether money moved. Bloom refuses another checkout at that shop. A take-over with `"resolves": "<id>"` lets the person inspect it; Done alone does not clear uncertainty, and checking the confirmation box before clicking Done unblocks the shop. |
 | `manual_required`, `human_control` | The person must continue in the private view. |
 | `failed_before_release`, `cancelled`, `expired`, `resolved` | The request has ended. Check its history before deciding what to do next. |
 

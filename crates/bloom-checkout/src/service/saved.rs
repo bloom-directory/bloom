@@ -148,6 +148,9 @@ impl CheckoutService {
                 if !unpaid_checked {
                     bail!("Check the merchant order or your bank before requesting payment");
                 }
+                // Screenshot before the reading; see `Request::Checkout`.
+                let order_preview = crate::discovery::order_preview(&tab).await;
+                let order_fields = crate::discovery::order_fields(&tab).await;
                 let discovery = Discovery::read(&tab).await?;
                 let origin = discovery.facts.origin.clone();
                 if let Some(operation_id) = self.store.unresolved_except(&origin, &parent)? {
@@ -158,8 +161,8 @@ impl CheckoutService {
                 let request = json!({"method":"prepare","operation_id":operation,"card_id":card_id,
                     "facts":discovery.facts,"recipient_key":recipient.public,
                     "agent_description":"Requested in your private browser. You checked the merchant order or your bank and confirmed this order has not been paid.",
-                    "challenge_url":challenge,"order_preview":crate::discovery::order_preview(&tab).await,
-                    "order_fields":crate::discovery::order_fields(&tab).await});
+                    "challenge_url":challenge,"order_preview":order_preview,
+                    "order_fields":order_fields});
                 (Release::Card(discovery, recipient), request, origin, true)
             }
         };

@@ -1,6 +1,7 @@
 const screen = document.getElementById('screen');
 const status = document.getElementById('status');
 const pages = document.getElementById('pages');
+const timer = document.getElementById('timer');
 let closed = false;
 let approvalBusy = false;
 let savedRequestBusy = false;
@@ -25,6 +26,7 @@ function closeView(message) {
   document.getElementById('saved-tools').hidden = true;
   document.getElementById('task').hidden = true;
   document.getElementById('purpose').hidden = true;
+  timer.hidden = true;
   document.getElementById('saved-approval').removeAttribute('href');
   pages.replaceChildren();
   screen.hidden = true;
@@ -74,11 +76,13 @@ screen.addEventListener('wheel', event => {
 },{passive:false});
 let staySignedIn=false;
 const stayCheckbox=document.getElementById('stay-signed-in');
+const resolveRow=document.getElementById('resolve-row');
+const resolveCheckbox=document.getElementById('resolve-prior');
 stayCheckbox.addEventListener('change',()=>{
   staySignedIn=stayCheckbox.checked;
   act({action:'stay_signed_in',stay_signed_in:staySignedIn});
 });
-document.getElementById('finish').addEventListener('click',()=>act({action:'finish',stay_signed_in:staySignedIn}));
+document.getElementById('finish').addEventListener('click',()=>act({action:'finish',stay_signed_in:staySignedIn,resolve_prior:!resolveRow.hidden&&resolveCheckbox.checked}));
 async function savedOptions() {
   const response = await privateFetch('/saved');
   if (!response.ok) return;
@@ -163,6 +167,7 @@ const describe = state => ({
   uncertain: 'Bloom could not confirm the result. Do not pay again yet: check your email and bank or card app first.',
   manual_required: 'Finish the payment yourself in this window.',
   human_control: "You're in control. The agent can't see this view.",
+  returned: 'Session returned to Bloom.',
 }[state.state] || state.state.replaceAll('_', ' '));
 async function refresh() {
   try {
@@ -174,6 +179,9 @@ async function refresh() {
     }
     const state=await response.json();status.textContent=describe(state);
     document.getElementById('saved-tools').hidden = !state.can_use_saved || !hasSaved || Boolean(state.signing_in);
+    const resolving = Boolean(state.resolves);
+    resolveRow.hidden = !resolving;
+    if (!resolving) resolveCheckbox.checked = false;
     const canStay = Boolean(state.can_stay_signed_in);
     staySignedIn = canStay && Boolean(state.stay_signed_in);
     document.getElementById('stay-row').hidden = !canStay;
@@ -182,8 +190,10 @@ async function refresh() {
     stayNote.hidden = !canStay;
     if (canStay) {
       stayNote.textContent = state.human_control
-        ? 'When you finish signing in, this view closes by itself. Check this first to stay signed in: the agent can then read and click account pages. Bloom blocks card and password fields and only the order buttons it recognises, so a payment method saved at this shop can still be charged.'
-        : 'Do not save your card in the merchant app. Keeping the session signed in lets the agent act in your account, so only enable this if no payment method is saved there.';
+        ? (resolving
+          ? 'You stay signed in when this view closes: the agent can then read and click account pages. Untick the box to sign out. Bloom blocks card and password fields and only the order buttons it recognises, so a payment method saved at this shop can still be charged.'
+          : 'When you finish signing in, this view closes by itself and you stay signed in: the agent can then read and click account pages. Untick the box to sign out. Bloom blocks card and password fields and only the order buttons it recognises, so a payment method saved at this shop can still be charged.')
+        : 'You stay signed in at this shop when this view closes, so the agent can continue in your account. Do not save your card in the merchant app. Untick the box if a payment method is saved there.';
     }
     document.getElementById('task').hidden = !state.agent_description;
     document.getElementById('task-text').textContent = state.agent_description || '';
@@ -204,8 +214,19 @@ async function refresh() {
       note.hidden=true;
     }
     if(state.closed) {
-      closeView(describe(state) + ' You can close this tab and return to Bloom.');
+      closeView(state.timed_out
+        ? 'This private view expired after 15 minutes. Ask your agent for a new link.'
+        : describe(state) + ' You can close this tab and return to Bloom.');
       return;
+    }
+    if (typeof state.remaining_secs === 'number') {
+      const m = Math.floor(state.remaining_secs / 60);
+      const s = String(state.remaining_secs % 60).padStart(2, '0');
+      timer.textContent = `${m}:${s} left`;
+      timer.classList.toggle('warn', state.remaining_secs <= 120);
+      timer.hidden = false;
+    } else {
+      timer.hidden = true;
     }
     // An opaque origin ("null") is a blank or error tab, not a site.
     pages.replaceChildren(...state.pages.map(page=>{const option=document.createElement('option');option.value=page.target;option.textContent=page.origin==='null'?'Blank page':page.origin;option.selected=page.target===state.selected_page;return option;}));

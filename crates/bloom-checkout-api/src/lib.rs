@@ -174,6 +174,8 @@ pub enum Refusal {
     FieldRefused {
         detail: String,
     },
+    /// A take-over needs a shop page; the tab is blank.
+    BlankPage,
 }
 
 impl std::fmt::Display for Refusal {
@@ -198,6 +200,7 @@ impl std::fmt::Display for Refusal {
                 f,
                 "{detail}. Snapshot again and map the field to a text box or list in the main page, or request a take-over"
             ),
+            Self::BlankPage => f.write_str("Open a shop page before requesting a take-over"),
         }
     }
 }

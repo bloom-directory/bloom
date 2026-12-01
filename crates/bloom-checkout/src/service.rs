@@ -38,6 +38,9 @@ const UNREADABLE: &str = "\u{0}";
 /// Approval links last fifteen minutes; allow a short result-delivery grace.
 const APPROVAL_RESULT_WAIT: Duration = Duration::from_secs(15 * 60 + 30);
 
+/// Private views stay open for fifteen minutes after approval.
+const PRIVATE_VIEW_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
 use bloom_checkout_api::Refusal;
 
 struct Store(Mutex<Connection>);
@@ -313,14 +316,19 @@ struct PrivateCheckout {
     /// submission, no page text can make the checkout paid or booked.
     submitted: bool,
     /// Whether the person chose to keep the browser context signed in when
-    /// this view closes. Always starts false.
+    /// this view closes. Starts true unless saved traveler values were used.
     stay_signed_in: bool,
+    /// Earlier unresolved payment the person is inspecting in this take-over.
+    resolves: Option<String>,
+    /// When the approved private view expires.
+    expires_at: Option<tokio::time::Instant>,
 }
 
 struct CompletedView {
     capability: String,
     session: Option<String>,
     status: Status,
+    timed_out: bool,
 }
 
 /// What the take-over watcher has seen of a sign-in in the private view.
@@ -402,6 +410,7 @@ impl CheckoutService {
             "submitted"
                 | "needs_input"
                 | "uncertain"
+                | "declined"
                 | "disclosure_unknown"
                 | "partially_filled"
                 | "filled"
@@ -633,8 +642,8 @@ impl CheckoutService {
                         let shop = self.store.shop(prior)?.unwrap_or("this shop".into());
                         let note = format!(
                             "Bloom does not know whether an earlier payment at {shop} went through. \
-                             Check the shop account, email or bank. Done closes the view; \
-                             it does not prove that payment failed or permit another attempt. Agent: "
+                             Check the shop account, email or bank. Check the confirmation box before \
+                             clicking Done only if you confirmed it did not go through. Agent: "
                         );
                         let room = 1024usize.saturating_sub(note.len());
                         let mut end = agent_description.len().min(room);
@@ -705,6 +714,14 @@ impl CheckoutService {
                 // cancel an approval the Broker already prepared.
                 let mut prepared = false;
                 let setup: Result<(Value, bool)> = async {
+                    // Screenshot first: it can make a page rebuild a frame
+                    // (Stripe's hosted page does), which voids a reading
+                    // taken before it and fails the fill after approval.
+                    let (order_preview, order_fields) = if mode == Mode::TakeOver {
+                        (None, json!([]))
+                    } else {
+                        self.approval_order_details(&tab).await
+                    };
                     let read = match mode {
                         Mode::Card => Some(Discovery::read(&tab).await),
                         Mode::Site => Some(Discovery::read_site(&tab).await),
@@ -738,6 +755,8 @@ impl CheckoutService {
                         if let Some(operation_id) = self.store.unresolved(origin)? {
                             return Err(Refusal::Blocked { operation_id }.into());
                         }
+                    } else if shop.is_none() {
+                        return Err(Refusal::BlankPage.into());
                     }
                     self.store.insert(&status, kind, &agent_description)?;
                     status.state = "preparing".into();
@@ -756,11 +775,6 @@ impl CheckoutService {
                     let challenge_url = challenge_url(self.view_port, &capability);
                     // The approval URL is available to the agent. A page preview
                     // or field value may contain private traveler information.
-                    let (order_preview, order_fields) = if discovery.is_some() {
-                        self.approval_order_details(&tab).await
-                    } else {
-                        (None, json!([]))
-                    };
                     let request = match (&discovery, &recipient) {
                         (Some(discovery), Some(recipient)) => {
                             json!({"method":"prepare","operation_id":operation_id,"card_id":card_id,
@@ -802,8 +816,14 @@ impl CheckoutService {
                                 approved: false,
                                 manual_submission: false,
                                 submitted: false,
-                                // Only the person keeps a session, by ticking the box.
-                                stay_signed_in: false,
+                                // Signing in again for every step costs the
+                                // person more than doing the shopping
+                                // themselves, so the session is kept unless
+                                // they untick the box. Saved traveler values
+                                // always discard it.
+                                stay_signed_in: !self.browser.has_private_traveler_data(),
+                                resolves: resolves.clone(),
+                                expires_at: None,
                             });
                             let service = self.clone();
                             let operation_id = operation_id.clone();
@@ -954,6 +974,8 @@ impl CheckoutService {
                     CardOperationState::Succeeded => {
                         let (receipt, output_aad) = std::mem::take(&mut delivered);
                         checkout.approved = true;
+                        checkout.expires_at =
+                            Some(tokio::time::Instant::now() + PRIVATE_VIEW_TIMEOUT);
                         let result = self
                             .consume_and_fill(checkout, receipt, output_aad.map(|aad| *aad))
                             .await;
@@ -1071,8 +1093,9 @@ impl CheckoutService {
             }
             return Ok(());
         }
-        if discovery.recheck(&checkout.tab).await.is_err() {
+        if let Err(error) = discovery.recheck(&checkout.tab).await {
             // No card has been decrypted or filled at this point.
+            eprintln!("payment page changed after approval: {error:#}");
             status.state = "failed_before_release".into();
             self.store.update(&status)?;
             return Ok(());
@@ -1174,9 +1197,12 @@ pub enum ViewAction {
     },
     /// `stay_signed_in` keeps cookies for later shopping. Only
     /// the person chooses it; the agent then sees signed-in pages.
+    /// `resolve_prior` marks the take-over's `resolves` payment as resolved.
     Finish {
         #[serde(default)]
         stay_signed_in: bool,
+        #[serde(default)]
+        resolve_prior: bool,
     },
 }
 
@@ -1245,11 +1271,12 @@ fn challenge_url(view_port: u16, capability: &str) -> String {
 }
 
 impl CheckoutService {
-    fn retain_completed(&self, checkout: &PrivateCheckout, status: Status) {
+    fn retain_completed(&self, checkout: &PrivateCheckout, status: Status, timed_out: bool) {
         *self.completed.lock() = Some(CompletedView {
             capability: checkout.capability.clone(),
             session: checkout.session.clone(),
             status,
+            timed_out,
         });
     }
 
@@ -1378,7 +1405,7 @@ impl CheckoutService {
             .as_ref()
             .filter(|checkout| checkout.operation_id == operation_id)
         {
-            self.retain_completed(checkout, self.store.get(operation_id)?);
+            self.retain_completed(checkout, self.store.get(operation_id)?, false);
             *private = None;
         }
         Ok(())
@@ -1432,7 +1459,7 @@ impl CheckoutService {
             }
             // Outcome polling must not own the private-view lock while Chromium
             // is slow. Copy the stable browser handles, then do bounded calls.
-            let (mode, tab, submitted, view_session) = {
+            let (mode, tab, submitted, view_session, resolving) = {
                 let private = self.private.lock().await;
                 let Some(checkout) = private.as_ref().filter(|p| p.operation_id == id) else {
                     return;
@@ -1442,12 +1469,14 @@ impl CheckoutService {
                     checkout.tab.clone(),
                     checkout.submitted || checkout.manual_submission,
                     checkout.view_session.clone(),
+                    checkout.resolves.is_some(),
                 )
             };
             // After a saved traveler or card, only Done closes the view.
             let used_saved = self.saved.lock().as_ref().is_some_and(|s| s.parent == id);
             if mode == Mode::TakeOver
                 && !used_saved
+                && !resolving
                 && self.sign_in_finished(&id, &tab, &view_session).await
             {
                 let stay_signed_in = self
@@ -1467,7 +1496,7 @@ impl CheckoutService {
             };
             // A take-over may include a login with an emailed or texted code;
             // a payment may need a bank check or a correction from the human.
-            let deadline = started + Duration::from_secs(900);
+            let deadline = started + PRIVATE_VIEW_TIMEOUT;
             if mode != Mode::TakeOver
                 && matches!(
                     status.state.as_str(),
@@ -1620,7 +1649,7 @@ impl CheckoutService {
                                 if let Some(checkout) =
                                     private.as_ref().filter(|p| p.operation_id == id)
                                 {
-                                    self.retain_completed(checkout, status);
+                                    self.retain_completed(checkout, status, false);
                                     *private = None;
                                 }
                             } else {
@@ -1653,7 +1682,7 @@ impl CheckoutService {
                     if let Ok(status) = self.store.get(&id) {
                         let mut private = self.private.lock().await;
                         if let Some(checkout) = private.as_ref().filter(|p| p.operation_id == id) {
-                            self.retain_completed(checkout, status);
+                            self.retain_completed(checkout, status, true);
                             *private = None;
                         }
                     }
@@ -1707,7 +1736,7 @@ impl CheckoutService {
             })
             .context("Private view rejected")?;
         Ok(
-            json!({"state":completed.status.state,"outcome":completed.status.outcome,"closed":true,"pages":[]}),
+            json!({"state":completed.status.state,"outcome":completed.status.outcome,"closed":true,"timed_out":completed.timed_out,"pages":[]}),
         )
     }
 
@@ -1776,11 +1805,17 @@ impl CheckoutService {
         };
         let status = self.store.get(&operation_id)?;
         let saved = self.saved_status(&operation_id);
-        let (can_use_saved, stay_signed_in) = {
+        let (can_use_saved, stay_signed_in, resolves, remaining_secs) = {
             let private = self.private.lock().await;
             (
                 private.as_ref().is_some_and(|c| c.mode == Mode::TakeOver),
                 private.as_ref().is_some_and(|c| c.stay_signed_in),
+                private.as_ref().and_then(|c| c.resolves.clone()),
+                private.as_ref().and_then(|c| c.expires_at).map(|deadline| {
+                    deadline
+                        .saturating_duration_since(tokio::time::Instant::now())
+                        .as_secs()
+                }),
             )
         };
         let can_stay_signed_in = !self.browser.has_private_traveler_data();
@@ -1792,7 +1827,7 @@ impl CheckoutService {
         // The agent's words, shown as such: they explain the task, not facts.
         let agent_description = self.store.description(&operation_id)?;
         Ok(
-            json!({"state":status.state,"outcome":status.outcome,"pages":pages,"selected_page":selected_page,"closed":false,"saved":saved,"can_use_saved":can_use_saved,"can_stay_signed_in":can_stay_signed_in,"stay_signed_in":stay_signed_in,"human_control":can_use_saved,"signing_in":signing_in,"agent_description":agent_description}),
+            json!({"state":status.state,"outcome":status.outcome,"pages":pages,"selected_page":selected_page,"closed":false,"saved":saved,"can_use_saved":can_use_saved,"can_stay_signed_in":can_stay_signed_in,"stay_signed_in":stay_signed_in,"human_control":can_use_saved,"signing_in":signing_in,"resolves":resolves,"remaining_secs":remaining_secs,"agent_description":agent_description}),
         )
     }
 
@@ -2075,17 +2110,30 @@ impl CheckoutService {
                 }
                 checkout.stay_signed_in = stay_signed_in;
             }
-            ViewAction::Finish { stay_signed_in } => {
-                let (operation_id, mode) = {
+            ViewAction::Finish {
+                stay_signed_in,
+                resolve_prior,
+            } => {
+                let (operation_id, mode, resolves) = {
                     let private = self.private.lock().await;
                     let checkout = private.as_ref().context("No active private checkout")?;
                     authorize_view(checkout, token)?;
-                    (checkout.operation_id.clone(), checkout.mode)
+                    (
+                        checkout.operation_id.clone(),
+                        checkout.mode,
+                        checkout.resolves.clone(),
+                    )
                 };
                 // Refuse before any change: the view hides this choice, but a
                 // direct request must not keep pages that held traveler values.
                 if stay_signed_in && self.browser.has_private_traveler_data() {
                     bail!("Saved traveler details were used here; this session cannot be kept");
+                }
+                if resolve_prior {
+                    let Some(prior) = resolves.as_deref() else {
+                        bail!("No earlier payment to resolve");
+                    };
+                    self.set_state(prior, "resolved");
                 }
                 self.finish(&operation_id, mode, stay_signed_in).await?;
             }
@@ -2357,6 +2405,8 @@ mod tests {
             manual_submission: false,
             submitted,
             stay_signed_in: false,
+            resolves: None,
+            expires_at: None,
         });
         (service, status.operation_id, token, server)
     }
@@ -2585,6 +2635,7 @@ mod tests {
             parsed,
             ViewAction::Finish {
                 stay_signed_in: false,
+                resolve_prior: false,
             }
         ));
         let token = hex_token(&[46; 32]);
@@ -2629,6 +2680,8 @@ mod tests {
                 manual_submission: false,
                 submitted: false,
                 stay_signed_in: mode == Mode::TakeOver,
+                resolves: None,
+                expires_at: None,
             });
             if traveler {
                 browser.remember_private_traveler_use();
@@ -2639,7 +2692,10 @@ mod tests {
             // The view shows the person what the agent asked for.
             assert_eq!(state["agent_description"], "Fixture");
             let stay = |stay_signed_in| ViewAction::StaySignedIn { stay_signed_in };
-            let finish = |stay_signed_in| ViewAction::Finish { stay_signed_in };
+            let finish = |stay_signed_in| ViewAction::Finish {
+                stay_signed_in,
+                resolve_prior: false,
+            };
             if traveler {
                 // Pages that held traveler values are never kept, even on a
                 // direct request the view would not offer.
@@ -2702,6 +2758,7 @@ mod tests {
                 &token,
                 ViewAction::Finish {
                     stay_signed_in: false,
+                    resolve_prior: false,
                 },
             )
             .await;
@@ -2842,6 +2899,8 @@ mod tests {
                 manual_submission: true,
                 submitted: false,
                 stay_signed_in: false,
+                resolves: None,
+                expires_at: None,
             });
             let watcher = tokio::spawn({
                 let service = service.clone();
@@ -2906,6 +2965,8 @@ mod tests {
             manual_submission: false,
             submitted: false,
             stay_signed_in: false,
+            resolves: None,
+            expires_at: None,
         });
         tokio::time::timeout(
             Duration::from_secs(10),
@@ -2984,6 +3045,8 @@ mod tests {
             manual_submission: false,
             submitted: false,
             stay_signed_in: false,
+            resolves: None,
+            expires_at: None,
         });
         tokio::time::timeout(
             Duration::from_secs(4),
@@ -3074,6 +3137,8 @@ mod tests {
             manual_submission: false,
             submitted: false,
             stay_signed_in: false,
+            resolves: None,
+            expires_at: None,
         });
         let finished = tokio::time::timeout(
             Duration::from_secs(3),
@@ -3260,6 +3325,8 @@ mod tests {
                 manual_submission: false,
                 submitted: false,
                 stay_signed_in: false,
+                resolves: None,
+                expires_at: None,
             };
             service
                 .consume_and_fill(&mut checkout, None, None)
@@ -3318,6 +3385,8 @@ mod tests {
             manual_submission: false,
             submitted: true,
             stay_signed_in: false,
+            resolves: None,
+            expires_at: None,
         });
         let watcher = {
             let service = service.clone();
@@ -3430,6 +3499,8 @@ mod tests {
             manual_submission: false,
             submitted: false,
             stay_signed_in: false,
+            resolves: None,
+            expires_at: None,
         });
         let finished = tokio::time::timeout(
             Duration::from_secs(3),
@@ -3488,6 +3559,8 @@ mod tests {
             manual_submission: false,
             submitted: false,
             stay_signed_in: false,
+            resolves: None,
+            expires_at: None,
         });
         let watcher = tokio::spawn({
             let service = service.clone();
@@ -3622,6 +3695,8 @@ mod tests {
             manual_submission: false,
             submitted: false,
             stay_signed_in: false,
+            resolves: None,
+            expires_at: None,
         });
         let started = tokio::time::Instant::now();
         let capture = {
@@ -3822,6 +3897,62 @@ mod tests {
         assert_eq!(result["error_code"], "blocked");
         assert_eq!(result["operation_id"], prior);
         api.abort();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_new_private_view_keeps_the_sign_in_unless_the_person_unticks_it() {
+        let (_, browser, _, server) = shopping_service("<h1>Account</h1>").await;
+        let root = tempfile::tempdir().unwrap();
+        let socket = root.path().join("broker.sock");
+        let service = CheckoutService::new(
+            browser,
+            &root.path().join("state.db"),
+            socket.clone(),
+            unsafe { libc::geteuid() },
+            47999,
+        )
+        .unwrap();
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let broker = tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (reader, mut writer) = stream.into_split();
+                let mut line = String::new();
+                BufReader::new(reader).read_line(&mut line).await.unwrap();
+                let request: Value = serde_json::from_str(&line).unwrap();
+                let response = if request["method"] == "manual" {
+                    json!({"kind":"prepared","ceremony_url":"http://localhost/approve"})
+                } else {
+                    json!({"kind":"result","status":{"operation_id":request["operation_id"],"state":"prepared"},"receipt":null,"output_aad":null})
+                };
+                writer
+                    .write_all(format!("{response}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+        service
+            .request(Request::Checkout {
+                operation_id: "d".repeat(64),
+                card_id: None,
+                agent_description: "Sign in".into(),
+                take_over: true,
+                resolves: None,
+            })
+            .await
+            .unwrap();
+        // Signing in again for each step is the cost that makes people stop.
+        assert!(
+            service
+                .private
+                .lock()
+                .await
+                .as_ref()
+                .unwrap()
+                .stay_signed_in
+        );
+        broker.abort();
         server.abort();
     }
 
@@ -4036,12 +4167,15 @@ mod tests {
             manual_submission: false,
             submitted: false,
             stay_signed_in: false,
+            resolves: None,
+            expires_at: None,
         });
         service
             .private_action(
                 &token,
                 ViewAction::Finish {
                     stay_signed_in: false,
+                    resolve_prior: false,
                 },
             )
             .await
@@ -4049,7 +4183,9 @@ mod tests {
         let resolved = service.store.get(&prior).unwrap();
         assert_eq!(resolved.state, "uncertain");
         browser
-            .browse(BrowseRequest::Open { url: shop_url })
+            .browse(BrowseRequest::Open {
+                url: shop_url.clone(),
+            })
             .await
             .unwrap();
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -4068,6 +4204,144 @@ mod tests {
             .unwrap_err();
         assert!(again.to_string().contains(&prior));
         assert!(service.store.get(&"c".repeat(64)).is_err());
+        // Explicit confirmation inside a resolves take-over marks the earlier
+        // payment resolved and unblocks the shop; without resolves it is refused.
+        let tab = browser.handoff().await.unwrap();
+        let token = hex_token(&[47; 32]);
+        service
+            .store
+            .insert(
+                &Status {
+                    operation_id: "5".repeat(64),
+                    state: "human_control".into(),
+                    ceremony_url: None,
+                    filled_fields: vec![],
+                    outcome: None,
+                    paused: false,
+                    reason: None,
+                    view_url: None,
+                },
+                "take_over",
+                "Fixture check",
+            )
+            .unwrap();
+        *service.private.lock().await = Some(PrivateCheckout {
+            operation_id: "5".repeat(64),
+            mode: Mode::TakeOver,
+            view_target: tab.target.clone(),
+            view_session: tab.session.clone(),
+            seen_pages: std::collections::HashSet::from([tab.target.clone()]),
+            tab,
+            discovery: None,
+            recipient: None,
+            capability: token.clone(),
+            session: Some(token.clone()),
+            approved: true,
+            manual_submission: false,
+            submitted: false,
+            stay_signed_in: false,
+            resolves: None,
+            expires_at: None,
+        });
+        assert!(
+            service
+                .private_action(
+                    &token,
+                    ViewAction::Finish {
+                        stay_signed_in: false,
+                        resolve_prior: true,
+                    },
+                )
+                .await
+                .is_err()
+        );
+        service.private.lock().await.as_mut().unwrap().resolves = Some(prior.clone());
+        let state = service.private_state(&token).await.unwrap();
+        assert_eq!(state["resolves"], prior);
+        service
+            .private_action(
+                &token,
+                ViewAction::Finish {
+                    stay_signed_in: false,
+                    resolve_prior: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(service.store.get(&prior).unwrap().state, "resolved");
+        assert_eq!(service.store.unresolved(&origin).unwrap(), None);
+        // After Finish, the browser is on about:blank; a take-over on a blank
+        // page is refused before minting a ceremony.
+        let blank_err = service
+            .request(Request::Checkout {
+                operation_id: "6".repeat(64),
+                card_id: None,
+                agent_description: "Blank take-over".into(),
+                take_over: true,
+                resolves: None,
+            })
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(blank_err.contains("Open a shop page"), "{blank_err}");
+        // Private-view timer and expiry state are reported to the view.
+        browser
+            .browse(BrowseRequest::Open {
+                url: shop_url.clone(),
+            })
+            .await
+            .unwrap();
+        let tab = browser.handoff().await.unwrap();
+        let token = hex_token(&[48; 32]);
+        let exp_id = "7".repeat(64);
+        service
+            .store
+            .insert(
+                &Status {
+                    operation_id: exp_id.clone(),
+                    state: "human_control".into(),
+                    ceremony_url: None,
+                    filled_fields: vec![],
+                    outcome: None,
+                    paused: false,
+                    reason: None,
+                    view_url: None,
+                },
+                "take_over",
+                "Timer check",
+            )
+            .unwrap();
+        let checkout = PrivateCheckout {
+            operation_id: exp_id.clone(),
+            mode: Mode::TakeOver,
+            view_target: tab.target.clone(),
+            view_session: tab.session.clone(),
+            seen_pages: std::collections::HashSet::from([tab.target.clone()]),
+            tab,
+            discovery: None,
+            recipient: None,
+            capability: token.clone(),
+            session: Some(token.clone()),
+            approved: true,
+            manual_submission: false,
+            submitted: false,
+            stay_signed_in: true,
+            resolves: None,
+            expires_at: Some(tokio::time::Instant::now() + Duration::from_secs(120)),
+        };
+        *service.private.lock().await = Some(checkout);
+        let active = service.private_state(&token).await.unwrap();
+        assert!(
+            active["remaining_secs"]
+                .as_u64()
+                .is_some_and(|s| s > 0 && s <= 120)
+        );
+        let finished = service.private.lock().await.take().unwrap();
+        service.retain_completed(&finished, service.store.get(&exp_id).unwrap(), true);
+        let closed = service.private_state(&token).await.unwrap();
+        assert_eq!(closed["closed"], true);
+        assert_eq!(closed["timed_out"], true);
+        browser.return_control().await.unwrap();
         let pending = "d".repeat(64);
         service
             .store
@@ -4101,7 +4375,10 @@ mod tests {
             .await
             .unwrap_err()
             .to_string();
-        assert!(refused.contains("still in progress"), "{refused}");
+        assert!(
+            refused.contains("\"resolves\" needs a take-over"),
+            "{refused}"
+        );
         assert_eq!(
             service.store.get(&pending).unwrap().state,
             "awaiting_approval"
@@ -4208,6 +4485,8 @@ mod tests {
             manual_submission: false,
             submitted: false,
             stay_signed_in: false,
+            resolves: None,
+            expires_at: None,
         });
         let router = crate::view::router(service.clone());
         let viewer = tokio::spawn(async move {
@@ -4442,6 +4721,7 @@ mod tests {
                 session_token,
                 ViewAction::Finish {
                     stay_signed_in: false,
+                    resolve_prior: false,
                 },
             )
             .await
@@ -4527,6 +4807,8 @@ mod tests {
             manual_submission: false,
             submitted: false,
             stay_signed_in: false,
+            resolves: None,
+            expires_at: None,
         });
         service
             .private_action(&token, ViewAction::Click { x: 20., y: 15. })
@@ -4562,6 +4844,7 @@ mod tests {
                 &token,
                 ViewAction::Finish {
                     stay_signed_in: false,
+                    resolve_prior: false,
                 },
             )
             .await
