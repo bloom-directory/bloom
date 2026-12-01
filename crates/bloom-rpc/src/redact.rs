@@ -117,16 +117,46 @@ impl EndpointHttp {
 /// Whether a JSON-RPC error sent with an error status is the node's answer
 /// rather than the endpoint failing.
 ///
-/// A 4xx is the node or provider answering the request: an invalid API
-/// key, a malformed call, a refused transaction, a revert some providers
-/// send with 400. A 5xx, and 408 and 429, say the server failed or wants
-/// the request later, whatever the body says: a gateway in front of the
-/// node may have forwarded a transaction before it failed, so a broadcast's
-/// outcome is unknown, and the retry rules for these statuses must still
-/// apply. A revert is the contract's answer whatever the status.
+/// A 4xx is the node answering the request: a malformed call, a refused
+/// transaction, a revert some providers send with 400. Four 4xx statuses
+/// are not:
+/// - 401, 402 and 403 are the provider refusing this endpoint's key, plan
+///   or quota before any node sees the request ([`REFUSED_ENDPOINT`]).
+///   Another endpoint may answer it, so this one has failed.
+/// - 408 and 429, like a 5xx, say the server failed or wants the request
+///   later, whatever the body says. A gateway in front of the node may
+///   have forwarded a transaction before it failed, so a broadcast's
+///   outcome is unknown, and the retry rules for these statuses must still
+///   apply.
+///
+/// A revert is the contract's answer whatever the status.
 fn answers_despite_status<E>(status: reqwest::StatusCode, payload: &ErrorPayload<E>) -> bool {
-    let client_error = status.is_client_error() && !matches!(status.as_u16(), 408 | 429);
+    let code = status.as_u16();
+    let client_error =
+        status.is_client_error() && !REFUSED_ENDPOINT.contains(&code) && !matches!(code, 408 | 429);
     client_error || is_revert_reply(payload)
+}
+
+/// HTTP statuses with which a provider refuses the endpoint itself (its
+/// API key, plan or quota) rather than answering the request.
+const REFUSED_ENDPOINT: [u16; 3] = [401, 402, 403];
+
+/// Whether a failed call never reached a node, so a transaction it carried
+/// was not sent from this endpoint. True when the connection could not be
+/// made (refused, DNS, TLS), since then no byte of the request left this
+/// machine, and when the provider refused the endpoint with 401, 402 or
+/// 403. Every other transport error, a timeout above all, may have
+/// followed delivery, and is not proof of anything.
+pub(crate) fn never_reached_a_node(err: &TransportError) -> bool {
+    match err {
+        TransportError::Transport(TransportErrorKind::Custom(failure)) => failure
+            .downcast_ref::<EndpointFailure>()
+            .is_some_and(|failure| !failure.sent),
+        TransportError::Transport(TransportErrorKind::HttpError(http)) => {
+            REFUSED_ENDPOINT.contains(&http.status)
+        }
+        _ => false,
+    }
 }
 
 impl Service<RequestPacket> for EndpointHttp {
@@ -149,10 +179,29 @@ impl Service<RequestPacket> for EndpointHttp {
 /// A request to one endpoint that failed before it was answered, described
 /// without the endpoint's URL.
 #[derive(Debug)]
-struct EndpointFailure(String);
+pub(crate) struct EndpointFailure {
+    message: String,
+    /// False when the connection could not be made, so the request was
+    /// never sent.
+    sent: bool,
+}
 
 impl EndpointFailure {
+    /// A failure to connect to an endpoint, as a transport error: the
+    /// request was never sent.
+    #[cfg(test)]
+    pub(crate) fn unreachable(origin: &str) -> TransportError {
+        TransportErrorKind::custom(Self {
+            message: format!("connection failed ({origin})"),
+            sent: false,
+        })
+    }
+
     fn new(err: reqwest::Error, url: &str, origin: &str) -> Self {
+        // reqwest reports a refused connection, a DNS failure and a failed
+        // TLS handshake as connect errors, all before a byte of the
+        // request is written.
+        let sent = !err.is_connect();
         let what = if err.is_timeout() {
             "request timed out"
         } else if err.is_connect() {
@@ -173,13 +222,16 @@ impl EndpointFailure {
             cause = source.source();
         }
         // Should a cause ever quote the URL, it still must not get out.
-        Self(message.replace(url, origin))
+        Self {
+            message: message.replace(url, origin),
+            sent,
+        }
     }
 }
 
 impl fmt::Display for EndpointFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 

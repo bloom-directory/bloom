@@ -320,6 +320,35 @@ async fn already_known_reports_a_send_over_a_dead_peer() -> Result<()> {
     Ok(())
 }
 
+/// A node's refusal of a broadcast reaches the caller as a refusal when the
+/// other endpoint cannot be connected to: the transaction never reached
+/// that endpoint, so the refusal is definite. Fee repair recognises a
+/// refusal by this text ("error response" and the reason) and sets the
+/// refused attempt aside.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_is_reported_over_a_dead_peer() -> Result<()> {
+    let refuses = endpoint(
+        "200 OK",
+        r#"{"jsonrpc":"2.0","id":"__ID__","error":{"code":-32000,"message":"replacement transaction underpriced"}}"#,
+        Duration::from_millis(100),
+    )
+    .await;
+    for urls in [
+        vec![refuses.clone(), dead_endpoint()?],
+        vec![dead_endpoint()?, refuses.clone()],
+    ] {
+        let err = client_over(urls)?
+            .send_raw(Bytes::from_static(&[0x02, 0x01]))
+            .await
+            .expect_err("no hash comes back");
+        let text = err.to_string().to_ascii_lowercase();
+        if !(text.contains("error response") && text.contains("underpriced")) {
+            bail!("the refusal lost to the dead endpoint: {err}");
+        }
+    }
+    Ok(())
+}
+
 /// A batch keeps each request's own response: one reverting call does not
 /// fail the others.
 #[tokio::test(flavor = "multi_thread")]

@@ -1,6 +1,6 @@
 //! What a JSON-RPC error reply says, for the decisions that depend on it:
-//! whether to retry it, whether it is the node's answer, and which reply
-//! reports a broadcast.
+//! whether to retry it, whether it is the node's answer, whether another
+//! endpoint may answer it instead, and which reply reports a broadcast.
 
 use alloy::rpc::json_rpc::ErrorPayload;
 
@@ -36,6 +36,53 @@ pub(crate) fn is_already_known<E>(payload: &ErrorPayload<E>) -> bool {
         .contains("already known")
 }
 
+/// Whether a reply says only that this node cannot serve the request,
+/// rather than answering it. Another node may well serve it:
+/// - the node does not have the block the request names
+///   ([`is_unknown_block_reply`]), as a node behind the others or on
+///   another fork does not;
+/// - it no longer has the state, as a pruned node reports with "missing
+///   trie node";
+/// - it does not offer the method (`-32601` method not found, `-32004`
+///   method not supported).
+///
+/// A revert is never one: it is the contract's answer, wherever it runs.
+pub(crate) fn is_unavailable_here<E>(payload: &ErrorPayload<E>) -> bool {
+    !is_revert_reply(payload)
+        && (is_unknown_block_reply(payload)
+            || payload
+                .message
+                .to_ascii_lowercase()
+                .contains("missing trie node")
+            || matches!(payload.code, -32601 | -32004))
+}
+
+/// Whether a reply says the node does not have the block the request
+/// named. Anvil answers an unknown block hash with `-32001 "Resource not
+/// found"`, the EIP-1474 code for a missing resource. A revert whose
+/// reason happens to say "block not found" is not one.
+pub(crate) fn is_unknown_block_reply<E>(payload: &ErrorPayload<E>) -> bool {
+    !is_revert_reply(payload)
+        && (payload.code == -32001 || mentions_unknown_block(&payload.message))
+}
+
+/// Whether an error's text says a block was not found, in any of the
+/// phrasings of geth, erigon, anvil, Alchemy, Infura and QuickNode.
+pub(crate) fn mentions_unknown_block(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    [
+        "unknown block",
+        "block not found",
+        "header not found",
+        "could not find block",
+        "hash is not currently canonical",
+        "resource not found",
+    ]
+    .iter()
+    .any(|phrase| text.contains(phrase))
+        || (text.contains("block") && text.contains("out of range"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -63,6 +110,39 @@ mod tests {
             assert_eq!(
                 is_revert_reply(&payload(code, message)),
                 revert,
+                "{code} {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_node_that_cannot_serve_a_request_is_told_from_one_that_answers_it() {
+        for (code, message, unavailable) in [
+            (-32001, "Resource not found", true),
+            (-32000, "unknown block", true),
+            (-32000, "header not found", true),
+            (-32000, "block #123 out of range", true),
+            (
+                -32000,
+                "missing trie node 0xabc (path ) state 0xdef is not available",
+                true,
+            ),
+            (-32601, "the method debug_traceCall does not exist", true),
+            (-32004, "method not supported", true),
+            // Answers: wherever the request goes, it gets the same reply.
+            (3, "execution reverted: block not found", false),
+            (-32000, "execution reverted", false),
+            (-32000, "nonce too low", false),
+            (
+                -32602,
+                "invalid argument 0: hex string without 0x prefix",
+                false,
+            ),
+            (-32000, "insufficient funds for gas * price + value", false),
+        ] {
+            assert_eq!(
+                is_unavailable_here(&payload(code, message)),
+                unavailable,
                 "{code} {message}"
             );
         }

@@ -21,9 +21,7 @@
 //!   to at most [`RACE_WIDTH`] endpoints, the same count as before this
 //!   pool existed, so a failed broadcast is never re-sent to further
 //!   endpoints. Reconciliation after an ambiguous send stays the caller's
-//!   job. Methods whose parallel results can disagree
-//!   (`eth_sendRawTransactionSync`, `eth_sendTransactionSync`) are tried
-//!   one endpoint at a time within that window, as alloy did.
+//!   job.
 //!
 //! A batch containing any submission is dispatched as a submission.
 //!
@@ -47,26 +45,38 @@
 //!   let a lagging node's result override the revert an up-to-date node
 //!   reported. Moving on would only send the same request to more
 //!   endpoints.
-//! - So a read reports an error reply rather than a transport error from
-//!   the same window: a revert the node sends as a JSON-RPC reply is never
-//!   reported as an unreachable endpoint. Callers rely on this: a
-//!   pre-broadcast simulation reads a transport error as "simulation
-//!   unavailable" and lets the transaction through. A JSON-RPC error sent
-//!   with a 4xx HTTP status, or a revert sent with any status, is an error
-//!   reply too (see `EndpointHttp`).
+//! - Except a reply that says only that this node cannot serve the
+//!   request: it does not have the block or the state the request names,
+//!   or does not offer the method (`reply::is_unavailable_here`). Another
+//!   node may well serve it, so the read waits for the rest of its window
+//!   and moves on as if the endpoint had failed. That reply is reported
+//!   only if no endpoint returns a result, ahead of any transport error,
+//!   so a pinned session still sees "unknown block" and falls back.
+//! - So a read reports an error reply rather than a transport error: a
+//!   revert the node sends as a JSON-RPC reply is never reported as an
+//!   unreachable endpoint. Callers rely on this: a pre-broadcast simulation
+//!   reads a transport error as "simulation unavailable" and lets the
+//!   transaction through. A JSON-RPC error sent with a 4xx HTTP status, or
+//!   a revert sent with any status, is an error reply too (see
+//!   `EndpointHttp`), except with 401, 402 or 403, which refuse the
+//!   endpoint's key or quota.
 //! - A submission waits for every endpoint in its window, since one may
 //!   return the transaction hash while another refuses. If none does, it
 //!   reports, in this order of preference: a reply saying the node already
-//!   has the transaction, which proves it was accepted; a transport error,
-//!   since the endpoint that failed may have accepted the transaction
-//!   before its reply was lost, so the outcome is unknown and a refusal
-//!   from the other endpoint must not make it look definite; and only then
-//!   a refusal. Callers finalize an already known send, reconcile an
-//!   unknown one, and set aside an attempt that a node refused.
+//!   has the transaction, which proves it was accepted; a transport error
+//!   after which the transaction may have reached a node, since that node
+//!   may have accepted it before its reply was lost, so the outcome is
+//!   unknown and a refusal from the other endpoint must not make it look
+//!   definite; a refusal; and only then a transport error that proves the
+//!   transaction never reached a node, a failed connection or a refused
+//!   API key (`redact::never_reached_a_node`). With one of two endpoints
+//!   down, the other's refusal is therefore what the caller sees. Callers
+//!   finalize an already known send, reconcile an unknown one, and set
+//!   aside an attempt that a node refused.
 //!
 //! Only transport errors (connection failures, timeouts, HTTP error
-//! statuses without a JSON-RPC answer in the body, retries exhausted on
-//! rate limits) count against an endpoint and move a read on.
+//! statuses without a JSON-RPC answer in the body, a refused API key,
+//! retries exhausted on rate limits) count against an endpoint.
 
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -79,18 +89,13 @@ use tower::Service;
 use tracing::{debug, warn};
 
 use crate::health::{CooldownDecision, HealthRegistry};
-use crate::reply::is_already_known;
+use crate::redact::never_reached_a_node;
+use crate::reply::{is_already_known, is_unavailable_here};
 
 /// Endpoints raced in parallel per window. Two balances tail latency
 /// against duplicate load on public endpoints, and is the count every
 /// submission was already offered to.
 pub(crate) const RACE_WIDTH: usize = 2;
-
-/// Methods that must be tried one endpoint at a time because parallel
-/// attempts can return different results (for example a receipt from one
-/// endpoint and "already known" from another). Mirrors alloy's default
-/// sequential set.
-const SEQUENTIAL_METHODS: [&str; 2] = ["eth_sendRawTransactionSync", "eth_sendTransactionSync"];
 
 /// How a request may be spread across endpoints.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,22 +104,15 @@ enum Dispatch {
     Read,
     /// Race the first window only.
     Submission,
-    /// Try the first window's endpoints one at a time.
-    SequentialSubmission,
 }
 
 impl Dispatch {
     fn of(req: &RequestPacket) -> Self {
-        let mut dispatch = Self::Read;
-        for method in req.method_names() {
-            if SEQUENTIAL_METHODS.contains(&method) {
-                return Self::SequentialSubmission;
-            }
-            if is_submission(method) {
-                dispatch = Self::Submission;
-            }
+        if req.method_names().any(is_submission) {
+            Self::Submission
+        } else {
+            Self::Read
         }
-        dispatch
     }
 }
 
@@ -149,22 +147,41 @@ fn error_reply_as_err(response: ResponsePacket) -> Result<ResponsePacket, Transp
     }
 }
 
-/// The errors one window produced, kept so the right one is returned.
-#[derive(Default)]
-struct WindowOutcome {
-    /// The first error reply, other than "already known".
-    error_reply: Option<TransportError>,
-    /// A reply saying the node already has the transaction.
-    already_known: Option<TransportError>,
-    transport_error: Option<TransportError>,
+/// Whether an error is a read's answer, which ends the read: an error
+/// reply, unless it says only that this endpoint cannot serve the request.
+fn ends_a_read(err: &TransportError) -> bool {
+    err.as_error_resp()
+        .is_some_and(|payload| !is_unavailable_here(payload))
 }
 
-impl WindowOutcome {
+/// The errors a request's endpoints produced, kept so the right one is
+/// returned.
+#[derive(Default)]
+struct Outcome {
+    /// The first error reply other than those below: for a submission, a
+    /// refusal.
+    error_reply: Option<TransportError>,
+    /// The first reply saying the endpoint cannot serve the request.
+    unavailable: Option<TransportError>,
+    /// A reply saying the node already has the transaction.
+    already_known: Option<TransportError>,
+    /// The last transport error after which the request may have reached a
+    /// node.
+    transport_error: Option<TransportError>,
+    /// The last transport error proving the request never reached a node.
+    not_sent: Option<TransportError>,
+}
+
+impl Outcome {
     fn record(&mut self, err: TransportError) {
         match err.as_error_resp() {
+            None if never_reached_a_node(&err) => self.not_sent = Some(err),
             None => self.transport_error = Some(err),
             Some(payload) if is_already_known(payload) => {
                 self.already_known.get_or_insert(err);
+            }
+            Some(payload) if is_unavailable_here(payload) => {
+                self.unavailable.get_or_insert(err);
             }
             Some(_) => {
                 self.error_reply.get_or_insert(err);
@@ -172,21 +189,27 @@ impl WindowOutcome {
         }
     }
 
-    /// The error that reports the window. A read reports an error reply,
-    /// since that is the answer to what it asked. A submission reports
-    /// "already known" if it got it, since the transaction was accepted;
-    /// then a transport error, since that endpoint may have accepted the
-    /// transaction and the outcome is unknown; then a refusal.
+    /// The error that reports a request no endpoint answered. A read
+    /// reports an error reply, since that is a node's answer to what it
+    /// asked. A submission reports "already known" if it got it, since the
+    /// transaction was accepted; then a transport error after which the
+    /// transaction may have reached a node, since that node may have
+    /// accepted it and the outcome is unknown; then a refusal; and last an
+    /// error proving the transaction never reached a node.
     fn into_error(self, dispatch: Dispatch) -> TransportError {
         let reported = match dispatch {
             Dispatch::Read => self
                 .error_reply
+                .or(self.unavailable)
                 .or(self.already_known)
-                .or(self.transport_error),
-            Dispatch::Submission | Dispatch::SequentialSubmission => self
+                .or(self.transport_error)
+                .or(self.not_sent),
+            Dispatch::Submission => self
                 .already_known
                 .or(self.transport_error)
-                .or(self.error_reply),
+                .or(self.error_reply)
+                .or(self.unavailable)
+                .or(self.not_sent),
         };
         reported.unwrap_or_else(|| TransportErrorKind::custom_str("no RPC endpoints available"))
     }
@@ -246,12 +269,10 @@ impl PoolInner {
         let dispatch = Dispatch::of(&req);
         let windows: Vec<&[usize]> = match dispatch {
             Dispatch::Read => order.chunks(self.race_width).collect(),
-            Dispatch::Submission | Dispatch::SequentialSubmission => {
-                order.chunks(self.race_width).take(1).collect()
-            }
+            Dispatch::Submission => order.chunks(self.race_width).take(1).collect(),
         };
 
-        let mut last_error = None;
+        let mut outcome = Outcome::default();
         for (n, window) in windows.iter().enumerate() {
             if n > 0 {
                 debug!(
@@ -260,67 +281,44 @@ impl PoolInner {
                     "rpc.pool.failover"
                 );
             }
-            let result = match dispatch {
-                Dispatch::SequentialSubmission => self.sequential(window, &req).await,
-                Dispatch::Read | Dispatch::Submission => self.race(window, &req, dispatch).await,
-            };
-            match result {
-                Ok(response) => return Ok(response),
-                // An endpoint answered. Asking more endpoints would only
-                // repeat the request, which alloy never did either.
-                Err(err) if is_error_reply(&err) => return Err(err),
-                Err(err) => last_error = Some(err),
-            }
-        }
-        Err(last_error
-            .unwrap_or_else(|| TransportErrorKind::custom_str("no RPC endpoints available")))
-    }
-
-    /// Call every endpoint in `window` in parallel. A read returns the
-    /// first answer, a result or an error reply. A submission returns the
-    /// first success, since another endpoint may still return the hash
-    /// after one refuses. Calls still in flight when the race ends are
-    /// dropped. If no endpoint answers (or, for a submission, none
-    /// succeeds), `dispatch` decides which error reports the window (see
-    /// [`WindowOutcome::into_error`]).
-    async fn race(
-        &self,
-        window: &[usize],
-        req: &RequestPacket,
-        dispatch: Dispatch,
-    ) -> Result<ResponsePacket, TransportError> {
-        let mut in_flight: FuturesUnordered<_> = window
-            .iter()
-            .map(|&idx| self.call_endpoint(idx, req.clone()))
-            .collect();
-        let mut outcome = WindowOutcome::default();
-        while let Some(result) = in_flight.next().await {
-            match result {
-                Ok(response) => return Ok(response),
-                Err(err) if dispatch == Dispatch::Read && is_error_reply(&err) => return Err(err),
-                Err(err) => outcome.record(err),
+            if let Some(answer) = self.race(window, &req, dispatch, &mut outcome).await {
+                return answer;
             }
         }
         Err(outcome.into_error(dispatch))
     }
 
-    /// Call the endpoints in `window` one at a time and return the first
-    /// success. As in alloy, an error reply moves on to the next endpoint,
-    /// which may return the receipt. If none does, the window is reported
-    /// as a submission's is (see [`WindowOutcome::into_error`]).
-    async fn sequential(
+    /// Call every endpoint in `window` in parallel and return the answer
+    /// that ends the request, if one comes. A read ends on the first
+    /// result, or on the first error reply that is the node's answer
+    /// ([`ends_a_read`]); an error reply that is a node's answer ends it
+    /// for good, since asking more endpoints would only repeat the request,
+    /// which alloy never did either. A submission ends only on a success,
+    /// since another endpoint may still return the hash after one refuses.
+    /// Calls still in flight when the race ends are dropped. Every other
+    /// error is recorded in `outcome`, which reports the request if no
+    /// window ends it (see [`Outcome::into_error`]).
+    async fn race(
         &self,
         window: &[usize],
         req: &RequestPacket,
-    ) -> Result<ResponsePacket, TransportError> {
-        let mut outcome = WindowOutcome::default();
-        for &idx in window {
-            match self.call_endpoint(idx, req.clone()).await {
-                Ok(response) => return Ok(response),
+        dispatch: Dispatch,
+        outcome: &mut Outcome,
+    ) -> Option<Result<ResponsePacket, TransportError>> {
+        let mut in_flight: FuturesUnordered<_> = window
+            .iter()
+            .map(|&idx| self.call_endpoint(idx, req.clone()))
+            .collect();
+        while let Some(result) = in_flight.next().await {
+            match result {
+                Ok(response) => return Some(Ok(response)),
+                Err(err) if dispatch == Dispatch::Read && ends_a_read(&err) => {
+                    return Some(Err(err));
+                }
                 Err(err) => outcome.record(err),
             }
         }
-        Err(outcome.into_error(Dispatch::SequentialSubmission))
+        None
     }
 
     /// Return a future that calls one endpoint and records the outcome in
@@ -425,8 +423,16 @@ mod tests {
     enum Behaviour {
         /// Answers `"0x1"`.
         Answers,
-        /// Fails with a transport error, like a refused connection.
+        /// Fails with a transport error after which the request may have
+        /// reached a node, like a timeout.
         Down,
+        /// Fails to connect, so the request never reached a node.
+        Unreachable,
+        /// Replies that it does not have the block, as anvil does for an
+        /// unknown block hash.
+        UnknownBlock,
+        /// Replies that it does not offer the method.
+        Unsupported,
         /// Replies with a JSON-RPC error, like a node reporting a revert.
         Reverts,
         /// Refuses a transaction with a JSON-RPC error, as a node does when
@@ -495,8 +501,19 @@ mod tests {
                     .unwrap_or(Id::None);
                 let payload = match behaviour {
                     Behaviour::Down => {
-                        return Err(TransportErrorKind::custom_str("connection refused"));
+                        return Err(TransportErrorKind::custom_str("request timed out"));
                     }
+                    Behaviour::Unreachable => {
+                        return Err(crate::redact::EndpointFailure::unreachable("http://mock"));
+                    }
+                    Behaviour::UnknownBlock => ResponsePayload::Failure(
+                        serde_json::from_str(r#"{"code":-32001,"message":"Resource not found"}"#)
+                            .unwrap(),
+                    ),
+                    Behaviour::Unsupported => ResponsePayload::Failure(
+                        serde_json::from_str(r#"{"code":-32601,"message":"method not found"}"#)
+                            .unwrap(),
+                    ),
                     Behaviour::Answers => {
                         ResponsePayload::Success(serde_json::value::to_raw_value("0x1").unwrap())
                     }
@@ -592,10 +609,6 @@ mod tests {
             Dispatch::of(&request("eth_sendBundle")),
             Dispatch::Submission
         );
-        assert_eq!(
-            Dispatch::of(&request("eth_sendRawTransactionSync")),
-            Dispatch::SequentialSubmission
-        );
         let batch: RequestPacket = [
             Request::new("eth_blockNumber", Id::Number(1), ())
                 .serialize()
@@ -676,21 +689,6 @@ mod tests {
         assert_eq!(
             mocks.iter().map(MockEndpoint::calls).collect::<Vec<_>>(),
             vec![1, 1, 0]
-        );
-    }
-
-    #[tokio::test]
-    async fn sequential_submission_stops_at_the_first_success() {
-        let mocks = [
-            MockEndpoint::new(true),
-            MockEndpoint::new(true),
-            MockEndpoint::new(true),
-        ];
-        let (pool, _) = pool_of(&mocks);
-        send(&pool, "eth_sendRawTransactionSync").await.unwrap();
-        assert_eq!(
-            mocks.iter().map(MockEndpoint::calls).collect::<Vec<_>>(),
-            vec![1, 0, 0]
         );
     }
 
@@ -824,6 +822,100 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_refusal_is_reported_over_an_endpoint_that_was_never_reached() {
+        // With one of two endpoints down, the transaction reached only the
+        // node that refused it, so the refusal is definite, in either order.
+        for mocks in [
+            [
+                MockEndpoint::with(Behaviour::Refuses),
+                MockEndpoint::with(Behaviour::Unreachable).after(Duration::from_millis(50)),
+            ],
+            [
+                MockEndpoint::with(Behaviour::Unreachable),
+                MockEndpoint::with(Behaviour::Refuses).after(Duration::from_millis(50)),
+            ],
+        ] {
+            let (pool, _) = pool_behind_retry_layer(&mocks);
+            assert_eq!(
+                error_reply_code(send(&pool, "eth_sendRawTransaction").await),
+                Some(-32000)
+            );
+        }
+
+        // Unreachable everywhere, the connection error is what there is.
+        let mocks = [
+            MockEndpoint::with(Behaviour::Unreachable),
+            MockEndpoint::with(Behaviour::Unreachable),
+        ];
+        let (pool, _) = pool_behind_retry_layer(&mocks);
+        let err = send(&pool, "eth_sendRawTransaction")
+            .await
+            .expect_err("nothing was sent");
+        assert!(never_reached_a_node(&err), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_read_waits_past_an_endpoint_that_cannot_serve_it() {
+        // A node without the pinned block, or without the method, answers
+        // first; the node that has it answers later and wins.
+        for cannot in [Behaviour::UnknownBlock, Behaviour::Unsupported] {
+            let mocks = [
+                MockEndpoint::with(cannot),
+                MockEndpoint::with(Behaviour::Answers).after(Duration::from_millis(50)),
+            ];
+            let (pool, _) = pool_behind_retry_layer(&mocks);
+            let response = send(&pool, "eth_getBalance")
+                .await
+                .expect("the endpoint that can serve it answers");
+            assert!(response.as_error().is_none());
+        }
+
+        // It moves on to the next window as it would past a failure.
+        let mocks = [
+            MockEndpoint::with(Behaviour::UnknownBlock),
+            MockEndpoint::with(Behaviour::Unsupported),
+            MockEndpoint::with(Behaviour::Answers),
+        ];
+        let (pool, _) = pool_behind_retry_layer(&mocks);
+        send(&pool, "eth_getBalance")
+            .await
+            .expect("the third endpoint answers");
+        assert_eq!(calls(&mocks), vec![1, 1, 1]);
+    }
+
+    #[tokio::test]
+    async fn a_read_no_endpoint_can_serve_reports_the_reply() {
+        // "Unknown block" is what a pinned session falls back on, so it is
+        // reported over a dead endpoint's transport error, in either order.
+        for mocks in [
+            [
+                MockEndpoint::with(Behaviour::UnknownBlock),
+                MockEndpoint::with(Behaviour::Down).after(Duration::from_millis(50)),
+            ],
+            [
+                MockEndpoint::with(Behaviour::Down),
+                MockEndpoint::with(Behaviour::UnknownBlock).after(Duration::from_millis(50)),
+            ],
+        ] {
+            let (pool, _) = pool_behind_retry_layer(&mocks);
+            assert_eq!(
+                error_reply_code(send(&pool, "eth_getBalance").await),
+                Some(-32001)
+            );
+        }
+
+        // A revert still ends the read at once, whatever the others say.
+        let mocks = [
+            MockEndpoint::with(Behaviour::UnknownBlock),
+            MockEndpoint::with(Behaviour::Reverts).after(Duration::from_millis(50)),
+            MockEndpoint::with(Behaviour::Answers),
+        ];
+        let (pool, _) = pool_behind_retry_layer(&mocks);
+        assert_eq!(error_reply_code(send(&pool, "eth_call").await), Some(3));
+        assert_eq!(mocks[2].calls(), 0, "the revert ended the read");
+    }
+
     #[test]
     fn a_batch_keeps_each_response() {
         let failure = Response {
@@ -895,31 +987,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sequential_submission_moves_past_an_error_reply() {
-        // Another endpoint may still return the receipt.
-        let mocks = [
-            MockEndpoint::with(Behaviour::Refuses),
-            MockEndpoint::with(Behaviour::Answers),
-            MockEndpoint::with(Behaviour::Answers),
-        ];
-        let (pool, _) = pool_behind_retry_layer(&mocks);
-        send(&pool, "eth_sendRawTransactionSync").await.unwrap();
-        assert_eq!(calls(&mocks), vec![1, 1, 0]);
-
-        // With no receipt anywhere, the endpoint that failed may have taken
-        // the transaction, so the outcome is unknown.
-        let mocks = [
-            MockEndpoint::with(Behaviour::Refuses),
-            MockEndpoint::with(Behaviour::Down),
-        ];
-        let (pool, _) = pool_behind_retry_layer(&mocks);
-        assert_eq!(
-            error_reply_code(send(&pool, "eth_sendRawTransactionSync").await),
-            None
-        );
-    }
-
-    #[tokio::test]
     async fn live_failures_arm_a_cooldown() {
         let mocks = [MockEndpoint::new(false), MockEndpoint::new(false)];
         let (pool, health) = pool_of(&mocks);
@@ -942,20 +1009,6 @@ mod tests {
             send(&pool, "eth_chainId").await.unwrap();
         }
         assert!(health.cooled_down_indices().is_empty());
-    }
-
-    #[tokio::test]
-    async fn sequential_submission_stays_in_the_first_window() {
-        let mocks = [
-            MockEndpoint::new(false),
-            MockEndpoint::new(false),
-            MockEndpoint::new(true),
-        ];
-        let (pool, _) = pool_of(&mocks);
-        send(&pool, "eth_sendRawTransactionSync")
-            .await
-            .expect_err("the first window failed and submissions stop there");
-        assert_eq!(calls(&mocks), vec![1, 1, 0]);
     }
 
     #[tokio::test]

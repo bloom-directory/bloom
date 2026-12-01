@@ -9400,6 +9400,68 @@ mod tests {
         assert_eq!(sent.state, OutboxState::Sent);
     }
 
+    /// With one of two endpoints down, the other node's refusal of a repair
+    /// is still a refusal: the bytes never reached the endpoint that could
+    /// not be connected to. The refused attempt is set aside, not replayed
+    /// on every later repair until that endpoint comes back.
+    #[tokio::test]
+    async fn fee_repair_sets_aside_a_refusal_while_the_other_endpoint_is_down() {
+        let responses = HashMap::from([
+            (
+                "eth_chainId".to_string(),
+                vec!["\"0x7a69\"".to_string(); 40],
+            ),
+            ("eth_call".into(), vec!["\"0x\"".into(); 40]),
+            ("eth_getTransactionCount".into(), vec!["\"0x0\"".into(); 40]),
+            ("eth_getTransactionByHash".into(), vec!["null".into(); 40]),
+            ("eth_getTransactionReceipt".into(), vec!["null".into(); 40]),
+            (
+                "eth_sendRawTransaction".into(),
+                vec![
+                    r#"error:{"code":-32000,"message":"replacement transaction underpriced"}"#
+                        .to_string(),
+                ],
+            ),
+        ]);
+        let url = spawn_queued_rpc(responses).await;
+        let mut f = fee_repair_fixture(&url, |_| {});
+        // Nothing listens on port 1, so connecting fails before a byte is
+        // sent. It is configured first, so it is always in the broadcast's
+        // window of two.
+        let mut spec = f.chain.spec().clone();
+        spec.rpc_urls = vec!["http://127.0.0.1:1".into(), url];
+        f.chain = ChainClient::new(spec).unwrap();
+
+        assert!(matches!(
+            f.repair(repair_fees("500", "250")).await,
+            Err(TxEngineError::ApprovalRequired(_))
+        ));
+        f.fixture.active.store(true, Ordering::SeqCst);
+        let refused = f.repair(repair_fees("500", "250")).await;
+        assert!(
+            matches!(&refused, Err(TxEngineError::Chain(error)) if error.to_string().contains("underpriced")),
+            "the refusal must reach the caller: {refused:?}"
+        );
+        let pending = f.outbox.read("alice", "anvil", "fee-repair").unwrap();
+        assert!(
+            f.outbox
+                .read_broadcast_attempt(&pending, BroadcastAttemptKind::Replacement)
+                .unwrap()
+                .is_none(),
+            "a refused attempt must not be replayed"
+        );
+        let set_aside = std::fs::read_dir(&pending.dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("replacement_broadcast_attempted.json.rejected-")
+            })
+            .count();
+        assert_eq!(set_aside, 1, "the refused attempt stays as evidence");
+    }
+
     /// Retiring a refused repair hides its signing record, renames its
     /// marker and deletes its raw bytes. If the process stops before the
     /// marker moves, the next higher-fee repair is refused once more,

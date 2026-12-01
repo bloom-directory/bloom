@@ -954,7 +954,15 @@ impl StatusHandler {
                 match leaf.as_str() {
                     "chain_id" => Ok(format!("{}\n", client.spec().chain_id).into_bytes()),
                     "rpc_url" => {
-                        let raw = client.spec().rpc_urls.first().cloned().unwrap_or_default();
+                        // `endpoints()`, not `rpc_urls`: a chain may be
+                        // configured with `rpc_endpoints` alone.
+                        let raw = client
+                            .spec()
+                            .endpoints()
+                            .into_iter()
+                            .next()
+                            .map(|endpoint| endpoint.url)
+                            .unwrap_or_default();
                         Ok(format!("{}\n", Self::redact_url(&raw)).into_bytes())
                     }
                     "connected" => {
@@ -2108,6 +2116,36 @@ mod tests {
         let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
         assert!(names.contains(&"endpoints"), "missing endpoints dir");
         assert!(names.contains(&"rpc_url"), "missing rpc_url leaf");
+    }
+
+    /// A chain configured with `rpc_endpoints` alone, which is valid, shows
+    /// its first endpoint, not an empty URL rendered as unparseable.
+    #[tokio::test]
+    async fn rpc_url_names_the_first_endpoint_when_only_endpoints_are_configured() {
+        use bloom_evm::ChainClient;
+        use bloom_proto::{ChainSpec, EndpointSpec};
+        let dir = tempfile::tempdir().unwrap();
+        let h = make_handler(dir.path());
+        let mut spec = ChainSpec::anvil_default();
+        spec.name = "endpoints-only".into();
+        spec.rpc_urls.clear();
+        spec.rpc_endpoints = vec![EndpointSpec {
+            url: "https://rpc.example.com/v3/SECRETKEY".into(),
+            weight: 100,
+            cu_per_sec: None,
+            max_rps: None,
+            http_only: false,
+        }];
+        h.chains.add(ChainClient::new(spec).unwrap());
+
+        let body = h
+            .read(&VfsPath::parse("chains/endpoints-only/rpc_url").unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(body).unwrap(),
+            "https://rpc.example.com\n"
+        );
     }
 
     #[tokio::test]

@@ -787,6 +787,75 @@ mod tests {
         );
     }
 
+    /// 401, 402 and 403 refuse the endpoint's key, plan or quota, not the
+    /// request, even with a JSON-RPC error in the body. The endpoint has
+    /// failed, so a read moves on to one that answers, and on its own the
+    /// error is a transport error that proves nothing was sent.
+    #[tokio::test]
+    async fn a_refused_api_key_is_the_endpoint_failing() {
+        use alloy::providers::Provider;
+
+        for status in ["401 Unauthorized", "402 Payment Required", "403 Forbidden"] {
+            let refused = endpoint_answering(
+                status,
+                r#"{"jsonrpc":"2.0","id":0,"error":{"code":-32000,"message":"invalid API key"}}"#,
+            )
+            .await;
+            let answers =
+                endpoint_answering("200 OK", r#"{"jsonrpc":"2.0","id":0,"result":"0x10"}"#).await;
+            let block = engine_over(vec![refused.clone(), answers])
+                .provider()
+                .get_block_number()
+                .await
+                .unwrap_or_else(|err| panic!("{status}: {err}"));
+            assert_eq!(block, 16, "{status}");
+
+            let err = engine_over(vec![refused])
+                .provider()
+                .get_block_number()
+                .await
+                .unwrap_err();
+            assert!(err.as_error_resp().is_none(), "{status}: {err}");
+            assert!(crate::redact::never_reached_a_node(&err), "{status}: {err}");
+        }
+    }
+
+    /// A broadcast that one node refuses while the other endpoint cannot be
+    /// reached reports the refusal: the transaction reached only the node
+    /// that refused it. Fee repair sets a refused attempt aside on exactly
+    /// this reply.
+    #[tokio::test]
+    async fn a_refusal_is_not_lost_to_an_endpoint_that_was_never_reached() {
+        use alloy::providers::Provider;
+
+        let refuses = endpoint_answering(
+            "200 OK",
+            r#"{"jsonrpc":"2.0","id":0,"error":{"code":-32000,"message":"replacement transaction underpriced"}}"#,
+        )
+        .await;
+        let (dead, _) = url_with_keys();
+        let unauthorized = endpoint_answering("401 Unauthorized", "unauthorized").await;
+        for other in [dead, unauthorized] {
+            for urls in [
+                vec![refuses.clone(), other.clone()],
+                vec![other.clone(), refuses.clone()],
+            ] {
+                let err = engine_over(urls)
+                    .provider()
+                    .raw_request::<_, alloy::primitives::B256>(
+                        "eth_sendRawTransaction".into(),
+                        ("0x0201",),
+                    )
+                    .await
+                    .unwrap_err();
+                let payload = err
+                    .as_error_resp()
+                    .unwrap_or_else(|| panic!("the refusal was lost: {err}"));
+                assert_eq!(payload.message, "replacement transaction underpriced");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn transport_errors_name_the_origin_not_the_url() {
         use alloy::providers::Provider;
