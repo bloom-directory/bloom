@@ -84,7 +84,7 @@ async function savedOptions() {
   if (!response.ok) return;
   const records = await response.json();
   for (const [id, row, list, key] of [
-    ['saved-traveler', 'traveler-row', records.travelers, 'traveler_id'],
+    ['saved-traveler', 'traveler-row', records.records, 'record_id'],
     ['saved-card', 'card-row', records.cards, 'card_id'],
   ]) {
     document.getElementById(row).hidden = !list.length;
@@ -138,14 +138,14 @@ function showSaved(saved) {
   document.getElementById('saved-status').textContent = saved.busy
     ? 'Approve or cancel in the review tab. This seller session stays open; page controls are paused.'
     : savedNotice || (state?.state === 'traveler_filled'
-      ? 'Traveler fields filled. Check them on the seller page before continuing.'
+      ? 'Saved details filled. Check them on the seller page before continuing.'
       : state?.state === 'failed_before_release'
         ? 'No saved details were filled. Correct the page or request a new approval.'
         : 'The result is uncertain. Check the seller before attempting payment again.');
 }
 document.getElementById('fill-traveler').addEventListener('click', () => {
-  const traveler_id = document.getElementById('saved-traveler').value;
-  if (traveler_id) void useSaved({action:'traveler', traveler_id});
+  const record_id = document.getElementById('saved-traveler').value;
+  if (record_id) void useSaved({action:'record', record_id});
 });
 document.getElementById('pay-saved').addEventListener('click', () => {
   const card_id = document.getElementById('saved-card').value;

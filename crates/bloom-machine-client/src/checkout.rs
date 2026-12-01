@@ -142,6 +142,9 @@ mod tests {
             .call(&Request::Checkout {
                 operation_id: "b".repeat(64),
                 card_id: None,
+                record_id: None,
+                fields: Default::default(),
+                username_ref: None,
                 agent_description: "Fixture".into(),
                 take_over: false,
                 resolves: None,

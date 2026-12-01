@@ -18,15 +18,25 @@ pub enum Request {
     Browse {
         request: BrowseRequest,
     },
-    /// With `card_id`, Bloom fills that saved card. Without one, Bloom clicks
-    /// the merchant's pay button and the merchant charges the payment method
-    /// saved in the buyer's account there. `take_over` instead hands the
-    /// browser to the human (a login, a code, saved travelers) and buys
+    /// With `card_id`, Bloom fills that saved card. With `record_id`, Bloom
+    /// fills saved details or signs in with a saved login. Without either,
+    /// Bloom clicks the merchant's pay button and the merchant charges the
+    /// payment method saved in the buyer's account there. `take_over` instead
+    /// hands the browser to the human (a code, passport details) and buys
     /// nothing itself.
     Checkout {
         operation_id: String,
         #[serde(default)]
         card_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        record_id: Option<String>,
+        /// For saved details: each record field (`postal_code`, or
+        /// `born_on.day`) and the `element_ref` it goes into.
+        #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+        fields: std::collections::BTreeMap<String, String>,
+        /// For a login: the username box, when the page shows one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        username_ref: Option<String>,
         agent_description: String,
         #[serde(default)]
         take_over: bool,
@@ -53,7 +63,7 @@ pub enum Request {
 pub struct HistoryEntry {
     /// Unix seconds when the agent asked.
     pub created: u64,
-    /// `card`, `site` or `take_over`.
+    /// `card`, `site`, `take_over`, `record` (saved details) or `login`.
     pub kind: String,
     pub description: String,
     /// The shop's origin, when Bloom could read the page.
@@ -86,6 +96,9 @@ pub struct Status {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub view_url: Option<String>,
     pub filled_fields: Vec<String>,
+    /// Saved fields the page did not take; the agent completes them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unfilled_fields: Vec<String>,
     pub outcome: Option<Outcome>,
     /// Checkout could not hand the browser back, so shopping stays paused.
     #[serde(default, skip_serializing_if = "skip_false")]
@@ -114,6 +127,11 @@ pub enum PreparationReason {
     FieldsUnsupported,
     /// A frame that would receive the card is not a reviewed payment host.
     ReceivingOriginUnreviewed,
+    /// The page has no single visible password box (or username box) in the
+    /// top document.
+    LoginFieldsUnsupported,
+    /// The page is not the site the login was saved for.
+    LoginOriginMismatch,
 }
 
 impl std::fmt::Display for PreparationReason {
@@ -124,6 +142,8 @@ impl std::fmt::Display for PreparationReason {
             Self::ChargeTermsUnreadable => "charge_terms_unreadable",
             Self::FieldsUnsupported => "fields_unsupported",
             Self::ReceivingOriginUnreviewed => "receiving_origin_unreviewed",
+            Self::LoginFieldsUnsupported => "login_fields_unsupported",
+            Self::LoginOriginMismatch => "login_origin_mismatch",
         })
     }
 }
@@ -148,6 +168,12 @@ pub enum Refusal {
     /// `resolves` needs a take-over without a card, naming a finished card or
     /// site checkout whose result is unknown.
     NotResolvable,
+    /// `card_id`, `record_id` and `take_over` were combined.
+    OneAction,
+    /// A field mapping cannot be filled; `detail` names the ref or field.
+    FieldRefused {
+        detail: String,
+    },
 }
 
 impl std::fmt::Display for Refusal {
@@ -164,6 +190,13 @@ impl std::fmt::Display for Refusal {
             ),
             Self::NotResolvable => f.write_str(
                 "\"resolves\" needs a take-over without card_id, naming a card or site checkout whose result is unknown and whose private view is closed; read its status",
+            ),
+            Self::OneAction => f.write_str(
+                "Set at most one of card_id, record_id and take_over",
+            ),
+            Self::FieldRefused { detail } => write!(
+                f,
+                "{detail}. Snapshot again and map the field to a text box or list in the main page, or request a take-over"
             ),
         }
     }

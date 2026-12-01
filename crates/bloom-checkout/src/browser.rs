@@ -18,6 +18,8 @@ struct ElementRef {
     session: String,
     world: i64,
     index: usize,
+    /// In the top document, not a frame.
+    top: bool,
 }
 
 struct Tab {
@@ -252,6 +254,7 @@ impl Browser {
                             session: frame.session.clone(),
                             world: frame.world,
                             index,
+                            top: position == 0,
                         });
                         elements.push(element);
                     }
@@ -503,20 +506,70 @@ impl Browser {
     }
 
     pub(crate) async fn handoff(&self) -> Result<PrivateTab> {
+        Ok(self.handoff_with(&[]).await?.0)
+    }
+
+    /// Hands the tab to Checkout after resolving the agent's element refs
+    /// from its latest snapshot. Returns the top document's world and each
+    /// ref's index there; a ref in a frame or an older snapshot is refused
+    /// and shopping continues.
+    pub(crate) async fn handoff_with(
+        &self,
+        refs: &[String],
+    ) -> Result<(PrivateTab, Option<(i64, Vec<usize>)>)> {
         self.available()?;
         if self.revoked.swap(true, Ordering::SeqCst) {
             bail!("Checkout is already private");
         }
         let mut tab = self.tab.lock().await; // Drain the one in-flight command.
+        let bound = (|| {
+            let mut world = None;
+            let mut indexes = Vec::new();
+            for reference in refs {
+                let refused = |reason: &str| bloom_checkout_api::Refusal::FieldRefused {
+                    detail: format!("{reference} {reason}"),
+                };
+                let binding = reference
+                    .split_once(':')
+                    .filter(|(generation, _)| generation.parse() == Ok(tab.generation))
+                    .and_then(|(_, index)| tab.refs.get(index.parse::<usize>().ok()?))
+                    .ok_or_else(|| refused("is not in the latest snapshot"))?;
+                if !binding.top || binding.session != tab.session {
+                    return Err(refused("is inside a frame"));
+                }
+                world = Some(binding.world);
+                indexes.push(binding.index);
+            }
+            Ok(world.map(|world| (world, indexes)))
+        })();
+        let bound = match bound {
+            Ok(bound) => bound,
+            Err(error) => {
+                self.revoked.store(false, Ordering::SeqCst);
+                return Err(error.into());
+            }
+        };
         tab.refs.clear();
         tab.generation += 1;
-        Ok(PrivateTab {
-            cdp: self.cdp.clone(),
-            session: tab.session.clone(),
-            target: tab.target.clone(),
-            #[cfg(test)]
-            fixture_payment_hosts: self.fixture_payment_hosts,
-        })
+        Ok((
+            PrivateTab {
+                cdp: self.cdp.clone(),
+                session: tab.session.clone(),
+                target: tab.target.clone(),
+                #[cfg(test)]
+                fixture_payment_hosts: self.fixture_payment_hosts,
+            },
+            bound,
+        ))
+    }
+
+    /// Returns the same page to shopping after a fill whose values the agent
+    /// may read. Older element refs stay invalid.
+    pub(crate) async fn resume(&self) {
+        let mut tab = self.tab.lock().await;
+        tab.refs.clear();
+        tab.generation += 1;
+        self.revoked.store(false, Ordering::SeqCst);
     }
 
     #[cfg(test)]

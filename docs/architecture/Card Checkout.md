@@ -81,17 +81,28 @@ The approval page can also show entered fields and a screenshot of the order.
 Checkout omits both after saved traveler data is used, because the approval
 link is available to the agent. These aids are not bound to the approval.
 
-## Saved booking party
+## Saved details and logins
 
-Machine never fills saved travelers. A merchant page that holds a saved value
-can re-encode it into any text, so no filter on page output can keep it from
-the agent. The agent requests a take-over; the person chooses a saved traveler
-in the private view and approves that one fill, bound to the page's origin,
-document and field mapping. Payment for that page also happens in the private
-view. On handback Checkout discards the browsing context, so Machine never
-observes a page that held traveler data. No raw saved values are accepted
-from or returned to Machine. Duplicate passenger forms are not filled by
-guessing DOM order: discovery refuses them and the person types privately.
+Saved records (a person's details, or a login for one origin) are released
+in one of three ways. The approval page states which.
+
+| Released as | Fields | After the fill |
+|---|---|---|
+| Visible (`agent_visible`) | name, contact, birth date, address | The page is kept. Machine continues on it and can read the values. |
+| Hidden, submitted | login | Checkout types both fields and submits, then closes every page and keeps the cookies. Machine never sees the password and reopens the shop signed in. |
+| Hidden, private view | any person field, documents included | Person-started in the private view; the page is discarded on handback. |
+
+Visible fills exist because a shipping address changes the total, so it must
+be on the page before the payment approval, and no filter can hide a value
+once a page holds it. The agent names the element for each field from its
+snapshot; Checkout checks structure only (top document, a text box or list,
+not a password or card field, each element once) and fills with the private
+fill's code. Signer refuses document fields and logins for a visible fill, and
+releases a login only to the origin it was saved for. A password goes only
+into a visible `input[type=password]` in the top document of that origin.
+No raw saved values are accepted from Machine. In the private view, duplicate
+passenger forms are not filled by guessing DOM order: discovery refuses them
+and the person types privately.
 
 Phone fill derives a country and calling code from the approved international
 number. Area/local derivation accepts the library's hyphenated groups as well
@@ -152,8 +163,8 @@ capability, session secret and screenshots never appear in VFS. Approved
 active status includes a public `view_url` pointing to `/view`; it grants no
 access without that browser's existing origin-scoped session key. It is not reachable from another device.
 
-Takeover is for login, verification, saved-traveler entry or an unsupported
-field. Takeover buys nothing and releases no card; saved-card and site
+Takeover is for an unsaved login, verification, travel-document entry or an
+unsupported field. Takeover buys nothing and releases no card; saved-card and site
 payment need their separate approval for the exact merchant/total.
 
 ## Agent browsing and sign-ins
@@ -161,8 +172,8 @@ payment need their separate approval for the exact merchant/total.
 Machine may `click`, `type` and `select` on merchant pages, so the agent
 fills signup forms, chooses plans and options and builds the basket itself.
 Every session refuses three things: a control with payment wording, a card
-field and a password field. The person handles those in a take-over or an
-approved payment.
+field and a password field. The person handles those in a take-over, an
+approved payment, or an approved saved login.
 
 A take-over that sees password or one-time-code fields done closes by itself,
 unless the person already used a saved traveler or card there. It keeps the

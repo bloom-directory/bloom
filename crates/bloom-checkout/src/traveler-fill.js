@@ -62,8 +62,10 @@
       aliases=[value,value.padStart(2,'0')];
       if (mapping.part === 'month') aliases.push(new Intl.DateTimeFormat(document.documentElement.lang || 'en',{month:'long'}).format(new Date(2020,Number(value)-1,1)));
     }
-    if (['nationality','document_country'].includes(mapping.field)) {
+    if (['nationality','document_country','country'].includes(mapping.field)) {
       aliases.push(new Intl.DisplayNames([document.documentElement.lang || 'en'],{type:'region'}).of(value));
+      // A plain text box takes the country's name in the page's language.
+      if (mapping.field === 'country' && e.tagName !== 'SELECT' && !mapping.choice) value = aliases.at(-1);
     }
     if (mapping.field === 'gender') aliases.push(...(value === 'female' ? ['F','Femenino','Mujer'] : value === 'male' ? ['M','Masculino','Hombre'] : ['Unspecified','No especificado']));
     if (mapping.field === 'document_kind') aliases.push(...(value === 'passport' ? ['Passport','Pasaporte'] : ['National ID','DNI','Documento nacional']));
@@ -179,7 +181,7 @@
       const matches = [...e.options].filter(o=>!o.disabled && aliases.some(a=>normalize(a)===normalize(o.value) || normalize(a)===normalize(o.text)
         || (mapping.part === 'country' && normalize(a).length > 2
           && normalize(o.text).replace(/^\+?\d{1,3}\s+|\s*\(\+?\d{1,3}\)$/g,'') === normalize(a))));
-      if (matches.length !== 1) throw Error('Traveler choice needs private input');
+      if (matches.length !== 1) throw new Skip('no single matching option');
       Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype,'value').set.call(e,matches[0].value);
       e.dispatchEvent(new Event('input',{bubbles:true}));
     } else if (e.type === 'date') {

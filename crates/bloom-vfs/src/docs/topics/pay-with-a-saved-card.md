@@ -7,28 +7,30 @@ dates, documents or contact details in chat, shell or VFS. The person enters
 them only on Bloom's private ceremony page. Every ID you create below is a new
 64-character lowercase hex string.
 
-## Saved cards and travelers
+## Saved cards, details and logins
 
 - `cards/index.json` lists card IDs, labels, brands and last four digits. If
   it is empty, ask the person to add a card first: approvals use the passkey
   set up with the first card.
 - Add: write `cards/add.json` with `operation_id`, `card_id` and `label`.
   Delete: write `cards/delete.json` with `operation_id` and `card_id`.
-- `travelers/index.json` lists traveler IDs, labels and field categories only.
-  Save or replace: `travelers/save.json` with `operation_id`, `traveler_id`
-  and a public `label`. Delete: `travelers/delete.json`.
-- For each of these, read `<cards|travelers>/operations/<operation_id>/ceremony.json`
+- `saved/index.json` lists saved details (`kind` `person`: name, contact,
+  address, travel fields) and logins (`kind` `login`, with its `origin`):
+  IDs, labels and field names only. Save or replace: `saved/save.json` with
+  `operation_id`, `record_id`, `kind`, a public `label`, and for a login the
+  page's `origin`. Delete: `saved/delete.json`.
+- For each of these, read `<cards|saved>/operations/<operation_id>/ceremony.json`
   and send the person its URL.
 
-If the card passkey is lost, existing saved cards and travelers cannot be
+If the card passkey is lost, existing saved cards and details cannot be
 recovered or replaced with a new passkey. An administrator can reset them:
 stop the login's Triad services and their activation sockets, then move
 `cards.sqlite3` and any `cards.sqlite3-journal` out of the Signer state
 directory before restarting the services. On Linux that directory is
 `/var/lib/bloom/<login-uid>/signer/`; on macOS it is
 `/private/var/db/bloom/<login-uid>/signer/`. This permanently discards all
-saved cards and travelers. It does not remove `signer.db` or wallet keys. Add
-the cards and travelers again with a new passkey. Keep the old encrypted files
+saved cards and details. It does not remove `signer.db` or wallet keys. Add
+them again with a new passkey. Keep the old encrypted files
 only if the person may recover the old passkey; never move them while Signer
 is running.
 
@@ -54,12 +56,23 @@ label.
   clicking it. If a popup closes or downloads a file, shopping continues on the
   remaining page; take a new snapshot.
 
-## Travelers on a booking
+## Saved details and logins
 
-At a passenger, payer or contact form, request a take-over whose
-`agent_description` names the saved travelers to use. The person fills them
-in the private view and pays there with a saved card, since a handback
-discards the page; you never see the values.
+At an address, contact or passenger form, write a request with `record_id`
+and `fields`: each field name from the record (`postal_code`, or a part:
+`born_on.day`, `phone.area`) with the `element_ref` it belongs in. If shipping
+and billing forms both show, choose "same as delivery" first. The person
+approves with a fingerprint; Bloom fills the page and you continue on it and
+can read the values. `unfilled_fields` lists what the page did not take:
+complete those yourself.
+
+At a login page whose origin is listed, write a request with `record_id` and,
+if the page shows one, `username_ref`. Bloom types the password itself and
+you never see it. Afterwards shopping restarts on a blank page, signed in:
+reopen the shop. If the shop is not listed, ask the person once whether to
+save it (`saved/save.json` with the page's origin); otherwise use a take-over.
+
+Use a take-over for passport fields, codes and unlisted logins.
 
 ## Pay
 
@@ -89,7 +102,7 @@ take-over for that step; never bypass the guard.
 
 ## Blocks: take-over
 
-For a login, code, captcha or bot check, write a request with
+For a code, captcha, bot check or unsaved login, write a request with
 `"take_over": true` and an `agent_description` telling the person what to do.
 Send the ceremony URL. They work in Bloom's browser and click Done.
 Any interaction may charge a shop-saved method, so the result remains
@@ -103,7 +116,7 @@ in one take-over.
 If a shop needs a login to browse, say so in `agent_description`. Reopen the
 shop and recheck the basket.
 The first cardless take-over enrolls a passkey without requiring a saved card
-or traveler. Complete merchant interactions in that approved private session.
+or details. Complete merchant interactions in that approved private session.
 
 ## Results and recovery
 
@@ -112,6 +125,8 @@ bank charge.
 
 | State | Meaning and next step |
 | --- | --- |
+| `details_filled` | Saved details are on the page. Continue there. |
+| `signed_in` | The saved login worked. Reopen the shop. |
 | `booked`, `paid` | Merchant reported success. `outcome.order_id` is the code shown; for flights it is not proof of a ticket. |
 | `requested`, `preparing`, `awaiting_approval`, `release_started` | The request is in progress. Read status; do not submit another payment. |
 | `restart_cancelling` | Checkout restarted and is reconciling the old approval with Broker. Wait for a definite result; do not request another payment. Checkout remains unavailable while Broker cannot confirm the outcome. |
@@ -144,6 +159,10 @@ When preparation falls back to the person, `reason` says why:
   not state once. The person reviews privately.
 - `receiving_origin_unreviewed`: the card would go to an unreviewed host.
   The person pays privately, or choose another seller.
+- `login_fields_unsupported`: no single password box (or username box) on
+  the main page. Use a take-over.
+- `login_origin_mismatch`: the login was saved for another site. Open its
+  saved origin, or use a take-over.
 
 If the same reason repeats on an unchanged page, use a take-over.
 `failed_before_release` without `reason` means no approval was prepared, for

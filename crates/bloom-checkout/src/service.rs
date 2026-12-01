@@ -28,6 +28,7 @@ use tokio::{
 };
 
 pub use bloom_checkout_api::{HistoryEntry, Request, Status};
+mod record;
 mod saved;
 pub use saved::SavedAction;
 
@@ -350,10 +351,10 @@ pub struct CheckoutService {
 enum IntakeResponse {
     Saved {
         cards: Vec<bloom_signer_api::CardPublic>,
-        travelers: Vec<bloom_signer_api::TravelerPublic>,
+        records: Vec<bloom_signer_api::RecordPublic>,
     },
-    Traveler {
-        traveler: bloom_signer_api::TravelerPublic,
+    Record {
+        record: bloom_signer_api::RecordPublic,
     },
     Prepared {
         ceremony_url: String,
@@ -502,7 +503,12 @@ impl CheckoutService {
                     Some(CardOperationState::Succeeded) if kind == "card" => {
                         Some("disclosure_unknown")
                     }
-                    Some(CardOperationState::Succeeded) if kind == "traveler" => Some("expired"),
+                    // A fill released before the restart was never written.
+                    Some(CardOperationState::Succeeded)
+                        if matches!(kind.as_str(), "traveler" | "record") =>
+                    {
+                        Some("expired")
+                    }
                     Some(
                         CardOperationState::Succeeded
                         | CardOperationState::Cancelled
@@ -577,6 +583,9 @@ impl CheckoutService {
             Request::Checkout {
                 operation_id,
                 card_id,
+                record_id,
+                fields,
+                username_ref,
                 agent_description,
                 take_over,
                 resolves,
@@ -585,6 +594,31 @@ impl CheckoutService {
                     .map_err(|_| anyhow::anyhow!("Invalid operation ID"))?;
                 if agent_description.len() > 1024 {
                     bail!("Description exceeds limit");
+                }
+                if [card_id.is_some(), record_id.is_some(), take_over]
+                    .into_iter()
+                    .filter(|set| *set)
+                    .count()
+                    > 1
+                {
+                    return Err(Refusal::OneAction.into());
+                }
+                if let Some(record_id) = record_id {
+                    if resolves.is_some() {
+                        return Err(Refusal::NotResolvable.into());
+                    }
+                    return self
+                        .request_record(
+                            operation_id,
+                            record_id,
+                            fields,
+                            username_ref,
+                            agent_description,
+                        )
+                        .await;
+                }
+                if !fields.is_empty() || username_ref.is_some() {
+                    bail!("\"fields\" and \"username_ref\" need a record_id");
                 }
                 // Only the person can say an unknown payment did not go
                 // through, and only after looking. The approval page states
@@ -628,6 +662,7 @@ impl CheckoutService {
                     state: "requested".into(),
                     ceremony_url: None,
                     filled_fields: Vec::new(),
+                    unfilled_fields: vec![],
                     outcome: None,
                     paused: false,
                     reason: None,
@@ -828,6 +863,12 @@ impl CheckoutService {
                 }
             }
             Request::Cancel { operation_id } => {
+                if matches!(
+                    self.store.kind(&operation_id).as_deref(),
+                    Ok("record" | "login")
+                ) {
+                    return self.cancel_record(&operation_id).await;
+                }
                 let _gate = self.action_gate.lock().await;
                 self.require_saved_idle()?;
                 let mut private = self.private.lock().await;
@@ -2290,6 +2331,7 @@ mod tests {
             state: state.into(),
             ceremony_url: None,
             filled_fields: vec!["number".into()],
+            unfilled_fields: vec![],
             outcome: None,
             paused: false,
             reason: None,
@@ -2560,6 +2602,7 @@ mod tests {
                 state: "human_control".into(),
                 ceremony_url: None,
                 filled_fields: vec![],
+                unfilled_fields: vec![],
                 outcome: None,
                 paused: false,
                 reason: None,
@@ -2633,6 +2676,9 @@ mod tests {
                 .request(Request::Checkout {
                     operation_id: "f".repeat(64),
                     card_id: None,
+                    record_id: None,
+                    fields: Default::default(),
+                    username_ref: None,
                     agent_description: "Fixture".into(),
                     take_over: true,
                     resolves: None,
@@ -2698,6 +2744,9 @@ mod tests {
             .request(Request::Checkout {
                 operation_id: "e".repeat(64),
                 card_id: None,
+                record_id: None,
+                fields: Default::default(),
+                username_ref: None,
                 agent_description: "Check it".into(),
                 take_over: true,
                 resolves: Some(id.clone()),
@@ -2720,6 +2769,7 @@ mod tests {
                 state: "uncertain".into(),
                 ceremony_url: None,
                 filled_fields: vec![],
+                unfilled_fields: vec![],
                 outcome: None,
                 paused: false,
                 reason: None,
@@ -2763,6 +2813,7 @@ mod tests {
                 state: "human_control".into(),
                 ceremony_url: None,
                 filled_fields: vec![],
+                unfilled_fields: vec![],
                 outcome: None,
                 paused: false,
                 reason: None,
@@ -2829,6 +2880,7 @@ mod tests {
             state: "submitted".into(),
             ceremony_url: None,
             filled_fields: vec!["number".into(), "expiry".into(), "cvc".into()],
+            unfilled_fields: vec![],
             outcome: None,
             paused: false,
             reason: None,
@@ -2907,6 +2959,7 @@ mod tests {
             state: "submitted".into(),
             ceremony_url: None,
             filled_fields: vec!["number".into()],
+            unfilled_fields: vec![],
             outcome: None,
             paused: false,
             reason: None,
@@ -2996,6 +3049,7 @@ mod tests {
             state: "manual_required".into(),
             ceremony_url: None,
             filled_fields: vec![],
+            unfilled_fields: vec![],
             outcome: None,
             paused: false,
             reason: None,
@@ -3052,6 +3106,7 @@ mod tests {
                     state: "awaiting_approval".into(),
                     ceremony_url: Some("http://localhost/old".into()),
                     filled_fields: vec![],
+                    unfilled_fields: vec![],
                     outcome: None,
                     paused: false,
                     reason: None,
@@ -3092,6 +3147,7 @@ mod tests {
                         state: "awaiting_approval".into(),
                         ceremony_url: Some("http://localhost/old".into()),
                         filled_fields: vec![],
+                        unfilled_fields: vec![],
                         outcome: None,
                         paused: false,
                         reason: None,
@@ -3168,6 +3224,7 @@ mod tests {
                 state: "awaiting_approval".into(),
                 ceremony_url: None,
                 filled_fields: vec![],
+                unfilled_fields: vec![],
                 outcome: None,
                 paused: false,
                 reason: None,
@@ -3235,6 +3292,7 @@ mod tests {
             state: "submitted".into(),
             ceremony_url: None,
             filled_fields: vec![],
+            unfilled_fields: vec![],
             outcome: None,
             paused: false,
             reason: None,
@@ -3347,6 +3405,7 @@ mod tests {
             state: "manual_required".into(),
             ceremony_url: None,
             filled_fields: vec![],
+            unfilled_fields: vec![],
             outcome: None,
             paused: false,
             reason: None,
@@ -3403,6 +3462,7 @@ mod tests {
             state: "submitted".into(),
             ceremony_url: None,
             filled_fields: vec!["number".into(), "expiry".into(), "cvc".into()],
+            unfilled_fields: vec![],
             outcome: None,
             paused: false,
             reason: None,
@@ -3677,6 +3737,9 @@ mod tests {
             .request(Request::Checkout {
                 operation_id: "c".repeat(64),
                 card_id: Some("fixture-card".into()),
+                record_id: None,
+                fields: Default::default(),
+                username_ref: None,
                 agent_description: "Fixture".into(),
                 take_over: false,
                 resolves: None,
@@ -3702,6 +3765,7 @@ mod tests {
             state: "uncertain".into(),
             ceremony_url: None,
             filled_fields: vec![],
+            unfilled_fields: vec![],
             outcome: None,
             paused: false,
             reason: None,
@@ -3739,6 +3803,9 @@ mod tests {
         let request = Request::Checkout {
             operation_id: "b".repeat(64),
             card_id: None,
+            record_id: None,
+            fields: Default::default(),
+            username_ref: None,
             agent_description: "Fixture".into(),
             take_over: false,
             resolves: None,
@@ -3810,6 +3877,9 @@ mod tests {
             .request(Request::Checkout {
                 operation_id: id.clone(),
                 card_id: None,
+                record_id: None,
+                fields: Default::default(),
+                username_ref: None,
                 agent_description: "Fixture".into(),
                 take_over: true,
                 resolves: None,
@@ -3865,6 +3935,7 @@ mod tests {
                     state: "uncertain".into(),
                     ceremony_url: None,
                     filled_fields: vec![],
+                    unfilled_fields: vec![],
                     outcome: None,
                     paused: false,
                     reason: None,
@@ -3882,6 +3953,9 @@ mod tests {
             .request(Request::Checkout {
                 operation_id: "b".repeat(64),
                 card_id: None,
+                record_id: None,
+                fields: Default::default(),
+                username_ref: None,
                 agent_description: "Fixture again".into(),
                 take_over: false,
                 resolves: None,
@@ -3900,6 +3974,9 @@ mod tests {
             .request(Request::Checkout {
                 operation_id: "1".repeat(64),
                 card_id: None,
+                record_id: None,
+                fields: Default::default(),
+                username_ref: None,
                 agent_description: "It went through".into(),
                 take_over: false,
                 resolves: Some(prior.clone()),
@@ -3912,6 +3989,9 @@ mod tests {
             .request(Request::Checkout {
                 operation_id: "2".repeat(64),
                 card_id: None,
+                record_id: None,
+                fields: Default::default(),
+                username_ref: None,
                 agent_description: "It went through".into(),
                 take_over: true,
                 resolves: Some(prior.clone()),
@@ -3931,6 +4011,7 @@ mod tests {
                     state: "human_control".into(),
                     ceremony_url: None,
                     filled_fields: vec![],
+                    unfilled_fields: vec![],
                     outcome: None,
                     paused: false,
                     reason: None,
@@ -3976,6 +4057,9 @@ mod tests {
             .request(Request::Checkout {
                 operation_id: "c".repeat(64),
                 card_id: None,
+                record_id: None,
+                fields: Default::default(),
+                username_ref: None,
                 agent_description: "Fixture after resolve".into(),
                 take_over: false,
                 resolves: None,
@@ -3993,6 +4077,7 @@ mod tests {
                     state: "awaiting_approval".into(),
                     ceremony_url: None,
                     filled_fields: vec![],
+                    unfilled_fields: vec![],
                     outcome: None,
                     paused: false,
                     reason: None,
@@ -4006,6 +4091,9 @@ mod tests {
             .request(Request::Checkout {
                 operation_id: "4".repeat(64),
                 card_id: None,
+                record_id: None,
+                fields: Default::default(),
+                username_ref: None,
                 agent_description: "Check it".into(),
                 take_over: true,
                 resolves: Some(pending.clone()),
@@ -4031,6 +4119,7 @@ mod tests {
                 state: "filled".into(),
                 ceremony_url: None,
                 filled_fields: vec!["given_name".into()],
+                unfilled_fields: vec![],
                 outcome: None,
                 paused: false,
                 reason: None,
@@ -4096,6 +4185,7 @@ mod tests {
             state: "manual_required".into(),
             ceremony_url: None,
             filled_fields: Vec::new(),
+            unfilled_fields: vec![],
             outcome: None,
             paused: false,
             reason: None,
@@ -4414,6 +4504,7 @@ mod tests {
             state: "human_control".into(),
             ceremony_url: None,
             filled_fields: Vec::new(),
+            unfilled_fields: vec![],
             outcome: None,
             paused: false,
             reason: None,
@@ -4517,6 +4608,7 @@ mod tests {
                 state: state.into(),
                 ceremony_url: None,
                 filled_fields: vec![],
+                unfilled_fields: vec![],
                 outcome: None,
                 paused: true,
                 reason: None,
@@ -4554,6 +4646,7 @@ mod tests {
             state: "awaiting_approval".into(),
             ceremony_url: None,
             filled_fields: Vec::new(),
+            unfilled_fields: vec![],
             outcome: None,
             paused: false,
             reason: None,
@@ -4622,6 +4715,7 @@ mod tests {
             state: "submitted".into(),
             ceremony_url: None,
             filled_fields: vec!["number".into(), "expiry".into(), "cvc".into()],
+            unfilled_fields: vec![],
             outcome: None,
             paused: false,
             reason: None,

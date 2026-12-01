@@ -6,8 +6,8 @@ use crate::{
 use async_trait::async_trait;
 use bloom_broker_api::{
     CardAddRequest, CardDeleteRequest, MachineBrokerRequest as BrokerRequest,
-    MachineBrokerResponse as BrokerResponse, OperationId, OperationRequest, TravelerDeleteRequest,
-    TravelerSaveRequest,
+    MachineBrokerResponse as BrokerResponse, OperationId, OperationRequest, RecordDeleteRequest,
+    RecordSaveRequest,
 };
 use bloom_checkout_api::{BrowseRequest, Request};
 use bloom_machine_client::{MachineBrokerClient, checkout::CheckoutClient};
@@ -18,21 +18,21 @@ use std::path::PathBuf;
 pub struct CardsHandler {
     broker: Option<MachineBrokerClient>,
     root: PathBuf,
-    travelers: bool,
+    records: bool,
 }
 impl CardsHandler {
     pub fn new(broker: Option<MachineBrokerClient>, root: PathBuf) -> Self {
         Self {
             broker,
             root,
-            travelers: false,
+            records: false,
         }
     }
-    pub fn travelers(broker: Option<MachineBrokerClient>, root: PathBuf) -> Self {
+    pub fn records(broker: Option<MachineBrokerClient>, root: PathBuf) -> Self {
         Self {
             broker,
             root,
-            travelers: true,
+            records: true,
         }
     }
     async fn call(&self, request: BrokerRequest) -> Result<BrokerResponse, HandlerError> {
@@ -103,15 +103,15 @@ impl Handler for CardsHandler {
             .collect::<Vec<_>>();
         let s = segments.as_slice();
         match s {
-            [] | ["operations"] => Ok(Entry::dir(s.last().copied().unwrap_or(if self.travelers {
-                "travelers"
+            [] | ["operations"] => Ok(Entry::dir(s.last().copied().unwrap_or(if self.records {
+                "saved"
             } else {
                 "cards"
             }))),
             ["index.json"] => Ok(Entry::file("index.json")),
             ["delete.json"] => Ok(Entry::writable_file(s[0])),
-            ["save.json"] if self.travelers => Ok(Entry::writable_file(s[0])),
-            ["add.json"] if !self.travelers => Ok(Entry::writable_file(s[0])),
+            ["save.json"] if self.records => Ok(Entry::writable_file(s[0])),
+            ["add.json"] if !self.records => Ok(Entry::writable_file(s[0])),
             ["operations", id] => {
                 operation(id)?;
                 Ok(Entry::dir(id))
@@ -131,15 +131,15 @@ impl Handler for CardsHandler {
             .collect::<Vec<_>>();
         match segments.as_slice() {
             ["index.json"] => match self
-                .call(if self.travelers {
-                    BrokerRequest::TravelerList(bloom_broker_api::Empty {})
+                .call(if self.records {
+                    BrokerRequest::RecordList(bloom_broker_api::Empty {})
                 } else {
                     BrokerRequest::CardList(bloom_broker_api::Empty {})
                 })
                 .await?
             {
-                BrokerResponse::CardList(cards) if !self.travelers => safe_json(cards),
-                BrokerResponse::TravelerList(travelers) if self.travelers => safe_json(travelers),
+                BrokerResponse::CardList(cards) if !self.records => safe_json(cards),
+                BrokerResponse::RecordList(records) if self.records => safe_json(records),
                 _ => Err(HandlerError::backend("Invalid card listing")),
             },
             ["operations", id, "status.json"] => match self
@@ -165,25 +165,25 @@ impl Handler for CardsHandler {
             .map(String::as_str)
             .collect::<Vec<_>>();
         let (id, response) = match segments.as_slice() {
-            ["save.json"] if self.travelers => {
-                let request: TravelerSaveRequest = input(bytes)?;
+            ["save.json"] if self.records => {
+                let request: RecordSaveRequest = input(bytes)?;
                 let id = request.operation_id.to_string();
-                (id, self.call(BrokerRequest::TravelerSave(request)).await?)
+                (id, self.call(BrokerRequest::RecordSave(request)).await?)
             }
-            ["add.json"] if !self.travelers => {
+            ["add.json"] if !self.records => {
                 let request: CardAddRequest = input(bytes)?;
                 let id = request.operation_id.to_string();
                 (id, self.call(BrokerRequest::CardAdd(request)).await?)
             }
             ["delete.json"] => {
-                if self.travelers {
-                    let request: TravelerDeleteRequest = input(bytes)?;
+                if self.records {
+                    let request: RecordDeleteRequest = input(bytes)?;
                     let id = request.operation_id.to_string();
-                    let response = self.call(BrokerRequest::TravelerDelete(request)).await?;
-                    if let BrokerResponse::TravelerDelete(prepared) = response {
+                    let response = self.call(BrokerRequest::RecordDelete(request)).await?;
+                    if let BrokerResponse::RecordDelete(prepared) = response {
                         return record(&self.root, &id, &prepared);
                     }
-                    return Err(HandlerError::backend("Invalid traveler ceremony response"));
+                    return Err(HandlerError::backend("Invalid record ceremony response"));
                 }
                 let request: CardDeleteRequest = input(bytes)?;
                 let id = request.operation_id.to_string();
@@ -192,8 +192,8 @@ impl Handler for CardsHandler {
             _ => return Err(HandlerError::PermissionDenied),
         };
         let prepared = match response {
-            BrokerResponse::CardAdd(r) | BrokerResponse::CardDelete(r) if !self.travelers => r,
-            BrokerResponse::TravelerSave(r) if self.travelers => r,
+            BrokerResponse::CardAdd(r) | BrokerResponse::CardDelete(r) if !self.records => r,
+            BrokerResponse::RecordSave(r) if self.records => r,
             _ => return Err(HandlerError::backend("Invalid card ceremony response")),
         };
         record(&self.root, &id, &prepared)
@@ -207,7 +207,7 @@ impl Handler for CardsHandler {
         match segments.as_slice() {
             [] => Ok(vec![
                 Entry::file("index.json"),
-                Entry::writable_file(if self.travelers {
+                Entry::writable_file(if self.records {
                     "save.json"
                 } else {
                     "add.json"
@@ -253,6 +253,12 @@ impl CheckoutHandler {
 struct CheckoutInput {
     #[serde(default)]
     card_id: Option<String>,
+    #[serde(default)]
+    record_id: Option<String>,
+    #[serde(default)]
+    fields: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    username_ref: Option<String>,
     #[serde(default)]
     agent_description: String,
     #[serde(default)]
@@ -353,6 +359,9 @@ impl Handler for CheckoutHandler {
                     .call(Request::Checkout {
                         operation_id: (*id).into(),
                         card_id: request.card_id,
+                        record_id: request.record_id,
+                        fields: request.fields,
+                        username_ref: request.username_ref,
                         agent_description: request.agent_description,
                         take_over: request.take_over,
                         resolves: request.resolves,
