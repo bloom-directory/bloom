@@ -6028,24 +6028,40 @@ async fn render_wallet_paths(
         }
     }))
     .await;
+    let mut shown_policy_wallet: Option<&str> = None;
     for ((wallet, account, chains), held) in rows.iter().zip(held) {
         let Some(chains) = chains else {
             lines.push_str(account);
             continue;
         };
+        let show_policy = shown_policy_wallet != Some(wallet.as_str());
+        shown_policy_wallet = Some(wallet.as_str());
         let root = format!("wallets/{wallet}/{account}");
         let Some(held) = held else {
-            lines.push_str(&format!(
-                "- `{wallet}` account `{account}`: policy `wallets/{wallet}/policy.json`; balances `{root}/holdings.json`; outbox `{root}/chains/<chain>/outbox/` on {}\n",
-                chains.join(", ")
-            ));
+            if show_policy {
+                lines.push_str(&format!(
+                    "- `{wallet}` account `{account}`: policy `wallets/{wallet}/policy.json`; balances `{root}/holdings.json`; outbox `{root}/chains/<chain>/outbox/` on {}\n",
+                    chains.join(", ")
+                ));
+            } else {
+                lines.push_str(&format!(
+                    "- `{wallet}` account `{account}`: balances `{root}/holdings.json`; outbox `{root}/chains/<chain>/outbox/` on {}\n",
+                    chains.join(", ")
+                ));
+            }
             continue;
         };
         // Each funded chain with its balances and outbox, so the send
         // path is known without listing the tree.
-        lines.push_str(&format!(
-            "- `{wallet}` account `{account}` (policy `wallets/{wallet}/policy.json`, balances `{root}/holdings.json`):\n"
-        ));
+        if show_policy {
+            lines.push_str(&format!(
+                "- `{wallet}` account `{account}` (policy `wallets/{wallet}/policy.json`, balances `{root}/holdings.json`):\n"
+            ));
+        } else {
+            lines.push_str(&format!(
+                "- `{wallet}` account `{account}` (balances `{root}/holdings.json`):\n"
+            ));
+        }
         let (funded, empty): (Vec<&String>, Vec<&String>) = chains
             .iter()
             .partition(|chain| held.iter().any(|(on, _)| on == *chain));
