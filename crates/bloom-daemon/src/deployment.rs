@@ -217,6 +217,16 @@ impl Daemon {
                     approval = json!({"ceremony_url":state["ceremony_url"],"expires_ms":state["ceremony_expires_at_ms"],"reason":"cached ceremony; continue the same submission to reconcile approval"});
                 }
                 if method == "bloom_deploymentContinue" && entry.state == OutboxState::Pending {
+                    if entry
+                        .staged
+                        .execution_origin
+                        .as_ref()
+                        .is_some_and(|origin| origin != &bloom_proto::plan::ExecutionOrigin::default())
+                    {
+                        return Err(invalid(
+                            "entry is owned by a Petal and cannot be confirmed as a deployment",
+                        ));
+                    }
                     let policy = deployment_policy(
                         projection
                             .as_ref()

@@ -4638,7 +4638,7 @@ impl TxEngine {
                 .read_broadcast_attempt(entry, BroadcastAttemptKind::CancelReplacement)?
                 .is_some()
         {
-            return Err(TxEngineError::ApprovalDenied(
+            return Err(TxEngineError::ApprovalState(
                 "cancellation already submitted; reconcile it before confirming the transaction"
                     .into(),
             ));
@@ -4706,7 +4706,7 @@ impl TxEngine {
                 .read_broadcast_attempt(&entry, BroadcastAttemptKind::CancelReplacement)?
                 .is_some()
         {
-            return Err(TxEngineError::ApprovalDenied(
+            return Err(TxEngineError::ApprovalState(
                 "cancellation already submitted; reconcile it before replacing the transaction"
                     .into(),
             ));
@@ -7396,7 +7396,7 @@ mod tests {
             )
             .await
             .unwrap_err();
-        assert!(matches!(err, TxEngineError::ApprovalDenied(_)));
+        assert!(matches!(err, TxEngineError::ApprovalState(_)));
     }
 
     /// A Triad engine authorized to cancel, with an active approval, and a

@@ -1512,7 +1512,10 @@ name = "example"
         assert!(
             vfs.is_read_side_effecting(&VfsPath::parse("/petals/example/intents/alice/0").unwrap())
         );
-        for (name, contents) in [("README.md", b"# example".as_slice())] {
+        for (name, contents) in [
+            ("README.md", b"# example".as_slice()),
+            ("AGENTS.md", b"# example agents".as_slice()),
+        ] {
             let path = VfsPath::parse(&format!("/petals/example/{name}")).unwrap();
             // NFS uses this gate before rendering a file to determine its size.
             assert!(!vfs.is_read_side_effecting(&path));
@@ -1525,11 +1528,6 @@ name = "example"
                 Err(HandlerError::PermissionDenied)
             ));
         }
-        assert!(matches!(
-            vfs.lookup(&VfsPath::parse("/petals/example/AGENTS.md").unwrap())
-                .await,
-            Err(HandlerError::NotFound(_))
-        ));
         // Unresolved runtime route metadata cannot leak to repository documents.
         assert_eq!(
             router.cache_ttl(&VfsPath::parse("/example/intents/alice/0").unwrap()),
@@ -1618,7 +1616,7 @@ name = "example"
             .unwrap();
         assert!(app_entries.iter().any(|entry| entry.name == "hello.txt"));
         assert!(app_entries.iter().any(|entry| entry.name == "README.md"));
-        assert!(!app_entries.iter().any(|entry| entry.name == "AGENTS.md"));
+        assert!(app_entries.iter().any(|entry| entry.name == "AGENTS.md"));
 
         let readme = vfs
             .read(&VfsPath::parse("/petals/demo/README.md").unwrap())
@@ -1626,11 +1624,11 @@ name = "example"
             .unwrap();
         assert_eq!(readme, b"# demo");
 
-        assert!(
-            vfs.read(&VfsPath::parse("/petals/demo/AGENTS.md").unwrap())
-                .await
-                .is_err()
-        );
+        let agents = vfs
+            .read(&VfsPath::parse("/petals/demo/AGENTS.md").unwrap())
+            .await
+            .unwrap();
+        assert_eq!(agents, b"# demo agents");
 
         let readme_entry = vfs
             .lookup(&VfsPath::parse("/petals/demo/README.md").unwrap())

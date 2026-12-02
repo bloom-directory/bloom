@@ -36,7 +36,7 @@ use crate::{DispatchOp, DispatchRequest};
 /// hooks can use the validated, narrowed result after an async route lookup.
 const RUNTIME_METADATA_CACHE_CAPACITY: usize = 1024;
 
-pub(crate) const PETAL_DOCUMENT_NAMES: [&str; 1] = ["README.md"];
+pub(crate) const PETAL_DOCUMENT_NAMES: [&str; 2] = ["README.md", "AGENTS.md"];
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct RuntimeMetadataCacheKey {

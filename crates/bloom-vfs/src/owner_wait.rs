@@ -357,6 +357,13 @@ impl PetalApproval {
             "approved_retry_required" | "ready_to_commit" | "confirmed"
         )
     }
+
+    fn declined_or_expired(&self) -> bool {
+        matches!(
+            self.status.as_str(),
+            "cancelled" | "declined" | "denied" | "expired" | "revoked" | "rejected" | "failed"
+        )
+    }
 }
 
 async fn petal_approval(vfs: &Vfs, action: &str) -> Option<PetalApproval> {
@@ -445,8 +452,14 @@ async fn petal_write_refused(
     while !approval.as_ref().is_some_and(PetalApproval::approved) {
         if let Some(ended) = approval.as_ref().filter(|approval| !approval.awaiting()) {
             forget_petal_ask(path, bytes);
+            if ended.declined_or_expired() {
+                return Err(WriteError::Approval(format!(
+                    "{error} . That approval is {}: the owner declined it, or it expired. Tell the owner; write the same body again only if they want to retry, which asks them again.",
+                    ended.status
+                )));
+            }
             return Err(WriteError::Approval(format!(
-                "{error} . That approval is {}: the owner declined it, or it ended. Tell the owner; write the same body again only if they want to retry, which asks them again.",
+                "{error} . That approval is {}. Read the Petal status before retrying; do not assume it was declined.",
                 ended.status
             )));
         }
