@@ -39,8 +39,53 @@ pub struct Browser {
     revoked: AtomicBool,
     unusable: AtomicBool,
     private_traveler_used: AtomicBool,
+    /// Document numbers Bloom typed on the agent's page. Every reply to the
+    /// agent has them replaced, until Checkout stops.
+    hidden: std::sync::Mutex<Vec<zeroize::Zeroizing<String>>>,
     #[cfg(test)]
     fixture_payment_hosts: bool,
+}
+
+const HIDDEN: &str = "[hidden]";
+
+/// Replaces `secret` in `text`, also where the page wrote it with spaces,
+/// dots or dashes between its characters (`12.345.678`).
+fn hide(text: &str, secret: &[char]) -> Option<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let same = |a: char, b: char| a.eq_ignore_ascii_case(&b);
+    let (mut out, mut at, mut found) = (String::new(), 0, false);
+    while at < chars.len() {
+        let (mut end, mut matched) = (at, 0);
+        while matched < secret.len() && end < chars.len() {
+            if same(chars[end], secret[matched]) {
+                matched += 1;
+            } else if matched == 0 || !matches!(chars[end], ' ' | '.' | '-') {
+                break;
+            }
+            end += 1;
+        }
+        if matched == secret.len() {
+            out.push_str(HIDDEN);
+            (at, found) = (end, true);
+        } else {
+            out.push(chars[at]);
+            at += 1;
+        }
+    }
+    found.then_some(out)
+}
+
+fn hide_in(value: &mut Value, secret: &[char]) {
+    match value {
+        Value::String(text) => {
+            if let Some(hidden) = hide(text, secret) {
+                *text = hidden;
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(|v| hide_in(v, secret)),
+        Value::Object(fields) => fields.values_mut().for_each(|v| hide_in(v, secret)),
+        _ => {}
+    }
 }
 
 /// Private checkout access exists only after the public API has drained.
@@ -61,6 +106,20 @@ impl Browser {
 
     pub(crate) fn has_private_traveler_data(&self) -> bool {
         self.private_traveler_used.load(Ordering::SeqCst)
+    }
+
+    /// Keeps `value` out of everything the agent reads from now on. Short
+    /// values are refused: hiding them would blank ordinary page text.
+    pub(crate) fn hide_from_agent(&self, value: &str) -> Result<()> {
+        let value: String = value
+            .chars()
+            .filter(|c| !matches!(c, ' ' | '.' | '-'))
+            .collect();
+        if value.chars().count() < 6 {
+            bail!("Document number too short to hide from the agent");
+        }
+        self.hidden.lock().unwrap().push(value.into());
+        Ok(())
     }
 
     pub fn needs_restart(&self) -> bool {
@@ -145,10 +204,19 @@ impl Browser {
             revoked: AtomicBool::new(false),
             unusable: AtomicBool::new(false),
             private_traveler_used: AtomicBool::new(false),
+            hidden: Default::default(),
         }))
     }
 
-    pub async fn browse(&self, mut request: BrowseRequest) -> Result<Value> {
+    pub async fn browse(&self, request: BrowseRequest) -> Result<Value> {
+        let mut reply = self.browse_page(request).await?;
+        for secret in self.hidden.lock().unwrap().iter() {
+            hide_in(&mut reply, &secret.chars().collect::<Vec<_>>());
+        }
+        Ok(reply)
+    }
+
+    async fn browse_page(&self, mut request: BrowseRequest) -> Result<Value> {
         self.available()?;
         let mut tab = self.tab.lock().await;
         self.available()?;
@@ -864,6 +932,20 @@ mod tests {
             let parsed: bloom_checkout_api::Snapshot = serde_json::from_value(snapshot).unwrap();
             assert!(parsed.truncated && !parsed.elements.is_empty());
         }
+    }
+
+    #[test]
+    fn a_typed_document_number_is_hidden_however_the_page_writes_it() {
+        let secret: Vec<char> = "12345678".chars().collect();
+        let mut reply = json!({"url":"https://shop.example/?dni=12345678","text":"DNI 12.345.678, CUIT 20-12345678-3",
+            "elements":[{"role":"input","label":"DNI o CUIT","value":"12345678"},{"role":"input","label":"Phone","value":"1234567"}]});
+        hide_in(&mut reply, &secret);
+        assert_eq!(reply["url"], "https://shop.example/?dni=[hidden]");
+        assert_eq!(reply["text"], "DNI [hidden], CUIT 20-[hidden]-3");
+        assert_eq!(reply["elements"][0]["value"], "[hidden]");
+        assert_eq!(reply["elements"][1]["value"], "1234567");
+        assert_eq!(hide("Total $123.456,78", &secret), None);
+        assert_eq!(hide("ab12c", &['A', 'B', '1', '2', 'C', '9']), None);
     }
 
     #[test]

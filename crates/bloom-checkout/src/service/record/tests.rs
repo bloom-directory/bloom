@@ -251,6 +251,29 @@ async fn the_agent_maps_details_in_any_language_and_keeps_the_page() {
 }
 
 #[tokio::test]
+async fn a_document_number_is_typed_but_hidden_from_the_agent() {
+    let values = json!({"document_number":"SYN-12345678"});
+    let (f, approve) = fixture(FORM, person, values).await;
+    let fields = refs(&f.service, &[("document_number", "Etunimi")]).await;
+    request(&f.service, fields, None).await.unwrap();
+    approve.store(1, Ordering::SeqCst);
+    let status = settled(&f.service).await;
+    assert_eq!(status.state, "details_filled");
+    assert_eq!(status.filled_fields, ["document_number"]);
+    let snapshot = f
+        .service
+        .browser
+        .browse(BrowseRequest::Snapshot)
+        .await
+        .unwrap();
+    let text = snapshot.to_string();
+    assert!(
+        text.contains("[hidden]") && !text.contains("12345678"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
 async fn unsafe_or_stale_mappings_are_refused_and_shopping_continues() {
     let (f, _) = fixture(FORM, person, json!({})).await;
     let first = element(&f.service, "Etunimi").await;
@@ -313,7 +336,7 @@ async fn unsafe_or_stale_mappings_are_refused_and_shopping_continues() {
         .unwrap_err()
         .to_string();
     assert!(error.contains("mapped twice"), "{error}");
-    let passport = refs(&f.service, &[("document_number", "Etunimi")]).await;
+    let passport = refs(&f.service, &[("document_kind", "Etunimi")]).await;
     let error = request(&f.service, passport, None)
         .await
         .unwrap_err()
