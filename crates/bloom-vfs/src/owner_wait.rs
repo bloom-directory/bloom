@@ -445,8 +445,16 @@ async fn petal_write_refused(
     while !approval.as_ref().is_some_and(PetalApproval::approved) {
         if let Some(ended) = approval.as_ref().filter(|approval| !approval.awaiting()) {
             forget_petal_ask(path, bytes);
+            let detail = match ended.status.as_str() {
+                "cancelled" | "expired" | "revoked" | "failed" => {
+                    "the owner declined it, or it ended. Tell the owner; write the same body again only if they want to retry, which asks them again."
+                }
+                _ => {
+                    "its outcome is unknown (it may already have been used). Read the result before asking the owner again."
+                }
+            };
             return Err(WriteError::Approval(format!(
-                "{error} . That approval is {}: the owner declined it, or it ended. Tell the owner; write the same body again only if they want to retry, which asks them again.",
+                "{error} . That approval is {}: {detail}",
                 ended.status
             )));
         }
