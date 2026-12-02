@@ -14,7 +14,7 @@ send 0.25 ETH to 0x...
 {"kind":"raw","to":"0x...","data":"0x...","value":"0"}                  calldata you built
 ```
 
-`call` encodes args (structs as JSON arrays); `value` is wei.
+Prefer `call` over `raw` — `call` encodes args (structs as JSON arrays, 20-byte addresses left-padded for `bytes32`); `value` is wei.
 Multiple lines go under one approval in order (an approve, then the call that spends it); already-staged entries can be batched via `wallets/<wallet>/<n>/confirm-batch`.
 Swaps, loans, stakes and bridges are `approve` + `call` on the source chain (EVM chains share the account's address).
 Outbox `send.tx` signs only on-chain transactions (no permits or EIP-712 data); named-venue petals may sign venue payloads after owner approval.
