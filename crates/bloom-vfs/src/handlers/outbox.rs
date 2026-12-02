@@ -59,7 +59,7 @@ pub fn through_staging_petal(petal: &str) -> String {
 /// What to do with an entry `petal` staged but can no longer confirm.
 pub fn restage_through(petal: &str) -> String {
     format!(
-        "{petal} can no longer confirm this entry: it changed since staging, or the entry predates recorded routes. Write `cancel` to the entry's `confirm`, then restage through {petal} if the owner still wants it."
+        "{petal} can no longer confirm this entry: it is not installed, changed since staging, or the entry predates recorded routes. Write `cancel` to the entry's `confirm`; if {petal} is installed and the owner still wants it, restage through {petal}."
     )
 }
 
