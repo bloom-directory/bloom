@@ -51,8 +51,9 @@ const HOLDINGS_CHAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_se
 /// catalog lists hundreds of tokens on major chains, far too many reads for
 /// one file; this keeps each chain to a handful of `balanceOf` calls. Other
 /// tokens are read one at a time under `chains/<chain>/addresses/<a>/tokens/`.
-const HOLDINGS_SYMBOLS: [&str; 11] = [
-    "USDC", "USDC.e", "USDT", "USDT0", "DAI", "USDS", "pathUSD", "WETH", "wstETH", "WBTC", "cbBTC",
+const HOLDINGS_SYMBOLS: [&str; 12] = [
+    "USDC", "USDC.e", "USDT", "USDT0", "DAI", "USDS", "pathUSD", "WETH", "stETH", "wstETH", "WBTC",
+    "cbBTC",
 ];
 
 /// Token balance reads in flight per chain.
