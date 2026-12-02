@@ -113,6 +113,8 @@ const CONFIRM_BATCH_HELP: &str = "write the staged entries to send under one app
 const SEND_TX: &str = "send.tx";
 
 /// The outbox explains itself where it is used, so the root guide need not.
+/// Reading `send.tx` or `new.tx` returns the same README; a mount reports
+/// them empty (see `is_write_sink`).
 const OUTBOX_README: &str = "README.md";
 const EVM_OUTBOX_README: &str = include_str!("../../docs/outbox-evm.md");
 const SOLANA_OUTBOX_README: &str = include_str!("../../docs/outbox-solana.md");
@@ -572,8 +574,15 @@ impl WalletsHandler {
                 )
             }
             Err(error) => (
-                serde_json::json!({"status": "failed", "error": error}),
-                Err(HandlerError::backend(error)),
+                serde_json::json!({"status": "failed", "error": error.to_string()}),
+                Err(match error {
+                    bloom_tx::tx_engine::BatchConfirmError::Refused(error) => {
+                        HandlerError::Refused(error)
+                    }
+                    bloom_tx::tx_engine::BatchConfirmError::Failed(error) => {
+                        HandlerError::backend(error)
+                    }
+                }),
             ),
         };
         if let Some(fields) = status.as_object_mut() {
@@ -905,7 +914,8 @@ impl WalletsHandler {
         Ok(read)
     }
 
-    /// Fence batch confirmation to the selected account, as single-item controls do.
+    /// Fence batch confirmation to the selected account, as single-item
+    /// controls do, and refuse an entry its Petal must confirm.
     pub async fn require_outbox_account(
         &self,
         wallet: &str,
@@ -926,7 +936,7 @@ impl WalletsHandler {
                 "account {number}/outbox/{id}"
             )));
         }
-        Ok(())
+        self.require_direct_confirm_allowed(wallet, number, chain, id)
     }
 
     pub(super) async fn lookup_account(
@@ -1315,14 +1325,9 @@ impl WalletsHandler {
                 bodies.len()
             )));
         }
-        for (n, body) in bodies.iter().enumerate().filter(|_| bodies.len() > 1) {
-            bloom_tx::intent_parser::parse(body).map_err(|e| {
-                HandlerError::invalid(format!(
-                    "line {} of {}: {e}; nothing was staged",
-                    n + 1,
-                    bodies.len()
-                ))
-            })?;
+        if bodies.len() > 1 {
+            bloom_tx::intent_parser::validate_batch(&bodies)
+                .map_err(|e| HandlerError::invalid(format!("{e}; nothing was staged")))?;
         }
         for (n, body) in bodies.iter().enumerate() {
             match self.stage_from(wallet, chain, from, policy, body).await {
@@ -1626,7 +1631,9 @@ impl WalletsHandler {
         rest: &[String],
     ) -> Result<Vec<u8>, HandlerError> {
         match rest {
-            [leaf] if leaf == OUTBOX_README => Ok(EVM_OUTBOX_README.as_bytes().to_vec()),
+            [leaf] if leaf == OUTBOX_README || leaf == "new.tx" || leaf == SEND_TX => {
+                Ok(EVM_OUTBOX_README.as_bytes().to_vec())
+            }
             [state, id, fname] => {
                 let entry = self.evm_outbox_entry(wallet, family, chain, state, id)?;
                 if fname == APPROVAL_CHALLENGE {
@@ -1644,6 +1651,27 @@ impl WalletsHandler {
                 let mut file = open_regular_outbox_artifact(&entry.dir, fname)?;
                 let mut bytes = Vec::new();
                 std::io::Read::read_to_end(&mut file, &mut bytes)?;
+                // The stored plan says to write this entry's `confirm`, which
+                // refuses an entry its Petal must confirm.
+                let petal = (fname == "plan.md")
+                    .then(|| self.confirming_petal(&entry))
+                    .flatten();
+                if let Some((petal, can_confirm)) = &petal {
+                    let section = b"\n## Confirm\n";
+                    if let Some(at) = bytes.windows(section.len()).position(|w| w == section) {
+                        bytes.truncate(at + 1);
+                    }
+                    let control = format!(
+                        "wallets/{wallet}/{number}/chains/{chain}/outbox/pending/{id}/confirm"
+                    );
+                    bytes.extend_from_slice(
+                        format!(
+                            "\n## Confirm\n\n{}\n",
+                            crate::handlers::outbox::confirm_through(petal, *can_confirm, &control)
+                        )
+                        .as_bytes(),
+                    );
+                }
                 // A write can only fail with an error code on a mount, so the
                 // plan says where the owner approves once they were asked.
                 let mut link = None;
@@ -1682,11 +1710,18 @@ impl WalletsHandler {
                         .as_bytes(),
                     );
                 } else if let Some(link) = link {
+                    let retry = match &petal {
+                        Some((petal, _)) => format!(
+                            "Once they have approved, confirm again {}.",
+                            crate::handlers::outbox::through_staging_petal(petal)
+                        ),
+                        None => {
+                            "Write `y` to `confirm` again: it sends once they have approved.".into()
+                        }
+                    };
                     bytes.extend_from_slice(
-                        format!(
-                            "\n## Approval\n\nThe owner was asked: {link}\nWrite `y` to `confirm` again: it sends once they have approved.\n"
-                        )
-                        .as_bytes(),
+                        format!("\n## Approval\n\nThe owner was asked: {link}\n{retry}\n")
+                            .as_bytes(),
                     );
                 }
                 Ok(bytes)
@@ -2185,7 +2220,9 @@ impl WalletsHandler {
         rest: &[String],
     ) -> Result<Vec<u8>, HandlerError> {
         match rest {
-            [leaf] if leaf == OUTBOX_README => Ok(SOLANA_OUTBOX_README.as_bytes().to_vec()),
+            [leaf] if leaf == OUTBOX_README || leaf == "new.tx" || leaf == SEND_TX => {
+                Ok(SOLANA_OUTBOX_README.as_bytes().to_vec())
+            }
             [state, id, fname] => {
                 if !is_public_solana_outbox_artifact(fname) {
                     return Err(HandlerError::not_found(fname));
@@ -2822,7 +2859,7 @@ fn evm_approval_challenge(
     entry: &bloom_tx::outbox::OutboxEntry,
     signing: &serde_json::Value,
     outbox: &str,
-    installed: &dyn Fn(&str) -> Option<String>,
+    installed: &dyn Fn(&str) -> Option<(String, bool)>,
 ) -> Result<serde_json::Value, HandlerError> {
     use sha2::Digest as _;
     let mut staged = entry.staged.clone();
@@ -3011,7 +3048,7 @@ fn approval_next_step(
             if direct {
                 "Show ceremony_url to the owner. Write retry_body to retry_path right away, without waiting for their reply: it waits for their approval and sends. It starts no new ceremony. Stop when ceremony_expires_at_ms passes and tell the owner.".into()
             } else {
-                format!("Give ceremony_url to the owner. As soon as they approve, {retry}. Retrying earlier is safe: it starts no new ceremony and reports the approval as still pending.")
+                format!("Give ceremony_url to the owner. As soon as they approve, {retry}. Until then a retry only reports the approval as still pending. If the owner declines, this state becomes cancelled; at ceremony_expires_at_ms it becomes expired. Either way, stop and tell the owner.")
             },
         ),
         S::Active => (
@@ -3028,7 +3065,7 @@ fn approval_next_step(
         ),
         S::Cancelled => (
             "cancelled",
-            format!("This approval was cancelled unused. Ask the owner whether to retry; if so, {retry}, which starts over or says why it cannot."),
+            format!("The owner declined this approval, or Bloom cancelled it. Tell the owner. Writing it again only reports the decline: a confirm also discards the staged transaction; a cancel or fee replacement asks the owner again on the write after that, if they want it ({retry})."),
         ),
         S::Orphaned | S::Revoked | S::Failed => (
             "refused",
@@ -3329,7 +3366,7 @@ mod tests {
             })),
         );
         let signing = serde_json::json!({ "action_id": "42161:buy:confirm" });
-        let installed = |petal: &str| (petal == "pendle").then(|| "ab".repeat(32));
+        let installed = |petal: &str| (petal == "pendle").then(|| ("ab".repeat(32), true));
         let mut challenge = evm_approval_challenge(&petal, &signing, root, &installed).unwrap();
         assert!(challenge.get("retry_path").is_none(), "{challenge}");
         assert!(challenge.get("retry_body").is_none(), "{challenge}");
@@ -3350,9 +3387,9 @@ mod tests {
                 "petal_version": "v1-package"
             })),
         );
-        let upgraded = |_: &str| Some("cd".repeat(32));
+        let upgraded = |_: &str| Some(("cd".repeat(32), true));
         for (entry, installed) in [
-            (&petal, &upgraded as &dyn Fn(&str) -> Option<String>),
+            (&petal, &upgraded as &dyn Fn(&str) -> Option<(String, bool)>),
             (&legacy, &installed),
         ] {
             let mut challenge = evm_approval_challenge(entry, &signing, root, installed).unwrap();
@@ -3365,17 +3402,29 @@ mod tests {
             );
         }
 
-        // An entry staged directly through the wallet outbox keeps its control.
+        // An entry staged directly through the wallet outbox keeps its
+        // control, and so does one a Petal staged but does not confirm.
         let direct = staged("send", None);
-        let signing = serde_json::json!({ "action_id": "42161:send:confirm" });
-        let mut challenge = evm_approval_challenge(&direct, &signing, root, &|_| None).unwrap();
-        assert_eq!(
-            challenge["retry_path"],
-            format!("{root}/pending/send/confirm")
+        let safe = staged(
+            "deploy",
+            Some(serde_json::json!({
+                "petal_id": "petal:safe", "petal_digest": "ef".repeat(32),
+                "petal_version": "v1-package", "route_id": "r000001"
+            })),
         );
-        assert!(challenge.get("staged_by").is_none());
-        let next = active(&mut challenge);
-        assert!(next.contains("write retry_body to retry_path"), "{next}");
+        let stages_only = |petal: &str| (petal == "safe").then(|| ("ef".repeat(32), false));
+        for (entry, id) in [(&direct, "send"), (&safe, "deploy")] {
+            let signing = serde_json::json!({ "action_id": format!("42161:{id}:confirm") });
+            let mut challenge =
+                evm_approval_challenge(entry, &signing, root, &stages_only).unwrap();
+            assert_eq!(
+                challenge["retry_path"],
+                format!("{root}/pending/{id}/confirm")
+            );
+            assert!(challenge.get("staged_by").is_none(), "{challenge}");
+            let next = active(&mut challenge);
+            assert!(next.contains("write retry_body to retry_path"), "{next}");
+        }
     }
 
     #[test]

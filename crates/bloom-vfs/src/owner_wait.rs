@@ -181,6 +181,7 @@ pub async fn write(
                     entries.push(format!("{chain}:{id}"));
                 }
                 let url = url.and_then(|doc| doc["ceremony_url"].as_str().map(str::to_owned));
+                let outbox = outbox_dir(path);
                 // Staging is not a failure: answer with what will be signed,
                 // so the caller need not read each plan before confirming.
                 // Nothing is sent, so it is never reported as `Sent`.
@@ -188,7 +189,7 @@ pub async fn write(
                     let plans = staged_plans(vfs, path, &entries).await;
                     return Ok(Written::ApprovalPending {
                         text: format!(
-                            "{plans}Staged; owner approval{staged}: {url} . Write y to pending/{id}/confirm: it waits for their approval, then sends."
+                            "{plans}Staged; owner approval{staged}: {url} . Write y to {outbox}/pending/{id}/confirm: it waits for their approval, then sends."
                         ),
                         id,
                         ceremony_url: url.clone(),
@@ -196,12 +197,22 @@ pub async fn write(
                 }
                 Err(match url {
                     Some(url) => WriteError::Approval(format!(
-                        "permission denied: owner approval required{staged}: {url} . Write y to pending/{id}/confirm: it waits for their approval, then sends."
+                        "permission denied: owner approval required{staged}: {url} . Write y to {outbox}/pending/{id}/confirm: it waits for their approval, then sends."
                     )),
                     None => HandlerError::ApprovalPending(challenge).into(),
                 })
             }
-            written => Ok(written.map(|()| Written::Done)?),
+            // A mount cannot wait or show the text, so it keeps the error.
+            Err(error) if report && is_petal(path) => {
+                petal_write_refused(vfs, path, bytes, error, report_by - REPORT_WAIT, cancelled)
+                    .await
+            }
+            written => {
+                if is_petal(path) {
+                    forget_petal_ask(path, bytes);
+                }
+                Ok(written.map(|()| Written::Done)?)
+            }
         };
     };
     // The batch the latest `confirm-batch` shows, if this entry is in it:
@@ -276,6 +287,248 @@ pub async fn write(
         .map_or(Written::Done, Written::Sent))
 }
 
+fn is_petal(path: &VfsPath) -> bool {
+    path.segments().first().is_some_and(|root| root == "petals")
+}
+
+/// The action id of a Petal refusal that says only that the owner has not
+/// approved yet; `None` for any other refusal. Petals word it differently:
+/// `approval required for exchange: {"action_id":…}`, `approval required for
+/// derive_agent_key: {"operation_id":…}`, `APPROVAL_PENDING action_id=…`,
+/// `Sealed Approval required for action …`, or `… approve it, then retry the
+/// exact write: {"action_id":…}`. A refusal without an id, such as a signing
+/// denial, never waits.
+fn petal_pending_action(error: &HandlerError) -> Option<String> {
+    let message = match error {
+        HandlerError::Backend(message) if message.contains("APPROVAL_PENDING") => message,
+        HandlerError::Denied(message) | HandlerError::Invalid(message) => {
+            let lower = message.to_ascii_lowercase();
+            [
+                "approval_pending",
+                "approval required",
+                "retry the exact write",
+            ]
+            .iter()
+            .any(|asks| lower.contains(asks))
+            .then_some(message)?
+        }
+        _ => return None,
+    };
+    [
+        "\"action_id\":\"",
+        "\"operation_id\":\"",
+        "action_id=",
+        "for action ",
+    ]
+    .iter()
+    .find_map(|marker| {
+        let id: String = message
+            .split_once(marker)?
+            .1
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            .collect();
+        (!id.is_empty()).then_some(id)
+    })
+}
+
+/// Bloom's record of a Petal action's approval: its status and, while the
+/// owner can act on it, the link. Guests see only the id, so the link is
+/// looked up here: an exact signing request, a policy update the Petal's
+/// package waits on, or a Petal key request (whose status is not live).
+#[derive(Default)]
+struct PetalApproval {
+    status: String,
+    url: Option<String>,
+}
+
+impl PetalApproval {
+    /// Bloom reports this approval live, and it is still with the owner.
+    fn awaiting(&self) -> bool {
+        matches!(
+            self.status.as_str(),
+            "awaiting_owner_approval" | "prepared" | "awaiting_custody" | "prepare_pending"
+        )
+    }
+
+    fn approved(&self) -> bool {
+        matches!(
+            self.status.as_str(),
+            "approved_retry_required" | "ready_to_commit" | "confirmed"
+        )
+    }
+}
+
+async fn petal_approval(vfs: &Vfs, action: &str) -> Option<PetalApproval> {
+    let read = |path: String| async move {
+        let raw = vfs.read(&VfsPath::parse(&path).ok()?).await.ok()?;
+        serde_json::from_slice::<Value>(&raw).ok()
+    };
+    let found = |doc: &Value| PetalApproval {
+        status: doc["status"].as_str().unwrap_or_default().to_owned(),
+        url: doc["ceremony_url"].as_str().map(str::to_owned),
+    };
+    if let Some(doc) = read(format!("/petal-signing-requests/{action}.json")).await {
+        return Some(found(&doc));
+    }
+    for wallet in vfs
+        .list(&VfsPath::parse("/wallets").ok()?)
+        .await
+        .unwrap_or_default()
+    {
+        for state in ["pending", "confirmed", "failed"] {
+            let status = format!(
+                "/wallets/{}/policy-updates/{state}/{action}/status.json",
+                wallet.name
+            );
+            if let Some(doc) = read(status).await {
+                return Some(found(&doc));
+            }
+        }
+    }
+    for record in vfs
+        .list(&VfsPath::parse("/petal-key-requests").ok()?)
+        .await
+        .ok()?
+    {
+        if let Some(doc) = read(format!("/petal-key-requests/{}", record.name)).await
+            && doc["scope"]["custody_operation_id"] == action
+        {
+            return Some(PetalApproval {
+                status: "key_request".into(),
+                ..found(&doc)
+            });
+        }
+    }
+    None
+}
+
+/// Answer a Petal write the owner has not approved yet: with the link, and
+/// whether writing the same body again waits for them.
+fn ask_owner(error: &HandlerError, approval: Option<&PetalApproval>) -> WriteError {
+    let link = approval
+        .and_then(|approval| approval.url.as_deref())
+        .map(|url| format!(" Owner approval link: {url} ."))
+        .unwrap_or_default();
+    let next = if approval.is_some_and(PetalApproval::awaiting) {
+        "Tell the owner, then write the same body again: it waits for their approval, then sends."
+    } else {
+        "Tell the owner; once they approve, write the same body again."
+    };
+    WriteError::Approval(format!("{error} .{link} {next}"))
+}
+
+/// A Petal write the owner must approve answers with an action id. The first
+/// time it answers at once, so the caller can tell the owner. The same write
+/// again waits while Bloom reports that approval live, then writes once: it is
+/// never repeated before then, since a Petal may rebuild its request on each
+/// write. A decline or expiry is reported; any other refusal is returned.
+async fn petal_write_refused(
+    vfs: &Vfs,
+    path: &VfsPath,
+    bytes: &[u8],
+    error: HandlerError,
+    deadline: tokio::time::Instant,
+    cancelled: Cancelled<'_>,
+) -> Result<Written, WriteError> {
+    let Some(action) = petal_pending_action(&error) else {
+        forget_petal_ask(path, bytes);
+        return Err(error.into());
+    };
+    let mut approval = petal_approval(vfs, &action).await;
+    if first_petal_ask(path, bytes, &action)
+        || !approval.as_ref().is_some_and(PetalApproval::awaiting)
+    {
+        return Err(ask_owner(&error, approval.as_ref()));
+    }
+    // A read that fails mid-wait (Broker busy, say) keeps waiting.
+    while !approval.as_ref().is_some_and(PetalApproval::approved) {
+        if let Some(ended) = approval.as_ref().filter(|approval| !approval.awaiting()) {
+            forget_petal_ask(path, bytes);
+            let detail = match ended.status.as_str() {
+                "cancelled" | "expired" | "revoked" | "failed" => {
+                    "the owner declined it, or it ended. Tell the owner; write the same body again only if they want to retry, which asks them again."
+                }
+                _ => {
+                    "its outcome is unknown (it may already have been used). Read the result before asking the owner again."
+                }
+            };
+            return Err(WriteError::Approval(format!(
+                "{error} . That approval is {}: {detail}",
+                ended.status
+            )));
+        }
+        if cancelled() || tokio::time::Instant::now() + BATCH_APPROVAL_POLL >= deadline {
+            return Err(WriteError::Approval(format!(
+                "{error} . The owner has not approved it yet: tell them, then write the same body again; it waits for their approval, then sends."
+            )));
+        }
+        tokio::time::sleep(BATCH_APPROVAL_POLL).await;
+        approval = petal_approval(vfs, &action).await.or(approval);
+    }
+    // Approved: write once. On first use Polymarket answers that it retired
+    // the policy approval's id, then asks for the action's own approval.
+    let mut again = vfs.write(path, bytes).await;
+    if again
+        .as_ref()
+        .is_err_and(|error| error.to_string().contains("was retired"))
+    {
+        again = vfs.write(path, bytes).await;
+    }
+    let again = match again {
+        Ok(()) => {
+            forget_petal_ask(path, bytes);
+            return Ok(Written::Done);
+        }
+        Err(again) => again,
+    };
+    match petal_pending_action(&again) {
+        Some(id) if id != action => {
+            first_petal_ask(path, bytes, &id);
+            Err(ask_owner(&again, petal_approval(vfs, &id).await.as_ref()))
+        }
+        _ => {
+            forget_petal_ask(path, bytes);
+            Err(again.into())
+        }
+    }
+}
+
+/// The action each Petal request last answered "approval required" for, so a
+/// repeat for that action waits and a new action is announced at once.
+type AskedKey = (String, Vec<u8>);
+static PETAL_ASKED: std::sync::Mutex<Vec<(AskedKey, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// Whether this Petal request has not been asked for `action` yet; records it.
+fn first_petal_ask(path: &VfsPath, bytes: &[u8], action: &str) -> bool {
+    let key = (path.to_string_path(), bytes.to_vec());
+    let mut asked = PETAL_ASKED.lock().unwrap_or_else(|e| e.into_inner());
+    if asked.iter().any(|(k, a)| *k == key && a == action) {
+        return false;
+    }
+    asked.retain(|(k, _)| *k != key);
+    if asked.len() >= 32 {
+        asked.remove(0);
+    }
+    asked.push((key, action.to_owned()));
+    true
+}
+
+/// The request ended (sent, or refused for another reason): the next one asks at once.
+fn forget_petal_ask(path: &VfsPath, bytes: &[u8]) {
+    let key = (path.to_string_path(), bytes.to_vec());
+    let mut asked = PETAL_ASKED.lock().unwrap_or_else(|e| e.into_inner());
+    asked.retain(|(k, _)| *k != key);
+}
+
+/// The full path of the outbox a write went to, without a leading `/`, as
+/// AGENTS.md writes paths: an agent that runs `bloom vfs` from the root
+/// confirms with it as given.
+fn outbox_dir(path: &VfsPath) -> String {
+    let segments = path.segments();
+    segments[..segments.len().saturating_sub(1)].join("/")
+}
+
 /// Write `new.tx` and reply with the entry it staged, up to its confirm
 /// instructions, and how to ask the owner. The entry's ID is captured with
 /// the write: `latest` is whatever was staged last, which another writer
@@ -302,10 +555,15 @@ async fn staged_reply(vfs: &Vfs, path: &VfsPath, bytes: &[u8]) -> Result<Written
         return Ok(Written::Done);
     };
     let plans = staged_plans(vfs, path, &[format!("{chain}:{id}")]).await;
+    let outbox = outbox_dir(path);
     Ok(Written::Staged(format!(
-        "{plans}Staged, not yet asked. Write y to pending/{id}/confirm: it answers with the owner's approval link."
+        "{plans}Staged, not yet asked. Write y to {outbox}/pending/{id}/confirm: it answers with the owner's approval link."
     )))
 }
+
+/// plan.md lines a staging reply leaves out; the agent never acts on them.
+/// `Data: N bytes` stays: it is the only line that shows a call carries calldata.
+const PLAN_DETAIL: [&str; 4] = ["Wallet:", "From:", "Nonce:", "Gas:"];
 
 /// Each staged `chain:id` entry's `plan.md`, up to its confirm instructions.
 async fn staged_plans(vfs: &Vfs, path: &VfsPath, entries: &[String]) -> String {
@@ -321,7 +579,14 @@ async fn staged_plans(vfs: &Vfs, path: &VfsPath, entries: &[String]) -> String {
         if let Ok(raw) = vfs.read(&plan).await {
             let text = String::from_utf8_lossy(&raw);
             let shown = text.split("\n## Confirm").next().unwrap_or_default();
-            plans.push_str(shown.trim_end());
+            // The reply carries what the agent checks: target, action, value and policy.
+            // Signing details (sender, nonce, gas) and an empty `Data:` stay in plan.md.
+            let shown: Vec<&str> = shown
+                .lines()
+                .filter(|line| !PLAN_DETAIL.iter().any(|label| line.starts_with(label)))
+                .filter(|line| !(line.starts_with("Data:") && line.ends_with("(none)")))
+                .collect();
+            plans.push_str(shown.join("\n").trim_end());
             plans.push_str("\n\n");
         }
     }
@@ -509,8 +774,10 @@ async fn await_batch(
             || cancelled()
             || tokio::time::Instant::now() >= deadline
         {
+            let confirm = path.to_string_path();
+            let confirm = confirm.trim_start_matches('/');
             return Err(WriteError::Approval(format!(
-                "permission denied: owner approval required: {url} . Write y to confirm-batch: it waits for their approval, then sends."
+                "permission denied: owner approval required: {url} . Write y to {confirm}: it waits for their approval, then sends."
             )));
         }
         // Each attempt is an audited request, so poll less often than a
@@ -614,6 +881,9 @@ async fn await_approval(
                     result => Ok(result?),
                 };
             }
+            // A decline: the write reports it and discards a staged entry,
+            // so the caller is never invited to ask again for a dead one.
+            "cancelled" => return Ok(vfs.write(path, bytes).await?),
             "awaiting_ceremony" | "unknown" => retried_active = false,
             state => {
                 let next = challenge["next"].as_str().unwrap_or_default();
@@ -996,7 +1266,8 @@ mod tests {
                     br#"{"ceremony_url":"http://localhost/c/1"}"#.to_vec()
                 }
                 "/w/0/chains/base/outbox/pending/tx-1/plan.md" => {
-                    b"# Staged tx tx-1\n\nTo: 0xabc\n\n## Confirm\nWrite y\n".to_vec()
+                    // Signing details the reply leaves out (PLAN_DETAIL) around the line it keeps.
+                    b"# Staged tx tx-1\n\nFrom: 0xowner\nTo: 0xabc\nNonce: 1\nGas: limit=1\nData: (none)\n\n## Confirm\nWrite y\n".to_vec()
                 }
                 other => return Err(HandlerError::not_found(other)),
             })
@@ -1006,6 +1277,247 @@ mod tests {
                 "wallets/w/0/chains/base/outbox/pending/tx-1/approval_challenge.json".into(),
             ))
         }
+    }
+
+    /// Answers each write in turn: an action id asks for approval, "" sends,
+    /// "retired" is Polymarket's retired hint and "fail" any other error.
+    /// Past the end it repeats the last answer.
+    #[derive(Default)]
+    struct PendingPetal {
+        writes: std::sync::atomic::AtomicUsize,
+        answers: Vec<&'static str>,
+    }
+
+    #[async_trait::async_trait]
+    impl Handler for PendingPetal {
+        async fn lookup(&self, p: &VfsPath) -> Result<Entry, HandlerError> {
+            Ok(Entry::file(p.segments().last().unwrap()))
+        }
+        async fn write(&self, _p: &VfsPath, _data: &[u8]) -> Result<(), HandlerError> {
+            let n = self
+                .writes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(match self.answers[n.min(self.answers.len() - 1)] {
+                "" => return Ok(()),
+                "retired" => HandlerError::Invalid(
+                    "host rejected the stored approval hint; it was retired, retry the exact write"
+                        .into(),
+                ),
+                "fail" => HandlerError::Backend("rpc timeout".into()),
+                id if n.is_multiple_of(2) => HandlerError::Denied(format!(
+                    r#"approval required for exchange: {{"action_id":"{id}","expires_ms":9}}"#
+                )),
+                id => HandlerError::Invalid(format!(
+                    "Sealed Approval required for action {id}; open the owner-visible Bloom \
+                     status, approve it, then retry the exact write"
+                )),
+            })
+        }
+    }
+
+    /// Bloom's approval records, mounted at `petal-signing-requests` and
+    /// `wallets`: each read of an id gives its next status (then the last).
+    /// Ids starting `p` are policy updates; `k` has no record.
+    #[derive(Default)]
+    struct Approvals(std::sync::Mutex<std::collections::HashMap<&'static str, Vec<&'static str>>>);
+
+    #[async_trait::async_trait]
+    impl Handler for Approvals {
+        async fn lookup(&self, p: &VfsPath) -> Result<Entry, HandlerError> {
+            Ok(Entry::file(p.segments().last().unwrap()))
+        }
+        async fn list(&self, _p: &VfsPath) -> Result<Vec<Entry>, HandlerError> {
+            Ok(vec![Entry::dir("main")])
+        }
+        async fn read(&self, p: &VfsPath) -> Result<Vec<u8>, HandlerError> {
+            let id = match p.segments() {
+                [file] if !file.starts_with('p') => file.trim_end_matches(".json"),
+                [_, _, state, id, _] if state == "pending" && id.starts_with('p') => id,
+                _ => return Err(HandlerError::not_found(p.to_string_path())),
+            };
+            let mut statuses = self.0.lock().unwrap();
+            let Some(seq) = statuses.get_mut(id) else {
+                return Err(HandlerError::not_found(p.to_string_path()));
+            };
+            let status = if seq.len() > 1 { seq.remove(0) } else { seq[0] };
+            Ok(serde_json::to_vec(&serde_json::json!({
+                "status": status,
+                "ceremony_url": format!("http://localhost/c/{id}"),
+            }))
+            .unwrap())
+        }
+    }
+
+    /// A Petal write the owner must approve answers at once with the link, so
+    /// the caller can tell the owner. The same write again waits while Bloom
+    /// reports that approval live, without writing, then writes once.
+    #[tokio::test]
+    async fn a_petal_write_waits_for_the_owner() {
+        let path =
+            VfsPath::parse("/petals/hyperliquid/mainnet/exchange/main/0/order.json").unwrap();
+        let setup = |answers: &[&'static str], statuses: &[(&'static str, &'static str)]| {
+            let petal = Arc::new(PendingPetal {
+                answers: answers.to_vec(),
+                ..Default::default()
+            });
+            let approvals = Arc::new(Approvals::default());
+            for (id, seq) in statuses {
+                approvals
+                    .0
+                    .lock()
+                    .unwrap()
+                    .insert(id, seq.split(',').collect());
+            }
+            let vfs = Vfs::builder()
+                .mount("petals", petal.clone())
+                .mount("petal-signing-requests", approvals.clone())
+                .mount("wallets", approvals)
+                .build();
+            (vfs, petal)
+        };
+        let wait = Duration::from_secs(10);
+        let ask = |vfs: &Vfs, body: &'static [u8]| {
+            let (vfs, path) = (vfs.clone(), path.clone());
+            async move { write(&vfs, &path, body, wait, &|| false, true).await }
+        };
+        let asks_at_once = |vfs: &Vfs, body: &'static [u8], says: &'static str| {
+            let asked = ask(vfs, body);
+            async move {
+                let started = tokio::time::Instant::now();
+                let Err(WriteError::Approval(message)) = asked.await else {
+                    panic!("an unapproved Petal write must ask the owner");
+                };
+                assert!(started.elapsed() < BATCH_APPROVAL_POLL, "{message}");
+                assert!(message.contains(says), "{message}");
+                message
+            }
+        };
+        let waits = "Tell the owner, then write the same body again: it waits";
+
+        // The repeat polls the approval without writing, then writes once.
+        let (vfs, petal) = setup(
+            &["a1", "a1", ""],
+            &[(
+                "a1",
+                "awaiting_owner_approval,awaiting_owner_approval,awaiting_owner_approval,approved_retry_required",
+            )],
+        );
+        asks_at_once(&vfs, b"1", "Owner approval link: http://localhost/c/a1").await;
+        assert_eq!(ask(&vfs, b"1").await.ok(), Some(Written::Done));
+        assert_eq!(petal.writes.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+        // A decline is reported, and the next write asks again at once.
+        let (vfs, _) = setup(
+            &["a2"],
+            &[(
+                "a2",
+                "awaiting_owner_approval,awaiting_owner_approval,cancelled",
+            )],
+        );
+        asks_at_once(&vfs, b"2", waits).await;
+        let Err(WriteError::Approval(declined)) = ask(&vfs, b"2").await else {
+            panic!("a declined Petal approval must be reported");
+        };
+        assert!(
+            declined.contains("is cancelled: the owner declined"),
+            "{declined}"
+        );
+        asks_at_once(&vfs, b"2", "Tell the owner").await;
+
+        // Polymarket's first use: once the policy update is approved, the
+        // retired hint is written past and the action's own approval asked for.
+        let (vfs, _) = setup(
+            &["p1", "p1", "retired", "r1"],
+            &[
+                ("p1", "awaiting_custody,awaiting_custody,ready_to_commit"),
+                ("r1", "awaiting_owner_approval"),
+            ],
+        );
+        asks_at_once(&vfs, b"3", "http://localhost/c/p1").await;
+        let Err(WriteError::Approval(message)) = ask(&vfs, b"3").await else {
+            panic!("the action's own approval must be asked for");
+        };
+        assert!(
+            message.contains("action r1") && message.contains("http://localhost/c/r1"),
+            "{message}"
+        );
+
+        // Any other answer after approval ends the wait with that answer.
+        let (vfs, _) = setup(
+            &["a3", "a3", "fail"],
+            &[(
+                "a3",
+                "awaiting_owner_approval,awaiting_owner_approval,approved_retry_required",
+            )],
+        );
+        asks_at_once(&vfs, b"4", waits).await;
+        let Err(WriteError::Handler(HandlerError::Backend(_))) = ask(&vfs, b"4").await else {
+            panic!("another refusal is returned as it is");
+        };
+
+        // Sent on the repeat's first write: the same action later asks again.
+        let (vfs, _) = setup(&["a4", "", "a4"], &[("a4", "awaiting_owner_approval")]);
+        asks_at_once(&vfs, b"5", waits).await;
+        assert_eq!(ask(&vfs, b"5").await.ok(), Some(Written::Done));
+        asks_at_once(&vfs, b"5", waits).await;
+
+        // An action Bloom cannot report live never waits.
+        let (vfs, _) = setup(&["k1"], &[]);
+        asks_at_once(&vfs, b"6", "once they approve").await;
+        asks_at_once(&vfs, b"6", "once they approve").await;
+
+        // Not approved before the wait ends.
+        let (vfs, _) = setup(&["a5"], &[("a5", "awaiting_owner_approval")]);
+        asks_at_once(&vfs, b"7", waits).await;
+        let Err(WriteError::Approval(message)) =
+            write(&vfs, &path, b"7", Duration::ZERO, &|| false, true).await
+        else {
+            panic!("an unapproved Petal write must say it waits");
+        };
+        assert!(message.contains("has not approved it yet"), "{message}");
+
+        // A mount keeps the Petal's error and records nothing.
+        let (vfs, _) = setup(&["a6", ""], &[("a6", "awaiting_owner_approval")]);
+        let Err(WriteError::Handler(HandlerError::Denied(_))) =
+            write(&vfs, &path, b"8", wait, &|| false, false).await
+        else {
+            panic!("a mount must get the Petal's own error");
+        };
+        assert_eq!(
+            write(&vfs, &path, b"8", wait, &|| false, false).await.ok(),
+            Some(Written::Done)
+        );
+
+        let action = |error| petal_pending_action(&error);
+        assert_eq!(
+            action(HandlerError::Backend(
+                "APPROVAL_PENDING action_id=act_1 ceremony_url=http://localhost/c/1".into()
+            )),
+            Some("act_1".into())
+        );
+        assert_eq!(
+            action(HandlerError::Denied(
+                "review the Relay route and required minimum output, approve it, then retry the exact write: {\"action_id\":\"act_2\"}".into()
+            )),
+            Some("act_2".into())
+        );
+        // Hyperliquid's agent key and Pump.fun's key name an operation.
+        assert_eq!(
+            action(HandlerError::Denied(
+                r#"approval required for derive_agent_key: {"operation_id":"op-3","scope_digest":"d","session":"s"}"#.into()
+            )),
+            Some("op-3".into())
+        );
+        // Polymarket's signing denial and retired hint name no action: not a wait.
+        for refusal in [
+            "signing denied: the owner may have rejected the ceremony, the Broker may be \
+             unavailable, or an earlier attempt signed but failed afterwards and its \
+             single-use approval is spent (wait up to 5 minutes, then retry the exact write)",
+            "host rejected the stored approval hint; it was retired, retry the exact write",
+        ] {
+            assert_eq!(action(HandlerError::Invalid(refusal.into())), None);
+        }
+        assert_eq!(action(HandlerError::Backend("rpc timeout".into())), None);
     }
 
     /// Staging answers with the plan and the link instead of an error, so the
@@ -1024,7 +1536,7 @@ mod tests {
                 id: "tx-1".into(),
                 ceremony_url: "http://localhost/c/1".into(),
                 text: "# Staged tx tx-1\n\nTo: 0xabc\n\nStaged; owner approval: http://localhost/c/1 . \
-                 Write y to pending/tx-1/confirm: it waits for their approval, then sends."
+                 Write y to wallets/w/0/chains/base/outbox/pending/tx-1/confirm: it waits for their approval, then sends."
                     .into(),
             })
         );
@@ -1050,7 +1562,8 @@ mod tests {
             async fn read(&self, p: &VfsPath) -> Result<Vec<u8>, HandlerError> {
                 match p.to_string_path().as_str() {
                     "/w/0/chains/base/outbox/pending/tx-1/plan.md" => {
-                        Ok(b"# Staged tx tx-1\n\nTo: 0xabc\n\n## Confirm\nWrite y\n".to_vec())
+                        // A call's calldata line stays in the reply.
+                        Ok(b"# Staged tx tx-1\n\nTo: 0xabc\nData: 4 bytes\n\n## Confirm\nWrite y\n".to_vec())
                     }
                     other => Err(HandlerError::not_found(other)),
                 }
@@ -1066,8 +1579,8 @@ mod tests {
         assert_eq!(
             staged.ok(),
             Some(Written::Staged(
-                "# Staged tx tx-1\n\nTo: 0xabc\n\nStaged, not yet asked. Write y to \
-                 pending/tx-1/confirm: it answers with the owner's approval link."
+                "# Staged tx tx-1\n\nTo: 0xabc\nData: 4 bytes\n\nStaged, not yet asked. Write y to \
+                 wallets/w/0/chains/base/outbox/pending/tx-1/confirm: it answers with the owner's approval link."
                     .into()
             ))
         );
@@ -1129,7 +1642,7 @@ mod tests {
         wallet.resume.notify_one();
         let reply = |id: &str| {
             Some(Written::Staged(format!(
-                "# Staged tx {id}\n\nStaged, not yet asked. Write y to pending/{id}/confirm: \
+                "# Staged tx {id}\n\nStaged, not yet asked. Write y to wallets/w/0/chains/base/outbox/pending/{id}/confirm: \
                  it answers with the owner's approval link."
             )))
         };
