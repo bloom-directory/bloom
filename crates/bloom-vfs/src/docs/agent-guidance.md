@@ -2,7 +2,7 @@
 
 You propose; the owner approves on a Broker page; Bloom signs and sends.
 Use `bloom vfs cat|ls <path>` and `bloom vfs write <path> '<body>'` (this is `/AGENTS.md`).
-`next.md` (below, under Next Actions) already lists wallets, addresses, balances, and `send.tx` paths; act directly without listing `/`, `wallets/`, or `outbox/`. Read `docs/` or `policy.json` only after an error or when asked to change policy.
+`next.md` (below, under Next Actions) already lists wallets, addresses, balances, and `send.tx` paths; act directly without listing `/`, `wallets/`, or `outbox/`. Read `docs/` only after an error.
 
 Write a body to `send.tx` under `wallets/<wallet>/<n>/chains/<chain>/outbox/`, in one of these forms (no header/comment lines):
 
@@ -30,6 +30,6 @@ On a mount: read `latest/plan.md`, write `y` to `latest/confirm`, read `latest/r
 - Show the human the approval link unchanged and say what you asked for. Confirm in the same turn so it waits for them.
 - A Petal write that needs the owner's approval answers at once with their link: give it to them, then write the same body again as the answer says.
 - Refusals (`Operation not permitted`, `policy denied`, or `the owner declined` / cancelled approval) are final. Do not change policy, switch accounts or switch interfaces to bypass them. If a router/contract you chose is refused, use one for the same action allowed by `wallets/<wallet>/policy.json`; never change a payee.
-- Only change `wallets/<wallet>/policy.json` when the owner asks (`{"add_destinations":[{"chain":"<chain>","destination":"0x..."}]}`).
+- Only change `wallets/<wallet>/policy.json` when the owner asks (`{"add_destinations":[{"chain":"<chain>","destination":"0x..."}]}`): write once for the approval link, then write the same body again to apply.
 - On an error, read the result before retrying; never re-stage while an outcome is pending or unknown.
 - Report partial or failed runs as failures, naming unfinished steps.
