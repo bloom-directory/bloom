@@ -208,10 +208,13 @@ pub async fn write(
                     .await
             }
             written => {
-                if is_petal(path) {
-                    forget_petal_ask(path, bytes);
-                }
-                Ok(written.map(|()| Written::Done)?)
+                let was_asked = is_petal(path) && forget_petal_ask(path, bytes);
+                written?;
+                Ok(if report && was_asked {
+                    Written::Sent("Approved by owner; write completed.".into())
+                } else {
+                    Written::Done
+                })
             }
         };
     };
@@ -478,7 +481,7 @@ async fn petal_write_refused(
     let again = match again {
         Ok(()) => {
             forget_petal_ask(path, bytes);
-            return Ok(Written::Done);
+            return Ok(Written::Sent("Approved by owner; write completed.".into()));
         }
         Err(again) => again,
     };
@@ -515,10 +518,13 @@ fn first_petal_ask(path: &VfsPath, bytes: &[u8], action: &str) -> bool {
 }
 
 /// The request ended (sent, or refused for another reason): the next one asks at once.
-fn forget_petal_ask(path: &VfsPath, bytes: &[u8]) {
+/// Returns true when this `(path, bytes)` had been asked for owner approval.
+fn forget_petal_ask(path: &VfsPath, bytes: &[u8]) -> bool {
     let key = (path.to_string_path(), bytes.to_vec());
     let mut asked = PETAL_ASKED.lock().unwrap_or_else(|e| e.into_inner());
+    let before = asked.len();
     asked.retain(|(k, _)| *k != key);
+    asked.len() != before
 }
 
 /// The full path of the outbox a write went to, without a leading `/`, as
@@ -976,7 +982,10 @@ static POLICY_ASKED: std::sync::Mutex<Vec<(AskedKey, String)>> = std::sync::Mute
 fn last_policy_ask(path: &VfsPath, bytes: &[u8]) -> Option<String> {
     let key = (path.to_string_path(), bytes.to_vec());
     let asked = POLICY_ASKED.lock().unwrap_or_else(|e| e.into_inner());
-    asked.iter().find(|(k, _)| *k == key).map(|(_, a)| a.clone())
+    asked
+        .iter()
+        .find(|(k, _)| *k == key)
+        .map(|(_, a)| a.clone())
 }
 
 fn record_policy_ask(path: &VfsPath, bytes: &[u8], action: &str) {
@@ -1466,7 +1475,10 @@ mod tests {
             )],
         );
         asks_at_once(&vfs, b"1", "Owner approval link: http://localhost/c/a1").await;
-        assert_eq!(ask(&vfs, b"1").await.ok(), Some(Written::Done));
+        assert_eq!(
+            ask(&vfs, b"1").await.ok(),
+            Some(Written::Sent("Approved by owner; write completed.".into()))
+        );
         assert_eq!(petal.writes.load(std::sync::atomic::Ordering::SeqCst), 3);
 
         // A decline is reported, and the next write asks again at once.
@@ -1521,7 +1533,10 @@ mod tests {
         // Sent on the repeat's first write: the same action later asks again.
         let (vfs, _) = setup(&["a4", "", "a4"], &[("a4", "awaiting_owner_approval")]);
         asks_at_once(&vfs, b"5", waits).await;
-        assert_eq!(ask(&vfs, b"5").await.ok(), Some(Written::Done));
+        assert_eq!(
+            ask(&vfs, b"5").await.ok(),
+            Some(Written::Sent("Approved by owner; write completed.".into()))
+        );
         asks_at_once(&vfs, b"5", waits).await;
 
         // An action Bloom cannot report live never waits.
