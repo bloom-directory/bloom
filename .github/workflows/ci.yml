@@ -374,8 +374,8 @@ jobs:
       github.ref_name == 'triad-architecture'
     uses: ./.github/workflows/macos-unix-conformance.yml
     with:
-      broker_ref: c91ec5968e9a00138d51edd997a75807287bed06
-      signer_ref: b3b97e5c111aea6b6a641b501c2adeb69a40dcc8
+      broker_ref: 301afaf468d3e1bc1103544136fee7e572a0b1b0
+      signer_ref: d873bf7667e1a2ed12cd9597aedaea2fe0705462
 
   linux_w0_isolation:
     name: Linux W0 principal and socket isolation

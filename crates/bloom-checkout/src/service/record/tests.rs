@@ -274,6 +274,30 @@ async fn a_document_number_is_typed_but_hidden_from_the_agent() {
 }
 
 #[tokio::test]
+async fn an_item_is_typed_but_hidden_from_the_agent() {
+    let item =
+        |_: &str| json!({"record_id":"me","kind":"item","label":"Tax ID","fields":["value"]});
+    let (f, approve) = fixture(FORM, item, json!({"value":"20-30405060-7"})).await;
+    let fields = refs(&f.service, &[("value", "Etunimi")]).await;
+    request(&f.service, fields, None).await.unwrap();
+    approve.store(1, Ordering::SeqCst);
+    let status = settled(&f.service).await;
+    assert_eq!(status.state, "details_filled");
+    assert_eq!(status.filled_fields, ["value"]);
+    let text = f
+        .service
+        .browser
+        .browse(BrowseRequest::Snapshot)
+        .await
+        .unwrap()
+        .to_string();
+    assert!(
+        text.contains("[hidden]") && !text.contains("30405060"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
 async fn unsafe_or_stale_mappings_are_refused_and_shopping_continues() {
     let (f, _) = fixture(FORM, person, json!({})).await;
     let first = element(&f.service, "Etunimi").await;

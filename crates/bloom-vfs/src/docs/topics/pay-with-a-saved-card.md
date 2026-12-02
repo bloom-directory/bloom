@@ -66,9 +66,13 @@ and billing forms both show, choose "same as delivery" first. The person
 approves with a fingerprint; Bloom fills the page and you continue on it and
 can read the values. `unfilled_fields` lists what the page did not take:
 complete those yourself.
-A form that asks for an ID number (DNI, CUIT, passport number) takes
-`document_number` the same way. You never see it: snapshots show `[hidden]`
-in its place. Never ask the person for it.
+An item (`kind` `item`) is one named value the person saved, such as a tax
+ID: map its only field, `value`, to the `element_ref`. A person's
+`document_number` (passport or ID number) maps the same way. You never see
+either: snapshots show `[hidden]` in their place. Never ask the person to
+tell you such a value. If the form needs one that is not saved, write
+`saved/save.json` with `kind` `item`, a short `record_id` and a clear
+`label`; the person types only that value.
 
 At a login page whose origin is listed, write a request with `record_id` and,
 if the page shows one, `username_ref`. Bloom types the password itself and

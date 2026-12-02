@@ -23,7 +23,7 @@ serde_json.workspace = true
 tokio.workspace = true
 url.workspace = true
 zeroize.workspace = true
-bloom-signer-api = { git = "https://github.com/bloom-directory/bloom-signer.git", rev = "b3b97e5c111aea6b6a641b501c2adeb69a40dcc8" }
+bloom-signer-api = { git = "https://github.com/bloom-directory/bloom-signer.git", rev = "d873bf7667e1a2ed12cd9597aedaea2fe0705462" }
 hpke = { version = "0.14", default-features = false, features = ["alloc", "getrandom", "x25519", "chacha"] }
 rusqlite.workspace = true
 phonenumber = "0.3"
