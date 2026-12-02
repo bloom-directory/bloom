@@ -414,9 +414,9 @@ fn ask_owner(error: &HandlerError, approval: Option<&PetalApproval>) -> WriteErr
         .map(|url| format!(" Owner approval link: {url} ."))
         .unwrap_or_default();
     let next = if approval.is_some_and(PetalApproval::awaiting) {
-        "Tell the owner, then write the same body again: it waits for their approval, then sends."
+        "Write the same body again: it waits for their approval, then sends."
     } else {
-        "Tell the owner; once they approve, write the same body again."
+        "Once the owner approves, write the same body again."
     };
     WriteError::Approval(format!("{error} .{link} {next}"))
 }
@@ -1464,7 +1464,7 @@ mod tests {
                 message
             }
         };
-        let waits = "Tell the owner, then write the same body again: it waits";
+        let waits = "Write the same body again: it waits";
 
         // The repeat polls the approval without writing, then writes once.
         let (vfs, petal) = setup(
@@ -1497,7 +1497,7 @@ mod tests {
             declined.contains("is cancelled: the owner declined"),
             "{declined}"
         );
-        asks_at_once(&vfs, b"2", "Tell the owner").await;
+        asks_at_once(&vfs, b"2", "write the same body again").await;
 
         // Polymarket's first use: once the policy update is approved, the
         // retired hint is written past and the action's own approval asked for.
@@ -1541,8 +1541,8 @@ mod tests {
 
         // An action Bloom cannot report live never waits.
         let (vfs, _) = setup(&["k1"], &[]);
-        asks_at_once(&vfs, b"6", "once they approve").await;
-        asks_at_once(&vfs, b"6", "once they approve").await;
+        asks_at_once(&vfs, b"6", "Once the owner approves").await;
+        asks_at_once(&vfs, b"6", "Once the owner approves").await;
 
         // Not approved before the wait ends.
         let (vfs, _) = setup(&["a5"], &[("a5", "awaiting_owner_approval")]);
