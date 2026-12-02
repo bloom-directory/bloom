@@ -58,7 +58,24 @@ fn input<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, HandlerError
         return Err(HandlerError::invalid("Checkout input exceeds limit"));
     }
     serde_json::from_slice(bytes).map_err(|_| {
-        HandlerError::invalid("Invalid public checkout request; never include card details")
+        // A random hex ID starts with a digit more often than not; say so.
+        let bad_id = serde_json::from_slice::<serde_json::Value>(bytes)
+            .ok()
+            .and_then(|value| {
+                ["card_id", "record_id"].into_iter().find(|name| {
+                    value[name]
+                        .as_str()
+                        .is_some_and(|id| bloom_broker_api::Token::new(id).is_err())
+                })
+            });
+        match bad_id {
+            Some(name) => HandlerError::invalid(format!(
+                "{name} must start with a lowercase letter, then use a-z, 0-9, '.', '_' or '-', 64 characters at most"
+            )),
+            None => HandlerError::invalid(
+                "Invalid public checkout request; never include card details",
+            ),
+        }
     })
 }
 fn operation(id: &str) -> Result<OperationId, HandlerError> {
@@ -419,6 +436,32 @@ impl Handler for CheckoutHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A hex ID that starts with a digit is refused by name, not as a card leak.
+    #[test]
+    fn an_id_that_starts_with_a_digit_is_named_in_the_refusal() {
+        let op = "a".repeat(64);
+        let refusal = |id: &str| {
+            let body = format!(
+                r#"{{"operation_id":"{op}","record_id":"{id}","kind":"person","label":"Home"}}"#
+            );
+            input::<RecordSaveRequest>(body.as_bytes())
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        };
+        assert!(refusal("home").is_ok());
+        assert!(refusal(&"b".repeat(64)).is_ok());
+        let error = refusal(&"1".repeat(64)).unwrap_err();
+        assert!(
+            error.contains("record_id must start with a lowercase letter"),
+            "{error}"
+        );
+        let error = input::<RecordSaveRequest>(b"{}")
+            .map(|_| ())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("never include card details"), "{error}");
+    }
 
     /// Lookup, list, read and write agree on every operation path.
     #[tokio::test]
