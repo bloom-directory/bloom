@@ -408,28 +408,11 @@ pub fn parse(input: &str) -> Result<RawIntent, ParseError> {
     loose.into_raw()
 }
 
-/// Validate every body in a multi-line batch before staging any of them, and
-/// reject mixing `send ...` shell lines with JSON `send` objects in one write.
+/// Validate every body in a multi-line batch before staging any of them.
 pub fn validate_batch(bodies: &[&str]) -> Result<(), ParseError> {
-    let mut has_shell_send = false;
-    let mut has_json_send = false;
     for (n, body) in bodies.iter().enumerate() {
-        let intent = parse(body)
+        parse(body)
             .map_err(|e| ParseError::Invalid(format!("line {} of {}: {e}", n + 1, bodies.len())))?;
-        if matches!(intent.body, RawIntentBody::Send { .. }) {
-            let trimmed = body.trim_start();
-            if trimmed.starts_with("send ") {
-                has_shell_send = true;
-            } else if trimmed.starts_with('{') {
-                has_json_send = true;
-            }
-        }
-    }
-    if has_shell_send && has_json_send {
-        return Err(ParseError::Invalid(
-            "cannot mix 'send ...' and JSON send forms in one write; use one send form for the whole write"
-                .into(),
-        ));
     }
     Ok(())
 }
@@ -981,21 +964,11 @@ usd_value_hint = "42.5""#,
     }
 
     #[test]
-    fn batch_rejects_mixed_shell_and_json_send() {
-        let input = "send 1000 USDC to 0x70997970C51812dc3A010C7d01b50e0d17dc79C8\n{\"kind\":\"send\",\"to\":\"0x70997970c51812dc3a010c7d01b50e0d17dc79c8\",\"token\":\"usdc\",\"amount\":\"1000\"}";
-        let parts = bodies(input);
-        assert_eq!(parts.len(), 2);
-        let err = validate_batch(&parts).unwrap_err();
-        assert!(matches!(err, ParseError::Invalid(_)), "{err}");
-        assert!(err.to_string().contains("cannot mix"), "{err}");
-        assert!(!err.to_string().contains("duplicate"), "{err}");
-
+    fn batch_allows_mixed_shell_and_json_send() {
         let distinct = "send 100 USDC to 0x1111111111111111111111111111111111111111\n{\"kind\":\"send\",\"to\":\"0x2222222222222222222222222222222222222222\",\"token\":\"USDC\",\"amount\":\"100\"}";
         let parts = bodies(distinct);
-        let err = validate_batch(&parts).unwrap_err();
-        assert!(matches!(err, ParseError::Invalid(_)), "{err}");
-        assert!(err.to_string().contains("cannot mix"), "{err}");
-        assert!(!err.to_string().contains("duplicate"), "{err}");
+        assert_eq!(parts.len(), 2);
+        validate_batch(&parts).unwrap();
     }
 
     #[test]

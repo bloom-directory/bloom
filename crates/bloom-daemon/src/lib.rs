@@ -3753,14 +3753,25 @@ impl ipc::BatchConfirmationService for CanonicalBatchConfirmation {
                         format!("transaction batch contains duplicate ref '{reference}'").into(),
                     );
                 }
+                let map_refusal = |error: bloom_vfs::HandlerError| match error {
+                    bloom_vfs::HandlerError::Refused(message)
+                    | bloom_vfs::HandlerError::Denied(message) => {
+                        bloom_tx::tx_engine::BatchConfirmError::Refused(message)
+                    }
+                    bloom_vfs::HandlerError::OperationNotPermitted
+                    | bloom_vfs::HandlerError::PermissionDenied => {
+                        bloom_tx::tx_engine::BatchConfirmError::Refused(error.to_string())
+                    }
+                    other => bloom_tx::tx_engine::BatchConfirmError::Failed(other.to_string()),
+                };
                 self.wallets
                     .require_outbox_account(&request.wallet, request.account, chain_name, id)
                     .await
-                    .map_err(|error| error.to_string())?;
+                    .map_err(map_refusal)?;
                 self.wallets
                     .require_outbox_petal_eligibility(&request.wallet, chain_name, id)
                     .await
-                    .map_err(|error| error.to_string())?;
+                    .map_err(map_refusal)?;
                 let chain = self
                     .chains
                     .get(chain_name)

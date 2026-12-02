@@ -2579,14 +2579,33 @@ impl TxEngine {
             Ok(result) => result,
             Err(e @ TxEngineError::ApprovalDenied(_)) => {
                 // A terminal refusal before signing cannot yield signatures.
-                // Release local nonce reservations unless an entry is possibly signed.
+                // Release local nonce reservations unless an entry is possibly signed;
+                // continue cleaning up remaining entries even if one cancel fails, and
+                // still return the original refusal.
                 for target in &targets {
                     match self
                         .outbox_cancel(wallet, &target.chain_name, &target.id)
-                        .await?
+                        .await
                     {
-                        Ok(()) | Err(OutboxError::PossiblySigned { .. }) => {}
-                        Err(error) => return Err(error.into()),
+                        Ok(Ok(())) | Ok(Err(OutboxError::PossiblySigned { .. })) => {}
+                        Ok(Err(error)) => {
+                            tracing::warn!(
+                                wallet = %wallet,
+                                chain = %target.chain_name,
+                                id = %target.id,
+                                error = %error,
+                                "failed to cancel batch entry after approval denial"
+                            );
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                wallet = %wallet,
+                                chain = %target.chain_name,
+                                id = %target.id,
+                                error = %error,
+                                "failed to cancel batch entry after approval denial"
+                            );
+                        }
                     }
                 }
                 return Err(e);
