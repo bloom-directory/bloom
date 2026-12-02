@@ -66,6 +66,9 @@ and billing forms both show, choose "same as delivery" first. The person
 approves with a fingerprint; Bloom fills the page and you continue on it and
 can read the values. `unfilled_fields` lists what the page did not take:
 complete those yourself.
+A form that asks for an ID number (DNI, CUIT, passport number) takes
+`document_number` the same way. You never see it: snapshots show `[hidden]`
+in its place. Never ask the person for it.
 
 At a login page whose origin is listed, write a request with `record_id` and,
 if the page shows one, `username_ref`. Bloom types the password itself and

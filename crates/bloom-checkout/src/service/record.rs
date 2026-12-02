@@ -48,7 +48,9 @@ fn wanted(record: &RecordPublic, fields: &BTreeMap<String, String>) -> Result<Ve
             };
             let field: RecordField = serde_json::from_value(json!(name))
                 .map_err(|_| refused(format!("{key} is not a record field")))?;
-            if field.is_document() {
+            // Bloom hides a document number from the agent after typing it.
+            // The other document fields are too short to hide.
+            if field.is_document() && field != RecordField::DocumentNumber {
                 return Err(refused(format!("{key} needs a take-over")));
             }
             if !record.fields.contains(&field) {
@@ -294,6 +296,10 @@ impl CheckoutService {
         let values = Self::open_release(operation, recipient, delivered)?;
         match target {
             Use::Details(discovery) => {
+                // Hide before typing: a failed fill may still have typed it.
+                if let Some(number) = values.get("document_number") {
+                    self.browser.hide_from_agent(number)?;
+                }
                 status.filled_fields = discovery.fill(tab, &values).await?;
                 status.unfilled_fields = discovery
                     .field_names()
