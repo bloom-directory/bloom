@@ -86,7 +86,7 @@ impl CheckoutService {
             _ => bail!("Saved record unavailable; read saved/index.json"),
         };
         let (refs, mut wanted) = match record.kind {
-            RecordKind::Person if username_ref.is_none() => {
+            RecordKind::Person | RecordKind::Item if username_ref.is_none() => {
                 let wanted = wanted(&record, &fields)?;
                 let refs = fields.values().cloned().collect::<Vec<_>>();
                 (refs, wanted)
@@ -94,7 +94,9 @@ impl CheckoutService {
             RecordKind::Login if fields.is_empty() => {
                 (username_ref.into_iter().collect::<Vec<_>>(), vec![])
             }
-            RecordKind::Person => bail!("\"username_ref\" is for a saved login"),
+            RecordKind::Person | RecordKind::Item => {
+                bail!("\"username_ref\" is for a saved login")
+            }
             RecordKind::Login => {
                 bail!("\"fields\" is for saved details; a login takes \"username_ref\"")
             }
@@ -115,7 +117,7 @@ impl CheckoutService {
         };
         let prepared: Result<Option<(Use, Recipient, String)>> = async {
             let target = match record.kind {
-                RecordKind::Person => {
+                RecordKind::Person | RecordKind::Item => {
                     let (world, indexes) = bound.context("Element refs unavailable")?;
                     for (entry, index) in wanted.iter_mut().zip(indexes) {
                         entry["index"] = json!(index);
@@ -175,7 +177,7 @@ impl CheckoutService {
         }
         .await;
         let kind = match record.kind {
-            RecordKind::Person => "record",
+            RecordKind::Person | RecordKind::Item => "record",
             RecordKind::Login => "login",
         };
         let (target, recipient, ceremony_url) = match prepared {
@@ -297,8 +299,10 @@ impl CheckoutService {
         match target {
             Use::Details(discovery) => {
                 // Hide before typing: a failed fill may still have typed it.
-                if let Some(number) = values.get("document_number") {
-                    self.browser.hide_from_agent(number)?;
+                for hidden in ["document_number", "value"] {
+                    if let Some(value) = values.get(hidden) {
+                        self.browser.hide_from_agent(value)?;
+                    }
                 }
                 status.filled_fields = discovery.fill(tab, &values).await?;
                 status.unfilled_fields = discovery
