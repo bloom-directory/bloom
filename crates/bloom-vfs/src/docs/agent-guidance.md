@@ -2,7 +2,7 @@
 
 You propose; the owner approves on a Broker page; Bloom signs and sends.
 Use `bloom vfs cat|ls <path>` and `bloom vfs write <path> '<body>'` (this is `/AGENTS.md`).
-`next.md` (below, under Next Actions) lists accounts and balances; `holdings.json` holds one account's balances; `docs/` has topic files for errors or policy changes.
+`next.md` (below, under Next Actions) already lists wallets, addresses, balances, and `send.tx` paths; act directly without listing `/`, `wallets/`, or `outbox/`. Read `docs/` or `policy.json` only after an error or when asked to change policy.
 
 Write a body to `send.tx` under `wallets/<wallet>/<n>/chains/<chain>/outbox/`, in one of these forms (no header/comment lines):
 
@@ -20,7 +20,7 @@ Swaps, loans, stakes and bridges are `approve` + `call` on the source chain (EVM
 Outbox `send.tx` signs only on-chain transactions (no permits or EIP-712 data); named-venue petals may sign venue payloads after owner approval.
 Read `petals/<venue>/README.md` only when asked for that venue; if a Petal says not onboarded, onboard first.
 
-`send.tx` answers with the plan, approval link and confirm path. Write `y` to that confirm path in the same turn (it waits, sends, and prints the receipt and balance changes).
+`send.tx` answers with the full plan, approval link and confirm path; write `y` to that confirm path directly in the same turn without reading `pending/` files (it waits, sends, and prints the receipt and balance changes).
 `new.tx` only stages; `cancel` to the confirm path discards the entry and the rest of its batch.
 On a mount: read `latest/plan.md`, write `y` to `latest/confirm`, read `latest/receipt.json`.
 
