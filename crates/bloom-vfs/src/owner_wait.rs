@@ -698,6 +698,38 @@ pub async fn await_receipt(
     Err(absent)
 }
 
+/// The action each policy write last answered "approval required" for, so a
+/// repeat after the owner declined it reports the decline instead of minting
+/// a second ceremony.
+type PolicyAskKey = (String, Vec<u8>);
+static POLICY_ASKED: std::sync::Mutex<Vec<(PolicyAskKey, String)>> =
+    std::sync::Mutex::new(Vec::new());
+
+fn last_policy_ask(path: &VfsPath, bytes: &[u8]) -> Option<String> {
+    let key = (path.to_string_path(), bytes.to_vec());
+    let asked = POLICY_ASKED.lock().unwrap_or_else(|e| e.into_inner());
+    asked
+        .iter()
+        .find(|(k, _)| *k == key)
+        .map(|(_, a)| a.clone())
+}
+
+fn record_policy_ask(path: &VfsPath, bytes: &[u8], action: &str) {
+    let key = (path.to_string_path(), bytes.to_vec());
+    let mut asked = POLICY_ASKED.lock().unwrap_or_else(|e| e.into_inner());
+    asked.retain(|(k, _)| *k != key);
+    if asked.len() >= 32 {
+        asked.remove(0);
+    }
+    asked.push((key, action.to_owned()));
+}
+
+fn forget_policy_ask(path: &VfsPath, bytes: &[u8]) {
+    let key = (path.to_string_path(), bytes.to_vec());
+    let mut asked = POLICY_ASKED.lock().unwrap_or_else(|e| e.into_inner());
+    asked.retain(|(k, _)| *k != key);
+}
+
 /// A policy change needs the owner's approval, and the write alone reports
 /// that as a bare "permission denied". The first write answers with the
 /// ceremony link; a repeat of it waits for the owner, as a repeated confirm
@@ -716,13 +748,31 @@ async fn write_policy(
         .map_err(|e| HandlerError::invalid(e.to_string()))?;
     let update =
         || async { serde_json::from_slice::<Value>(&vfs.read(&status_path).await.ok()?).ok() };
-    let waiting_before = update()
-        .await
+    let before = update().await;
+    if let (Some(prev_id), Some(now)) = (last_policy_ask(path, bytes), before.as_ref())
+        && now["action_id"].as_str() == Some(prev_id.as_str())
+    {
+        match now["status"].as_str() {
+            Some(WAITING | "prepare_pending") => {}
+            Some("ready_to_commit" | "confirmed") => forget_policy_ask(path, bytes),
+            status => {
+                forget_policy_ask(path, bytes);
+                return Err(WriteError::Approval(format!(
+                    "permission denied: policy not changed: the update is {} (declined, expired, or the policy changed meanwhile); see {status_file}",
+                    status.unwrap_or("in an unknown state")
+                )));
+            }
+        }
+    }
+    let waiting_before = before
         .filter(|update| update["status"] == WAITING)
         .map(|update| update["action_id"].clone());
     let denied = match vfs.write(path, bytes).await {
         Err(denied @ (HandlerError::PermissionDenied | HandlerError::ApprovalPending(_))) => denied,
-        written => return Ok(written?),
+        written => {
+            forget_policy_ask(path, bytes);
+            return Ok(written?);
+        }
     };
     let asked = update().await;
     // The owner approved between the write and this read.
@@ -730,9 +780,11 @@ async fn write_policy(
         .as_ref()
         .is_some_and(|update| update["status"] == "ready_to_commit")
     {
+        forget_policy_ask(path, bytes);
         return Ok(vfs.write(path, bytes).await?);
     }
     let Some(asked) = asked.filter(|update| update["status"] == WAITING) else {
+        forget_policy_ask(path, bytes);
         return Err(denied.into());
     };
     if waiting_before.as_ref() == Some(&asked["action_id"]) {
@@ -743,6 +795,7 @@ async fn write_policy(
                 continue;
             };
             if now["action_id"] != asked["action_id"] {
+                forget_policy_ask(path, bytes);
                 return Err(WriteError::Approval(format!(
                     "permission denied: another policy update replaced this one; read {status_file}"
                 )));
@@ -750,15 +803,27 @@ async fn write_policy(
             return match now["status"].as_str() {
                 // prepare_pending: Broker has not opened the ceremony yet.
                 Some(WAITING | "prepare_pending") => continue,
-                Some("confirmed") => Ok(()),
+                Some("confirmed") => {
+                    forget_policy_ask(path, bytes);
+                    Ok(())
+                }
                 // Approved: the same bytes written again install the policy.
-                Some("ready_to_commit") => Ok(vfs.write(path, bytes).await?),
-                status => Err(WriteError::Approval(format!(
-                    "permission denied: policy not changed: the update is {} (declined, expired, or the policy changed meanwhile); see {status_file}",
-                    status.unwrap_or("in an unknown state")
-                ))),
+                Some("ready_to_commit") => {
+                    forget_policy_ask(path, bytes);
+                    Ok(vfs.write(path, bytes).await?)
+                }
+                status => {
+                    forget_policy_ask(path, bytes);
+                    Err(WriteError::Approval(format!(
+                        "permission denied: policy not changed: the update is {} (declined, expired, or the policy changed meanwhile); see {status_file}",
+                        status.unwrap_or("in an unknown state")
+                    )))
+                }
             };
         }
+    }
+    if let Some(id) = asked["action_id"].as_str() {
+        record_policy_ask(path, bytes, id);
     }
     let url = asked["ceremony_url"].as_str().unwrap_or_default();
     Err(WriteError::Approval(format!(
@@ -780,6 +845,7 @@ mod tests {
     struct PolicyUpdate {
         writes: AtomicUsize,
         approved: std::sync::atomic::AtomicBool,
+        declined: std::sync::atomic::AtomicBool,
         installed: AtomicUsize,
     }
 
@@ -794,6 +860,8 @@ mod tests {
             }
             let status = if self.approved.load(Ordering::SeqCst) {
                 "ready_to_commit"
+            } else if self.declined.load(Ordering::SeqCst) {
+                "cancelled"
             } else {
                 "awaiting_custody"
             };
@@ -1178,5 +1246,35 @@ mod tests {
         );
         assert!(started.elapsed() >= APPROVAL_POLL);
         assert_eq!(wallet.installed.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn declined_policy_write_reports_decline_without_reasking() {
+        let wallet = Arc::new(PolicyUpdate::default());
+        let vfs = Vfs::builder().mount("wallets", wallet.clone()).build();
+        let path = VfsPath::parse("/wallets/bob/policy.json").unwrap();
+        let wait = Duration::from_secs(5);
+
+        let Err(WriteError::Approval(first)) =
+            write(&vfs, &path, b"{\"add\":1}", wait, &|| false, true).await
+        else {
+            panic!("first write should ask for approval");
+        };
+        assert!(first.contains("http://localhost/c/policy"), "{first}");
+        assert_eq!(wallet.writes.load(Ordering::SeqCst), 1);
+
+        // Owner declines between write 1 and write 2.
+        wallet.declined.store(true, Ordering::SeqCst);
+        let Err(WriteError::Approval(second)) =
+            write(&vfs, &path, b"{\"add\":1}", wait, &|| false, true).await
+        else {
+            panic!("second write should report decline");
+        };
+        assert!(second.contains("cancelled"), "{second}");
+        assert_eq!(
+            wallet.writes.load(Ordering::SeqCst),
+            1,
+            "must not mint a second ceremony after decline"
+        );
     }
 }
