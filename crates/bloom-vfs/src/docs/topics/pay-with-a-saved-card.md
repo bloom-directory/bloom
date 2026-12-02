@@ -4,8 +4,9 @@ When `cards/` and `checkout/` are present, shop in Bloom's browser through
 `checkout/browse`. Do not use another browser tool or the desktop for this.
 Never ask for card numbers, expiry, cardholder name, CVC, legal names, birth
 dates, documents or contact details in chat, shell or VFS. The person enters
-them only on Bloom's private ceremony page. Every ID you create below is a new
-64-character lowercase hex string.
+them only on Bloom's private ceremony page. Every operation, request and slot
+ID you create below is a new 64-character lowercase hex string. A `card_id`
+or `record_id` you create is a short name that starts with a letter (`home`).
 
 ## Saved cards, details and logins
 
