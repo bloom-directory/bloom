@@ -36,6 +36,16 @@ pub(crate) fn is_already_known<E>(payload: &ErrorPayload<E>) -> bool {
         .contains("already known")
 }
 
+/// Whether a reply says the node gave up on the request rather than
+/// answering it, such as geth's `-32002 "request timed out"`. geth can
+/// still add a broadcast transaction to its pool after sending that reply,
+/// so for a broadcast the outcome is unknown, as after a transport error.
+/// A revert is never one, whatever its reason says.
+pub(crate) fn is_timeout_reply<E>(payload: &ErrorPayload<E>) -> bool {
+    let message = payload.message.to_ascii_lowercase();
+    !is_revert_reply(payload) && (message.contains("timed out") || message.contains("timeout"))
+}
+
 /// Whether a reply says only that this node cannot serve the request,
 /// rather than answering it. Another node may well serve it:
 /// - the node does not have the block the request names
@@ -147,6 +157,25 @@ mod tests {
             assert_eq!(
                 is_unavailable_here(&payload(code, message)),
                 unavailable,
+                "{code} {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_node_giving_up_on_a_request_is_told_from_one_that_refuses_it() {
+        for (code, message, timed_out) in [
+            (-32002, "request timed out", true),
+            (-32000, "upstream request timeout", true),
+            (-32000, "replacement transaction underpriced", false),
+            (-32000, "insufficient funds for gas * price + value", false),
+            (-32000, "nonce too low", false),
+            // The contract chose this reason; the node ran the call.
+            (3, "execution reverted: timeout", false),
+        ] {
+            assert_eq!(
+                is_timeout_reply(&payload(code, message)),
+                timed_out,
                 "{code} {message}"
             );
         }

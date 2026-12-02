@@ -30,7 +30,7 @@ use alloy::transports::layers::{RateLimitRetryPolicy, RetryPolicy};
 use bloom_rpc_common::retry::{RetrySignal, should_retry as shared_should_retry};
 
 use crate::redact::is_endpoint_failure;
-use crate::reply::is_revert_reply;
+use crate::reply::{is_revert_reply, is_unavailable_here};
 
 /// The longest retry delay a server can choose, through a JSON-RPC
 /// payload such as Infura's `data.rate.backoff_seconds` or a "try again
@@ -58,6 +58,15 @@ impl RetryPolicy for BloomRetryPolicy {
         // A retried broadcast reports only its last attempt, and that must
         // not hide one that may have been delivered.
         if is_endpoint_failure(error) {
+            return false;
+        }
+        // A reply saying only that this node lacks the block, the state or
+        // the method is answered by moving on to another endpoint, not by
+        // asking this one again. alloy retries geth's "header not found",
+        // and after its last retry the pool would see a transport error,
+        // count it against the endpoint, and report it in place of the
+        // reply a pinned session or a simulation reads.
+        if error.as_error_resp().is_some_and(is_unavailable_here) {
             return false;
         }
         if self.inner.should_retry(error) {
@@ -126,6 +135,17 @@ mod tests {
         ))
         .unwrap();
         TransportError::ErrorResp(payload)
+    }
+
+    #[test]
+    fn a_node_without_the_block_is_not_asked_again() {
+        let policy = BloomRetryPolicy::default();
+        // alloy's own policy retries this exact reply.
+        assert!(!policy.should_retry(&err_resp(-32000, "header not found")));
+        assert!(!policy.should_retry(&err_resp(-32001, "Resource not found")));
+        assert!(!policy.should_retry(&err_resp(-32601, "method not found")));
+        // A rate limit still is.
+        assert!(policy.should_retry(&err_resp(-32005, "rate limited")));
     }
 
     #[test]

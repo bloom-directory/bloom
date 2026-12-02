@@ -65,8 +65,9 @@
 //!   return the transaction hash while another refuses. If none does, it
 //!   reports, in this order of preference: a reply saying the node already
 //!   has the transaction, which proves it was accepted; a transport error
-//!   after which the transaction may have reached a node, since that node
-//!   may have accepted it before its reply was lost, so the outcome is
+//!   after which the transaction may have reached a node, or a reply
+//!   saying the node timed out (`reply::is_timeout_reply`), since that
+//!   node may have accepted it anyway, so the outcome is
 //!   unknown and a refusal from the other endpoint must not make it look
 //!   definite; a refusal; and only then a transport error that proves the
 //!   transaction never reached a node, a failed connection or a refused
@@ -91,7 +92,7 @@ use tracing::{debug, warn};
 
 use crate::health::{CooldownDecision, HealthRegistry};
 use crate::redact::{is_refused_by_provider, never_reached_a_node};
-use crate::reply::{is_already_known, is_unavailable_here};
+use crate::reply::{is_already_known, is_timeout_reply, is_unavailable_here};
 
 /// Endpoints raced in parallel per window. Two balances tail latency
 /// against duplicate load on public endpoints, and is the count every
@@ -167,7 +168,7 @@ struct Outcome {
     /// A reply saying the node already has the transaction.
     already_known: Option<TransportError>,
     /// The last transport error after which the request may have reached a
-    /// node.
+    /// node, or reply saying the node gave up on it.
     transport_error: Option<TransportError>,
     /// A transport error proving the request never reached a node: the
     /// last one, unless an earlier one was a provider refusing the key.
@@ -190,6 +191,11 @@ impl Outcome {
             Some(payload) if is_already_known(payload) => {
                 self.already_known.get_or_insert(err);
             }
+            // The node gave up on the request without saying whether it
+            // took the transaction, so this is an unknown outcome, ranked
+            // as a transport error that may have followed delivery. Only a
+            // submission records it: a read ends on any such reply.
+            Some(payload) if is_timeout_reply(payload) => self.transport_error = Some(err),
             Some(payload) if is_unavailable_here(payload) => {
                 self.unavailable.get_or_insert(err);
             }
@@ -440,11 +446,17 @@ mod tests {
         Unreachable,
         /// The provider refuses the endpoint's key with 401.
         KeyRefused,
+        /// Replies that it gave up on the request, as geth does when its
+        /// handler times out, possibly after taking the transaction.
+        GivesUp,
         /// Replies that it does not have the block, as anvil does for an
         /// unknown block hash.
         UnknownBlock,
         /// Replies that it does not offer the method.
         Unsupported,
+        /// Replies with geth's exact wording for a block it does not have,
+        /// which alloy's retry policy retries.
+        HeaderNotFound,
         /// Replies with a JSON-RPC error, like a node reporting a revert.
         Reverts,
         /// Refuses a transaction with a JSON-RPC error, as a node does when
@@ -526,6 +538,14 @@ mod tests {
                     }
                     Behaviour::UnknownBlock => ResponsePayload::Failure(
                         serde_json::from_str(r#"{"code":-32001,"message":"Resource not found"}"#)
+                            .unwrap(),
+                    ),
+                    Behaviour::GivesUp => ResponsePayload::Failure(
+                        serde_json::from_str(r#"{"code":-32002,"message":"request timed out"}"#)
+                            .unwrap(),
+                    ),
+                    Behaviour::HeaderNotFound => ResponsePayload::Failure(
+                        serde_json::from_str(r#"{"code":-32000,"message":"header not found"}"#)
                             .unwrap(),
                     ),
                     Behaviour::Unsupported => ResponsePayload::Failure(
@@ -874,6 +894,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_timeout_reply_keeps_a_send_unknown_over_a_refusal() {
+        // The node that timed out may still have taken the transaction, so
+        // the other node's refusal does not make the outcome definite, in
+        // either order.
+        for mocks in [
+            [
+                MockEndpoint::with(Behaviour::Refuses),
+                MockEndpoint::with(Behaviour::GivesUp).after(Duration::from_millis(50)),
+            ],
+            [
+                MockEndpoint::with(Behaviour::GivesUp),
+                MockEndpoint::with(Behaviour::Refuses).after(Duration::from_millis(50)),
+            ],
+        ] {
+            let (pool, _) = pool_behind_retry_layer(&mocks);
+            assert_eq!(
+                error_reply_code(send(&pool, "eth_sendRawTransaction").await),
+                Some(-32002)
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn a_refused_key_is_reported_over_a_failed_connection() {
         // Neither reached a node, but the refusal is what a simulation
         // refuses on, so it is reported whichever fails last.
@@ -944,6 +987,19 @@ mod tests {
                 Some(-32001)
             );
         }
+
+        // geth's exact "header not found" reaches the pool as the reply,
+        // not as retries exhausted on it.
+        let mocks = [
+            MockEndpoint::with(Behaviour::HeaderNotFound),
+            MockEndpoint::with(Behaviour::Down).after(Duration::from_millis(50)),
+        ];
+        let (pool, _) = pool_behind_retry_layer(&mocks);
+        assert_eq!(
+            error_reply_code(send(&pool, "eth_getBalance").await),
+            Some(-32000)
+        );
+        assert_eq!(mocks[0].calls(), 1, "asked once, not retried");
 
         // A revert still ends the read at once, whatever the others say.
         let mocks = [
