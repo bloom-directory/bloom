@@ -623,7 +623,9 @@ impl ChainClient {
     /// * `Err(ChainError::Rpc(_))` — the node answered with an error that
     ///   is not a revert (see [`is_revert_reply`]): an invalid API key, an
     ///   unsupported method, out of gas. The message keeps the reply's code
-    ///   and text.
+    ///   and text. Also when no endpoint answered but the provider refused
+    ///   the endpoint's key, plan or quota with 401, 402 or 403
+    ///   ([`bloom_rpc::is_refused_by_provider`]).
     /// * `Err(ChainError::Transport(_))` — no answer from any endpoint.
     pub async fn eth_call_capture_revert(
         &self,
@@ -647,6 +649,9 @@ impl ChainClient {
                 Ok(Err(data))
             }
             Err(TransportError::ErrorResp(payload)) => Err(ChainError::Rpc(payload.to_string())),
+            // No node ran the call, but none will until the endpoint's key,
+            // plan or quota is fixed: a refusal, not an outage.
+            Err(e) if bloom_rpc::is_refused_by_provider(&e) => Err(ChainError::Rpc(e.to_string())),
             Err(e) => Err(ChainError::Transport(e.to_string())),
         }
     }
@@ -2349,6 +2354,97 @@ mod mock_rpc_tests {
                 }
             }
         }
+    }
+
+    /// A local endpoint answering every request with `status` and `body`.
+    async fn spawn_status(status: &'static str, body: &'static str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    // Read the whole request first, so the client sees the
+                    // answer rather than a reset connection.
+                    let mut request = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        match sock.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => request.extend_from_slice(&buf[..n]),
+                        }
+                        let Some(head) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
+                            continue;
+                        };
+                        let length = String::from_utf8_lossy(&request[..head])
+                            .to_ascii_lowercase()
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:")?.trim().parse().ok())
+                            .unwrap_or(0usize);
+                        if request.len() >= head + 4 + length {
+                            break;
+                        }
+                    }
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n\
+                         content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(response.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        url
+    }
+
+    /// A provider refusing the endpoint's key, plan or quota means no node
+    /// will run the call until the endpoint is fixed. That is a node
+    /// error, which a pre-broadcast simulation refuses, not "no answer",
+    /// which it lets through to a ceremony whose broadcast would fail the
+    /// same way. A dead endpoint is still "no answer", and a refusal is
+    /// reported over it whichever fails last.
+    #[tokio::test]
+    async fn eth_call_capture_revert_reports_a_refused_key_as_a_node_error() {
+        let call = || {
+            TransactionRequest::default().to(address!("68b3465833fb72A70ecDF485E0e4C7bD8665Fc45"))
+        };
+        let dead = {
+            let port = std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+            format!("http://127.0.0.1:{port}")
+        };
+        for status in ["401 Unauthorized", "402 Payment Required", "403 Forbidden"] {
+            let refused = spawn_status(
+                status,
+                r#"{"jsonrpc":"2.0","id":0,"error":{"code":-32000,"message":"Must be authenticated!"}}"#,
+            )
+            .await;
+            for urls in [
+                vec![refused.clone()],
+                vec![refused.clone(), dead.clone()],
+                vec![dead.clone(), refused.clone()],
+            ] {
+                let mut spec = ChainSpec::anvil_default();
+                spec.rpc_urls = urls.clone();
+                let err = ChainClient::new(spec)
+                    .unwrap()
+                    .eth_call_capture_revert(call(), None)
+                    .await
+                    .expect_err("no node ran the call");
+                assert!(
+                    matches!(&err, ChainError::Rpc(text) if text.contains(&status[..3])),
+                    "{status} over {urls:?}: {err:?}"
+                );
+            }
+        }
+        let err = client_at(&dead)
+            .eth_call_capture_revert(call(), None)
+            .await
+            .expect_err("nothing answers");
+        assert!(matches!(err, ChainError::Transport(_)), "{err:?}");
     }
 
     // -- transport-layer error mapping ------------------------------------

@@ -44,7 +44,7 @@ ls /bloom/status/chains/ethereum/endpoints/0/          # url, score, cooldown_un
 cat /bloom/status/chains/ethereum/endpoints/0/url      # the endpoint URL as scheme://host[:port] (text)
 cat /bloom/status/chains/ethereum/endpoints/0/score    # composite score in [0,1] (3-decimal text), 70% success + 30% latency
 cat /bloom/status/chains/ethereum/endpoints/0/latency_ms       # EWMA round-trip latency in ms (alpha=0.3)
-cat /bloom/status/chains/ethereum/endpoints/0/success_rate     # rolling success rate over the last 10 probes (3-decimal text)
+cat /bloom/status/chains/ethereum/endpoints/0/success_rate     # rolling success rate over the last 10 outcomes, probes and live calls (3-decimal text)
 cat /bloom/status/chains/ethereum/endpoints/0/last_block       # last block observed via this endpoint (decimal, blank if none yet)
 cat /bloom/status/chains/ethereum/endpoints/0/cooldown_until   # Unix-seconds wall-clock deadline if parked, blank if healthy
 cat /bloom/status/chains/ethereum/endpoints/1/score    # peek at the second endpoint in the failover pool

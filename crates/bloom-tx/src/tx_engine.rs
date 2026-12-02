@@ -188,7 +188,7 @@ pub enum TxEngineError {
     )]
     SimulationReverted { reason: String },
     #[error(
-        "pre-broadcast simulation failed: the node answered the eth_call with an error that is not a revert ({reason}) — the call did not run to a result, so the transaction is not sent. An invalid API key or an unsupported method on the chain's RPC endpoint shows up here, as does a call that runs out of gas; fix the endpoint or the request before retrying"
+        "pre-broadcast simulation failed: the node or its provider answered the eth_call with an error that is not a revert ({reason}) — the call did not run to a result, so the transaction is not sent. An invalid API key (including a 401, 402 or 403 from the provider) or an unsupported method on the chain's RPC endpoint shows up here, as does a call that runs out of gas; fix the endpoint or the request before retrying"
     )]
     SimulationFailed { reason: String },
     #[error(

@@ -164,12 +164,18 @@ const REFUSED_ENDPOINT: [u16; 3] = [401, 402, 403];
 /// limit. A gateway's 408 or 5xx, which may follow delivery, ends a
 /// broadcast without a retry (see [`EndpointHttp`]).
 pub(crate) fn never_reached_a_node(err: &TransportError) -> bool {
-    match err {
-        TransportError::Transport(TransportErrorKind::HttpError(http)) => {
-            REFUSED_ENDPOINT.contains(&http.status)
-        }
-        _ => endpoint_failure(err).is_some_and(|failure| !failure.sent),
-    }
+    is_refused_by_provider(err) || endpoint_failure(err).is_some_and(|failure| !failure.sent)
+}
+
+/// Whether the provider refused the endpoint itself, its API key, plan or
+/// quota, with 401, 402 or 403. No node ran the request, and none will on
+/// that endpoint until its configuration changes, so a caller should treat
+/// it as a refusal rather than an outage to wait out. A pre-broadcast
+/// simulation refuses the transaction on it instead of letting it through
+/// to a ceremony whose broadcast the same endpoints would refuse.
+pub fn is_refused_by_provider(err: &TransportError) -> bool {
+    matches!(err, TransportError::Transport(TransportErrorKind::HttpError(http))
+        if REFUSED_ENDPOINT.contains(&http.status))
 }
 
 /// Whether a call failed in [`EndpointHttp`] without an HTTP answer it can

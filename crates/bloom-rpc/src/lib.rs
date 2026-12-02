@@ -31,7 +31,7 @@ pub mod transport;
 pub use endpoint::{EndpointScheme, is_subscription_capable};
 pub use error::BloomRpcError;
 pub use policy::BloomRetryPolicy;
-pub use redact::redact_url;
+pub use redact::{is_refused_by_provider, redact_url};
 pub use reply::is_revert_reply;
 pub use session::Session;
 pub use transport::RpcEngine;

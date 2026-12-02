@@ -67,19 +67,21 @@ pub(crate) fn is_unknown_block_reply<E>(payload: &ErrorPayload<E>) -> bool {
 }
 
 /// Whether an error's text says a block was not found, in any of the
-/// phrasings of geth, erigon, anvil, Alchemy, Infura and QuickNode.
+/// phrasings of geth and its forks (bor, op-geth), erigon, anvil, Alchemy,
+/// Infura and QuickNode. geth says "header not found" for a block number
+/// and "header for hash not found" for a block hash it does not have.
 pub(crate) fn mentions_unknown_block(text: &str) -> bool {
     let text = text.to_ascii_lowercase();
     [
         "unknown block",
         "block not found",
-        "header not found",
         "could not find block",
         "hash is not currently canonical",
         "resource not found",
     ]
     .iter()
     .any(|phrase| text.contains(phrase))
+        || (text.contains("header") && text.contains("not found"))
         || (text.contains("block") && text.contains("out of range"))
 }
 
@@ -121,6 +123,8 @@ mod tests {
             (-32001, "Resource not found", true),
             (-32000, "unknown block", true),
             (-32000, "header not found", true),
+            // geth, bor and op-geth, for a block hash they do not have.
+            (-32000, "header for hash not found", true),
             (-32000, "block #123 out of range", true),
             (
                 -32000,

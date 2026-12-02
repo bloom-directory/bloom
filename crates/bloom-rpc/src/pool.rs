@@ -90,7 +90,7 @@ use tower::Service;
 use tracing::{debug, warn};
 
 use crate::health::{CooldownDecision, HealthRegistry};
-use crate::redact::never_reached_a_node;
+use crate::redact::{is_refused_by_provider, never_reached_a_node};
 use crate::reply::{is_already_known, is_unavailable_here};
 
 /// Endpoints raced in parallel per window. Two balances tail latency
@@ -169,14 +169,23 @@ struct Outcome {
     /// The last transport error after which the request may have reached a
     /// node.
     transport_error: Option<TransportError>,
-    /// The last transport error proving the request never reached a node.
+    /// A transport error proving the request never reached a node: the
+    /// last one, unless an earlier one was a provider refusing the key.
     not_sent: Option<TransportError>,
 }
 
 impl Outcome {
     fn record(&mut self, err: TransportError) {
         match err.as_error_resp() {
-            None if never_reached_a_node(&err) => self.not_sent = Some(err),
+            None if never_reached_a_node(&err) => {
+                // A provider refusing the key says more than a failed
+                // connection, and a simulation refuses on it, so it is kept
+                // whichever endpoint failed last.
+                let keep_refusal = self.not_sent.as_ref().is_some_and(is_refused_by_provider);
+                if is_refused_by_provider(&err) || !keep_refusal {
+                    self.not_sent = Some(err);
+                }
+            }
             None => self.transport_error = Some(err),
             Some(payload) if is_already_known(payload) => {
                 self.already_known.get_or_insert(err);
@@ -429,6 +438,8 @@ mod tests {
         Down,
         /// Fails to connect, so the request never reached a node.
         Unreachable,
+        /// The provider refuses the endpoint's key with 401.
+        KeyRefused,
         /// Replies that it does not have the block, as anvil does for an
         /// unknown block hash.
         UnknownBlock,
@@ -506,6 +517,12 @@ mod tests {
                     }
                     Behaviour::Unreachable => {
                         return Err(crate::redact::EndpointFailure::unreachable("http://mock"));
+                    }
+                    Behaviour::KeyRefused => {
+                        return Err(TransportErrorKind::http_error(
+                            401,
+                            r#"{"error":"Must be authenticated!"}"#.into(),
+                        ));
                     }
                     Behaviour::UnknownBlock => ResponsePayload::Failure(
                         serde_json::from_str(r#"{"code":-32001,"message":"Resource not found"}"#)
@@ -854,6 +871,28 @@ mod tests {
             .await
             .expect_err("nothing was sent");
         assert!(never_reached_a_node(&err), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_refused_key_is_reported_over_a_failed_connection() {
+        // Neither reached a node, but the refusal is what a simulation
+        // refuses on, so it is reported whichever fails last.
+        for dispatch in ["eth_call", "eth_sendRawTransaction"] {
+            for mocks in [
+                [
+                    MockEndpoint::with(Behaviour::KeyRefused),
+                    MockEndpoint::with(Behaviour::Unreachable).after(Duration::from_millis(50)),
+                ],
+                [
+                    MockEndpoint::with(Behaviour::Unreachable),
+                    MockEndpoint::with(Behaviour::KeyRefused).after(Duration::from_millis(50)),
+                ],
+            ] {
+                let (pool, _) = pool_behind_retry_layer(&mocks);
+                let err = send(&pool, dispatch).await.expect_err("nothing answers");
+                assert!(is_refused_by_provider(&err), "{dispatch}: {err}");
+            }
+        }
     }
 
     #[tokio::test]

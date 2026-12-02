@@ -242,6 +242,11 @@ mod tests {
             -32000,
             "hash is not currently canonical"
         )));
+        // geth's, bor's and op-geth's answer to an unknown block hash.
+        assert!(is_unknown_block_error(&err_resp(
+            -32000,
+            "header for hash not found"
+        )));
         // Anvil's answer to an unknown block hash.
         assert!(is_unknown_block_error(&err_resp(
             -32001,
