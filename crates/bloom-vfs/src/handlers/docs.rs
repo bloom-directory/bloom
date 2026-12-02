@@ -242,7 +242,7 @@ mod tests {
             block.split_once("```").expect("closed").0.to_owned()
         };
         let guide = forms(include_str!("../docs/agent-guidance.md"));
-        assert!(include_str!("../docs/outbox-evm.md").contains("`/AGENTS.md`"));
+        assert_eq!(forms(include_str!("../docs/outbox-evm.md")), guide);
         let to = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8";
         for line in guide.lines() {
             // A JSON form is followed by a note on its units.
