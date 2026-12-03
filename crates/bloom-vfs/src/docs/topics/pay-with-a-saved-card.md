@@ -23,11 +23,12 @@ or `record_id` you create is a short name that starts with a letter (`home`).
 - For each of these, read `<cards|saved>/operations/<operation_id>/ceremony.json`
   and send the person its URL.
 
-Every ceremony link expires after 15 minutes, and the person may not be
-reading the chat. On their computer, open each link in their browser yourself
-(`xdg-open <url>`, on macOS `open <url>`) and also send it. Then read the
-status every few seconds until it leaves `awaiting_approval` and continue;
-do not wait for a reply. Request a link only while the person is present.
+Every ceremony link expires after 15 minutes. Bloom opens each link in the
+person's browser when their computer has a desktop; send the link as well.
+Do not ask the person to reply when done: read a request's `status.json`
+again. That read waits up to 50 s for the person and answers when the state
+changes; repeat it while the state is `awaiting_approval`. Request a link
+only while the person is present.
 
 If the card passkey is lost, existing saved cards and details cannot be
 recovered or replaced with a new passkey. An administrator can reset them:

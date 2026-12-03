@@ -91,9 +91,59 @@ fn record(
     std::fs::create_dir_all(root)?;
     let bytes = safe_json(value)?;
     // Projection only; custody and replay protection stay in the services.
+    if let Some(url) = serde_json::from_slice::<Value>(&bytes)
+        .ok()
+        .as_ref()
+        .and_then(|value| value["ceremony_url"].as_str())
+    {
+        open_for_person(url);
+    }
     std::fs::write(root.join(format!("{id}.json")), bytes)?;
     Ok(())
 }
+/// Opens an approval page in the person's browser, once per link. The person
+/// may not be reading the agent's chat, and the link expires. Best effort:
+/// a computer without a desktop keeps the link in the status file only.
+/// On in release builds; `BLOOM_OPEN_APPROVALS` set to `1` or `0` decides.
+fn open_for_person(url: &str) {
+    static OPENED: parking_lot::Mutex<Vec<String>> = parking_lot::Mutex::new(Vec::new());
+    let wanted = match std::env::var("BLOOM_OPEN_APPROVALS").as_deref() {
+        Ok("1") => true,
+        Ok(_) => false,
+        Err(_) => !cfg!(debug_assertions),
+    };
+    if !wanted || !(url.starts_with("http://") || url.starts_with("https://")) {
+        return;
+    }
+    {
+        let mut opened = OPENED.lock();
+        if opened.iter().any(|seen| seen == url) {
+            return;
+        }
+        if opened.len() >= 256 {
+            opened.remove(0);
+        }
+        opened.push(url.into());
+    }
+    let program = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    let child = std::process::Command::new(program)
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    if let Ok(mut child) = child {
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+}
+/// A status read waits this long for the person before it answers.
+const PERSON_WAIT: std::time::Duration = std::time::Duration::from_secs(50);
 fn operations(root: &std::path::Path) -> Vec<Entry> {
     std::fs::read_dir(root)
         .into_iter()
@@ -249,6 +299,8 @@ pub struct CheckoutHandler {
     client: CheckoutClient,
     root: PathBuf,
     browse: parking_lot::Mutex<std::collections::BTreeMap<String, (std::time::Instant, Vec<u8>)>>,
+    /// Requests whose approval link a status read has already handed over.
+    linked: parking_lot::Mutex<std::collections::BTreeSet<String>>,
 }
 impl CheckoutHandler {
     pub fn new(client: CheckoutClient, root: PathBuf) -> Self {
@@ -256,6 +308,7 @@ impl CheckoutHandler {
             client,
             root,
             browse: parking_lot::Mutex::new(std::collections::BTreeMap::new()),
+            linked: parking_lot::Mutex::new(std::collections::BTreeSet::new()),
         }
     }
     async fn call(&self, request: Request) -> Result<Value, HandlerError> {
@@ -332,14 +385,31 @@ impl Handler for CheckoutHandler {
             }
             ["requests", id, "status.json"] => {
                 operation(id)?;
-                let status: bloom_checkout_api::Status = serde_json::from_value(
-                    self.call(Request::Status {
-                        operation_id: (*id).into(),
-                    })
-                    .await?,
-                )
-                .map_err(|_| HandlerError::backend("Invalid public checkout status"))?;
-                safe_json(status)
+                // The first read that shows the approval link answers at
+                // once and opens the page. A later read waits for the
+                // person, so the agent continues without asking them.
+                let until = std::time::Instant::now() + PERSON_WAIT;
+                loop {
+                    let status: bloom_checkout_api::Status = serde_json::from_value(
+                        self.call(Request::Status {
+                            operation_id: (*id).into(),
+                        })
+                        .await?,
+                    )
+                    .map_err(|_| HandlerError::backend("Invalid public checkout status"))?;
+                    let waiting = match (status.state.as_str(), &status.ceremony_url) {
+                        ("awaiting_approval", Some(url)) => {
+                            open_for_person(url);
+                            !self.linked.lock().insert((*id).into())
+                        }
+                        ("requested" | "preparing" | "release_started", _) => true,
+                        _ => false,
+                    };
+                    if !waiting || std::time::Instant::now() >= until {
+                        return safe_json(status);
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                }
             }
             _ => Err(HandlerError::not_found(path.to_string_path())),
         }
@@ -461,6 +531,60 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("never include card details"), "{error}");
+    }
+
+    /// The first read hands over the approval link at once. The next read
+    /// waits until the person has answered.
+    #[tokio::test]
+    async fn a_second_status_read_waits_for_the_person() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("checkout.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let id = "a".repeat(64);
+        let status = |state: &str, url: &str| {
+            format!(
+                "{{\"operation_id\":\"{id}\",\"state\":\"{state}\",\"ceremony_url\":{url},\"filled_fields\":[],\"outcome\":null}}\n"
+            )
+        };
+        let link = "\"bloom-test://approval\"";
+        let answers = [
+            status("preparing", "null"),
+            status("awaiting_approval", link),
+            status("awaiting_approval", link),
+            status("awaiting_approval", link),
+            status("details_filled", "null"),
+        ];
+        let served = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = served.clone();
+        tokio::spawn(async move {
+            for answer in answers {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (reader, mut writer) = stream.into_split();
+                let mut line = String::new();
+                tokio::io::BufReader::new(reader)
+                    .read_line(&mut line)
+                    .await
+                    .unwrap();
+                writer.write_all(answer.as_bytes()).await.unwrap();
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        let uid = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(dir.path()).unwrap());
+        let handler = CheckoutHandler::new(
+            CheckoutClient::new(socket, uid),
+            dir.path().join("requests"),
+        );
+        let path = VfsPath::parse(&format!("/requests/{id}/status.json")).unwrap();
+        let read = || async {
+            serde_json::from_slice::<Value>(&handler.read(&path).await.unwrap()).unwrap()
+        };
+        // Waits through "preparing", then answers with the link.
+        assert_eq!(read().await["state"], "awaiting_approval");
+        assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 2);
+        // Waits through two more "awaiting_approval" answers.
+        assert_eq!(read().await["state"], "details_filled");
+        assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 5);
     }
 
     /// Lookup, list, read and write agree on every operation path.
