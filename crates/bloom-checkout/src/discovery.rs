@@ -3629,12 +3629,28 @@ pub(crate) mod tests {
             made_up.name = p[0].into();
             made_up.expiry_month = p[1].parse().unwrap();
             made_up.expiry_year = p[2].parse().unwrap();
+            if let Some(number) = p.get(3) {
+                made_up.number = (*number).into();
+            }
         }
         let fill = discovery
             .fill(&tab, &made_up, &mut filled)
             .await
             .map_err(|e| format!("{e:#}"));
         eprintln!("FILL {fill:?} {filled:?}");
+        // The service presses pay right after the fill. Only with a card
+        // number the shop's own form refuses.
+        if std::env::var_os("BLOOM_CHECKOUT_LIVE_IMMEDIATE").is_some() {
+            eprintln!("MAIN {:?}", form(&std::env::var("BLOOM_CHECKOUT_LIVE_MAIN_JS").unwrap()).await.map(|v| v.to_string()));
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let dump = std::fs::read_to_string(std::env::var("BLOOM_CHECKOUT_LIVE_POST2_JS").unwrap()).unwrap();
+            for frame in &discovery.frames {
+                let out = evaluate(&tab, &frame.session, frame.world, dump.clone()).await;
+                eprintln!("POST2 {:?}", out.map(|v| v.to_string()));
+            }
+            browser.return_control().await.unwrap();
+            return;
+        }
         tokio::time::sleep(Duration::from_secs(2)).await;
         if discovery.hosted.is_none() {
             // Any other shop: show what each card document holds after the fill.
