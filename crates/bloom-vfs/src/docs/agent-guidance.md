@@ -1,7 +1,7 @@
 # Bloom
 
 You propose; the owner approves on a Broker page; Bloom signs and sends.
-Use `bloom vfs cat|ls <path>` and `bloom vfs write <path> '<body>'` (this is `/AGENTS.md`).
+Use `bloom vfs cat|ls <path>` and `bloom vfs write <path> '<body>'` for Bloom VFS paths only (this is `/AGENTS.md`); use normal shell tools for local files.
 `next.md` (below, under Next Actions) already lists wallets, addresses, balances, and `send.tx` paths; act directly without listing `/`, `wallets/`, or `outbox/`. Read `docs/` only after an error.
 
 Write a body to `send.tx` under `wallets/<wallet>/<n>/chains/<chain>/outbox/`, in one of these forms (no header/comment lines):
@@ -18,7 +18,7 @@ Prefer `call` over `raw` — `call` encodes args (structs as JSON arrays, 20-byt
 Multiple lines go under one approval in order (an approve, then the call that spends it); already-staged entries can be batched via `wallets/<wallet>/<n>/confirm-batch`.
 Swaps, loans, stakes and bridges are `approve` + `call` on the source chain (EVM chains share the account's address).
 Outbox `send.tx` signs only on-chain transactions (no permits or EIP-712 data); named-venue petals may sign venue payloads after owner approval.
-Read `petals/<venue>/README.md` only when asked for that venue; if a Petal says not onboarded, onboard first.
+Only venues listed under Petals in `next.md` have a Petal (read `petals/<venue>/README.md` when asked for one; onboard first if needed). Use `send.tx` for all other protocols.
 
 `send.tx` answers with the full plan, approval link and confirm path; write `y` to that confirm path directly in the same turn without reading `pending/` files (it waits, sends, and prints the receipt and balance changes).
 `new.tx` only stages; `cancel` to the confirm path discards the entry and the rest of its batch.
