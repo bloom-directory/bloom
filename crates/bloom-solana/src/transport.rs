@@ -200,19 +200,34 @@ impl SolanaRpcClient {
     /// `null` as evidence must collect every endpoint's observation and
     /// decide from the quorum, never from one endpoint.
     pub async fn probe_all_endpoints(&self, method: &str, params: &Value) -> Vec<EndpointProbe> {
-        let mut probes = Vec::with_capacity(self.endpoints.len());
-        for endpoint in &self.endpoints {
-            let label = endpoint_label(&endpoint.url);
-            let outcome = self
-                .post(endpoint, method, params)
-                .await
-                .map_err(|failure| failure.error);
-            probes.push(EndpointProbe {
-                endpoint_label: label,
-                outcome,
+        let mut set = tokio::task::JoinSet::new();
+        for (index, endpoint) in self.endpoints.iter().enumerate() {
+            let client = endpoint.client.clone();
+            let url = endpoint.url.clone();
+            let method = method.to_string();
+            let params = params.clone();
+            set.spawn(async move {
+                let label = endpoint_label(&url);
+                let outcome = Self::post_to(&client, &url, &method, &params)
+                    .await
+                    .map_err(|failure| failure.error);
+                (
+                    index,
+                    EndpointProbe {
+                        endpoint_label: label,
+                        outcome,
+                    },
+                )
             });
         }
-        probes
+        let mut ordered: Vec<Option<EndpointProbe>> =
+            (0..self.endpoints.len()).map(|_| None).collect();
+        while let Some(joined) = set.join_next().await {
+            if let Ok((index, probe)) = joined {
+                ordered[index] = Some(probe);
+            }
+        }
+        ordered.into_iter().flatten().collect()
     }
 
     /// Verify that every configured HTTP endpoint belongs to `expected`.
@@ -222,15 +237,15 @@ impl SolanaRpcClient {
     /// endpoint B would leave B's cluster identity unproved. Any unreachable,
     /// malformed, or mismatched endpoint therefore fails the whole check.
     pub async fn verify_all_genesis(&self, expected: &str) -> Result<String, SolanaRpcError> {
-        for endpoint in &self.endpoints {
-            let observed = self
-                .post(endpoint, "getGenesisHash", &serde_json::json!([]))
-                .await
-                .map_err(|failure| failure.error)?;
+        let probes = self
+            .probe_all_endpoints("getGenesisHash", &serde_json::json!([]))
+            .await;
+        for probe in probes {
+            let observed = probe.outcome?;
             let observed = observed.as_str().ok_or_else(|| {
                 SolanaRpcError::Decode(format!(
                     "getGenesisHash from {} returned {observed}",
-                    endpoint_label(&endpoint.url)
+                    probe.endpoint_label
                 ))
             })?;
             if observed != expected {
@@ -275,11 +290,19 @@ impl SolanaRpcClient {
         method: &str,
         params: &Value,
     ) -> Result<Value, CallFailure> {
+        Self::post_to(&endpoint.client, &endpoint.url, method, params).await
+    }
+
+    async fn post_to(
+        client: &reqwest::Client,
+        url: &str,
+        method: &str,
+        params: &Value,
+    ) -> Result<Value, CallFailure> {
         let body =
             serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
-        let response = endpoint
-            .client
-            .post(&endpoint.url)
+        let response = client
+            .post(url)
             .json(&body)
             .send()
             .await
@@ -291,7 +314,7 @@ impl SolanaRpcClient {
             return Err(CallFailure {
                 error: SolanaRpcError::Transport(format!(
                     "{} returned HTTP {}",
-                    endpoint_label(&endpoint.url),
+                    endpoint_label(url),
                     status.as_u16()
                 )),
                 retryable,

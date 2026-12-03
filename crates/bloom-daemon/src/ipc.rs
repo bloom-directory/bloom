@@ -907,6 +907,7 @@ pub struct IpcServer {
     ready: Option<Arc<dyn Fn() + Send + Sync>>,
     shutdown: Arc<Notify>,
     approval_wait: std::time::Duration,
+    browser_opener: Option<Arc<dyn Fn(&str) -> bool + Send + Sync>>,
 }
 
 impl IpcServer {
@@ -926,12 +927,20 @@ impl IpcServer {
             ready: None,
             shutdown: Arc::new(Notify::new()),
             approval_wait: APPROVAL_WAIT,
+            browser_opener: None,
         }
     }
 
     /// How long a repeated confirm waits for the owner's approval.
     pub fn with_approval_wait(mut self, wait: std::time::Duration) -> Self {
         self.approval_wait = wait;
+        self
+    }
+
+    /// Open new approval ceremonies in the owner's default browser and wait
+    /// immediately to sign and broadcast once approved.
+    pub fn with_browser_opener(mut self, opener: Arc<dyn Fn(&str) -> bool + Send + Sync>) -> Self {
+        self.browser_opener = Some(opener);
         self
     }
 
@@ -1577,13 +1586,18 @@ impl IpcServer {
             return Err(HandlerError::PermissionDenied.into());
         }
         let bytes = parse_write_bytes(params)?;
-        owner_wait::write(
+        let opener = self
+            .browser_opener
+            .as_deref()
+            .map(|f| f as owner_wait::BrowserOpener<'_>);
+        owner_wait::write_with_opener(
             &self.vfs,
             &path,
             &bytes,
             self.approval_wait,
             &|| context.is_cancelled(),
             true,
+            opener,
         )
         .await
     }
