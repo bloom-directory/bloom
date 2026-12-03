@@ -50,21 +50,22 @@ uid=$(id -u "$user")
 home=$(getent passwd "$uid" | cut -d: -f6)
 [[ $uid != 0 && $home == /* && $home != / ]]
 user_manager() {
-  local action=$1 status=0
-  shift
-  systemctl "$action" "user@$uid.service" "$@" || status=$?
+  local action=$1 login_uid=$2 status=0
+  shift 2
+  local -a units=("user@$login_uid.service" "$@")
+  systemctl "$action" "${units[@]}" || status=$?
   if ((status != 0)); then
-    printf 'FAIL: systemctl %s user@%s.service (exit %s)\n' "$action" "$uid" "$status" >&2
+    printf 'FAIL: systemctl %s %s (exit %s)\n' "$action" "${units[*]}" "$status" >&2
     # CI can report unit state without dumping journal or service configuration.
     timeout 10s systemctl show \
       --property=Id,LoadState,ActiveState,SubState,Result,ExecMainCode,ExecMainStatus \
       --property=ExecMainStartTimestamp,ExecMainExitTimestamp,ActiveEnterTimestamp,ActiveExitTimestamp \
-      "user@$uid.service" "user-runtime-dir@$uid.service" systemd-logind.service >&2 || true
+      "${units[@]}" >&2 || true
   fi
   return "$status"
 }
 if [[ $1 != upgrade ]]; then loginctl enable-linger "$user"; fi
-user_manager start
+user_manager start "$uid"
 test -S "/run/user/$uid/bus"
 
 # Retain evidence, without removing shared paths or printing private contents.
@@ -154,7 +155,7 @@ subprocess.run(command, check=True, cwd='/tmp')
 PY
 if [[ $1 == first-install ]]; then
   # Refresh the dedicated manager's groups and recreate its per-user runtime.
-  user_manager restart "user-runtime-dir@$uid.service"
+  user_manager restart "$uid" "user-runtime-dir@$uid.service"
 fi
 as_login systemctl --user start bloom-session.service bloom-machine.service
 ready() {
