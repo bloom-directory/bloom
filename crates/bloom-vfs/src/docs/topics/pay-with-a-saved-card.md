@@ -23,6 +23,12 @@ or `record_id` you create is a short name that starts with a letter (`home`).
 - For each of these, read `<cards|saved>/operations/<operation_id>/ceremony.json`
   and send the person its URL.
 
+Every ceremony link expires after 15 minutes, and the person may not be
+reading the chat. On their computer, open each link in their browser yourself
+(`xdg-open <url>`, on macOS `open <url>`) and also send it. Then read the
+status every few seconds until it leaves `awaiting_approval` and continue;
+do not wait for a reply. Request a link only while the person is present.
+
 If the card passkey is lost, existing saved cards and details cannot be
 recovered or replaced with a new passkey. An administrator can reset them:
 stop the login's Triad services and their activation sockets, then move
@@ -178,6 +184,10 @@ When preparation falls back to the person, `reason` says why:
   not state once. The person reviews privately.
 - `receiving_origin_unreviewed`: the card would go to an unreviewed host.
   The person pays privately, or choose another seller.
+- `shop_refused` (state `uncertain`): after the pay click the shop's page
+  said it refused the payment. Tell the person so, and that the shop may
+  need another payment method. The page text does not prove that nothing was charged; resolve it
+  like any `uncertain` payment before paying again.
 - `login_fields_unsupported`: no single password box (or username box) on
   the main page. Use a take-over.
 - `login_origin_mismatch`: the login was saved for another site. Open its

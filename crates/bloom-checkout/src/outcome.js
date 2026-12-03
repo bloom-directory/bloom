@@ -2,7 +2,7 @@
   const text = document.body.innerText;
   const hostedStripe = location.origin === 'https://buy.stripe.com' || location.origin === 'https://checkout.stripe.com';
   // This is only a page phrase, not proof that a charge did not happen.
-  const failed = (hostedStripe && /We are unable to authenticate your payment method\./.test(text)) || /card (?:was |has been )?declined|payment (?:was )?(?:declined|failed)|insufficient funds|payment details couldn.t be verified|(?:zahlung|karte) (?:wurde )?abgelehnt|zahlung fehlgeschlagen|paiement (?:a été )?refusé|carte (?:a été )?refusée|paiement échoué|(?:pago|tarjeta) (?:fue )?(?:rechazad[oa]|denegad[oa])|pagamento (?:foi )?recusado|cartão (?:foi )?recusado|pagamento (?:è stato )?rifiutato|carta rifiutata|betaling (?:is )?mislukt|betaling geweigerd/i.test(text);
+  const failed = (hostedStripe && /We are unable to authenticate your payment method\./.test(text)) || /card (?:was |has been )?declined|payment (?:was )?(?:declined|failed)|insufficient funds|payment details couldn.t be verified|(?:zahlung|karte) (?:wurde )?abgelehnt|zahlung fehlgeschlagen|paiement (?:a été )?refusé|carte (?:a été )?refusée|paiement échoué|(?:pago|tarjeta) (?:fue )?(?:rechazad[oa]|denegad[oa])|no es posible pagar con este medio de pago|pagamento (?:foi )?recusado|cartão (?:foi )?recusado|pagamento (?:è stato )?rifiutato|carta rifiutata|betaling (?:is )?mislukt|betaling geweigerd/i.test(text);
   // A reservation reference can exist before payment. Require the merchant to
   // report a purchase/payment confirmation or an issued ticket as well.
   // `phrase` is the success evidence; checkout ignores it if the page already

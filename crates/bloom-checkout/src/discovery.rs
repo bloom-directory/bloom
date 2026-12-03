@@ -3171,6 +3171,61 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_form_problem_below_the_screen_is_scrolled_into_view() {
+        let browser = browser().await;
+        let (url, server) = fixture(
+            "<div style='height:3000px'></div><input name='expiry' aria-invalid='true'>".into(),
+        )
+        .await;
+        let tab = open(&browser, url).await;
+        let scrolled = tab
+            .cdp
+            .evaluate(
+                &tab.session,
+                concat!(
+                    include_str!("form-attention.js"),
+                    ";[globalThis.__bloomAttention().invalid,scrollY,globalThis.__bloomAttention(true).invalid,scrollY]"
+                )
+                .into(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(scrolled[0], 1);
+        assert_eq!(scrolled[1], 0);
+        assert!(scrolled[3].as_f64().unwrap() > 1000.0, "{scrolled}");
+        browser.return_control().await.unwrap();
+        server.abort();
+    }
+
+    /// Masked shop forms keep their own copy of what was typed and check it
+    /// when the person leaves the field (Tiendanube rejected a set expiry).
+    #[tokio::test]
+    async fn fixture_fill_types_natively_and_leaves_each_field() {
+        let browser = browser().await;
+        let fields = inputs().replacen(
+            "<input autocomplete='cc-number'>",
+            "<input autocomplete='cc-number' oninput=\"this.dataset.typed=event.inputType\" onblur=\"this.dataset.left='yes'\">",
+            1,
+        );
+        let (url, server) = fixture(merchant(&fields, "", "Order confirmed")).await;
+        let tab = open(&browser, url).await;
+        let discovery = Discovery::read(&tab).await.unwrap();
+        let mut filled = Vec::new();
+        discovery.fill(&tab, &card(), &mut filled).await.unwrap();
+        let seen = tab
+            .cdp
+            .evaluate(
+                &tab.session,
+                "(()=>{const e=document.querySelector('[autocomplete=cc-number]');return [e.dataset.typed,e.dataset.left,e.value]})()".into(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(seen, json!(["insertText", "yes", "4242424242424242"]));
+        browser.return_control().await.unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn approval_preview_shows_the_filled_fields() {
         // An airline page: earlier steps above, filled contact fields far down.
         let html = "<!doctype html><div style='height:2400px'>Seat map</div>
@@ -3337,6 +3392,10 @@ pub(crate) mod tests {
                 "waiting",
             ),
             ("Your card was declined", "declined"),
+            (
+                "No es posible pagar con este medio de pago. Por favor, elegí otro.",
+                "declined",
+            ),
             (
                 "Thank you, Kyle! Your order is confirmed. Confirmation #FIX01 Total USD 3.99",
                 "payment_phrase",
