@@ -946,7 +946,7 @@ fn validate_component_metadata_policy(
     for cap in &metadata.required_caps {
         if !allowed_caps.contains(cap) {
             return Err(PetalError::InvalidWasm(format!(
-                "Petal route {route_id} metadata requires missing petal.toml cap {cap}"
+                "Petal route {route_id} metadata requires missing petal.toml cap {cap:?}"
             )));
         }
         if cap_ceiling
@@ -954,7 +954,7 @@ fn validate_component_metadata_policy(
             .is_some_and(|ceiling| !ceiling.contains(cap))
         {
             return Err(PetalError::InvalidWasm(format!(
-                "Petal route {route_id} metadata required cap {cap} widens its capability ceiling"
+                "Petal route {route_id} metadata required cap {cap:?} widens its capability ceiling"
             )));
         }
     }
