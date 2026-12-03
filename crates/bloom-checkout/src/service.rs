@@ -648,12 +648,11 @@ impl CheckoutService {
                              Check the shop account, email or bank. Done closes the view; \
                              it does not prove that payment failed or permit another attempt. Agent: "
                         );
-                        let room = 1024usize.saturating_sub(note.len());
-                        let mut end = agent_description.len().min(room);
-                        while !agent_description.is_char_boundary(end) {
-                            end -= 1;
+                        // The person must read the agent's words whole.
+                        if note.len() + agent_description.len() > 1024 {
+                            bail!("Description exceeds limit");
                         }
-                        note + &agent_description[..end]
+                        note + &agent_description
                     }
                 };
                 if let Some(card_id) = &card_id {

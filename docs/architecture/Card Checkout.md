@@ -137,7 +137,7 @@ When an airline rejects Bloom's browser, the agent tries an agency selling
 the selected itinerary on Google's booking page. It reports the agency's
 price and booking terms before approval. If no listed seller works, it may
 search a known agency's normal website for the same flights, verifying actual
-airports, local dates/times, cabin and party before the traveler take-over. If
+airports, local dates/times, cabin and party before passenger details are filled. If
 no matching offer works, it gives the person the booking link. No fingerprint spoofing, automated CAPTCHA
 solving or cookie import is used.
 

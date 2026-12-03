@@ -619,6 +619,7 @@ async fn a_password_box_that_stops_being_one_gets_no_password() {
     // The password is never typed; the agent asks for a take-over.
     let status = settled(&f.service).await;
     assert_eq!(status.state, "needs_input");
+    assert_eq!(status.filled_fields, ["username"]);
 }
 
 #[tokio::test]

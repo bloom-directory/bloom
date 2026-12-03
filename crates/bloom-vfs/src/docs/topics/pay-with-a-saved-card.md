@@ -88,7 +88,9 @@ tell you such a value. If the form needs one that is not saved, write
 At a login page whose origin is listed, write a request with `record_id` and,
 if the page shows one, `username_ref`. Bloom types the password itself and
 you never see it. Afterwards shopping restarts on a blank page, signed in:
-reopen the shop. If the shop is not listed, ask the person once whether to
+reopen the shop. `needs_input` here means the site wanted more, such as a
+code: the sign-in page is closed, so do the whole sign-in in a take-over.
+If the shop is not listed, ask the person once whether to
 save it (`saved/save.json` with the page's origin); otherwise use a take-over.
 
 Use a take-over for passport fields, codes and unlisted logins.

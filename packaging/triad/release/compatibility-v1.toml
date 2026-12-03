@@ -1,8 +1,8 @@
 schema = "bloom.triad-compatibility/1"
 
 [revisions]
-broker_commit = "b6f0c6eb3ae525c83370452816fcc7eb25414d64"
-signer_commit = "d873bf7667e1a2ed12cd9597aedaea2fe0705462"
+broker_commit = "c54645e8423d6eea733b29a322a39fbb229d6482"
+signer_commit = "cfc828e4baae8a24bbc8b6d0cfc709b52be7b61e"
 service_runtime_commit = "49fbea461b9a58889b8b08be0c0c851f31fdafd2"
 petal_contract_commit = "7dd2722db5de305dd63ca4ed03591f3ab82fa40b"
 
@@ -27,13 +27,13 @@ migration_floor = 1
 
 [protocols.machine_broker]
 major = 1
-minor_min = 8
-minor_max = 8
+minor_min = 9
+minor_max = 9
 
 [protocols.broker_signer]
 major = 1
-minor_min = 6
-minor_max = 6
+minor_min = 7
+minor_max = 7
 
 [protocols.signer_control]
 major = 1

@@ -479,10 +479,13 @@ impl CheckoutService {
                 status.state = "details_filled".into();
             }
             Use::Login(world, origin, binding) => {
-                status.state = sign_in(tab, world, &origin, &binding, &values)
-                    .await?
-                    .into();
-                status.filled_fields = vec!["username".into(), "password".into()];
+                let (state, password_typed) =
+                    sign_in(tab, world, &origin, &binding, &values).await?;
+                status.state = state.into();
+                status.filled_fields = vec!["username".into()];
+                if password_typed {
+                    status.filled_fields.push("password".into());
+                }
             }
         }
         self.store.update(&status)
@@ -548,7 +551,7 @@ async fn sign_in(
     origin: &str,
     binding: &Digest32,
     values: &BTreeMap<String, zeroize::Zeroizing<String>>,
-) -> Result<&'static str> {
+) -> Result<(&'static str, bool)> {
     let value = |field| values.get(field).context("Login release incomplete");
     let step = |action: &str, text: Option<&str>| {
         format!(
@@ -591,7 +594,7 @@ async fn sign_in(
                 break;
             }
             if tokio::time::Instant::now() >= deadline {
-                return Ok("needs_input");
+                return Ok(("needs_input", false));
             }
         }
     }
@@ -614,10 +617,10 @@ async fn sign_in(
             && check["result"]["value"]["ready"] == true
             && check["result"]["value"]["secret"] == false
         {
-            return Ok("signed_in");
+            return Ok(("signed_in", true));
         }
         if tokio::time::Instant::now() >= deadline {
-            return Ok("needs_input");
+            return Ok(("needs_input", true));
         }
     }
 }

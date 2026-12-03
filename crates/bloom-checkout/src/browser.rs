@@ -57,8 +57,9 @@ pub struct Browser {
 
 const HIDDEN: &str = "[hidden]";
 
-/// Replaces `secret` in `text`, also where the page wrote it with spaces,
-/// dots or dashes between its characters (`12.345.678`).
+/// Replaces `secret` (letters and digits only) in `text`, also where the page
+/// wrote it with other characters between them (`12.345.678`, `12/345/678`).
+/// A value the page draws as an image or barcode is not text and stays.
 fn hide(text: &str, secret: &[char]) -> Option<String> {
     let chars: Vec<char> = text.chars().collect();
     let same = |a: char, b: char| a.eq_ignore_ascii_case(&b);
@@ -68,7 +69,7 @@ fn hide(text: &str, secret: &[char]) -> Option<String> {
         while matched < secret.len() && end < chars.len() {
             if same(chars[end], secret[matched]) {
                 matched += 1;
-            } else if matched == 0 || !matches!(chars[end], ' ' | '.' | '-') {
+            } else if matched == 0 || chars[end].is_alphanumeric() {
                 break;
             }
             end += 1;
@@ -120,12 +121,9 @@ impl Browser {
     /// Keeps `value` out of everything the agent reads from now on. Short
     /// values are refused: hiding them would blank ordinary page text.
     pub(crate) fn hide_from_agent(&self, value: &str) -> Result<()> {
-        let value: String = value
-            .chars()
-            .filter(|c| !matches!(c, ' ' | '.' | '-'))
-            .collect();
+        let value: String = value.chars().filter(|c| c.is_alphanumeric()).collect();
         if value.chars().count() < 6 {
-            bail!("Document number too short to hide from the agent");
+            bail!("Value too short to hide from the agent");
         }
         self.hidden.lock().unwrap().push(value.into());
         Ok(())
@@ -959,7 +957,21 @@ mod tests {
         assert_eq!(reply["text"], "DNI [hidden], CUIT 20-[hidden]-3");
         assert_eq!(reply["elements"][0]["value"], "[hidden]");
         assert_eq!(reply["elements"][1]["value"], "1234567");
-        assert_eq!(hide("Total $123.456,78", &secret), None);
+        for written in [
+            "12/345/678",
+            "12_345_678",
+            "12 345-678",
+            "1,2:3(4)5\u{a0}678",
+        ] {
+            assert_eq!(
+                hide(written, &secret).as_deref(),
+                Some("[hidden]"),
+                "{written}"
+            );
+        }
+        // Hiding wins over a price with the same digits; other text stays.
+        assert_eq!(hide("Total $123.456,79", &secret), None);
+        assert_eq!(hide("Ref 1234-5679", &secret), None);
         assert_eq!(hide("ab12c", &['A', 'B', '1', '2', 'C', '9']), None);
     }
 
