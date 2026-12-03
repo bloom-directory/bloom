@@ -201,7 +201,7 @@ impl std::fmt::Display for Refusal {
             ),
             Self::FieldRefused { detail } => write!(
                 f,
-                "{detail}. Snapshot again and map the field to a text box or list in the main page, or request a take-over"
+                "{detail}. Snapshot again and map the field to a text box or list, or request a take-over"
             ),
         }
     }
