@@ -73,6 +73,10 @@ and billing forms both show, choose "same as delivery" first. The person
 approves with a fingerprint; Bloom fills the page and you continue on it and
 can read the values. `unfilled_fields` lists what the page did not take:
 complete those yourself.
+One approval covers the shop visit: for 30 minutes, a later request for the
+same record on the same site fills at once (`details_filled`, no link).
+Request each form as usual. Fields inside a payment provider's frame work
+too, one request for each frame; its first use asks the person again.
 An item (`kind` `item`) is one named value the person saved, such as a tax
 ID: map its only field, `value`, to the `element_ref`. A person's
 `document_number` (passport or ID number) maps the same way. You never see

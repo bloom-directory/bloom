@@ -358,6 +358,8 @@ pub struct CheckoutService {
     /// The operation and its top-document text before each submission.
     before_submit: Mutex<Option<(String, String)>>,
     completed: Mutex<Option<CompletedView>>,
+    /// Saved details the person released for a shop visit.
+    kept: Mutex<Vec<record::Kept>>,
     broker_socket: PathBuf,
     broker_uid: u32,
     pub view_port: u16,
@@ -475,6 +477,7 @@ impl CheckoutService {
             private: AsyncMutex::new(None),
             before_submit: Mutex::new(None),
             completed: Mutex::new(None),
+            kept: Mutex::new(Vec::new()),
             broker_socket,
             broker_uid,
             view_port,

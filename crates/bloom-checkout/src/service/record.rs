@@ -17,8 +17,34 @@ const PARTS: [&str; 5] = [
 const PASSWORD_STEP: Duration = Duration::from_secs(10);
 const SIGN_IN_WAIT: Duration = Duration::from_secs(15);
 
+/// One approval covers a shop visit: later forms on the same site take the
+/// same record without a new approval. The approval page says so.
+const SHOP_VISIT: Duration = Duration::from_secs(30 * 60);
+
+/// A record the person released, kept in memory for [`SHOP_VISIT`] and only
+/// for the site they approved. A restart forgets it.
+pub(super) struct Kept {
+    record_id: String,
+    origin: String,
+    /// The documents the approval named as receiving the values.
+    frames: Vec<String>,
+    values: BTreeMap<String, zeroize::Zeroizing<String>>,
+    until: tokio::time::Instant,
+}
+
+enum Prepared {
+    /// The person must approve: the target, the release key and the link.
+    Ask(Use, Recipient, String),
+    /// Released earlier in this shop visit.
+    Kept(
+        TravelerDiscovery,
+        BTreeMap<String, zeroize::Zeroizing<String>>,
+    ),
+}
+
 enum Use {
-    Details(TravelerDiscovery),
+    /// The bound fields and the record they come from.
+    Details(TravelerDiscovery, String),
     /// The top document's world, the login page's origin and its binding.
     Login(i64, String, Digest32),
 }
@@ -115,23 +141,60 @@ impl CheckoutService {
             reason: None,
             view_url: None,
         };
-        let prepared: Result<Option<(Use, Recipient, String)>> = async {
+        let prepared: Result<Option<Prepared>> = async {
             let target = match record.kind {
                 RecordKind::Person | RecordKind::Item => {
-                    let (world, indexes) = bound.context("Element refs unavailable")?;
-                    for (entry, index) in wanted.iter_mut().zip(indexes) {
+                    let bound = bound.context("Element refs unavailable")?;
+                    for (entry, index) in wanted.iter_mut().zip(&bound.indexes) {
                         entry["index"] = json!(index);
                     }
-                    Use::Details(
-                        TravelerDiscovery::bind(&tab, world, json!(wanted), &record.fields).await?,
+                    let page_origin = if bound.top {
+                        None
+                    } else {
+                        let top =
+                            run(&tab, top_world(&tab).await?, "location.origin".into()).await?;
+                        Some(top.as_str().context("Page unavailable")?.to_owned())
+                    };
+                    let discovery = TravelerDiscovery::bind(
+                        &tab,
+                        &bound.session,
+                        bound.world,
+                        json!(wanted),
+                        &record.fields,
+                        page_origin.as_deref(),
                     )
+                    .await?;
+                    // A frame may take saved values only when a payment
+                    // provider Bloom has reviewed hosts it, as for the card.
+                    if let Some(page) = &page_origin {
+                        #[cfg(test)]
+                        let fixture = tab.fixture_payment_hosts;
+                        #[cfg(not(test))]
+                        let fixture = false;
+                        let frame = &discovery.scope.frame_origins[0];
+                        if !crate::discovery::provider_hosts_card_fields(frame, page, fixture) {
+                            return Err(refused(format!(
+                                "{} is inside a frame that no known payment provider hosts",
+                                refs.first().map(String::as_str).unwrap_or("The field")
+                            )));
+                        }
+                    }
+                    if let Some(values) = self.kept_values(&record_id, &discovery) {
+                        return Ok(Some(Prepared::Kept(discovery, values)));
+                    }
+                    Use::Details(discovery, record_id.clone())
                 }
                 RecordKind::Login => {
+                    if let (Some(bound), Some(reference)) = (&bound, refs.first())
+                        && !bound.top
+                    {
+                        return Err(refused(format!("{reference} is inside a frame")));
+                    }
                     let world = match &bound {
-                        Some((world, _)) => *world,
+                        Some(bound) => bound.world,
                         None => top_world(&tab).await?,
                     };
-                    let index = bound.as_ref().and_then(|(_, i)| i.first().copied());
+                    let index = bound.as_ref().and_then(|b| b.indexes.first().copied());
                     let binding = Digest32::from_bytes(rand::random());
                     match login_bind(&tab, world, refs.first(), index, &binding).await? {
                         Err(reason) => {
@@ -147,7 +210,18 @@ impl CheckoutService {
                 }
             };
             let (scope, agent_visible) = match &target {
-                Use::Details(discovery) => (discovery.scope.clone(), true),
+                Use::Details(discovery, _) => {
+                    // Ask for every field the agent may see, not only the
+                    // ones on this form: the release covers the shop visit.
+                    let mut scope = discovery.scope.clone();
+                    scope.fields = record
+                        .fields
+                        .iter()
+                        .filter(|f| !f.is_document() || **f == RecordField::DocumentNumber)
+                        .cloned()
+                        .collect();
+                    (scope, true)
+                }
                 Use::Login(_, origin, binding) => (
                     FillScope {
                         origin: origin.clone(),
@@ -173,7 +247,7 @@ impl CheckoutService {
                     .await;
                 bail!("Approval unavailable; the page is unchanged");
             };
-            Ok(Some((target, recipient, ceremony_url)))
+            Ok(Some(Prepared::Ask(target, recipient, ceremony_url)))
         }
         .await;
         let kind = match record.kind {
@@ -181,7 +255,32 @@ impl CheckoutService {
             RecordKind::Login => "login",
         };
         let (target, recipient, ceremony_url) = match prepared {
-            Ok(Some(prepared)) => prepared,
+            Ok(Some(Prepared::Ask(target, recipient, ceremony_url))) => {
+                (target, recipient, ceremony_url)
+            }
+            Ok(Some(Prepared::Kept(discovery, values))) => {
+                let _gate = self.action_gate.lock().await;
+                let filled = self.type_details(&tab, &discovery, &values).await;
+                match filled {
+                    Ok(filled) => {
+                        status.unfilled_fields = discovery
+                            .field_names()
+                            .into_iter()
+                            .filter(|f| !filled.contains(f))
+                            .collect();
+                        status.filled_fields = filled;
+                        status.state = "details_filled".into();
+                    }
+                    Err(error) => {
+                        eprintln!("kept record not used: {error:#}");
+                        status.state = "disclosure_unknown".into();
+                    }
+                }
+                let stored = self.store.insert(&status, kind, &agent_description);
+                self.browser.resume().await;
+                stored?;
+                return Ok(serde_json::to_value(status)?);
+            }
             Ok(None) => {
                 status.state = "failed_before_release".into();
                 self.store.insert(&status, kind, &agent_description)?;
@@ -286,6 +385,53 @@ impl CheckoutService {
         }
     }
 
+    /// What the person released for this record on this site, if it covers
+    /// every field of the form.
+    fn kept_values(
+        &self,
+        record_id: &str,
+        discovery: &TravelerDiscovery,
+    ) -> Option<BTreeMap<String, zeroize::Zeroizing<String>>> {
+        let mut kept = self.kept.lock();
+        kept.retain(|k| k.until > tokio::time::Instant::now());
+        let names = discovery.field_names();
+        kept.iter()
+            .find(|k| {
+                k.record_id == record_id
+                    && k.origin == discovery.scope.origin
+                    && discovery
+                        .scope
+                        .frame_origins
+                        .iter()
+                        .all(|frame| k.frames.contains(frame))
+                    && names.iter().all(|field| k.values.contains_key(field))
+            })
+            .map(|k| k.values.clone())
+    }
+
+    /// Types the released values the form asks for. Returns the fields the
+    /// page took.
+    async fn type_details(
+        &self,
+        tab: &PrivateTab,
+        discovery: &TravelerDiscovery,
+        values: &BTreeMap<String, zeroize::Zeroizing<String>>,
+    ) -> Result<Vec<String>> {
+        // Hide before typing: a failed fill may still have typed it.
+        for hidden in ["document_number", "value"] {
+            if let Some(value) = values.get(hidden) {
+                self.browser.hide_from_agent(value)?;
+            }
+        }
+        let names = discovery.field_names();
+        let typed = values
+            .iter()
+            .filter(|(field, _)| names.contains(field))
+            .map(|(field, value)| (field.clone(), value.clone()))
+            .collect();
+        discovery.fill(tab, &typed).await
+    }
+
     async fn use_record(
         &self,
         operation: &str,
@@ -297,14 +443,23 @@ impl CheckoutService {
         let mut status = self.store.consume(operation)?;
         let values = Self::open_release(operation, recipient, delivered)?;
         match target {
-            Use::Details(discovery) => {
-                // Hide before typing: a failed fill may still have typed it.
-                for hidden in ["document_number", "value"] {
-                    if let Some(value) = values.get(hidden) {
-                        self.browser.hide_from_agent(value)?;
-                    }
-                }
-                status.filled_fields = discovery.fill(tab, &values).await?;
+            Use::Details(discovery, record_id) => {
+                status.filled_fields = self.type_details(tab, &discovery, &values).await?;
+                let mut kept = self.kept.lock();
+                kept.retain(|k| {
+                    k.until > tokio::time::Instant::now()
+                        && (k.record_id != record_id
+                            || k.origin != discovery.scope.origin
+                            || k.frames != discovery.scope.frame_origins)
+                });
+                kept.push(Kept {
+                    record_id,
+                    origin: discovery.scope.origin.clone(),
+                    frames: discovery.scope.frame_origins.clone(),
+                    values,
+                    until: tokio::time::Instant::now() + SHOP_VISIT,
+                });
+                drop(kept);
                 status.unfilled_fields = discovery
                     .field_names()
                     .into_iter()
