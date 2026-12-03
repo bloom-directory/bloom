@@ -1061,6 +1061,10 @@ impl TxEngine {
                 let to_addr = self.resolve_recipient_async(to, address_book).await?;
                 if let Some(v) = Self::native_send_value(chain.spec(), value, token, amount)? {
                     let data = data.clone().unwrap_or_else(|| "0x".into());
+                    if !data.is_empty() && data != "0x" {
+                        let bytes = decode_data(&data)?;
+                        reject_right_padded_cctp_recipient(&bytes)?;
+                    }
                     Ok((Some(to_addr), v, data, None, None))
                 } else {
                     if amount.trim().is_empty() {
@@ -5743,15 +5747,16 @@ fn reject_right_padded_cctp_recipient(bytes: &[u8]) -> Result<(), TxEngineError>
     const DEPOSIT_FOR_BURN: [u8; 4] = [0x6f, 0xd3, 0x50, 0x4e];
     const DEPOSIT_FOR_BURN_WITH_CALLER: [u8; 4] = [0xf8, 0x56, 0xdd, 0xb6];
     const DEPOSIT_FOR_BURN_V2: [u8; 4] = [0x8e, 0x02, 0x50, 0xee];
+    const DEPOSIT_FOR_BURN_WITH_HOOK: [u8; 4] = [0x77, 0x9b, 0x43, 0x2d];
 
     if bytes.len() < 100 {
         return Ok(());
     }
     let selector = &bytes[..4];
-    if selector == DEPOSIT_FOR_BURN
-        || selector == DEPOSIT_FOR_BURN_WITH_CALLER
+    let has_destination_caller = selector == DEPOSIT_FOR_BURN_WITH_CALLER
         || selector == DEPOSIT_FOR_BURN_V2
-    {
+        || selector == DEPOSIT_FOR_BURN_WITH_HOOK;
+    if selector == DEPOSIT_FOR_BURN || has_destination_caller {
         if looks_like_right_padded_address(&bytes[68..100]) {
             return Err(TxEngineError::Call(
                 "depositForBurn mintRecipient looks like a right-padded 20-byte address \
@@ -5760,7 +5765,7 @@ fn reject_right_padded_cctp_recipient(bytes: &[u8]) -> Result<(), TxEngineError>
                     .into(),
             ));
         }
-        if (selector == DEPOSIT_FOR_BURN_WITH_CALLER || selector == DEPOSIT_FOR_BURN_V2)
+        if has_destination_caller
             && bytes.len() >= 164
             && looks_like_right_padded_address(&bytes[132..164])
         {
@@ -12787,6 +12792,29 @@ mod tests {
         left_padded.extend_from_slice(&addr);
         left_padded.extend_from_slice(&[0u8; 32]);
         assert!(reject_right_padded_cctp_recipient(&left_padded).is_ok());
+
+        // depositForBurnWithHook: rejects right-padded mintRecipient and destinationCaller.
+        let mut with_hook_recipient = vec![0x77, 0x9b, 0x43, 0x2d];
+        with_hook_recipient.extend_from_slice(&[0u8; 64]);
+        with_hook_recipient.extend_from_slice(&addr);
+        with_hook_recipient.extend_from_slice(&[0u8; 12]);
+        with_hook_recipient.extend_from_slice(&[0u8; 64]);
+        let err = reject_right_padded_cctp_recipient(&with_hook_recipient)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("mintRecipient"), "{err}");
+
+        let mut with_hook_caller = vec![0x77, 0x9b, 0x43, 0x2d];
+        with_hook_caller.extend_from_slice(&[0u8; 64]);
+        with_hook_caller.extend_from_slice(&[0u8; 12]);
+        with_hook_caller.extend_from_slice(&addr); // valid left-padded mintRecipient
+        with_hook_caller.extend_from_slice(&[0u8; 32]); // burnToken
+        with_hook_caller.extend_from_slice(&addr);
+        with_hook_caller.extend_from_slice(&[0u8; 12]); // right-padded destinationCaller
+        let err = reject_right_padded_cctp_recipient(&with_hook_caller)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("destinationCaller"), "{err}");
     }
 
     /// The node takes a send but its answer is lost. When the chain knows the
