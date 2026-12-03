@@ -1,7 +1,8 @@
 (() => {
   // The agent named each field from its snapshot. Bind those exact elements
   // for traveler-fill.js; check structure only, never words.
-  if (window !== window.top) return {refused: 'is inside a frame'};
+  // A frame is bound only when Checkout has checked who hosts it.
+  if (window !== window.top && !inFrame) return {refused: 'is inside a frame'};
   const refs = [], mapped = [];
   for (const {ref, field, part, index} of wanted) {
     // A label in the snapshot stands for the field it names.

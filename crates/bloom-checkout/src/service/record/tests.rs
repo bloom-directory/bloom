@@ -273,7 +273,127 @@ async fn a_document_number_is_typed_but_hidden_from_the_agent() {
     );
 }
 
-/// A field for digits empties a value with letters: that is not "filled".
+/// One approval covers the shop visit: a later form on the same site takes
+/// the same record at once, with no second approval.
+#[tokio::test]
+async fn a_later_form_at_the_same_shop_needs_no_second_approval() {
+    let values = json!({"given_name":"Aino","family_name":"Virtanen","postal_code":"00100"});
+    let (f, approve) = fixture(FORM, person, values).await;
+    let fields = refs(&f.service, &[("given_name", "Etunimi")]).await;
+    request(&f.service, fields, None).await.unwrap();
+    approve.store(1, Ordering::SeqCst);
+    assert_eq!(settled(&f.service).await.filled_fields, ["given_name"]);
+    let asked = f.methods.lock().iter().filter(|m| *m == "record").count();
+    let fields = refs(
+        &f.service,
+        &[("family_name", "Sukunimi"), ("postal_code", "Postinumero")],
+    )
+    .await;
+    let status = f
+        .service
+        .request(Request::Checkout {
+            operation_id: "b".repeat(64),
+            card_id: None,
+            record_id: Some("me".into()),
+            fields,
+            username_ref: None,
+            agent_description: "Next form".into(),
+            take_over: false,
+            resolves: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(status["state"], "details_filled", "{status}");
+    assert_eq!(
+        status["filled_fields"],
+        json!(["family_name", "postal_code"])
+    );
+    assert_eq!(
+        f.methods.lock().iter().filter(|m| *m == "record").count(),
+        asked,
+        "no second approval was requested"
+    );
+    // The page is back with the values on it.
+    let text = f
+        .service
+        .browser
+        .browse(BrowseRequest::Snapshot)
+        .await
+        .unwrap()
+        .to_string();
+    assert!(
+        text.contains("Virtanen") && text.contains("00100"),
+        "{text}"
+    );
+    // A field the person did not release still asks.
+    let fields = refs(&f.service, &[("address_line1", "Katuosoite")]).await;
+    let status = f
+        .service
+        .request(Request::Checkout {
+            operation_id: "c".repeat(64),
+            card_id: None,
+            record_id: Some("me".into()),
+            fields,
+            username_ref: None,
+            agent_description: "Address".into(),
+            take_over: false,
+            resolves: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(status["state"], "awaiting_approval", "{status}");
+}
+
+/// A payment provider's frame takes saved values too (Tiendanube asks for
+/// the account holder's tax ID inside its processor's frame).
+#[tokio::test]
+async fn a_field_in_a_payment_providers_frame_is_filled() {
+    let values = json!({"given_name":"Aino"});
+    let (f, approve) = fixture(FORM, person, values).await;
+    let snapshot = f
+        .service
+        .browser
+        .browse(BrowseRequest::Snapshot)
+        .await
+        .unwrap();
+    let inner = snapshot["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rfind(|e| e["label"] == "Etunimi")
+        .unwrap()["ref"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    request(&f.service, [("given_name".to_owned(), inner)].into(), None)
+        .await
+        .unwrap();
+    approve.store(1, Ordering::SeqCst);
+    let status = settled(&f.service).await;
+    assert_eq!(status.state, "details_filled");
+    assert_eq!(status.filled_fields, ["given_name"]);
+    let snapshot = f
+        .service
+        .browser
+        .browse(BrowseRequest::Snapshot)
+        .await
+        .unwrap();
+    let values: Vec<&str> = snapshot["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["label"] == "Etunimi")
+        .map(|e| e["value"].as_str().unwrap_or(""))
+        .collect();
+    // The page's own field is untouched; the frame's holds the value.
+    assert_eq!(values.last(), Some(&"Aino"));
+    assert_eq!(
+        values.iter().filter(|v| **v == "Aino").count(),
+        1,
+        "{values:?}"
+    );
+}
+
 #[tokio::test]
 async fn a_value_the_field_empties_is_reported_unfilled() {
     const DIGITS: &str = r#"<form><label>Etunimi <input id=a oninput="this.value=this.value.replace(/\D/g,'')"></label></form>"#;
@@ -362,12 +482,40 @@ async fn unsafe_or_stale_mappings_are_refused_and_shopping_continues() {
         .as_str()
         .unwrap()
         .to_owned();
-    let frame = [("given_name".to_owned(), inner)].into();
-    let error = request(&f.service, frame, None)
+    // One request fills one document: the page or one frame.
+    let outer = element(&f.service, "Sukunimi").await;
+    let inner = {
+        let snapshot = f
+            .service
+            .browser
+            .browse(BrowseRequest::Snapshot)
+            .await
+            .unwrap();
+        let _ = inner;
+        snapshot["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rfind(|e| e["label"] == "Etunimi")
+            .unwrap()["ref"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let outer = outer.replace(
+        outer.split(':').next().unwrap(),
+        inner.split(':').next().unwrap(),
+    );
+    let mixed = [
+        ("given_name".to_owned(), inner),
+        ("family_name".to_owned(), outer),
+    ]
+    .into();
+    let error = request(&f.service, mixed, None)
         .await
         .unwrap_err()
         .to_string();
-    assert!(error.contains("inside a frame"), "{error}");
+    assert!(error.contains("different frame"), "{error}");
     let twice = refs(
         &f.service,
         &[("given_name", "Etunimi"), ("family_name", "Etunimi")],

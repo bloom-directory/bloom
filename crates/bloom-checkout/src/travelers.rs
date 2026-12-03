@@ -8,6 +8,8 @@ use zeroize::Zeroizing;
 
 pub(crate) struct TravelerDiscovery {
     pub scope: FillScope,
+    /// The origin of the document that holds the fields: the page, or a frame.
+    document_origin: String,
     session: String,
     world: i64,
     mapped: Value,
@@ -188,6 +190,7 @@ impl TravelerDiscovery {
         let result = evaluate(tab, &root.session, root.world, expression).await?;
         let (scope, mapped) = scope_of(&result, available, binding)?;
         Ok(Self {
+            document_origin: scope.origin.clone(),
             scope,
             session: root.session.clone(),
             world: root.world,
@@ -199,31 +202,45 @@ impl TravelerDiscovery {
     /// `{ref, field, part, index}`.
     pub async fn bind(
         tab: &PrivateTab,
+        session: &str,
         world: i64,
         wanted: Value,
         available: &[RecordField],
+        page_origin: Option<&str>,
     ) -> Result<Self> {
         use rand::RngCore;
         let mut nonce = [0; 32];
         rand::thread_rng().fill_bytes(&mut nonce);
         let binding = Digest32::from_bytes(nonce);
         let expression = format!(
-            "(()=>{{const nonce={},wanted={};return {};}})()",
+            "(()=>{{const nonce={},wanted={},inFrame={};return {};}})()",
             serde_json::to_string(binding.as_str())?,
             wanted,
+            page_origin.is_some(),
             include_str!("person-bind.js")
         );
-        let result = evaluate(tab, &tab.session, world, expression).await?;
+        let result = evaluate(tab, session, world, expression).await?;
         if let Some(detail) = result["refused"].as_str() {
             return Err(bloom_checkout_api::Refusal::FieldRefused {
                 detail: detail.to_owned(),
             }
             .into());
         }
-        let (scope, mapped) = scope_of(&result, available, binding)?;
+        let (mut scope, mapped) = scope_of(&result, available, binding)?;
+        let document_origin = scope.origin.clone();
+        // The approval names the page the person sees and the frame that
+        // receives the values.
+        if let Some(page) = page_origin {
+            scope.origin = page.to_owned();
+            scope.frame_origins = vec![document_origin.clone()];
+            scope
+                .validate()
+                .map_err(|_| anyhow::anyhow!("The page is not a secure site"))?;
+        }
         Ok(Self {
             scope,
-            session: tab.session.clone(),
+            document_origin,
+            session: session.to_owned(),
             world,
             mapped,
         })
@@ -274,7 +291,7 @@ impl TravelerDiscovery {
         let expression = format!(
             "(()=>{{const nonce={},origin={},mapped={},values={};return {};}})()",
             serde_json::to_string(self.scope.document_binding.as_str())?,
-            serde_json::to_string(&self.scope.origin)?,
+            serde_json::to_string(&self.document_origin)?,
             self.mapped,
             serde_json::to_string(&values)?,
             include_str!("traveler-fill.js")

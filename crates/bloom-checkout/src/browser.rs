@@ -13,6 +13,15 @@ use tokio::sync::Mutex;
 
 pub use bloom_checkout_api::BrowseRequest;
 
+/// The document that holds the agent's element refs.
+pub(crate) struct Bound {
+    pub session: String,
+    pub world: i64,
+    pub indexes: Vec<usize>,
+    /// The top document, not a frame.
+    pub top: bool,
+}
+
 #[derive(Clone)]
 struct ElementRef {
     session: String,
@@ -578,21 +587,20 @@ impl Browser {
     }
 
     /// Hands the tab to Checkout after resolving the agent's element refs
-    /// from its latest snapshot. Returns the top document's world and each
-    /// ref's index there; a ref in a frame or an older snapshot is refused
-    /// and shopping continues.
+    /// from its latest snapshot. Returns the one document that holds them
+    /// and each ref's index there; refs in different documents or from an
+    /// older snapshot are refused and shopping continues.
     pub(crate) async fn handoff_with(
         &self,
         refs: &[String],
-    ) -> Result<(PrivateTab, Option<(i64, Vec<usize>)>)> {
+    ) -> Result<(PrivateTab, Option<Bound>)> {
         self.available()?;
         if self.revoked.swap(true, Ordering::SeqCst) {
             bail!("Checkout is already private");
         }
         let mut tab = self.tab.lock().await; // Drain the one in-flight command.
         let bound = (|| {
-            let mut world = None;
-            let mut indexes = Vec::new();
+            let mut bound: Option<Bound> = None;
             for reference in refs {
                 let refused = |reason: &str| bloom_checkout_api::Refusal::FieldRefused {
                     detail: format!("{reference} {reason}"),
@@ -602,13 +610,20 @@ impl Browser {
                     .filter(|(generation, _)| generation.parse() == Ok(tab.generation))
                     .and_then(|(_, index)| tab.refs.get(index.parse::<usize>().ok()?))
                     .ok_or_else(|| refused("is not in the latest snapshot"))?;
-                if !binding.top || binding.session != tab.session {
-                    return Err(refused("is inside a frame"));
+                let found = bound.get_or_insert_with(|| Bound {
+                    session: binding.session.clone(),
+                    world: binding.world,
+                    indexes: Vec::new(),
+                    top: binding.top && binding.session == tab.session,
+                });
+                if found.session != binding.session || found.world != binding.world {
+                    return Err(refused(
+                        "is in a different frame from the other fields; send one request for each frame",
+                    ));
                 }
-                world = Some(binding.world);
-                indexes.push(binding.index);
+                found.indexes.push(binding.index);
             }
-            Ok(world.map(|world| (world, indexes)))
+            Ok(bound)
         })();
         let bound = match bound {
             Ok(bound) => bound,

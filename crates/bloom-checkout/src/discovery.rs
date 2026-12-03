@@ -141,7 +141,11 @@ fn fixture_totals(tab: &PrivateTab) -> bool {
     }
 }
 
-fn provider_hosts_card_fields(frame_origin: &str, top_origin: &str, fixture: bool) -> bool {
+pub(crate) fn provider_hosts_card_fields(
+    frame_origin: &str,
+    top_origin: &str,
+    fixture: bool,
+) -> bool {
     let known = PROVIDER_FIELD_ORIGINS.contains(&frame_origin)
         || (frame_origin == top_origin
             && (PROVIDER_PAGE_ORIGINS.contains(&frame_origin)
