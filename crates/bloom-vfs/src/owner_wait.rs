@@ -407,18 +407,32 @@ async fn petal_approval(vfs: &Vfs, action: &str) -> Option<PetalApproval> {
 }
 
 /// Answer a Petal write the owner has not approved yet: with the link, and
-/// whether writing the same body again waits for them.
-fn ask_owner(error: &HandlerError, approval: Option<&PetalApproval>) -> WriteError {
+/// whether writing the same body again waits for them. When Bloom has a live
+/// awaiting ceremony link, answer as `ApprovalPending` (matching `send.tx`) so
+/// callers do not mistake an owner-approval prompt for an IPC or input error.
+fn ask_owner(
+    action: &str,
+    error: &HandlerError,
+    approval: Option<&PetalApproval>,
+) -> Result<Written, WriteError> {
+    if approval.is_some_and(PetalApproval::awaiting)
+        && let Some(url) = approval.and_then(|approval| approval.url.as_deref())
+    {
+        return Ok(Written::ApprovalPending {
+            id: action.to_owned(),
+            ceremony_url: url.to_owned(),
+            text: format!(
+                "Approval required for action {action}; owner approval: {url} . Write the same body again: it waits for their approval, then sends."
+            ),
+        });
+    }
     let link = approval
         .and_then(|approval| approval.url.as_deref())
         .map(|url| format!(" Owner approval link: {url} ."))
         .unwrap_or_default();
-    let next = if approval.is_some_and(PetalApproval::awaiting) {
-        "Write the same body again: it waits for their approval, then sends."
-    } else {
-        "Once the owner approves, write the same body again."
-    };
-    WriteError::Approval(format!("{error} .{link} {next}"))
+    Err(WriteError::Approval(format!(
+        "{error} .{link} Once the owner approves, write the same body again."
+    )))
 }
 
 /// A Petal write the owner must approve answers with an action id. The first
@@ -442,7 +456,7 @@ async fn petal_write_refused(
     if first_petal_ask(path, bytes, &action)
         || !approval.as_ref().is_some_and(PetalApproval::awaiting)
     {
-        return Err(ask_owner(&error, approval.as_ref()));
+        return ask_owner(&action, &error, approval.as_ref());
     }
     // A read that fails mid-wait (Broker busy, say) keeps waiting.
     while !approval.as_ref().is_some_and(PetalApproval::approved) {
@@ -488,7 +502,7 @@ async fn petal_write_refused(
     match petal_pending_action(&again) {
         Some(id) if id != action => {
             first_petal_ask(path, bytes, &id);
-            Err(ask_owner(&again, petal_approval(vfs, &id).await.as_ref()))
+            ask_owner(&id, &again, petal_approval(vfs, &id).await.as_ref())
         }
         _ => {
             forget_petal_ask(path, bytes);
@@ -1456,8 +1470,10 @@ mod tests {
             let asked = ask(vfs, body);
             async move {
                 let started = tokio::time::Instant::now();
-                let Err(WriteError::Approval(message)) = asked.await else {
-                    panic!("an unapproved Petal write must ask the owner");
+                let message = match asked.await {
+                    Ok(Written::ApprovalPending { text, .. })
+                    | Err(WriteError::Approval(text)) => text,
+                    _ => panic!("an unapproved Petal write must ask the owner"),
                 };
                 assert!(started.elapsed() < BATCH_APPROVAL_POLL, "{message}");
                 assert!(message.contains(says), "{message}");
@@ -1474,7 +1490,17 @@ mod tests {
                 "awaiting_owner_approval,awaiting_owner_approval,awaiting_owner_approval,approved_retry_required",
             )],
         );
-        asks_at_once(&vfs, b"1", "Owner approval link: http://localhost/c/a1").await;
+        let Ok(Written::ApprovalPending {
+            id,
+            ceremony_url,
+            text,
+        }) = ask(&vfs, b"1").await
+        else {
+            panic!("a live awaiting Petal approval must return ApprovalPending");
+        };
+        assert_eq!(id, "a1");
+        assert_eq!(ceremony_url, "http://localhost/c/a1");
+        assert!(text.contains(waits), "{text}");
         assert_eq!(
             ask(&vfs, b"1").await.ok(),
             Some(Written::Sent("Approved by owner; write completed.".into()))
@@ -1509,12 +1535,19 @@ mod tests {
             ],
         );
         asks_at_once(&vfs, b"3", "http://localhost/c/p1").await;
-        let Err(WriteError::Approval(message)) = ask(&vfs, b"3").await else {
+        let Ok(Written::ApprovalPending {
+            id,
+            ceremony_url,
+            text,
+        }) = ask(&vfs, b"3").await
+        else {
             panic!("the action's own approval must be asked for");
         };
+        assert_eq!(id, "r1");
+        assert_eq!(ceremony_url, "http://localhost/c/r1");
         assert!(
-            message.contains("action r1") && message.contains("http://localhost/c/r1"),
-            "{message}"
+            text.contains("action r1") && text.contains("http://localhost/c/r1"),
+            "{text}"
         );
 
         // Any other answer after approval ends the wait with that answer.
