@@ -336,21 +336,27 @@ pub async fn write_with_opener(
                             None,
                         )
                     );
-                    if awaited.is_ok() {
-                        if !report {
-                            return Ok(Written::Done);
+                    match awaited {
+                        Ok(()) => {
+                            if !report {
+                                return Ok(Written::Done);
+                            }
+                            let before = before.unwrap_or_default();
+                            return Ok(sent_report(
+                                vfs,
+                                &confirm_path,
+                                &entries,
+                                chain,
+                                before,
+                                report_by,
+                            )
+                            .await
+                            .map_or(Written::Done, Written::Sent));
                         }
-                        let before = before.unwrap_or_default();
-                        return Ok(sent_report(
-                            vfs,
-                            &confirm_path,
-                            &entries,
-                            chain,
-                            before,
-                            report_by,
-                        )
-                        .await
-                        .map_or(Written::Done, Written::Sent));
+                        Err(WriteError::Handler(error)) => {
+                            return Err(WriteError::Handler(error));
+                        }
+                        Err(WriteError::Approval(_)) => {}
                     }
                 }
                 // Staging is not a failure: answer with what will be signed,
