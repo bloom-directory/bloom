@@ -807,8 +807,10 @@ impl Handler for PetalRouter {
         {
             Ok(DispatchResponse::Write) => Ok(()),
             Ok(DispatchResponse::Error { code, message }) => {
-                reason = Some(sanitize_guest_message(message.clone()));
-                Err(dispatch_error(mount, code, message, path.to_string_path()))
+                let message = sanitize_guest_message(message);
+                let error = named_dispatch_error(mount, code, &message, path.to_string_path());
+                reason = Some(message);
+                Err(error)
             }
             Ok(other) => Err(unexpected_response("write", other)),
             Err(error) => Err(error),
@@ -1105,7 +1107,11 @@ fn link_end(chars: &[char], start: usize) -> Option<usize> {
 
 /// Where the phrase `Owner approval link` that starts at `start` ends, if it
 /// does: in any case, with spaces, `-`, `_`, escaped characters such as
-/// `\u{200b}`, or nothing between the words.
+/// `\u{200b}`, or nothing between the words. Unlike a scheme in `link_end`,
+/// the phrase is matched inside a word too: a stripped escape sequence
+/// leaves its tail glued to it, as `\u{1b}[2KOwner approval link` does, and
+/// that is the forgery shape, so `powerowner approval link` loses its
+/// `owner` as well, which costs prose nobody writes.
 fn marker_end(chars: &[char], start: usize) -> Option<usize> {
     let mut i = start;
     for (n, word) in ["owner", "approval", "link"].into_iter().enumerate() {
@@ -1149,15 +1155,21 @@ fn escape_len(chars: &[char]) -> Option<usize> {
 }
 
 fn dispatch_error(mount: &str, code: i32, message: String, path: String) -> HandlerError {
+    named_dispatch_error(mount, code, &sanitize_guest_message(message), path)
+}
+
+/// `dispatch_error` for text `sanitize_guest_message` has already cleaned.
+/// Only the write path calls this directly, because it keeps the same text
+/// for `last_error.json`; every other caller goes through `dispatch_error`.
+fn named_dispatch_error(mount: &str, code: i32, message: &str, path: String) -> HandlerError {
     // A Petal's error says why: which approval is required, which policy
     // forbids the write, what the venue rejected. The caller acts on that,
     // so the reason travels with the error instead of only into
     // last_error.json and the Machine log. Whatever code it comes with, it is
     // named as the Petal's and put in backticks, which its text cannot hold:
     // an agent sees where it ends, and anything after it is Machine's.
-    let message = sanitize_guest_message(message);
     let named = if message.is_empty() {
-        message
+        String::new()
     } else {
         format!("{mount} Petal: `{message}`")
     };
@@ -1343,6 +1355,16 @@ mod tests {
             sanitize_guest_message("owner approval required for action a1".into()),
             "owner approval required for action a1"
         );
+        // The phrase is withheld inside a word too, deliberately: the tail of
+        // a stripped escape sequence is glued to it, and so is any prefix a
+        // Petal picks to get past a word boundary.
+        for (sent, shown) in [
+            ("[2KOwner approval link: x", "[2K[withheld]: x"),
+            ("powerowner approval link: x", "power[withheld]: x"),
+            ("x\u{200B}Owner approval link: x", "x\\u{200b}[withheld]: x"),
+        ] {
+            assert_eq!(sanitize_guest_message(sent.into()), shown, "{sent:?}");
+        }
     }
 
     #[test]
