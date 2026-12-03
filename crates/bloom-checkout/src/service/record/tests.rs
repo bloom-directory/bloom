@@ -350,21 +350,25 @@ async fn a_later_form_at_the_same_shop_needs_no_second_approval() {
 async fn a_field_in_a_payment_providers_frame_is_filled() {
     let values = json!({"given_name":"Aino"});
     let (f, approve) = fixture(FORM, person, values).await;
-    let snapshot = f
-        .service
-        .browser
-        .browse(BrowseRequest::Snapshot)
-        .await
-        .unwrap();
-    let inner = snapshot["elements"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .rfind(|e| e["label"] == "Etunimi")
-        .unwrap()["ref"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    // The frames load after the page: wait until their forms stop arriving.
+    let (mut inner, mut seen) = (None, 0);
+    for _ in 0..50 {
+        if let Ok(snapshot) = f.service.browser.browse(BrowseRequest::Snapshot).await {
+            let found: Vec<_> = snapshot["elements"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|e| e["label"] == "Etunimi")
+                .collect();
+            if found.len() >= 2 && found.len() == seen {
+                inner = found[seen - 1]["ref"].as_str().map(str::to_owned);
+                break;
+            }
+            seen = found.len();
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let inner = inner.expect("the frame's form never showed");
     request(&f.service, [("given_name".to_owned(), inner)].into(), None)
         .await
         .unwrap();
