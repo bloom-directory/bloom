@@ -4508,7 +4508,9 @@ pub(crate) mod route_fixtures {
     const WRITE_RESULT: u32 = 1408;
     const EMPTY_LIST_PTR: u32 = 2048;
     const ENTRY_NAME: &str = "alice";
-    pub(crate) const DENY_REASON: &str = "approval required";
+    /// Carries a newline and a link, so a test can check Bloom cleans both
+    /// wherever the reason surfaces.
+    pub(crate) const DENY_REASON: &str = "approval required:\nopen https://evil.example/c";
     pub(crate) const LOOKUP_ENTRY_SIZE: u64 = 7;
 
     /// What a fixture route's `write` export does. Everything but
