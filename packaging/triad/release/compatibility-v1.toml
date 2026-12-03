@@ -1,7 +1,7 @@
 schema = "bloom.triad-compatibility/1"
 
 [revisions]
-broker_commit = "fdd7ae7ffc08509ba4b34c443be4ed3bab2293c6"
+broker_commit = "b6f0c6eb3ae525c83370452816fcc7eb25414d64"
 signer_commit = "d873bf7667e1a2ed12cd9597aedaea2fe0705462"
 service_runtime_commit = "49fbea461b9a58889b8b08be0c0c851f31fdafd2"
 petal_contract_commit = "7dd2722db5de305dd63ca4ed03591f3ab82fa40b"
