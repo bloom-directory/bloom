@@ -256,10 +256,11 @@ relay readiness separately; it does not block local readiness.
 `0` means an upgrade. Check readiness as the selected login using a fresh
 `runuser` process for installed groups. A running systemd user manager retains
 its old groups: only for the new dedicated login created during this setup,
-with no other workloads, refresh it after installation:
+with no other workloads, refresh the manager and recreate its per-user runtime
+directory after installation:
 
 ```sh
-systemctl restart 'user@UID.service'
+systemctl restart 'user@UID.service' 'user-runtime-dir@UID.service'
 ```
 
 Never restart a shared user manager or alter group permissions. If an existing

@@ -41,26 +41,9 @@ uid=$(id -u "$user")
 home=$(getent passwd "$uid" | cut -d: -f6)
 [[ $uid != 0 && $home == /* && $home != / ]]
 user_manager() {
-  local action=$1 status=0 snapshot
-  local -a units=("user@$uid.service")
-  if [[ $action == restart ]]; then
-    if [[ ${BLOOM_CI_REFRESH_RUNTIME:-} == 1 ]]; then
-      units+=("user-runtime-dir@$uid.service")
-    fi
-    (
-      sleep 12
-      echo 'User manager startup snapshot:' >&2
-      timeout 5s systemctl show --property=Id,ActiveState,SubState,MainPID,StatusText "${units[@]}" >&2 || true
-      ps -u "$uid" -o pid,ppid,stat,wchan:32,comm >&2 || true
-      as_login timeout 5s systemctl --user list-jobs --no-pager >&2 || true
-    ) &
-    snapshot=$!
-  fi
-  systemctl "$action" "${units[@]}" || status=$?
-  if [[ -n ${snapshot:-} ]]; then
-    kill "$snapshot" 2>/dev/null || true
-    wait "$snapshot" 2>/dev/null || true
-  fi
+  local action=$1 status=0
+  shift
+  systemctl "$action" "user@$uid.service" "$@" || status=$?
   if ((status != 0)); then
     printf 'FAIL: systemctl %s user@%s.service (exit %s)\n' "$action" "$uid" "$status" >&2
     # CI can report unit state without dumping journal or service configuration.
@@ -68,8 +51,6 @@ user_manager() {
       --property=Id,LoadState,ActiveState,SubState,Result,ExecMainCode,ExecMainStatus \
       --property=ExecMainStartTimestamp,ExecMainExitTimestamp,ActiveEnterTimestamp,ActiveExitTimestamp \
       "user@$uid.service" "user-runtime-dir@$uid.service" systemd-logind.service >&2 || true
-    journalctl -b -o json --output-fields=CODE_FILE,CODE_FUNC,ERRNO,MESSAGE_ID,UNIT,USER_UNIT,JOB_TYPE,JOB_RESULT,RESULT,PRIORITY \
-      -n 25 "_SYSTEMD_UNIT=user@$uid.service" _COMM=systemd + "UNIT=user@$uid.service" _PID=1 >&2 || true
   fi
   return "$status"
 }
@@ -121,7 +102,8 @@ command[-3:] = sys.argv[2:]
 subprocess.run(command, check=True, cwd='/tmp')
 PY
 if [[ $1 == first-install ]]; then
-  user_manager restart
+  # Refresh the dedicated manager's groups and recreate its per-user runtime.
+  user_manager restart "user-runtime-dir@$uid.service"
 fi
 as_login systemctl --user start bloom-session.service bloom-machine.service
 ready() {

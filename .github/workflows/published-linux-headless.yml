@@ -4,35 +4,48 @@ on:
   pull_request:
     paths:
       - '.github/workflows/published-linux-headless.yml'
+      - 'install/install.md'
+      - 'install/setup.sh'
       - 'tests/packaging/linux-headless-setup.sh'
+  workflow_call:
+    inputs:
+      checkout_ref:
+        required: true
+        type: string
+      expected_tag:
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 jobs:
   headless-setup:
-    name: Published Linux headless setup (${{ matrix.refresh }})
+    name: Published Linux headless setup
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        refresh: [manager, runtime-and-manager]
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
+          ref: ${{ inputs.checkout_ref || github.sha }}
           persist-credentials: false
       - name: Install host prerequisites
+        run: sudo apt-get update && sudo apt-get install -y nfs-common openssh-client python3
+      - name: Resolve latest published tag for the pull request
+        id: latest
+        if: inputs.expected_tag == ''
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          sudo apt-get update && sudo apt-get install -y nfs-common openssh-client python3
-          systemctl --version
+          tag=$(gh api repos/bloom-directory/bloom/releases/latest --jq .tag_name)
+          [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          printf 'tag=%s\n' "$tag" >> "$GITHUB_OUTPUT"
+      # Both installs must stage the same release and match the release tag on publish.
       - name: Check fresh install and same-release reinstall
         env:
-          EXPECTED_TAG: v0.5.2
-          REFRESH_RUNTIME: ${{ matrix.refresh == 'runtime-and-manager' && '1' || '0' }}
+          EXPECTED_TAG: ${{ inputs.expected_tag || steps.latest.outputs.tag }}
         run: |
           sudo env BLOOM_DISPOSABLE_INSTALL_TEST=1 BLOOM_EXPECTED_RELEASE_TAG="$EXPECTED_TAG" \
-            BLOOM_CI_REFRESH_RUNTIME="$REFRESH_RUNTIME" \
             bash tests/packaging/linux-headless-setup.sh first-install
           sudo env BLOOM_DISPOSABLE_INSTALL_TEST=1 BLOOM_EXPECTED_RELEASE_TAG="$EXPECTED_TAG" \
             bash tests/packaging/linux-headless-setup.sh upgrade
