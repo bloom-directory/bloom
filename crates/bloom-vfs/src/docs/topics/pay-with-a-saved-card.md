@@ -23,6 +23,12 @@ or `record_id` you create is a short name that starts with a letter (`home`).
 - For each of these, read `<cards|saved>/operations/<operation_id>/ceremony.json`
   and send the person its URL.
 
+Every ceremony link expires after 15 minutes, and the person may not be
+reading the chat. On their computer, open each link in their browser yourself
+(`xdg-open <url>`, on macOS `open <url>`) and also send it. Then read the
+status every few seconds until it leaves `awaiting_approval` and continue;
+do not wait for a reply. Request a link only while the person is present.
+
 If the card passkey is lost, existing saved cards and details cannot be
 recovered or replaced with a new passkey. An administrator can reset them:
 stop the login's Triad services and their activation sockets, then move
