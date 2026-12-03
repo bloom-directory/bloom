@@ -2478,7 +2478,7 @@ dependencies = [
 [[package]]
 name = "bloom-broker-api"
 version = "0.1.0"
-source = "git+https://github.com/bloom-directory/bloom-broker.git?rev=301afaf468d3e1bc1103544136fee7e572a0b1b0#301afaf468d3e1bc1103544136fee7e572a0b1b0"
+source = "git+https://github.com/bloom-directory/bloom-broker.git?rev=fdd7ae7ffc08509ba4b34c443be4ed3bab2293c6#fdd7ae7ffc08509ba4b34c443be4ed3bab2293c6"
 dependencies = [
  "bech32",
  "bloom-rpc-wire",

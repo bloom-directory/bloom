@@ -1590,7 +1590,8 @@ impl CheckoutService {
                         // Page text alone cannot prove that no payment occurred.
                         if status.state != "uncertain" {
                             status.state = "uncertain".into();
-                            status.reason = Some(bloom_checkout_api::PreparationReason::ShopRefused);
+                            status.reason =
+                                Some(bloom_checkout_api::PreparationReason::ShopRefused);
                             status.outcome = None;
                             status.ceremony_url = None;
                             let _ = self.store.update(&status);
