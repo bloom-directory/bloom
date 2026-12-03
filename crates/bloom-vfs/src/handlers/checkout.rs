@@ -41,9 +41,13 @@ impl CardsHandler {
             .ok_or_else(|| HandlerError::backend("Card custody unavailable"))?
             .request(request)
             .await
-            .map_err(|_| {
+            .map_err(|error| {
                 HandlerError::backend(
-                    "Card custody request rejected; inspect status before retrying",
+                    if error.code == bloom_broker_api::ProtocolErrorCode::CeremonyRateLimited {
+                        "Too many approval requests: Bloom allows 4 in 5 minutes. Wait, then request once"
+                    } else {
+                        "Card custody request rejected; inspect status before retrying"
+                    },
                 )
             })
     }

@@ -261,6 +261,15 @@ impl Store {
         .collect()
     }
     fn update(&self, status: &Status) -> Result<()> {
+        // The only trace of a purchase for whoever reads the log: no page
+        // text, no values, just the request and where it stands.
+        eprintln!(
+            "checkout {} state={} reason={} filled={}",
+            status.operation_id.get(..8).unwrap_or_default(),
+            status.state,
+            status.reason.map(|r| r.to_string()).unwrap_or_default(),
+            status.filled_fields.join(",")
+        );
         self.0.lock().execute(
             "UPDATE operations SET state=?2,status=?3 WHERE id=?1",
             params![
