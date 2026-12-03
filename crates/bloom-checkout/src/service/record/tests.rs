@@ -273,6 +273,24 @@ async fn a_document_number_is_typed_but_hidden_from_the_agent() {
     );
 }
 
+/// A field for digits empties a value with letters: that is not "filled".
+#[tokio::test]
+async fn a_value_the_field_empties_is_reported_unfilled() {
+    const DIGITS: &str = r#"<form><label>Etunimi <input id=a oninput="this.value=this.value.replace(/\D/g,'')"></label></form>"#;
+    let values = json!({"document_number":"SYNTHETIC"});
+    let (f, approve) = fixture(DIGITS, person, values).await;
+    let fields = refs(&f.service, &[("document_number", "Etunimi")]).await;
+    request(&f.service, fields, None).await.unwrap();
+    approve.store(1, Ordering::SeqCst);
+    let status = settled(&f.service).await;
+    assert!(
+        status.filled_fields.is_empty(),
+        "{:?}",
+        status.filled_fields
+    );
+    assert_eq!(status.unfilled_fields, ["document_number"]);
+}
+
 #[tokio::test]
 async fn an_item_is_typed_but_hidden_from_the_agent() {
     let item =

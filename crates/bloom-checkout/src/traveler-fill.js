@@ -42,6 +42,7 @@
   });
   for (const mapping of order) {
   try {
+    let plain = false;
     const e=binding.refs[mapping.index];
     if (!e?.isConnected || e.ownerDocument !== document || e.disabled || (e.readOnly && !mapping.choice) || !e.getClientRects().length
         || (e.autocomplete || '').split(' ').some(s=>s.startsWith('cc-')) || e.type === 'password') throw Error('Traveler field changed');
@@ -198,12 +199,15 @@
       e.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertText',data:value}));
       // Some forms only accept a value after a key release and leaving the field.
       e.dispatchEvent(new KeyboardEvent('keyup',{key:value.slice(-1),bubbles:true}));
+      plain = true;
     }
     e.dispatchEvent(new Event('change',{bubbles:true}));
     // Booking sites commonly validate only after a field has been touched and
     // left. Do that before claiming the saved value was accepted.
     if (document.activeElement === e) e.blur();
     await new Promise(r => setTimeout(r, 25));
+    // A field that takes digits only empties a value with letters.
+    if (plain && value && !e.value) throw new Skip('not taken by the field');
     if (!e.checkValidity() || e.getAttribute('aria-invalid') === 'true') throw new Skip('field rejected by page');
     if (mapping.part !== 'country') filled.push(mapping.field);
   } catch (error) {

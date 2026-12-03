@@ -75,7 +75,7 @@ impl CheckoutClient {
                 .and_then(serde_json::to_value)
                 .map_err(|_| {
                     checkout_refusal(&line).unwrap_or_else(|| {
-                        "Checkout request rejected; inspect status before retrying".into()
+                        "Checkout request rejected; inspect status before retrying. Bloom allows 4 approval requests in 5 minutes: after that many, wait before the next".into()
                     })
                 }),
         }
