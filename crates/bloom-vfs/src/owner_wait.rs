@@ -81,11 +81,52 @@ async fn write_or_sent(vfs: &Vfs, path: &VfsPath, bytes: &[u8]) -> Result<(), Wr
     }
 }
 
+/// Whether `path` is `.../outbox/latest/confirm` (or `confirm.override`).
+fn is_latest_confirm(path: &VfsPath) -> bool {
+    matches!(
+        path.segments(),
+        [root, _, _, chains, _, outbox, latest, control]
+            if root == "wallets"
+                && chains == "chains"
+                && outbox == "outbox"
+                && latest == "latest"
+                && matches!(control.as_str(), "confirm" | "confirm.override")
+    )
+}
+
+/// Resolve `.../outbox/latest/confirm` to its concrete `.../outbox/pending/<id>/confirm`
+/// target so waiting, approval links, batching, and receipt reporting stay pinned to
+/// that entry even if another entry is staged mid-wait.
+async fn resolve_latest_confirm(vfs: &Vfs, path: &VfsPath) -> Option<VfsPath> {
+    let [root, wallet, account, chains, chain, outbox, latest, control] = path.segments() else {
+        return None;
+    };
+    if root != "wallets"
+        || chains != "chains"
+        || outbox != "outbox"
+        || latest != "latest"
+        || !matches!(control.as_str(), "confirm" | "confirm.override")
+    {
+        return None;
+    }
+    let link_path = VfsPath::parse(&format!(
+        "/wallets/{wallet}/{account}/chains/{chain}/outbox/latest"
+    ))
+    .ok()?;
+    let target = vfs.lookup(&link_path).await.ok()?.link_target?;
+    let id = target.strip_prefix("pending/")?;
+    VfsPath::parse(&format!(
+        "/wallets/{wallet}/{account}/chains/{chain}/outbox/pending/{id}/{control}"
+    ))
+    .ok()
+}
+
 /// Whether a write to `path` is one [`write`] may wait for the owner on.
 pub fn may_wait(path: &VfsPath) -> bool {
     matches!(path.segments(), [root, _, leaf] if root == "wallets" && leaf == "policy.json")
         || matches!(path.segments(), [root, _, _, leaf] if root == "wallets" && leaf == "confirm-batch")
         || confirm_challenge_path(path).is_some()
+        || is_latest_confirm(path)
 }
 
 /// What a successful [`write`] reports to a caller that can show text.
@@ -133,6 +174,18 @@ pub async fn write(
         write_batch_confirm(vfs, path, bytes, wait, cancelled).await?;
         return Ok(Written::Done);
     }
+    let resolved_latest;
+    let path = if is_latest_confirm(path) {
+        match resolve_latest_confirm(vfs, path).await {
+            Some(concrete) => {
+                resolved_latest = concrete;
+                &resolved_latest
+            }
+            None => path,
+        }
+    } else {
+        path
+    };
     let Some(challenge) = confirm_challenge_path(path) else {
         // `new.tx` only stages: answer with what will be signed and the
         // next step, or the caller searches `latest/` for a link.
@@ -1832,5 +1885,90 @@ mod tests {
             1,
             "must not mint a second ceremony after decline"
         );
+    }
+
+    #[tokio::test]
+    async fn latest_confirm_resolves_symlink_and_waits_for_owner() {
+        use std::sync::atomic::AtomicBool;
+        struct LatestOutbox {
+            approved: AtomicBool,
+            confirmed_pending: AtomicBool,
+        }
+        #[async_trait::async_trait]
+        impl Handler for LatestOutbox {
+            async fn lookup(&self, path: &VfsPath) -> Result<Entry, HandlerError> {
+                match path.to_string_path().as_str() {
+                    "/main/0/chains/ethereum/outbox/latest" => {
+                        Ok(Entry::symlink("latest", "pending/0002-abc"))
+                    }
+                    "/main/0/chains/ethereum/outbox/sent/0002-abc"
+                        if self.confirmed_pending.load(Ordering::SeqCst) =>
+                    {
+                        Ok(Entry::dir("0002-abc"))
+                    }
+                    _ => Err(HandlerError::not_found(path.to_string_path())),
+                }
+            }
+            async fn read(&self, path: &VfsPath) -> Result<Vec<u8>, HandlerError> {
+                match path.to_string_path().as_str() {
+                    "/main/0/chains/ethereum/outbox/pending/0002-abc/approval_challenge.json" => {
+                        let state = if self.approved.load(Ordering::SeqCst) {
+                            "active"
+                        } else {
+                            "awaiting_ceremony"
+                        };
+                        Ok(format!(
+                            r#"{{"approval_id":"act-latest","state":"{state}","ceremony_url":"http://localhost/c/latest"}}"#
+                        )
+                        .into_bytes())
+                    }
+                    _ => Err(HandlerError::not_found(path.to_string_path())),
+                }
+            }
+            async fn write(&self, path: &VfsPath, _data: &[u8]) -> Result<(), HandlerError> {
+                match path.to_string_path().as_str() {
+                    "/main/0/chains/ethereum/outbox/pending/0002-abc/confirm" => {
+                        if self.approved.load(Ordering::SeqCst) {
+                            self.confirmed_pending.store(true, Ordering::SeqCst);
+                            Ok(())
+                        } else {
+                            Err(HandlerError::PermissionDenied)
+                        }
+                    }
+                    _ => Err(HandlerError::not_found(path.to_string_path())),
+                }
+            }
+            async fn list(&self, _path: &VfsPath) -> Result<Vec<Entry>, HandlerError> {
+                Ok(vec![])
+            }
+        }
+
+        let outbox = Arc::new(LatestOutbox {
+            approved: AtomicBool::new(false),
+            confirmed_pending: AtomicBool::new(false),
+        });
+        let vfs = Vfs::builder().mount("wallets", outbox.clone()).build();
+        let latest_confirm =
+            VfsPath::parse("/wallets/main/0/chains/ethereum/outbox/latest/confirm").unwrap();
+        assert!(may_wait(&latest_confirm));
+
+        let owner = outbox.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(APPROVAL_POLL).await;
+            owner.approved.store(true, Ordering::SeqCst);
+        });
+        assert!(
+            write(
+                &vfs,
+                &latest_confirm,
+                b"y",
+                Duration::from_secs(5),
+                &|| false,
+                false
+            )
+            .await
+            .is_ok()
+        );
+        assert!(outbox.confirmed_pending.load(Ordering::SeqCst));
     }
 }
