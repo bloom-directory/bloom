@@ -151,9 +151,20 @@ impl CheckoutService {
                     let page_origin = if bound.top {
                         None
                     } else {
-                        let top =
-                            run(&tab, top_world(&tab).await?, "location.origin".into()).await?;
-                        Some(top.as_str().context("Page unavailable")?.to_owned())
+                        // The browser's own record of the page, not a script's.
+                        let tree = tab
+                            .cdp
+                            .call(Some(&tab.session), "Page.getFrameTree", json!({}))
+                            .await?;
+                        let url = tree["frameTree"]["frame"]["url"]
+                            .as_str()
+                            .context("Page unavailable")?;
+                        Some(
+                            url::Url::parse(url)
+                                .context("Page unavailable")?
+                                .origin()
+                                .ascii_serialization(),
+                        )
                     };
                     let discovery = TravelerDiscovery::bind(
                         &tab,
