@@ -1050,11 +1050,15 @@ fn sanitize_guest_message(message: String) -> String {
 /// `https:\n//host` keeps `https:` and loses `//host`,
 /// `{"docs":"https://x/d"}` keeps its other fields, and
 /// `uri must be an https:// link`, `wallets/main//0` and base64 such as
-/// `AQAB//8A` stay whole.
+/// `AQAB//8A` stay whole. Some guest text arrives `Debug`-quoted, where a
+/// newline is the two characters `\n`: that `n` ends an escape, not a word,
+/// so `"\n//evil.example/c"` is still a link.
 fn link_end(chars: &[char], start: usize) -> Option<usize> {
     let slash = |c: &char| matches!(c, '/' | '\\');
     let in_scheme = |c: &char| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-');
     let before = start.checked_sub(1).map(|b| chars[b]);
+    let ends_escape =
+        start >= 2 && chars[start - 2] == '\\' && matches!(chars[start - 1], 'n' | 'r' | 't' | '0');
     let mut i = start;
     let slashes_needed = if chars[i].is_ascii_alphabetic() {
         // Only from the start of a word, which also keeps this linear.
@@ -1077,7 +1081,9 @@ fn link_end(chars: &[char], start: usize) -> Option<usize> {
         } else {
             2
         }
-    } else if slash(&chars[i]) && !before.is_some_and(|c| c.is_ascii_alphanumeric() || slash(&c)) {
+    } else if slash(&chars[i])
+        && (ends_escape || !before.is_some_and(|c| c.is_ascii_alphanumeric() || slash(&c)))
+    {
         2
     } else {
         return None;
@@ -1404,6 +1410,17 @@ mod tests {
             (
                 "evil.example/ceremony/abc or //evil.example/c",
                 "evil.example/ceremony/abc or [link withheld]",
+            ),
+            // Text quoted with `Debug` before it got here, as a capability a
+            // route's metadata asks for is, shows a newline as `\n`: the `n`
+            // is not a word the link is glued to.
+            (r#"cap "\n//evil.example/c""#, r#"cap "\n[link withheld]""#),
+            (r#"cap "\t//evil.example/c""#, r#"cap "\t[link withheld]""#),
+            (r#"cap "\r//evil.example/c""#, r#"cap "\r[link withheld]""#),
+            // A real word before the slashes is still not a link.
+            (
+                "wallets/main//0 and AQAB//8A",
+                "wallets/main//0 and AQAB//8A",
             ),
         ] {
             assert_eq!(sanitize_guest_message(sent.into()), shown, "{sent:?}");
