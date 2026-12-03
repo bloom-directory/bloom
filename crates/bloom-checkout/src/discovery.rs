@@ -3530,6 +3530,14 @@ pub(crate) mod tests {
         tokio::time::sleep(Duration::from_secs(20)).await;
         let mut tab = browser.handoff().await.unwrap();
         tab.fixture_payment_hosts = false;
+        // Some shops show the card form only after a choice on the page.
+        if let Ok(js) = std::env::var("BLOOM_CHECKOUT_LIVE_PRE_JS") {
+            for context in tab.cdp.contexts(&tab.session, "bloom-payment").await.unwrap() {
+                let out = evaluate(&tab, &context.session, context.world, js.clone()).await;
+                eprintln!("PRE {:?}", out.map(|v| v.to_string()).map_err(|e| format!("{e:#}")));
+            }
+            tokio::time::sleep(Duration::from_secs(25)).await;
+        }
         let probe = std::env::var("BLOOM_CHECKOUT_PROBE_JS")
             .ok()
             .map(|p| std::fs::read_to_string(p).unwrap());
@@ -3615,8 +3623,15 @@ pub(crate) mod tests {
             discovery.recheck(&tab).await.map_err(|e| format!("{e:#}"))
         );
         let mut filled = Vec::new();
+        let mut made_up = card();
+        if let Ok(v) = std::env::var("BLOOM_CHECKOUT_LIVE_CARD") {
+            let p: Vec<&str> = v.split('|').collect();
+            made_up.name = p[0].into();
+            made_up.expiry_month = p[1].parse().unwrap();
+            made_up.expiry_year = p[2].parse().unwrap();
+        }
         let fill = discovery
-            .fill(&tab, &card(), &mut filled)
+            .fill(&tab, &made_up, &mut filled)
             .await
             .map_err(|e| format!("{e:#}"));
         eprintln!("FILL {fill:?} {filled:?}");
@@ -3630,11 +3645,24 @@ pub(crate) mod tests {
                     frame.origin,
                     state.map(|v| v.to_string())
                 );
+                if let Ok(js) = std::env::var("BLOOM_CHECKOUT_LIVE_POST_JS") {
+                    let out = evaluate(&tab, &frame.session, frame.world, std::fs::read_to_string(js).unwrap()).await;
+                    eprintln!("POST {:?}", out.map(|v| v.to_string()));
+                }
             }
             eprintln!(
                 "RECHECK AFTER FILL {:?}",
                 discovery.recheck(&tab).await.map_err(|e| format!("{e:#}"))
             );
+            if let Ok(js) = std::env::var("BLOOM_CHECKOUT_LIVE_MAIN_JS") {
+                eprintln!("MAIN {:?}", form(&js).await.map(|v| v.to_string()));
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                let dump = std::fs::read_to_string(std::env::var("BLOOM_CHECKOUT_LIVE_POST2_JS").unwrap()).unwrap();
+                for frame in &discovery.frames {
+                    let out = evaluate(&tab, &frame.session, frame.world, dump.clone()).await;
+                    eprintln!("POST2 {:?}", out.map(|v| v.to_string()));
+                }
+            }
             browser.return_control().await.unwrap();
             return;
         }
