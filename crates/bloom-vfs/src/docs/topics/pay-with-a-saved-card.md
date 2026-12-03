@@ -167,6 +167,10 @@ When preparation falls back to the person, `reason` says why:
   not state once. The person reviews privately.
 - `receiving_origin_unreviewed`: the card would go to an unreviewed host.
   The person pays privately, or choose another seller.
+- `shop_refused` (state `uncertain`): after the pay click the shop's page
+  said it refused the payment. Tell the person so, and that the shop may
+  need another payment method. The page text does not prove that nothing was charged; resolve it
+  like any `uncertain` payment before paying again.
 - `login_fields_unsupported`: no single password box (or username box) on
   the main page. Use a take-over.
 - `login_origin_mismatch`: the login was saved for another site. Open its

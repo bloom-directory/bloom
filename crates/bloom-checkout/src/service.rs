@@ -1420,6 +1420,7 @@ impl CheckoutService {
     async fn watch_outcome(&self, id: String) {
         let mut started = tokio::time::Instant::now();
         let mut copied_contact = false;
+        let mut shown_problem = false;
         let mut last_success = None;
         loop {
             tokio::time::sleep(Duration::from_millis(500)).await;
@@ -1514,6 +1515,16 @@ impl CheckoutService {
                                 json!({"contextId":context.world,"expression":include_str!("confirm-contact.js"),"returnByValue":true})),
                         ).await;
                     }
+                    if outcome["state"] == "needs_input" && !shown_problem {
+                        // The person sees one screen of the page: bring the
+                        // first marked field onto it, once.
+                        shown_problem = true;
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            tab.cdp.call(Some(&context.session),"Runtime.evaluate",
+                                json!({"contextId":context.world,"expression":"globalThis.__bloomAttention?.(true)","returnByValue":true})),
+                        ).await;
+                    }
                     observed.push((is_top, outcome));
                 }
                 let attempt = matches!(status.state.as_str(), "submitted" | "needs_input");
@@ -1537,7 +1548,9 @@ impl CheckoutService {
                         let terminal = match outcome["state"].as_str() {
                             Some("booked") if *is_top && new => Some("booked"),
                             // Help text can say "payment failed" before anyone pays.
-                            Some("declined") if *is_top && attempt => Some("declined"),
+                            // A card frame of the page counts too: processors
+                            // report their refusal beside the card fields.
+                            Some("declined") if attempt => Some("declined"),
                             Some("payment_phrase") if *is_top && new => Some("paid"),
                             _ => None,
                         }?;
@@ -1577,6 +1590,7 @@ impl CheckoutService {
                         // Page text alone cannot prove that no payment occurred.
                         if status.state != "uncertain" {
                             status.state = "uncertain".into();
+                            status.reason = Some(bloom_checkout_api::PreparationReason::ShopRefused);
                             status.outcome = None;
                             status.ceremony_url = None;
                             let _ = self.store.update(&status);

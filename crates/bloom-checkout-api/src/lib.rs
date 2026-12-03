@@ -132,6 +132,10 @@ pub enum PreparationReason {
     LoginFieldsUnsupported,
     /// The page is not the site the login was saved for.
     LoginOriginMismatch,
+    /// After the pay click the shop's page said it refused the payment.
+    /// Page text is not proof that nothing was charged: the state stays
+    /// `uncertain` until the person has checked.
+    ShopRefused,
 }
 
 impl std::fmt::Display for PreparationReason {
@@ -144,6 +148,7 @@ impl std::fmt::Display for PreparationReason {
             Self::ReceivingOriginUnreviewed => "receiving_origin_unreviewed",
             Self::LoginFieldsUnsupported => "login_fields_unsupported",
             Self::LoginOriginMismatch => "login_origin_mismatch",
+            Self::ShopRefused => "shop_refused",
         })
     }
 }
