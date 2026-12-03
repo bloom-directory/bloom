@@ -907,8 +907,11 @@ pub struct IpcServer {
     ready: Option<Arc<dyn Fn() + Send + Sync>>,
     shutdown: Arc<Notify>,
     approval_wait: std::time::Duration,
-    browser_opener: Option<Arc<dyn Fn(&str) -> bool + Send + Sync>>,
+    browser_opener: Option<BrowserOpener>,
 }
+
+/// Callback that opens a ceremony URL in the owner's browser.
+pub type BrowserOpener = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 impl IpcServer {
     pub fn new(vfs: Vfs, version: impl Into<String>, chains: Vec<String>) -> Self {
@@ -939,7 +942,7 @@ impl IpcServer {
 
     /// Open new approval ceremonies in the owner's default browser and wait
     /// immediately to sign and broadcast once approved.
-    pub fn with_browser_opener(mut self, opener: Arc<dyn Fn(&str) -> bool + Send + Sync>) -> Self {
+    pub fn with_browser_opener(mut self, opener: BrowserOpener) -> Self {
         self.browser_opener = Some(opener);
         self
     }

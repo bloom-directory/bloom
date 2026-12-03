@@ -200,34 +200,18 @@ impl SolanaRpcClient {
     /// `null` as evidence must collect every endpoint's observation and
     /// decide from the quorum, never from one endpoint.
     pub async fn probe_all_endpoints(&self, method: &str, params: &Value) -> Vec<EndpointProbe> {
-        let mut set = tokio::task::JoinSet::new();
-        for (index, endpoint) in self.endpoints.iter().enumerate() {
-            let client = endpoint.client.clone();
-            let url = endpoint.url.clone();
-            let method = method.to_string();
-            let params = params.clone();
-            set.spawn(async move {
-                let label = endpoint_label(&url);
-                let outcome = Self::post_to(&client, &url, &method, &params)
-                    .await
-                    .map_err(|failure| failure.error);
-                (
-                    index,
-                    EndpointProbe {
-                        endpoint_label: label,
-                        outcome,
-                    },
-                )
-            });
-        }
-        let mut ordered: Vec<Option<EndpointProbe>> =
-            (0..self.endpoints.len()).map(|_| None).collect();
-        while let Some(joined) = set.join_next().await {
-            if let Ok((index, probe)) = joined {
-                ordered[index] = Some(probe);
+        futures::future::join_all(self.endpoints.iter().map(|endpoint| async move {
+            let label = endpoint_label(&endpoint.url);
+            let outcome = self
+                .post(endpoint, method, params)
+                .await
+                .map_err(|failure| failure.error);
+            EndpointProbe {
+                endpoint_label: label,
+                outcome,
             }
-        }
-        ordered.into_iter().flatten().collect()
+        }))
+        .await
     }
 
     /// Verify that every configured HTTP endpoint belongs to `expected`.
@@ -290,19 +274,11 @@ impl SolanaRpcClient {
         method: &str,
         params: &Value,
     ) -> Result<Value, CallFailure> {
-        Self::post_to(&endpoint.client, &endpoint.url, method, params).await
-    }
-
-    async fn post_to(
-        client: &reqwest::Client,
-        url: &str,
-        method: &str,
-        params: &Value,
-    ) -> Result<Value, CallFailure> {
         let body =
             serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
-        let response = client
-            .post(url)
+        let response = endpoint
+            .client
+            .post(&endpoint.url)
             .json(&body)
             .send()
             .await
@@ -314,7 +290,7 @@ impl SolanaRpcClient {
             return Err(CallFailure {
                 error: SolanaRpcError::Transport(format!(
                     "{} returned HTTP {}",
-                    endpoint_label(url),
+                    endpoint_label(&endpoint.url),
                     status.as_u16()
                 )),
                 retryable,
