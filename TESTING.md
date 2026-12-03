@@ -67,8 +67,6 @@ reinstall, not a version upgrade. Older-to-newer upgrade acceptance remains a
 separate disposable-host check. This is a post-publication smoke check, not a
 pre-publication candidate gate; it uses the checkout's guide and setup script,
 not the separately hosted website copies.
-Pull requests that change the setup guide, setup script, or smoke test also run
-these checks against the latest published release at the start of the CI job.
 Run [skill checks and model evals](evals/skills/README.md) separately.
 
 ## Triad and Solana ladders
