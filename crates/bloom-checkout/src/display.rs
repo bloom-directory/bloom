@@ -291,7 +291,6 @@ mod tests {
             .browse(crate::browser::BrowseRequest::Open { url })
             .await
             .unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         let snapshot = browser
             .browse(crate::browser::BrowseRequest::Snapshot)
             .await

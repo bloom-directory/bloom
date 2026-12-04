@@ -247,19 +247,40 @@ impl Browser {
         }
         match request {
             BrowseRequest::Open { url } => {
-                self.cdp
-                    .call(Some(&tab.session), "Page.navigate", json!({"url":url}))
-                    .await?;
-                // Let the page load, for three seconds at most, so the next
-                // snapshot shows it. A slower page loads on in stages.
-                let _ = tokio::time::timeout(std::time::Duration::from_secs(3), async {
-                    let loaded = json!({"expression":"document.readyState === 'complete'","returnByValue":true});
-                    while !self
+                // Chromium aborts a navigation when the computer's network
+                // changes (Wi-Fi, VPN, a container starting): try again.
+                let mut reply = json!({});
+                for _ in 0..3 {
+                    reply = self
                         .cdp
-                        .call(Some(&tab.session), "Runtime.evaluate", loaded.clone())
-                        .await
-                        .is_ok_and(|reply| reply["result"]["value"] == true)
-                    {
+                        .call(Some(&tab.session), "Page.navigate", json!({"url":url}))
+                        .await?;
+                    if reply["errorText"] != "net::ERR_NETWORK_CHANGED" {
+                        break;
+                    }
+                    eprintln!("checkout open: the network changed, trying again");
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                }
+                // Let the new document load, for three seconds at most, so
+                // the next snapshot shows it. A slower page loads on in stages.
+                // Tests share a loaded machine and read the page at once.
+                let limit = if cfg!(test) { 30 } else { 3 };
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(limit), async {
+                    let loaded = json!({"expression":"document.readyState === 'complete'","returnByValue":true});
+                    loop {
+                        let current = self
+                            .cdp
+                            .call(Some(&tab.session), "Page.getFrameTree", json!({}))
+                            .await;
+                        if current.is_ok_and(|tree| tree["frameTree"]["frame"]["loaderId"] == reply["loaderId"])
+                            && self
+                                .cdp
+                                .call(Some(&tab.session), "Runtime.evaluate", loaded.clone())
+                                .await
+                                .is_ok_and(|reply| reply["result"]["value"] == true)
+                        {
+                            break;
+                        }
                         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                     }
                 })

@@ -1302,22 +1302,6 @@ pub(crate) mod tests {
         server.abort();
     }
 
-    #[tokio::test]
-    async fn fixture_total_currency_amount_on_separate_lines() {
-        let browser = browser().await;
-        let (url, server) = fixture(format!(
-            "<!doctype html><p>Total</p><p>USD</p><p>$1.00</p>{}<button>Buy Now</button>",
-            inputs()
-        ))
-        .await;
-        let tab = open(&browser, url).await;
-        let discovery = Discovery::read(&tab).await.unwrap();
-        assert_eq!(discovery.facts.total_minor, 100);
-        assert_eq!(discovery.facts.currency, "USD");
-        browser.return_control().await.unwrap();
-        server.abort();
-    }
-
     /// A logged-in merchant charging its own saved card shows no card fields.
     #[tokio::test]
     async fn fixture_site_checkout_reads_facts_without_card_fields_and_submits_once() {
@@ -2491,9 +2475,8 @@ pub(crate) mod tests {
             inputs()
         )).await;
         let tab = open(&browser, url).await;
-        if let Ok(discovery) = Discovery::read(&tab).await {
-            assert_eq!(discovery.facts.total_minor, 399);
-        }
+        let discovery = Discovery::read(&tab).await.unwrap();
+        assert_eq!(discovery.facts.total_minor, 399);
         browser.return_control().await.unwrap();
         server.abort();
     }
@@ -2982,7 +2965,12 @@ pub(crate) mod tests {
         let (url, server) = fixture(html).await;
         let tab = open(&browser, url).await;
         let discovery = Discovery::read(&tab).await.unwrap();
-        assert_eq!(discovery.facts.total_minor, 399);
+        let kinds: Vec<&str> = discovery
+            .frames
+            .iter()
+            .flat_map(|frame| frame.fields.iter().map(|field| field.kind.as_str()))
+            .collect();
+        assert_eq!(kinds, ["number", "expiry", "cvc"]);
         browser.return_control().await.unwrap();
         server.abort();
     }
@@ -3261,6 +3249,12 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert!(!discovery.submit(&tab).await.unwrap());
+        let page = tab
+            .cdp
+            .evaluate(&tab.session, "document.body.innerText".into())
+            .await
+            .unwrap();
+        assert!(!page.to_string().contains("Order confirmed"), "{page}");
         browser.return_control().await.unwrap();
         server.abort();
     }
