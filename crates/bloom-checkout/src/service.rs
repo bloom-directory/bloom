@@ -4013,7 +4013,7 @@ mod tests {
             .await
             .unwrap_err()
             .to_string();
-        assert!(refused.contains("still in progress"), "{refused}");
+        assert!(refused.contains("whose result is unknown"), "{refused}");
         assert_eq!(
             service.store.get(&pending).unwrap().state,
             "awaiting_approval"
