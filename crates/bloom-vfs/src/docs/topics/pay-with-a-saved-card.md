@@ -80,7 +80,8 @@ too, one request for each frame; its first use asks the person again.
 An item (`kind` `item`) is one named value the person saved, such as a tax
 ID: map its only field, `value`, to the `element_ref`. A person's
 `document_number` (passport or ID number) maps the same way. You never see
-either: snapshots show `[hidden]` in their place. Never ask the person to
+either: snapshots show `[hidden]` in their place. A field that alters the
+value ends in `unfilled_fields`, empty; use a take-over for it. Never ask the person to
 tell you such a value. If the form needs one that is not saved, write
 `saved/save.json` with `kind` `item`, a short `record_id` and a clear
 `label`; the person types only that value.

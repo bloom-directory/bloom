@@ -95,10 +95,15 @@ in one of three ways. The approval page states which.
 Visible fills exist because a shipping address changes the total, so it must
 be on the page before the payment approval, and no filter can hide a value
 once a page holds it. The agent names the element for each field from its
-snapshot; Checkout checks structure only (top document, a text box or list,
-not a password or card field, each element once) and fills with the private
-fill's code. Signer refuses document fields and logins for a visible fill, and
-releases a login only to the origin it was saved for. A password goes only
+snapshot; Checkout checks structure only (a text box or list, not a password
+or card field, each element once) and fills with the private fill's code. The
+fields sit in the top document, or in one frame that a reviewed payment
+provider hosts; every frame around that frame must be the page's own or such
+a provider's. A document number or an item is typed and then replaced with
+`[hidden]` in everything the agent reads. This holds for text only. A field
+that keeps part of the value is emptied; a value under 6 letters or digits
+is not typed. Signer refuses the other document fields for a visible fill,
+and releases a login only to the origin it was saved for. A password goes only
 into a visible `input[type=password]` in the top document of that origin.
 No raw saved values are accepted from Machine. In the private view, duplicate
 passenger forms are not filled by guessing DOM order: discovery refuses them
