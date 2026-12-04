@@ -44,7 +44,7 @@ enum Prepared {
 
 enum Use {
     /// The bound fields and the record they come from.
-    Details(TravelerDiscovery, String),
+    Details(Box<TravelerDiscovery>, String),
     /// The top document's world, the login page's origin and its binding.
     Login(i64, String, Digest32),
 }
@@ -198,7 +198,7 @@ impl CheckoutService {
                     if let Some(values) = self.kept_values(&record_id, &discovery) {
                         return Ok(Some(Prepared::Kept(discovery, values)));
                     }
-                    Use::Details(discovery, record_id.clone())
+                    Use::Details(Box::new(discovery), record_id.clone())
                 }
                 RecordKind::Login => {
                     if let (Some(bound), Some(reference)) = (&bound, refs.first())
