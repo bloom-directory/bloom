@@ -83,9 +83,13 @@ pub(crate) const DEFAULT_CU_PER_SEC: u64 = 660;
 /// risks masking a genuinely-broken endpoint.
 const MAX_RETRIES: u32 = 3;
 
-/// Initial backoff in milliseconds. The retry layer doubles this on
-/// each attempt; 200 ms keeps the worst-case retry chain inside the
-/// per-call budget at our scale (200 → 400 → 800).
+/// Delay before each retry, in milliseconds. alloy's retry layer waits
+/// this long before every retry rather than doubling it, so three retries
+/// add about 600 ms to a call. A delay the error itself asks for replaces
+/// it, up to `policy::MAX_BACKOFF_HINT`, and the layer waits longer while
+/// more requests are queued than the endpoint's compute-unit budget
+/// allows. Those 600 ms are also all a lagging backend behind a load
+/// balancer gets to catch up after answering "header not found".
 const INITIAL_BACKOFF_MS: u64 = 200;
 
 /// Active probe interval. 15 s matches the spec's §C.7 recovery
