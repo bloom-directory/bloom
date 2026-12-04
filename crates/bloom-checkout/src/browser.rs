@@ -62,7 +62,7 @@ const HIDDEN: &str = "[hidden]";
 /// A value the page draws as an image or barcode is not text and stays.
 fn hide(text: &str, secret: &[char]) -> Option<String> {
     let chars: Vec<char> = text.chars().collect();
-    let same = |a: char, b: char| a.eq_ignore_ascii_case(&b);
+    let same = |a: char, b: char| a.to_lowercase().eq(b.to_lowercase());
     let (mut out, mut at, mut found) = (String::new(), 0, false);
     while at < chars.len() {
         let (mut end, mut matched) = (at, 0);

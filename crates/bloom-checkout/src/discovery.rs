@@ -141,6 +141,22 @@ fn fixture_totals(tab: &PrivateTab) -> bool {
     }
 }
 
+/// Whether a frame may take saved values: a reviewed payment provider hosts
+/// it, and every frame around it is the page's own or such a provider's.
+/// Another site's frame could wrap a provider's form for its own account.
+/// `ancestors` lists the origins around the frame, nearest first, page last.
+pub(crate) fn frame_chain_reviewed(
+    frame_origin: &str,
+    ancestors: &[String],
+    top_origin: &str,
+    fixture: bool,
+) -> bool {
+    let reviewed = |origin: &str| provider_hosts_card_fields(origin, top_origin, fixture);
+    reviewed(frame_origin)
+        && ancestors.last().map(String::as_str) == Some(top_origin)
+        && ancestors.iter().all(|a| a == top_origin || reviewed(a))
+}
+
 pub(crate) fn provider_hosts_card_fields(
     frame_origin: &str,
     top_origin: &str,
@@ -1999,6 +2015,15 @@ pub(crate) mod tests {
                 "{frame} in {top}"
             );
         }
+        // Saved values: the frames around the provider's frame count too.
+        let (shop, stripe) = ("https://shop.example", "https://js.stripe.com");
+        let chain = |around: &[&str]| {
+            let around: Vec<String> = around.iter().map(|a| (*a).to_owned()).collect();
+            frame_chain_reviewed(stripe, &around, shop, false)
+        };
+        assert!(chain(&[shop]) && chain(&[stripe, shop, shop]));
+        assert!(!chain(&["https://widget.example", shop]));
+        assert!(!chain(&["null", shop]) && !chain(&[]) && !chain(&[stripe]));
         let browser = browser().await;
         let (url, server) = fixture(merchant(&inputs(), "", "Order confirmed")).await;
         let mut tab = open(&browser, url).await;

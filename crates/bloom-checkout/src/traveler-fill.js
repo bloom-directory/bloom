@@ -3,6 +3,16 @@
   if (!binding || binding.document !== document || binding.nonce !== nonce || location.origin !== origin) throw Error('Traveler document changed');
   const normalize = s => String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().trim();
   const filled = [], skipped = [];
+  // Bloom hides these from the agent. A field that keeps only part of one
+  // (drops the letters, cuts it short) would show the rest: empty it.
+  const hiddenField = f => ['document_number','value'].includes(f);
+  const alnum = s => String(s || '').replace(/[^\p{L}\p{N}]/gu,'').toLowerCase();
+  const empty = e => {
+    if (!e?.isConnected || !['INPUT','TEXTAREA'].includes(e.tagName)) return;
+    Object.getOwnPropertyDescriptor(e.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype,'value').set.call(e,'');
+    e.dispatchEvent(new Event('input',{bubbles:true}));
+    e.dispatchEvent(new Event('change',{bubbles:true}));
+  };
   // A site list that does not take the value is left for the person to choose.
   class Skip extends Error {}
   const shownValue = e => e.tagName === 'SELECT' ? e.selectedOptions[0]?.text || ''
@@ -208,6 +218,7 @@
     await new Promise(r => setTimeout(r, 25));
     // A field that takes digits only empties a value with letters.
     if (plain && value && !e.value) throw new Skip('not taken by the field');
+    if (plain && hiddenField(mapping.field) && alnum(e.value) !== alnum(value)) { empty(e); throw new Skip('changed by the field'); }
     if (!e.checkValidity() || e.getAttribute('aria-invalid') === 'true') throw new Skip('field rejected by page');
     if (mapping.part !== 'country') filled.push(mapping.field);
   } catch (error) {
@@ -220,12 +231,12 @@
   // Later input handlers can rewrite an earlier passenger name. Check the
   // completed form before reporting acceptance; never return its actual value.
   const accepted = [...new Set(filled)].filter(field => {
-    if (!['given_name','family_name'].includes(field)) return true;
-    const matches = mapped.filter(m => m.field === field).every(m => {
-      const e = binding.refs[m.index];
-      return e?.isConnected && normalize(e.value) === normalize(values[field]);
-    });
+    if (!['given_name','family_name'].includes(field) && !hiddenField(field)) return true;
+    const same = hiddenField(field) ? alnum : normalize;
+    const fields = mapped.filter(m => m.field === field).map(m => binding.refs[m.index]);
+    const matches = fields.every(e => e?.isConnected && same(e.value) === same(values[field]));
     if (!matches) skipped.push(`${field}: field changed after filling`);
+    if (!matches && hiddenField(field)) fields.forEach(empty);
     return matches;
   });
   return {filled:accepted,skipped};

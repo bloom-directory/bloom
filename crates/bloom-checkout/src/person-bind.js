@@ -20,5 +20,6 @@
     mapped.push({field, part, choice, index: refs.push(e) - 1});
   }
   globalThis.__bloomTravelerRefs = {document, refs, nonce};
-  return {origin: location.origin, mapped};
+  // The origins of the frames around this one, nearest first, page last.
+  return {origin: location.origin, ancestors: [...location.ancestorOrigins], mapped};
 })()

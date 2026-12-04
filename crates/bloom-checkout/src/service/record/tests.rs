@@ -415,6 +415,56 @@ async fn a_value_the_field_empties_is_reported_unfilled() {
     assert_eq!(status.unfilled_fields, ["document_number"]);
 }
 
+/// A field that keeps only the digits would show the agent part of a hidden
+/// number: Bloom empties it.
+#[tokio::test]
+async fn a_hidden_value_the_field_cuts_is_emptied() {
+    const DIGITS: &str = r#"<form><label>Etunimi <input id=a oninput="this.value=this.value.replace(/\D/g,'')"></label></form>"#;
+    let values = json!({"document_number":"SYN12345678"});
+    let (f, approve) = fixture(DIGITS, person, values).await;
+    let fields = refs(&f.service, &[("document_number", "Etunimi")]).await;
+    request(&f.service, fields, None).await.unwrap();
+    approve.store(1, Ordering::SeqCst);
+    let status = settled(&f.service).await;
+    assert_eq!(status.unfilled_fields, ["document_number"]);
+    let text = f
+        .service
+        .browser
+        .browse(BrowseRequest::Snapshot)
+        .await
+        .unwrap()
+        .to_string();
+    assert!(!text.contains("12345678"), "{text}");
+}
+
+/// A document number too short to hide is not typed. The other fields fill.
+#[tokio::test]
+async fn a_short_document_number_stays_out_and_the_rest_fills() {
+    const TWO: &str =
+        "<form><label>Etunimi <input id=a></label><label>Sukunimi <input id=b></label></form>";
+    let values = json!({"given_name":"Aino","document_number":"A123"});
+    let (f, approve) = fixture(TWO, person, values).await;
+    let fields = refs(
+        &f.service,
+        &[("given_name", "Etunimi"), ("document_number", "Sukunimi")],
+    )
+    .await;
+    request(&f.service, fields, None).await.unwrap();
+    approve.store(1, Ordering::SeqCst);
+    let status = settled(&f.service).await;
+    assert_eq!(status.state, "details_filled");
+    assert_eq!(status.filled_fields, ["given_name"]);
+    assert_eq!(status.unfilled_fields, ["document_number"]);
+    let text = f
+        .service
+        .browser
+        .browse(BrowseRequest::Snapshot)
+        .await
+        .unwrap()
+        .to_string();
+    assert!(text.contains("Aino") && !text.contains("A123"), "{text}");
+}
+
 #[tokio::test]
 async fn an_item_is_typed_but_hidden_from_the_agent() {
     let item =

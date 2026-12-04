@@ -146,8 +146,9 @@ fn open_for_person(url: &str) {
         });
     }
 }
-/// A status read waits this long for the person before it answers.
-const PERSON_WAIT: std::time::Duration = std::time::Duration::from_secs(50);
+/// A status read waits this long for the person before it answers. Shorter
+/// than the 30 s after which a mount fails a read (`RENDER_TIMEOUT`).
+const PERSON_WAIT: std::time::Duration = std::time::Duration::from_secs(25);
 fn operations(root: &std::path::Path) -> Vec<Entry> {
     std::fs::read_dir(root)
         .into_iter()

@@ -183,7 +183,12 @@ impl CheckoutService {
                         #[cfg(not(test))]
                         let fixture = false;
                         let frame = &discovery.scope.frame_origins[0];
-                        if !crate::discovery::provider_hosts_card_fields(frame, page, fixture) {
+                        if !crate::discovery::frame_chain_reviewed(
+                            frame,
+                            &discovery.ancestors,
+                            page,
+                            fixture,
+                        ) {
                             return Err(refused(format!(
                                 "{} is inside a frame that no known payment provider hosts",
                                 refs.first().map(String::as_str).unwrap_or("The field")
@@ -428,19 +433,22 @@ impl CheckoutService {
         discovery: &TravelerDiscovery,
         values: &BTreeMap<String, zeroize::Zeroizing<String>>,
     ) -> Result<Vec<String>> {
-        // Hide before typing: a failed fill may still have typed it.
-        for hidden in ["document_number", "value"] {
-            if let Some(value) = values.get(hidden) {
-                self.browser.hide_from_agent(value)?;
+        let names = discovery.field_names();
+        let (mut typed, mut withheld) = (BTreeMap::new(), Vec::new());
+        for (field, value) in values.iter().filter(|(field, _)| names.contains(field)) {
+            // Hide before typing: a failed fill may still have typed it. A
+            // value too short to hide is not typed; the field stays unfilled.
+            let hide = ["document_number", "value"].contains(&field.as_str());
+            if hide && self.browser.hide_from_agent(value).is_err() {
+                withheld.push(field.clone());
+                typed.insert(field.clone(), Default::default());
+            } else {
+                typed.insert(field.clone(), value.clone());
             }
         }
-        let names = discovery.field_names();
-        let typed = values
-            .iter()
-            .filter(|(field, _)| names.contains(field))
-            .map(|(field, value)| (field.clone(), value.clone()))
-            .collect();
-        discovery.fill(tab, &typed).await
+        let mut filled = discovery.fill(tab, &typed).await?;
+        filled.retain(|field| !withheld.contains(field));
+        Ok(filled)
     }
 
     async fn use_record(

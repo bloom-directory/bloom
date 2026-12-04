@@ -10,6 +10,8 @@ pub(crate) struct TravelerDiscovery {
     pub scope: FillScope,
     /// The origin of the document that holds the fields: the page, or a frame.
     document_origin: String,
+    /// The origins of the frames around a framed document, nearest first.
+    pub ancestors: Vec<String>,
     session: String,
     world: i64,
     mapped: Value,
@@ -191,6 +193,7 @@ impl TravelerDiscovery {
         let (scope, mapped) = scope_of(&result, available, binding)?;
         Ok(Self {
             document_origin: scope.origin.clone(),
+            ancestors: vec![],
             scope,
             session: root.session.clone(),
             world: root.world,
@@ -237,9 +240,16 @@ impl TravelerDiscovery {
                 .validate()
                 .map_err(|_| anyhow::anyhow!("The page is not a secure site"))?;
         }
+        let ancestors = result["ancestors"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|a| a.as_str().map(str::to_owned))
+            .collect();
         Ok(Self {
             scope,
             document_origin,
+            ancestors,
             session: session.to_owned(),
             world,
             mapped,

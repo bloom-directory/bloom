@@ -26,7 +26,7 @@ or `record_id` you create is a short name that starts with a letter (`home`).
 Every ceremony link expires after 15 minutes. Bloom opens each link in the
 person's browser when their computer has a desktop; send the link as well.
 Do not ask the person to reply when done: read a request's `status.json`
-again. That read waits up to 50 s for the person and answers when the state
+again. That read waits up to 25 s for the person and answers when the state
 changes; repeat it while the state is `awaiting_approval`. Request a link
 only while the person is present.
 
