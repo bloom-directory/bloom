@@ -223,6 +223,15 @@ impl Browser {
         Ok(reply)
     }
 
+    /// `text` with every value hidden from the agent replaced.
+    pub(crate) fn hide_text(&self, text: String) -> String {
+        let mut value = Value::String(text);
+        for secret in self.hidden.lock().unwrap().iter() {
+            hide_in(&mut value, &secret.chars().collect::<Vec<_>>());
+        }
+        value.as_str().unwrap_or_default().to_owned()
+    }
+
     async fn browse_page(&self, mut request: BrowseRequest) -> Result<Value> {
         self.available()?;
         let mut tab = self.tab.lock().await;

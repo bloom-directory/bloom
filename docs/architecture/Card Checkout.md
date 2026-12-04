@@ -268,6 +268,15 @@ The operation store is written before every irreversible step:
   view; it never clears the earlier result or permits another payment. This
   is a shop-wide safeguard, not independent settlement or reconciliation of
   individual bookings.
+- The status field `shop_text` gives the agent, who reads any language, the
+  shop's page after Bloom's own pay click. It is set only for a card or site
+  payment, when Bloom (not the person) pressed pay, no private traveler data
+  was used, the top document's origin is the recorded shop origin, and the text
+  is new since the text recorded before the click (nothing is set when that
+  record is missing or unreadable). Whitespace runs collapse to one space, runs
+  of 9 or more digits (single spaces or hyphens allowed between them) become
+  `[hidden]`, values hidden from the agent are replaced, and the text is cut to
+  1,000 characters. It never changes `state`, `reason` or `outcome`.
 
 `checkout/history.json` lists the 50 latest requests with mode, shop origin,
 the approved total and the current status, so an agent can avoid buying twice.

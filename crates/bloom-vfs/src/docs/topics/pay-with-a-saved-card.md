@@ -162,6 +162,9 @@ bank charge.
 | `manual_required`, `human_control` | The person must continue in the private view. |
 | `failed_before_release`, `cancelled`, `expired`, `resolved` | The request has ended. Check its history before deciding what to do next. |
 
+`shop_text`, when present, is the shop's page after Bloom pressed pay, as
+text. Tell the person what it says. It is not proof: follow `state`.
+
 `paused` is a separate status field: Checkout could not hand the browser back.
 Check status before anything else; for a request that never released a card,
 write its `cancel` again to retry cleanup. A restart clears `paused`, not an

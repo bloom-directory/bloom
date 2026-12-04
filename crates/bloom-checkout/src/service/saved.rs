@@ -173,6 +173,7 @@ impl CheckoutService {
             paused: false,
             reason: None,
             view_url: None,
+            shop_text: None,
         };
         self.store.insert(
             &status,

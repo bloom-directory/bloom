@@ -35,6 +35,41 @@ pub use saved::SavedAction;
 /// Marks a pre-submit page Checkout could not read.
 const UNREADABLE: &str = "\u{0}";
 
+/// Replaces every run of 9 or more digits, which single spaces or hyphens
+/// may separate, with `[hidden]`.
+fn hide_long_numbers(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::new();
+    let mut at = 0;
+    while at < chars.len() {
+        if !chars[at].is_ascii_digit() {
+            out.push(chars[at]);
+            at += 1;
+            continue;
+        }
+        let (mut end, mut digits) = (at, 0);
+        while end < chars.len() {
+            if chars[end].is_ascii_digit() {
+                digits += 1;
+                end += 1;
+            } else if matches!(chars[end], ' ' | '-')
+                && chars.get(end + 1).is_some_and(char::is_ascii_digit)
+            {
+                end += 1;
+            } else {
+                break;
+            }
+        }
+        if digits >= 9 {
+            out.push_str("[hidden]");
+        } else {
+            out.extend(&chars[at..end]);
+        }
+        at = end;
+    }
+    out
+}
+
 /// Approval links last fifteen minutes; allow a short result-delivery grace.
 const APPROVAL_RESULT_WAIT: Duration = Duration::from_secs(15 * 60 + 30);
 
@@ -685,6 +720,7 @@ impl CheckoutService {
                     paused: false,
                     reason: None,
                     view_url: None,
+                    shop_text: None,
                 };
                 if matches!(mode, Mode::Card | Mode::Site) {
                     // Ask for payment only once the page accepts what was entered.
@@ -1464,7 +1500,7 @@ impl CheckoutService {
             }
             // Outcome polling must not own the private-view lock while Chromium
             // is slow. Copy the stable browser handles, then do bounded calls.
-            let (mode, tab, submitted, view_session) = {
+            let (mode, tab, submitted, view_session, bloom_paid) = {
                 let private = self.private.lock().await;
                 let Some(checkout) = private.as_ref().filter(|p| p.operation_id == id) else {
                     return;
@@ -1474,6 +1510,7 @@ impl CheckoutService {
                     checkout.tab.clone(),
                     checkout.submitted || checkout.manual_submission,
                     checkout.view_session.clone(),
+                    checkout.submitted && !checkout.manual_submission,
                 )
             };
             // After a saved traveler or card, only Done closes the view.
@@ -1513,6 +1550,7 @@ impl CheckoutService {
                 )
             {
                 let mut observed = Vec::new();
+                let mut top_page = None;
                 let contexts = tokio::time::timeout(
                     Duration::from_secs(2),
                     tab.cdp.contexts(&tab.session, "bloom-outcome"),
@@ -1556,7 +1594,43 @@ impl CheckoutService {
                                 json!({"contextId":context.world,"expression":"globalThis.__bloomAttention?.(true)","returnByValue":true})),
                         ).await;
                     }
+                    if is_top {
+                        let text = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            tab.cdp.call(Some(&context.session),"Runtime.evaluate",json!({"contextId":context.world,"expression":"document.body.innerText","returnByValue":true})),
+                        ).await.ok().and_then(Result::ok);
+                        top_page = text
+                            .and_then(|t| t["result"]["value"].as_str().map(str::to_owned))
+                            .map(|text| (text, context.url.clone()));
+                    }
                     observed.push((is_top, outcome));
+                }
+                // The agent reads any language: give it the shop's own page
+                // after Bloom's pay click. Never evidence of payment.
+                if matches!(mode, Mode::Card | Mode::Site)
+                    && bloom_paid
+                    && !self.browser.has_private_traveler_data()
+                    && let Some((text, url)) = top_page
+                    && let Ok(Some(shop)) = self.store.shop(&id)
+                    && url::Url::parse(&url)
+                        .is_ok_and(|url| url.origin().ascii_serialization() == shop)
+                    && self
+                        .before_submit
+                        .lock()
+                        .as_ref()
+                        .is_some_and(|(saved, before)| {
+                            saved == &id
+                                && !before.contains(UNREADABLE)
+                                && !before.contains(&text.to_lowercase())
+                        })
+                {
+                    let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                    let words = self.browser.hide_text(hide_long_numbers(&words));
+                    let words: String = words.chars().take(1000).collect();
+                    if status.shop_text.as_deref() != Some(&words) {
+                        status.shop_text = Some(words);
+                        let _ = self.store.update(&status);
+                    }
                 }
                 let attempt = matches!(status.state.as_str(), "submitted" | "needs_input");
                 // Success text counts only from the top document, after checkout
@@ -2384,6 +2458,7 @@ mod tests {
             paused: false,
             reason: None,
             view_url: None,
+            shop_text: None,
         };
         service
             .store
@@ -2681,6 +2756,7 @@ mod tests {
                 paused: false,
                 reason: None,
                 view_url: None,
+                shop_text: None,
             };
             let kind = if mode == Mode::Site {
                 "site"
@@ -2850,6 +2926,7 @@ mod tests {
                 paused: false,
                 reason: None,
                 view_url: None,
+                shop_text: None,
             };
             store.insert(&status, kind, "Fixture").unwrap();
             store.record_order(id, Some(shop), None, None).unwrap();
@@ -2894,6 +2971,7 @@ mod tests {
                 paused: false,
                 reason: None,
                 view_url: None,
+                shop_text: None,
             };
             service
                 .store
@@ -2961,6 +3039,7 @@ mod tests {
             paused: false,
             reason: None,
             view_url: None,
+            shop_text: None,
         };
         service
             .store
@@ -3039,6 +3118,7 @@ mod tests {
             paused: false,
             reason: None,
             view_url: None,
+            shop_text: None,
         };
         service
             .store
@@ -3128,6 +3208,7 @@ mod tests {
             paused: false,
             reason: None,
             view_url: None,
+            shop_text: None,
         };
         service
             .store
@@ -3185,6 +3266,7 @@ mod tests {
                     paused: false,
                     reason: None,
                     view_url: None,
+                    shop_text: None,
                 },
                 "card",
                 "Fixture",
@@ -3226,6 +3308,7 @@ mod tests {
                         paused: false,
                         reason: None,
                         view_url: None,
+                        shop_text: None,
                     },
                     "card",
                     "Fixture",
@@ -3303,6 +3386,7 @@ mod tests {
                 paused: false,
                 reason: None,
                 view_url: None,
+                shop_text: None,
             };
             service
                 .store
@@ -3386,6 +3470,7 @@ mod tests {
             paused: false,
             reason: None,
             view_url: None,
+            shop_text: None,
         };
         service.store.insert(&status, "site", "Fixture").unwrap();
         let mut checkout = PrivateCheckout {
@@ -3435,6 +3520,7 @@ mod tests {
             paused: false,
             reason: None,
             view_url: None,
+            shop_text: None,
         };
         service.store.insert(&status, "card", "Fixture").unwrap();
         service
@@ -3506,6 +3592,110 @@ mod tests {
         server.abort();
     }
 
+    /// A submitted card payment on a page that shows only a cart, watched.
+    /// The page then changes to a confirmation in a language no phrase list
+    /// holds; returns `shop_text` and the state once the text is set, or after
+    /// 2 seconds when the person paid by hand (10 otherwise).
+    async fn shop_text_after_pay(manual_submission: bool) -> (Option<String>, String) {
+        let (service, browser, _, server) = shopping_service("<p>カート</p>").await;
+        let (_, origin) = browser.shopping_scope().await.unwrap();
+        let tab = browser.handoff().await.unwrap();
+        let status = Status {
+            operation_id: "fixture-shop-text".into(),
+            state: "submitted".into(),
+            ceremony_url: None,
+            filled_fields: vec![],
+            unfilled_fields: vec![],
+            outcome: None,
+            paused: false,
+            reason: None,
+            view_url: None,
+            shop_text: None,
+        };
+        service.store.insert(&status, "card", "Fixture").unwrap();
+        service
+            .store
+            .record_order(&status.operation_id, Some(&origin), None, None)
+            .unwrap();
+        service
+            .remember_before_submit(&status.operation_id, &tab)
+            .await;
+        *service.private.lock().await = Some(PrivateCheckout {
+            operation_id: status.operation_id.clone(),
+            mode: Mode::Card,
+            view_target: tab.target.clone(),
+            view_session: tab.session.clone(),
+            seen_pages: std::collections::HashSet::from([tab.target.clone()]),
+            tab: tab.clone(),
+            discovery: None,
+            recipient: None,
+            capability: "fixture".into(),
+            session: None,
+            approved: true,
+            manual_submission,
+            submitted: true,
+            stay_signed_in: false,
+        });
+        let watcher = {
+            let service = service.clone();
+            let id = status.operation_id.clone();
+            tokio::spawn(async move { service.watch_outcome(id).await })
+        };
+        tab.cdp
+            .evaluate(
+                &tab.session,
+                "document.body.innerText='ご注文ありがとうございます 注文番号 A-778 カード 4242 4242 4242 4242'".into(),
+            )
+            .await
+            .unwrap();
+        let wait = async {
+            while service
+                .store
+                .get(&status.operation_id)
+                .unwrap()
+                .shop_text
+                .is_none()
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        let limit = if manual_submission { 2 } else { 10 };
+        let _ = tokio::time::timeout(Duration::from_secs(limit), wait).await;
+        let status = service.store.get(&status.operation_id).unwrap();
+        watcher.abort();
+        server.abort();
+        (status.shop_text, status.state)
+    }
+
+    #[tokio::test]
+    async fn the_shops_page_text_reaches_the_agent_after_bloom_pays() {
+        let (text, state) = shop_text_after_pay(false).await;
+        let text = text.expect("shop_text is set");
+        assert!(text.contains("ご注文ありがとうございます"), "{text}");
+        assert!(text.contains("A-778"), "{text}");
+        assert!(text.contains("[hidden]"), "{text}");
+        assert!(!text.contains("4242"), "{text}");
+        assert_eq!(state, "submitted");
+    }
+
+    #[tokio::test]
+    async fn the_page_text_stays_private_after_the_person_pays_by_hand() {
+        let (text, _) = shop_text_after_pay(true).await;
+        assert_eq!(text, None);
+    }
+
+    #[test]
+    fn long_digit_runs_are_hidden() {
+        for (text, hidden) in [
+            ("Order 123456789 ok", "Order [hidden] ok"),
+            ("4242 4242 4242 4242", "[hidden]"),
+            ("Order 12345678", "Order 12345678"),
+            ("2026-12-04", "2026-12-04"),
+        ] {
+            assert_eq!(hide_long_numbers(text), hidden);
+        }
+    }
+
     #[tokio::test]
     async fn payment_failed_help_text_keeps_manual_required() {
         let (url, server) = crate::discovery::tests::fixture(
@@ -3547,6 +3737,7 @@ mod tests {
             paused: false,
             reason: None,
             view_url: None,
+            shop_text: None,
         };
         service
             .store
@@ -3604,6 +3795,7 @@ mod tests {
             paused: false,
             reason: None,
             view_url: None,
+            shop_text: None,
         };
         service
             .store
@@ -3907,6 +4099,7 @@ mod tests {
             paused: false,
             reason: None,
             view_url: None,
+            shop_text: None,
         };
         service.store.insert(&status, "card", "Fixture").unwrap();
         service
@@ -4078,6 +4271,7 @@ mod tests {
                     paused: false,
                     reason: None,
                     view_url: None,
+                    shop_text: None,
                 },
                 "card",
                 "Fixture prior",
@@ -4157,6 +4351,7 @@ mod tests {
                     paused: false,
                     reason: None,
                     view_url: None,
+                    shop_text: None,
                 },
                 "take_over",
                 "Fixture check",
@@ -4223,6 +4418,7 @@ mod tests {
                     paused: false,
                     reason: None,
                     view_url: None,
+                    shop_text: None,
                 },
                 "card",
                 "Fixture open approval",
@@ -4266,6 +4462,7 @@ mod tests {
                 paused: false,
                 reason: None,
                 view_url: None,
+                shop_text: None,
             };
             store
                 .insert(&status, "traveler", "Fixture passenger")
@@ -4331,6 +4528,7 @@ mod tests {
             paused: false,
             reason: None,
             view_url: None,
+            shop_text: None,
         };
         service.store.insert(&status, "card", "test").unwrap();
         let token = hex_token(&[42; 32]);
@@ -4649,6 +4847,7 @@ mod tests {
             paused: false,
             reason: None,
             view_url: None,
+            shop_text: None,
         };
         service.store.insert(&status, "card", "test").unwrap();
         let token = hex_token(&[44; 32]);
@@ -4747,6 +4946,7 @@ mod tests {
                 paused: true,
                 reason: None,
                 view_url: None,
+                shop_text: None,
             };
             store
                 .insert(&status, "card", "Human may have paid privately")
@@ -4785,6 +4985,7 @@ mod tests {
             paused: false,
             reason: None,
             view_url: None,
+            shop_text: None,
         };
         store.insert(&status, "card", "Two socks").unwrap();
         store
@@ -4854,6 +5055,7 @@ mod tests {
             paused: false,
             reason: None,
             view_url: None,
+            shop_text: None,
         };
         reopened.insert(&submitted, "card", "Flight").unwrap();
         let mut needs_input = submitted.clone();

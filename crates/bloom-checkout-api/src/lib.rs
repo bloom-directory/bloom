@@ -122,6 +122,10 @@ pub struct Status {
     /// Why Checkout left the payment to the person, when it did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<PreparationReason>,
+    /// The shop's page after Bloom's pay click, as text. Never proof of
+    /// payment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shop_text: Option<String>,
 }
 
 /// Why Checkout could not prepare the payment itself, so the person finishes

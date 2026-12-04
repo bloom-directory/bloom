@@ -140,6 +140,7 @@ impl CheckoutService {
             paused: false,
             reason: None,
             view_url: None,
+            shop_text: None,
         };
         let prepared: Result<Option<Prepared>> = async {
             let target = match record.kind {
