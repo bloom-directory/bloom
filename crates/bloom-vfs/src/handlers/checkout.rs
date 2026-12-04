@@ -600,6 +600,45 @@ mod tests {
         assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 5);
     }
 
+    /// The page's own labels reach Checkout; a misspelt field is refused.
+    #[tokio::test]
+    async fn a_payment_request_carries_the_quoted_labels() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("checkout.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let id = "a".repeat(64);
+        let reply = format!(
+            "{{\"operation_id\":\"{id}\",\"state\":\"awaiting_approval\",\"ceremony_url\":null,\"filled_fields\":[],\"outcome\":null}}\n"
+        );
+        let received = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = stream.into_split();
+            let mut line = String::new();
+            tokio::io::BufReader::new(reader)
+                .read_line(&mut line)
+                .await
+                .unwrap();
+            writer.write_all(reply.as_bytes()).await.unwrap();
+            serde_json::from_str::<Value>(&line).unwrap()
+        });
+        let uid = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(dir.path()).unwrap());
+        let handler = CheckoutHandler::new(
+            CheckoutClient::new(socket, uid),
+            dir.path().join("requests"),
+        );
+        let path = VfsPath::parse(&format!("/requests/{id}/in.json")).unwrap();
+        let misspelt = br#"{"card_id":"home","agent_description":"Tea","total_lable":"x"}"#;
+        assert!(handler.write(&path, misspelt).await.is_err());
+        let request = r#"{"card_id":"home","agent_description":"Tea","total_label":"合計","pay_label":"注文を確定する"}"#;
+        handler.write(&path, request.as_bytes()).await.unwrap();
+        let sent = received.await.unwrap();
+        assert_eq!(
+            sent["words"],
+            serde_json::json!({"total_label":"合計","pay_label":"注文を確定する"})
+        );
+    }
+
     /// Lookup, list, read and write agree on every operation path.
     #[tokio::test]
     async fn lookup_advertises_only_paths_that_read_or_write_accept() {

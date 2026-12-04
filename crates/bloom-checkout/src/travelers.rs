@@ -426,7 +426,6 @@ mod tests {
         );
         browser.return_control().await.unwrap();
         browser.browse(BrowseRequest::Open { url }).await.unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
         // The filled session was discarded, so the site is ordinary shopping again.
         let snapshot = browser.browse(BrowseRequest::Snapshot).await.unwrap();
         assert!(!snapshot.to_string().contains("SyntheticPrivateName"));
@@ -1105,7 +1104,6 @@ mod tests {
                document.body.insertAdjacentHTML('beforeend', \"<iframe src='/?frame'></iframe>\"); }</script></body>",
         )
         .await;
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         let snapshot = browser.browse(BrowseRequest::Snapshot).await.unwrap();
         let elements = snapshot["elements"].as_array().unwrap();
         assert!(elements.iter().any(|e| e["label"] == "Frame field"));

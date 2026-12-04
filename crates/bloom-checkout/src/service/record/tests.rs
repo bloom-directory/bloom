@@ -403,18 +403,19 @@ async fn a_field_in_a_payment_providers_frame_is_filled() {
 #[tokio::test]
 async fn a_value_the_field_empties_is_reported_unfilled() {
     const DIGITS: &str = r#"<form><label>Etunimi <input id=a oninput="this.value=this.value.replace(/\D/g,'')"></label></form>"#;
-    let values = json!({"document_number":"SYNTHETIC"});
+    let values = json!({"given_name":"Aino"});
     let (f, approve) = fixture(DIGITS, person, values).await;
-    let fields = refs(&f.service, &[("document_number", "Etunimi")]).await;
+    let fields = refs(&f.service, &[("given_name", "Etunimi")]).await;
     request(&f.service, fields, None).await.unwrap();
     approve.store(1, Ordering::SeqCst);
     let status = settled(&f.service).await;
+    assert_eq!(status.state, "details_filled");
     assert!(
         status.filled_fields.is_empty(),
         "{:?}",
         status.filled_fields
     );
-    assert_eq!(status.unfilled_fields, ["document_number"]);
+    assert_eq!(status.unfilled_fields, ["given_name"]);
 }
 
 /// A field that keeps only the digits would show the agent part of a hidden
@@ -522,46 +523,18 @@ async fn unsafe_or_stale_mappings_are_refused_and_shopping_continues() {
         .unwrap_err()
         .to_string();
     assert!(error.contains("password or card"), "{error}");
-    // The same form again, inside a frame: its fields come last.
+    // The same form again, inside a frame: its fields come last. One
+    // request fills one document: the page or one frame.
     let snapshot = f
         .service
         .browser
         .browse(BrowseRequest::Snapshot)
         .await
         .unwrap();
-    let inner = snapshot["elements"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .rfind(|e| e["label"] == "Etunimi")
-        .unwrap()["ref"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    // One request fills one document: the page or one frame.
-    let outer = element(&f.service, "Sukunimi").await;
-    let inner = {
-        let snapshot = f
-            .service
-            .browser
-            .browse(BrowseRequest::Snapshot)
-            .await
-            .unwrap();
-        let _ = inner;
-        snapshot["elements"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .rfind(|e| e["label"] == "Etunimi")
-            .unwrap()["ref"]
-            .as_str()
-            .unwrap()
-            .to_owned()
-    };
-    let outer = outer.replace(
-        outer.split(':').next().unwrap(),
-        inner.split(':').next().unwrap(),
-    );
+    let elements = snapshot["elements"].as_array().unwrap();
+    let named = |element: Option<&Value>| element.unwrap()["ref"].as_str().unwrap().to_owned();
+    let inner = named(elements.iter().rfind(|e| e["label"] == "Etunimi"));
+    let outer = named(elements.iter().find(|e| e["label"] == "Sukunimi"));
     let mixed = [
         ("given_name".to_owned(), inner),
         ("family_name".to_owned(), outer),
@@ -634,7 +607,6 @@ async fn a_saved_login_signs_in_and_hands_back_only_cookies() {
             })
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(300)).await;
         let tab = f.service.browser.handoff().await.unwrap();
         let cookie = tab
             .cdp
@@ -662,15 +634,13 @@ async fn a_login_for_another_site_is_refused_before_any_approval() {
 
 #[tokio::test]
 async fn a_password_box_that_stops_being_one_gets_no_password() {
-    // The page turns the box into plain text while the person approves.
-    let html = format!(
-        "{SIGN_IN}<script>setTimeout(()=>{{p.type='text';document.title='switched'}},800)</script>"
-    );
+    // The page turns the box into plain text as Bloom types the username.
+    let html =
+        format!("{SIGN_IN}<script>u.addEventListener('input',()=>{{p.type='text'}})</script>");
     let values = json!({"username":"alice","password":"hunter2"});
     let (f, approve) = fixture(&html, login, values).await;
     let user = element(&f.service, "Tunnus").await;
     login_request(&f, Some(user)).await;
-    tokio::time::sleep(Duration::from_millis(1500)).await;
     approve.store(1, Ordering::SeqCst);
     // The password is never typed; the agent asks for a take-over.
     let status = settled(&f.service).await;

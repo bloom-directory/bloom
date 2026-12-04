@@ -415,6 +415,7 @@ impl Discovery {
 
     /// Facts and the pay button only: the merchant charges the payment method
     /// saved in the buyer's account, so no card field is read or filled.
+    #[cfg(test)]
     pub async fn read_site(tab: &PrivateTab) -> Result<Self> {
         Self::read_with(tab, true, &Default::default()).await
     }

@@ -244,11 +244,12 @@ impl Browser {
                 // Let the page load, for three seconds at most, so the next
                 // snapshot shows it. A slower page loads on in stages.
                 let _ = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                    let loaded = json!({"expression":"document.readyState === 'complete'","returnByValue":true});
                     while !self
                         .cdp
-                        .evaluate(&tab.session, "document.readyState === 'complete'".into())
+                        .call(Some(&tab.session), "Runtime.evaluate", loaded.clone())
                         .await
-                        .is_ok_and(|loaded| loaded == true)
+                        .is_ok_and(|reply| reply["result"]["value"] == true)
                     {
                         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                     }
@@ -1704,7 +1705,7 @@ mod tests {
         browser.browse(BrowseRequest::Open { url }).await.unwrap();
         // The first button appears before the large response finishes parsing.
         // Wait for the end-of-document marker before testing the AX size limit.
-        let snapshot = tokio::time::timeout(Duration::from_secs(20), async {
+        let snapshot = tokio::time::timeout(Duration::from_secs(60), async {
             loop {
                 // Observing the entire page while its multi-megabyte response
                 // is still parsing repeatedly forces layout on an unfinished

@@ -72,6 +72,16 @@ Amounts use ISO 4217 minor units. Checkout conversion and Broker's approval
 display use those exponents, not the browser's currency display precision:
 for example, HUF28,826.50 is 2882650 minor units even when CLDR normally
 displays forints without fractions.
+The agent may quote the page's own label for the total (`total_label`) and
+for the order button (`pay_label`), in any language. Checkout adds the total
+label to the labels it knows, and uses the button label only when it
+recognises no payment button. Checkout still reads the amount from the page
+and requires one matching button; the recheck after approval uses the same
+labels. This trusts the agent to quote the right label: an agent that quotes
+the subtotal's label makes the approval show the subtotal. The approval page
+lists both quoted labels first. Currency signs come from the browser's
+currency data. A sign that several currencies share (`¥`, `kr`, `$`) needs
+the page's declared currency or the region of its language.
 A card is filled only into reviewed provider field origins, provider page
 origins, or merchant card origins (`PROVIDER_FIELD_ORIGINS`,
 `PROVIDER_PAGE_ORIGINS`, and `MERCHANT_CARD_ORIGINS`). Other pages go to the

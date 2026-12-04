@@ -106,6 +106,9 @@ Use a take-over for passport fields, codes and unlisted logins.
    subscription, say what it costs after any trial and how often.
 3. Write `checkout/requests/<id>/in.json` with `card_id` and
    `agent_description`, read `status.json`, send the ceremony URL and wait.
+   On a page that is not in English, add `total_label` and `pay_label`:
+   the page's own words before the final total and on the button that
+   places the order, copied exactly.
    The person sees the shop, total, currency, installments, renewal terms and
    card read from the page, approves with their passkey and enters the CVC.
    Bloom fills and submits once. Shopping is paused meanwhile.
@@ -172,7 +175,8 @@ without any payment.
 When preparation falls back to the person, `reason` says why:
 
 - `facts_unreadable`: total, currency or payment step incomplete. Let the
-  page finish loading on the real payment step and request once more.
+  page finish loading on the real payment step and request once more,
+  with `total_label` and `pay_label`.
 - `fields_unsupported`: card fields in an unexpected shape. Same as above.
 - `payment_action_ambiguous`: several payment buttons. The person chooses
   privately; never click Subscribe or Buy to test which one charges.

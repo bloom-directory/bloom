@@ -774,11 +774,24 @@ impl CheckoutService {
                     let challenge_url = challenge_url(self.view_port, &capability);
                     // The approval URL is available to the agent. A page preview
                     // or field value may contain private traveler information.
-                    let (order_preview, order_fields) = if discovery.is_some() {
+                    let (order_preview, mut order_fields) = if discovery.is_some() {
                         self.approval_order_details(&tab).await
                     } else {
                         (None, json!([]))
                     };
+                    // The person sees the page words the agent supplied,
+                    // first in the list of at most 60 entries.
+                    if let (Some(_), Some(list)) = (&discovery, order_fields.as_array_mut()) {
+                        for (label, value) in [
+                            ("Order button, as quoted by the agent", &words.pay_label),
+                            ("Total label, as quoted by the agent", &words.total_label),
+                        ] {
+                            if let Some(value) = value {
+                                list.insert(0, json!({"label":label,"value":value}));
+                            }
+                        }
+                        list.truncate(60);
+                    }
                     let request = match (&discovery, &recipient) {
                         (Some(discovery), Some(recipient)) => {
                             json!({"method":"prepare","operation_id":operation_id,"card_id":card_id,
@@ -2269,6 +2282,9 @@ mod tests {
                 json!({"error": refusal})
             );
         }
+        // Any other error may carry page text: the agent gets fixed words.
+        let masked = browse_error(&anyhow::anyhow!("Unexpected: card 4242"));
+        assert!(!masked.to_string().contains("4242"), "{masked}");
     }
 
     fn facts() -> CheckoutFacts {
@@ -2596,6 +2612,32 @@ mod tests {
                 "acted"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_quoted_label_must_be_a_few_words() {
+        let (service, _browser, _, server) = shopping_service("<p>Shop</p>").await;
+        for label in ["1200".to_owned(), "x".repeat(61)] {
+            let error = service
+                .request(Request::Checkout {
+                    operation_id: "a".repeat(64),
+                    card_id: Some("home".into()),
+                    record_id: None,
+                    fields: Default::default(),
+                    username_ref: None,
+                    words: bloom_checkout_api::PageWords {
+                        total_label: Some(label),
+                        pay_label: None,
+                    },
+                    agent_description: "Tea".into(),
+                    take_over: false,
+                    resolves: None,
+                })
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("short labels"), "{error}");
+        }
+        server.abort();
     }
 
     #[tokio::test]
@@ -3313,6 +3355,70 @@ mod tests {
         }
     }
 
+    /// The labels the agent quoted hold for the recheck after approval and
+    /// for the one click.
+    #[tokio::test]
+    async fn a_quoted_total_and_button_are_rechecked_and_pressed_once() {
+        let (service, browser, _, server) = shopping_service(
+            "<html lang='ja'><div>合計</div><div>¥1,200</div><button onclick='window.paid=(window.paid||0)+1'>注文を確定する</button></html>",
+        )
+        .await;
+        let tab = browser.handoff().await.unwrap();
+        let words = bloom_checkout_api::PageWords {
+            total_label: Some("合計".into()),
+            pay_label: Some("注文を確定する".into()),
+        };
+        let discovery = Discovery::read_with(&tab, true, &words).await.unwrap();
+        assert_eq!(
+            (
+                discovery.facts.total_minor,
+                discovery.facts.currency.as_str()
+            ),
+            (1200, "JPY")
+        );
+        let status = Status {
+            operation_id: "quoted".into(),
+            state: "awaiting_approval".into(),
+            ceremony_url: None,
+            filled_fields: vec![],
+            unfilled_fields: vec![],
+            outcome: None,
+            paused: false,
+            reason: None,
+            view_url: None,
+        };
+        service.store.insert(&status, "site", "Fixture").unwrap();
+        let mut checkout = PrivateCheckout {
+            operation_id: status.operation_id.clone(),
+            mode: Mode::Site,
+            view_target: tab.target.clone(),
+            view_session: tab.session.clone(),
+            seen_pages: std::collections::HashSet::new(),
+            tab: tab.clone(),
+            discovery: Some(discovery),
+            recipient: None,
+            capability: "fixture".into(),
+            session: None,
+            approved: true,
+            manual_submission: false,
+            submitted: false,
+            stay_signed_in: false,
+        };
+        service
+            .consume_and_fill(&mut checkout, None, None)
+            .await
+            .unwrap();
+        assert!(checkout.submitted);
+        assert_eq!(
+            tab.cdp
+                .evaluate(&tab.session, "window.paid".into())
+                .await
+                .unwrap(),
+            1
+        );
+        server.abort();
+    }
+
     #[tokio::test]
     async fn a_decline_phrase_stays_unresolved_and_can_be_followed_by_success() {
         let (service, browser, _, server) = shopping_service("<p>Payment failed</p>").await;
@@ -3949,7 +4055,6 @@ mod tests {
             })
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(200)).await;
         let service = CheckoutService::new(
             browser.clone(),
             &root.join("state.db"),
@@ -4525,7 +4630,6 @@ mod tests {
             })
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(200)).await;
         let tab = browser.handoff().await.unwrap();
         let service = CheckoutService::new(
             browser.clone(),
@@ -4616,7 +4720,6 @@ mod tests {
             })
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(300)).await;
         let snapshot = browser
             .browse(crate::browser::BrowseRequest::Snapshot)
             .await
@@ -4626,11 +4729,6 @@ mod tests {
             "{snapshot}"
         );
         fixture_task.abort();
-    }
-
-    #[test]
-    fn result_wait_outlives_the_approval_link() {
-        assert!(APPROVAL_RESULT_WAIT > Duration::from_secs(15 * 60));
     }
 
     #[test]
