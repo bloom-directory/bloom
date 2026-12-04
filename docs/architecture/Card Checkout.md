@@ -86,6 +86,9 @@ A card is filled only into reviewed provider field origins, provider page
 origins, or merchant card origins (`PROVIDER_FIELD_ORIGINS`,
 `PROVIDER_PAGE_ORIGINS`, and `MERCHANT_CARD_ORIGINS`). Other pages go to the
 private view.
+Every frame between the page and a card frame must be the page's own or a
+reviewed provider's; another site's frame around a provider's card frame
+sends the payment to the private view (`receiving_origin_unreviewed`).
 
 The approval page can also show entered fields and a screenshot of the order.
 Checkout omits both after saved traveler data is used, because the approval

@@ -425,6 +425,12 @@ mod tests {
                 .is_err()
         );
         browser.return_control().await.unwrap();
+        // The page that echoed the name into its text, title and address is gone.
+        let blank = browser.browse(BrowseRequest::Snapshot).await.unwrap();
+        assert!(
+            !blank.to_string().contains("SyntheticPrivateName"),
+            "{blank}"
+        );
         browser.browse(BrowseRequest::Open { url }).await.unwrap();
         // The filled session was discarded, so the site is ordinary shopping again.
         let snapshot = browser.browse(BrowseRequest::Snapshot).await.unwrap();

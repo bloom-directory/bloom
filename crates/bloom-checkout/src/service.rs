@@ -3938,8 +3938,17 @@ mod tests {
         .await
         .unwrap();
         browser.browse(BrowseRequest::Open { url }).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(800)).await;
         let tab = browser.handoff().await.unwrap();
+        // Wait until the page's script has the renderer stuck.
+        while tokio::time::timeout(
+            Duration::from_millis(500),
+            tab.cdp.evaluate(&tab.session, "1".into()),
+        )
+        .await
+        .is_ok()
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         let service = CheckoutService::new(
             browser,
             &root.join("state.db"),

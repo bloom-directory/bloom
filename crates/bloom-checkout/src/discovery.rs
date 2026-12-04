@@ -49,6 +49,8 @@ pub(crate) struct Frame {
     pub origin: String,
     pub fields: Vec<Field>,
     owners: Vec<(String, String)>,
+    /// Origins of the frames around this one, nearest first, the page last.
+    ancestors: Vec<String>,
 }
 #[derive(Clone)]
 pub(crate) struct Discovery {
@@ -499,6 +501,7 @@ impl Discovery {
                 .with_context(|| format!("Ambiguous payment fields in {origin}"))?;
             if !fields.is_empty() {
                 let mut owners = Vec::new();
+                let mut ancestors = Vec::new();
                 let mut child = context;
                 while let Some(parent_id) = &child.parent_id {
                     let parent = contexts
@@ -519,6 +522,7 @@ impl Discovery {
                         .context("Unbound receiving iframe")?
                         .to_owned();
                     owners.push((parent.session.clone(), object));
+                    ancestors.push(url::Url::parse(&parent.url)?.origin().ascii_serialization());
                     child = parent;
                 }
                 check_frame_owners(tab, &owners).await?;
@@ -528,6 +532,7 @@ impl Discovery {
                     origin,
                     fields,
                     owners,
+                    ancestors,
                 });
             }
         }
@@ -543,20 +548,21 @@ impl Discovery {
         facts.origin = top_origin.context("Missing merchant origin")?;
         // The cardholder name may stay on the merchant's own page; any other
         // frame must be a reviewed payment host, as for the card itself.
+        #[cfg(test)]
+        let fixture = tab.fixture_payment_hosts;
+        #[cfg(not(test))]
+        let fixture = false;
         if frames.iter().any(|frame| {
             frame
                 .fields
                 .iter()
                 .any(|field| field.kind != "name" || frame.origin != facts.origin)
-                && !provider_hosts_card_fields(&frame.origin, &facts.origin, {
-                    #[cfg(test)]
-                    {
-                        tab.fixture_payment_hosts
-                    }
-                    #[cfg(not(test))]
-                    {
-                        false
-                    }
+                // A frame between the page and the provider's frame could
+                // host a card form of its own: each must be reviewed too.
+                && !(if frame.ancestors.is_empty() {
+                    provider_hosts_card_fields(&frame.origin, &facts.origin, fixture)
+                } else {
+                    frame_chain_reviewed(&frame.origin, &frame.ancestors, &facts.origin, fixture)
                 })
         }) {
             let found: Vec<String> = frames
@@ -3257,6 +3263,65 @@ pub(crate) mod tests {
         assert!(!page.to_string().contains("Order confirmed"), "{page}");
         browser.return_control().await.unwrap();
         server.abort();
+    }
+
+    /// A provider's card frame inside another site's frame gets no card:
+    /// that site could have put its own provider account behind the form.
+    #[tokio::test]
+    async fn a_card_frame_inside_an_unreviewed_frame_is_refused() {
+        let browser = browser().await;
+        let (card_url, card_server) = fixture(inputs()).await;
+        let card_url = card_url.replace("localhost", "127.0.0.1");
+        let (widget_url, widget_server) =
+            fixture(format!("<iframe src='{card_url}'></iframe>")).await;
+        for (middle, allowed) in [
+            // The same frames, with a local (reviewed in tests) host between.
+            (widget_url.replace("localhost", "127.0.0.1"), true),
+            // Any other name for this computer is an unreviewed host.
+            (widget_url.replace("localhost", "widget.localhost"), false),
+        ] {
+            let (url, server) = fixture(merchant(
+                &format!("<iframe src='{middle}'></iframe>"),
+                "",
+                "Order confirmed",
+            ))
+            .await;
+            let tab = open(&browser, url).await;
+            let read = initialized(&tab).await;
+            match read {
+                Ok(discovery) => {
+                    assert!(allowed, "{middle}");
+                    assert_eq!(discovery.facts.payment_frame_origins.len(), 1);
+                }
+                Err(error) => {
+                    assert!(!allowed, "{middle}: {error:#}");
+                    assert_eq!(
+                        error.downcast_ref::<PreparationReason>(),
+                        Some(&PreparationReason::ReceivingOriginUnreviewed)
+                    );
+                }
+            }
+            browser.return_control().await.unwrap();
+            server.abort();
+        }
+        card_server.abort();
+        widget_server.abort();
+    }
+
+    /// Reads once the nested frames have loaded their card fields.
+    async fn initialized(tab: &PrivateTab) -> Result<Discovery> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let read = Discovery::read(tab).await;
+            let waiting = read.as_ref().is_err_and(|error| {
+                error.downcast_ref::<PreparationReason>()
+                    != Some(&PreparationReason::ReceivingOriginUnreviewed)
+            });
+            if !waiting || tokio::time::Instant::now() >= deadline {
+                return read;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
     }
 
     #[tokio::test]
