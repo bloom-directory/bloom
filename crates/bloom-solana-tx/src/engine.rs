@@ -173,26 +173,6 @@ impl SolanaTransferEngine {
         Ok(current)
     }
 
-    /// Turn a fetched blockhash's `last_valid_block_height` into a
-    /// wall-clock expiry, so a staged-but-abandoned transfer is eventually
-    /// reaped by the sweep guard instead of lingering forever
-    /// (`stage()` previously hardcoded `expires_ms: 0`, which the sweep's
-    /// `!= 0` guard treats as "never expires").
-    ///
-    /// Fetching the current height is part of staging's fail-closed freshness
-    /// check; Bloom never persists an RPC's already-expired "latest" hash.
-    async fn blockhash_expiry_ms(
-        &self,
-        last_valid_block_height: u64,
-        now_ms: u128,
-    ) -> Result<u128, EngineError> {
-        let current_height = self
-            .require_fresh_blockhash(last_valid_block_height)
-            .await?;
-        Ok(now_ms
-            + u128::from(last_valid_block_height.saturating_sub(current_height)) * APPROX_SLOT_MS)
-    }
-
     /// Stage a native transfer: fetch a recent blockhash, build the canonical
     /// legacy message, and persist the write-once intent in `pending/<id>/`.
     ///
@@ -244,11 +224,20 @@ impl SolanaTransferEngine {
             lamports,
             now_ms,
         } = request;
-        // Establish cluster identity before fetching the blockhash. Keeping
-        // both observations on the same client makes endpoint failover safe:
-        // every endpoint must identify as the configured cluster.
-        let genesis_hash = self.client.verify_genesis().await?;
-        let blockhash = self.client.get_latest_blockhash().await?;
+        // Fetch cluster genesis, latest blockhash, and current block height in
+        // parallel. Every configured endpoint must still identify as the
+        // configured cluster before any transfer is staged.
+        let (genesis_hash, blockhash, current_height) = tokio::try_join!(
+            self.client.verify_genesis(),
+            self.client.get_latest_blockhash(),
+            self.client.get_block_height(),
+        )?;
+        if current_height > blockhash.last_valid_block_height {
+            return Err(EngineError::Invalid(format!(
+                "staged blockhash expired at block height {}; current block height is {current_height}; restage the transfer",
+                blockhash.last_valid_block_height
+            )));
+        }
         let blockhash_bytes: [u8; 32] = bs58::decode(&blockhash.blockhash)
             .into_vec()
             .map_err(|e| EngineError::Invalid(format!("blockhash base58: {e}")))?
@@ -285,9 +274,12 @@ impl SolanaTransferEngine {
             }
             None => {}
         }
-        let expires_ms = self
-            .blockhash_expiry_ms(blockhash.last_valid_block_height, now_ms)
-            .await?;
+        let expires_ms = now_ms
+            + u128::from(
+                blockhash
+                    .last_valid_block_height
+                    .saturating_sub(current_height),
+            ) * APPROX_SLOT_MS;
         let staged = StagedSolanaTransfer {
             id,
             wallet: wallet.to_string(),
@@ -500,13 +492,6 @@ impl SolanaTransferEngine {
         let entry =
             self.outbox
                 .read_in_state(wallet, &self.chain, id, SolanaOutboxState::Pending)?;
-        let observed_genesis = self.client.verify_genesis().await?;
-        if observed_genesis != entry.staged.genesis_hash {
-            return Err(EngineError::Invalid(format!(
-                "live cluster genesis {} differs from staged genesis {}",
-                observed_genesis, entry.staged.genesis_hash
-            )));
-        }
         let signature_b58 = self
             .outbox
             .recorded_signature(&entry)?
@@ -530,9 +515,21 @@ impl SolanaTransferEngine {
                 "recorded signature does not verify over the staged message".into(),
             ));
         }
-        let block_height = self
-            .require_fresh_blockhash(entry.staged.last_valid_block_height)
-            .await?;
+        let (observed_genesis, block_height) = tokio::try_join!(
+            async {
+                self.client
+                    .verify_genesis()
+                    .await
+                    .map_err(EngineError::from)
+            },
+            self.require_fresh_blockhash(entry.staged.last_valid_block_height),
+        )?;
+        if observed_genesis != entry.staged.genesis_hash {
+            return Err(EngineError::Invalid(format!(
+                "live cluster genesis {} differs from staged genesis {}",
+                observed_genesis, entry.staged.genesis_hash
+            )));
+        }
         let tx_bytes = assemble_transaction(&message, &signature)
             .map_err(|e| EngineError::Invalid(e.to_string()))?;
         let tx_b64 = base64::engine::general_purpose::STANDARD.encode(&tx_bytes);

@@ -200,19 +200,18 @@ impl SolanaRpcClient {
     /// `null` as evidence must collect every endpoint's observation and
     /// decide from the quorum, never from one endpoint.
     pub async fn probe_all_endpoints(&self, method: &str, params: &Value) -> Vec<EndpointProbe> {
-        let mut probes = Vec::with_capacity(self.endpoints.len());
-        for endpoint in &self.endpoints {
+        futures::future::join_all(self.endpoints.iter().map(|endpoint| async move {
             let label = endpoint_label(&endpoint.url);
             let outcome = self
                 .post(endpoint, method, params)
                 .await
                 .map_err(|failure| failure.error);
-            probes.push(EndpointProbe {
+            EndpointProbe {
                 endpoint_label: label,
                 outcome,
-            });
-        }
-        probes
+            }
+        }))
+        .await
     }
 
     /// Verify that every configured HTTP endpoint belongs to `expected`.
@@ -222,15 +221,15 @@ impl SolanaRpcClient {
     /// endpoint B would leave B's cluster identity unproved. Any unreachable,
     /// malformed, or mismatched endpoint therefore fails the whole check.
     pub async fn verify_all_genesis(&self, expected: &str) -> Result<String, SolanaRpcError> {
-        for endpoint in &self.endpoints {
-            let observed = self
-                .post(endpoint, "getGenesisHash", &serde_json::json!([]))
-                .await
-                .map_err(|failure| failure.error)?;
+        let probes = self
+            .probe_all_endpoints("getGenesisHash", &serde_json::json!([]))
+            .await;
+        for probe in probes {
+            let observed = probe.outcome?;
             let observed = observed.as_str().ok_or_else(|| {
                 SolanaRpcError::Decode(format!(
                     "getGenesisHash from {} returned {observed}",
-                    endpoint_label(&endpoint.url)
+                    probe.endpoint_label
                 ))
             })?;
             if observed != expected {

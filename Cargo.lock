@@ -2878,6 +2878,7 @@ version = "0.5.2"
 dependencies = [
  "bloom-proto",
  "bloom-rpc-common",
+ "futures",
  "parking_lot",
  "reqwest 0.12.28",
  "serde",
