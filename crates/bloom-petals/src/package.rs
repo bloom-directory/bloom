@@ -1201,7 +1201,7 @@ pub fn petal_consent_summary(
         name: package.name.clone(),
         petal_mount: format!("petals/{}/", package.name),
         package_summary: manifest.consent.summary,
-        docs: vec!["README.md".into(), "AGENTS.md".into()],
+        docs: vec!["README.md".into()],
         capabilities,
         network,
         sign_intents,
@@ -5120,7 +5120,7 @@ secret_namespaces = ["credentials"]
             summary.package_summary.as_deref(),
             Some("Expose echo routes and use mediated host capabilities.")
         );
-        assert_eq!(summary.docs, vec!["README.md", "AGENTS.md"]);
+        assert_eq!(summary.docs, vec!["README.md"]);
         assert_eq!(
             summary.capabilities,
             vec!["bloom:http", "bloom:sign", "bloom:store"]
