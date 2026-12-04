@@ -14,6 +14,17 @@ const FORM: &str = r#"<p>Order total USD <span id="price">3.99</span></p>
 <input autocomplete="cc-exp"><input autocomplete="cc-csc"><button>Pay USD 3.99</button></form>"#;
 
 fn sealed_result(request: &Value) -> Value {
+    let values = if request["method"] == "record" {
+        json!({"given_name":"PrivateAlice","family_name":"PrivateTraveler"})
+    } else {
+        json!({"number":"4242424242424242","expiry_month":12,"expiry_year":2030,"cvc":"123","name":"PrivateAlice"})
+    };
+    sealed(request, &values)
+}
+
+/// A succeeded Broker result whose release, sealed to the request's
+/// recipient key, holds `values`.
+pub(in crate::service) fn sealed(request: &Value, values: &Value) -> Value {
     let operation = OperationId::new(request["operation_id"].as_str().unwrap()).unwrap();
     let aad = CustodyOutputHpkeAad {
         surface: legacy_local_surface(),
@@ -31,14 +42,9 @@ fn sealed_result(request: &Value) -> Value {
         b"bloom-custody-output/v1",
     )
     .unwrap();
-    let values = if request["method"] == "traveler" {
-        json!({"given_name":"PrivateAlice","family_name":"PrivateTraveler"})
-    } else {
-        json!({"number":"4242424242424242","expiry_month":12,"expiry_year":2030,"cvc":"123","name":"PrivateAlice"})
-    };
     let ciphertext = sender
         .seal(
-            &serde_json::to_vec(&values).unwrap(),
+            &serde_json::to_vec(values).unwrap(),
             &aad.canonical_bytes().unwrap(),
         )
         .unwrap();
@@ -88,10 +94,10 @@ async fn fixture() -> (
             BufReader::new(reader).read_line(&mut line).await.unwrap();
             let request: Value = serde_json::from_str(&line).unwrap();
             let response = match request["method"].as_str().unwrap() {
-                "traveler_info" => {
-                    json!({"kind":"traveler","traveler":{"traveler_id":"self","label":"Me","fields":["given_name","family_name"]}})
+                "record_info" => {
+                    json!({"kind":"record","record":{"record_id":"self","kind":"person","label":"Me","fields":["given_name","family_name"]}})
                 }
-                "traveler" | "prepare" => {
+                "record" | "prepare" => {
                     prepared = request;
                     json!({"kind":"prepared","ceremony_url":"http://localhost:28735/private-review-secret"})
                 }
@@ -164,8 +170,8 @@ async fn traveler_approval_keeps_private_session_and_never_exposes_review_url() 
         service
             .private_saved(
                 "wrong",
-                SavedAction::Traveler {
-                    traveler_id: "self".into()
+                SavedAction::Record {
+                    record_id: "self".into()
                 }
             )
             .await
@@ -174,8 +180,8 @@ async fn traveler_approval_keeps_private_session_and_never_exposes_review_url() 
     let status = service
         .private_saved(
             &token,
-            SavedAction::Traveler {
-                traveler_id: "self".into(),
+            SavedAction::Record {
+                record_id: "self".into(),
             },
         )
         .await
@@ -213,8 +219,8 @@ async fn traveler_approval_keeps_private_session_and_never_exposes_review_url() 
         service
             .private_saved(
                 &token,
-                SavedAction::Traveler {
-                    traveler_id: "self".into()
+                SavedAction::Record {
+                    record_id: "self".into()
                 }
             )
             .await
@@ -253,8 +259,8 @@ async fn a_release_delivered_before_success_is_kept() {
     let status = service
         .private_saved(
             &token,
-            SavedAction::Traveler {
-                traveler_id: "self".into(),
+            SavedAction::Record {
+                record_id: "self".into(),
             },
         )
         .await

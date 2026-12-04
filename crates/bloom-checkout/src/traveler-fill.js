@@ -3,6 +3,16 @@
   if (!binding || binding.document !== document || binding.nonce !== nonce || location.origin !== origin) throw Error('Traveler document changed');
   const normalize = s => String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().trim();
   const filled = [], skipped = [];
+  // Bloom hides these from the agent. A field that keeps only part of one
+  // (drops the letters, cuts it short) would show the rest: empty it.
+  const hiddenField = f => ['document_number','value'].includes(f);
+  const alnum = s => String(s || '').replace(/[^\p{L}\p{N}]/gu,'').toLowerCase();
+  const empty = e => {
+    if (!e?.isConnected || !['INPUT','TEXTAREA'].includes(e.tagName)) return;
+    Object.getOwnPropertyDescriptor(e.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype,'value').set.call(e,'');
+    e.dispatchEvent(new Event('input',{bubbles:true}));
+    e.dispatchEvent(new Event('change',{bubbles:true}));
+  };
   // A site list that does not take the value is left for the person to choose.
   class Skip extends Error {}
   const shownValue = e => e.tagName === 'SELECT' ? e.selectedOptions[0]?.text || ''
@@ -42,6 +52,7 @@
   });
   for (const mapping of order) {
   try {
+    let plain = false;
     const e=binding.refs[mapping.index];
     if (!e?.isConnected || e.ownerDocument !== document || e.disabled || (e.readOnly && !mapping.choice) || !e.getClientRects().length
         || (e.autocomplete || '').split(' ').some(s=>s.startsWith('cc-')) || e.type === 'password') throw Error('Traveler field changed');
@@ -62,8 +73,10 @@
       aliases=[value,value.padStart(2,'0')];
       if (mapping.part === 'month') aliases.push(new Intl.DateTimeFormat(document.documentElement.lang || 'en',{month:'long'}).format(new Date(2020,Number(value)-1,1)));
     }
-    if (['nationality','document_country'].includes(mapping.field)) {
+    if (['nationality','document_country','country'].includes(mapping.field)) {
       aliases.push(new Intl.DisplayNames([document.documentElement.lang || 'en'],{type:'region'}).of(value));
+      // A plain text box takes the country's name in the page's language.
+      if (mapping.field === 'country' && e.tagName !== 'SELECT' && !mapping.choice) value = aliases.at(-1);
     }
     if (mapping.field === 'gender') aliases.push(...(value === 'female' ? ['F','Femenino','Mujer'] : value === 'male' ? ['M','Masculino','Hombre'] : ['Unspecified','No especificado']));
     if (mapping.field === 'document_kind') aliases.push(...(value === 'passport' ? ['Passport','Pasaporte'] : ['National ID','DNI','Documento nacional']));
@@ -179,7 +192,7 @@
       const matches = [...e.options].filter(o=>!o.disabled && aliases.some(a=>normalize(a)===normalize(o.value) || normalize(a)===normalize(o.text)
         || (mapping.part === 'country' && normalize(a).length > 2
           && normalize(o.text).replace(/^\+?\d{1,3}\s+|\s*\(\+?\d{1,3}\)$/g,'') === normalize(a))));
-      if (matches.length !== 1) throw Error('Traveler choice needs private input');
+      if (matches.length !== 1) throw new Skip('no single matching option');
       Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype,'value').set.call(e,matches[0].value);
       e.dispatchEvent(new Event('input',{bubbles:true}));
     } else if (e.type === 'date') {
@@ -196,12 +209,16 @@
       e.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertText',data:value}));
       // Some forms only accept a value after a key release and leaving the field.
       e.dispatchEvent(new KeyboardEvent('keyup',{key:value.slice(-1),bubbles:true}));
+      plain = true;
     }
     e.dispatchEvent(new Event('change',{bubbles:true}));
     // Booking sites commonly validate only after a field has been touched and
     // left. Do that before claiming the saved value was accepted.
     if (document.activeElement === e) e.blur();
     await new Promise(r => setTimeout(r, 25));
+    // A field that takes digits only empties a value with letters.
+    if (plain && value && !e.value) throw new Skip('not taken by the field');
+    if (plain && hiddenField(mapping.field) && alnum(e.value) !== alnum(value)) { empty(e); throw new Skip('changed by the field'); }
     if (!e.checkValidity() || e.getAttribute('aria-invalid') === 'true') throw new Skip('field rejected by page');
     if (mapping.part !== 'country') filled.push(mapping.field);
   } catch (error) {
@@ -214,12 +231,12 @@
   // Later input handlers can rewrite an earlier passenger name. Check the
   // completed form before reporting acceptance; never return its actual value.
   const accepted = [...new Set(filled)].filter(field => {
-    if (!['given_name','family_name'].includes(field)) return true;
-    const matches = mapped.filter(m => m.field === field).every(m => {
-      const e = binding.refs[m.index];
-      return e?.isConnected && normalize(e.value) === normalize(values[field]);
-    });
+    if (!['given_name','family_name'].includes(field) && !hiddenField(field)) return true;
+    const same = hiddenField(field) ? alnum : normalize;
+    const fields = mapped.filter(m => m.field === field).map(m => binding.refs[m.index]);
+    const matches = fields.every(e => e?.isConnected && same(e.value) === same(values[field]));
     if (!matches) skipped.push(`${field}: field changed after filling`);
+    if (!matches && hiddenField(field)) fields.forEach(empty);
     return matches;
   });
   return {filled:accepted,skipped};

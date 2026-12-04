@@ -75,7 +75,7 @@ impl CheckoutClient {
                 .and_then(serde_json::to_value)
                 .map_err(|_| {
                     checkout_refusal(&line).unwrap_or_else(|| {
-                        "Checkout request rejected; inspect status before retrying".into()
+                        "Checkout request rejected; inspect status before retrying. Bloom allows 4 approval requests in 5 minutes: after that many, wait before the next".into()
                     })
                 }),
         }
@@ -92,15 +92,21 @@ struct BrowseError {
 fn checkout_refusal(line: &str) -> Option<String> {
     let value: Value = serde_json::from_str(line).ok()?;
     let fields = value.as_object()?;
-    let expected = if fields.get("error_code")?.as_str()? == "blocked" {
-        2
-    } else {
-        1
-    };
-    if fields.len() != expected {
+    // Unit variants ignore extra fields when parsed, so count them here.
+    let carries_one = matches!(
+        fields.get("error_code")?.as_str()?,
+        "blocked" | "field_refused"
+    );
+    if fields.len() != 1 + usize::from(carries_one) {
         return None;
     }
     match serde_json::from_value::<Refusal>(value).ok()? {
+        // Checkout's own short words about a ref or field name, never page text.
+        Refusal::FieldRefused { detail }
+            if detail.len() > 200 || !detail.bytes().all(|b| b == b' ' || b.is_ascii_graphic()) =>
+        {
+            None
+        }
         Refusal::Blocked { operation_id }
             if operation_id.len() != 64
                 || !operation_id
@@ -142,6 +148,10 @@ mod tests {
             .call(&Request::Checkout {
                 operation_id: "b".repeat(64),
                 card_id: None,
+                record_id: None,
+                fields: Default::default(),
+                username_ref: None,
+                words: Default::default(),
                 agent_description: "Fixture".into(),
                 take_over: false,
                 resolves: None,
@@ -161,9 +171,26 @@ mod tests {
             Refusal::IdUsed,
             Refusal::PrivateViewBusy,
             Refusal::NotResolvable,
+            Refusal::OneAction,
+            Refusal::FieldRefused {
+                detail: "12:3 is not in the latest snapshot".into(),
+            },
         ] {
             let line = serde_json::to_string(&refusal).unwrap();
             assert_eq!(checkout_refusal(&line), Some(refusal.to_string()));
+        }
+        // A stale ref is named to the agent; long or non-ASCII detail is not passed on.
+        let named = checkout_refusal(
+            "{\"error_code\":\"field_refused\",\"detail\":\"12:3 is inside a frame\"}",
+        )
+        .unwrap();
+        assert!(
+            named.starts_with("12:3 is inside a frame. Snapshot again"),
+            "{named}"
+        );
+        for detail in ["x".repeat(201), "Café total".into()] {
+            let line = serde_json::to_string(&Refusal::FieldRefused { detail }).unwrap();
+            assert!(checkout_refusal(&line).is_none());
         }
     }
 

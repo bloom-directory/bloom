@@ -5303,10 +5303,10 @@ impl Daemon {
             );
             vfs_builder = vfs_builder
                 .mount(
-                    "travelers",
-                    Arc::new(bloom_vfs::handlers::CardsHandler::travelers(
+                    "saved",
+                    Arc::new(bloom_vfs::handlers::CardsHandler::records(
                         broker.clone(),
-                        home.cache_dir().join("traveler-operations"),
+                        home.cache_dir().join("saved-operations"),
                     )) as _,
                 )
                 .mount(

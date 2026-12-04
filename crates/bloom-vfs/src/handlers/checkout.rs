@@ -6,8 +6,8 @@ use crate::{
 use async_trait::async_trait;
 use bloom_broker_api::{
     CardAddRequest, CardDeleteRequest, MachineBrokerRequest as BrokerRequest,
-    MachineBrokerResponse as BrokerResponse, OperationId, OperationRequest, TravelerDeleteRequest,
-    TravelerSaveRequest,
+    MachineBrokerResponse as BrokerResponse, OperationId, OperationRequest, RecordDeleteRequest,
+    RecordSaveRequest,
 };
 use bloom_checkout_api::{BrowseRequest, Request};
 use bloom_machine_client::{MachineBrokerClient, checkout::CheckoutClient};
@@ -18,21 +18,21 @@ use std::path::PathBuf;
 pub struct CardsHandler {
     broker: Option<MachineBrokerClient>,
     root: PathBuf,
-    travelers: bool,
+    records: bool,
 }
 impl CardsHandler {
     pub fn new(broker: Option<MachineBrokerClient>, root: PathBuf) -> Self {
         Self {
             broker,
             root,
-            travelers: false,
+            records: false,
         }
     }
-    pub fn travelers(broker: Option<MachineBrokerClient>, root: PathBuf) -> Self {
+    pub fn records(broker: Option<MachineBrokerClient>, root: PathBuf) -> Self {
         Self {
             broker,
             root,
-            travelers: true,
+            records: true,
         }
     }
     async fn call(&self, request: BrokerRequest) -> Result<BrokerResponse, HandlerError> {
@@ -41,9 +41,13 @@ impl CardsHandler {
             .ok_or_else(|| HandlerError::backend("Card custody unavailable"))?
             .request(request)
             .await
-            .map_err(|_| {
+            .map_err(|error| {
                 HandlerError::backend(
-                    "Card custody request rejected; inspect status before retrying",
+                    if error.code == bloom_broker_api::ProtocolErrorCode::CeremonyRateLimited {
+                        "Too many approval requests: Bloom allows 4 in 5 minutes. Wait, then request once"
+                    } else {
+                        "Card custody request rejected; inspect status before retrying"
+                    },
                 )
             })
     }
@@ -58,7 +62,24 @@ fn input<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, HandlerError
         return Err(HandlerError::invalid("Checkout input exceeds limit"));
     }
     serde_json::from_slice(bytes).map_err(|_| {
-        HandlerError::invalid("Invalid public checkout request; never include card details")
+        // A random hex ID starts with a digit more often than not; say so.
+        let bad_id = serde_json::from_slice::<serde_json::Value>(bytes)
+            .ok()
+            .and_then(|value| {
+                ["card_id", "record_id"].into_iter().find(|name| {
+                    value[name]
+                        .as_str()
+                        .is_some_and(|id| bloom_broker_api::Token::new(id).is_err())
+                })
+            });
+        match bad_id {
+            Some(name) => HandlerError::invalid(format!(
+                "{name} must start with a lowercase letter, then use a-z, 0-9, '.', '_' or '-', 64 characters at most"
+            )),
+            None => HandlerError::invalid(
+                "Invalid public checkout request; never include card details",
+            ),
+        }
     })
 }
 fn operation(id: &str) -> Result<OperationId, HandlerError> {
@@ -74,9 +95,60 @@ fn record(
     std::fs::create_dir_all(root)?;
     let bytes = safe_json(value)?;
     // Projection only; custody and replay protection stay in the services.
+    if let Some(url) = serde_json::from_slice::<Value>(&bytes)
+        .ok()
+        .as_ref()
+        .and_then(|value| value["ceremony_url"].as_str())
+    {
+        open_for_person(url);
+    }
     std::fs::write(root.join(format!("{id}.json")), bytes)?;
     Ok(())
 }
+/// Opens an approval page in the person's browser, once per link. The person
+/// may not be reading the agent's chat, and the link expires. Best effort:
+/// a computer without a desktop keeps the link in the status file only.
+/// On in release builds; `BLOOM_OPEN_APPROVALS` set to `1` or `0` decides.
+fn open_for_person(url: &str) {
+    static OPENED: parking_lot::Mutex<Vec<String>> = parking_lot::Mutex::new(Vec::new());
+    let wanted = match std::env::var("BLOOM_OPEN_APPROVALS").as_deref() {
+        Ok("1") => true,
+        Ok(_) => false,
+        Err(_) => !cfg!(debug_assertions),
+    };
+    if !wanted || !(url.starts_with("http://") || url.starts_with("https://")) {
+        return;
+    }
+    {
+        let mut opened = OPENED.lock();
+        if opened.iter().any(|seen| seen == url) {
+            return;
+        }
+        if opened.len() >= 256 {
+            opened.remove(0);
+        }
+        opened.push(url.into());
+    }
+    let program = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    let child = std::process::Command::new(program)
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    if let Ok(mut child) = child {
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+}
+/// A status read waits this long for the person before it answers. Shorter
+/// than the 30 s after which a mount fails a read (`RENDER_TIMEOUT`).
+const PERSON_WAIT: std::time::Duration = std::time::Duration::from_secs(25);
 fn operations(root: &std::path::Path) -> Vec<Entry> {
     std::fs::read_dir(root)
         .into_iter()
@@ -103,15 +175,15 @@ impl Handler for CardsHandler {
             .collect::<Vec<_>>();
         let s = segments.as_slice();
         match s {
-            [] | ["operations"] => Ok(Entry::dir(s.last().copied().unwrap_or(if self.travelers {
-                "travelers"
+            [] | ["operations"] => Ok(Entry::dir(s.last().copied().unwrap_or(if self.records {
+                "saved"
             } else {
                 "cards"
             }))),
             ["index.json"] => Ok(Entry::file("index.json")),
             ["delete.json"] => Ok(Entry::writable_file(s[0])),
-            ["save.json"] if self.travelers => Ok(Entry::writable_file(s[0])),
-            ["add.json"] if !self.travelers => Ok(Entry::writable_file(s[0])),
+            ["save.json"] if self.records => Ok(Entry::writable_file(s[0])),
+            ["add.json"] if !self.records => Ok(Entry::writable_file(s[0])),
             ["operations", id] => {
                 operation(id)?;
                 Ok(Entry::dir(id))
@@ -131,15 +203,15 @@ impl Handler for CardsHandler {
             .collect::<Vec<_>>();
         match segments.as_slice() {
             ["index.json"] => match self
-                .call(if self.travelers {
-                    BrokerRequest::TravelerList(bloom_broker_api::Empty {})
+                .call(if self.records {
+                    BrokerRequest::RecordList(bloom_broker_api::Empty {})
                 } else {
                     BrokerRequest::CardList(bloom_broker_api::Empty {})
                 })
                 .await?
             {
-                BrokerResponse::CardList(cards) if !self.travelers => safe_json(cards),
-                BrokerResponse::TravelerList(travelers) if self.travelers => safe_json(travelers),
+                BrokerResponse::CardList(cards) if !self.records => safe_json(cards),
+                BrokerResponse::RecordList(records) if self.records => safe_json(records),
                 _ => Err(HandlerError::backend("Invalid card listing")),
             },
             ["operations", id, "status.json"] => match self
@@ -165,25 +237,25 @@ impl Handler for CardsHandler {
             .map(String::as_str)
             .collect::<Vec<_>>();
         let (id, response) = match segments.as_slice() {
-            ["save.json"] if self.travelers => {
-                let request: TravelerSaveRequest = input(bytes)?;
+            ["save.json"] if self.records => {
+                let request: RecordSaveRequest = input(bytes)?;
                 let id = request.operation_id.to_string();
-                (id, self.call(BrokerRequest::TravelerSave(request)).await?)
+                (id, self.call(BrokerRequest::RecordSave(request)).await?)
             }
-            ["add.json"] if !self.travelers => {
+            ["add.json"] if !self.records => {
                 let request: CardAddRequest = input(bytes)?;
                 let id = request.operation_id.to_string();
                 (id, self.call(BrokerRequest::CardAdd(request)).await?)
             }
             ["delete.json"] => {
-                if self.travelers {
-                    let request: TravelerDeleteRequest = input(bytes)?;
+                if self.records {
+                    let request: RecordDeleteRequest = input(bytes)?;
                     let id = request.operation_id.to_string();
-                    let response = self.call(BrokerRequest::TravelerDelete(request)).await?;
-                    if let BrokerResponse::TravelerDelete(prepared) = response {
+                    let response = self.call(BrokerRequest::RecordDelete(request)).await?;
+                    if let BrokerResponse::RecordDelete(prepared) = response {
                         return record(&self.root, &id, &prepared);
                     }
-                    return Err(HandlerError::backend("Invalid traveler ceremony response"));
+                    return Err(HandlerError::backend("Invalid record ceremony response"));
                 }
                 let request: CardDeleteRequest = input(bytes)?;
                 let id = request.operation_id.to_string();
@@ -192,8 +264,8 @@ impl Handler for CardsHandler {
             _ => return Err(HandlerError::PermissionDenied),
         };
         let prepared = match response {
-            BrokerResponse::CardAdd(r) | BrokerResponse::CardDelete(r) if !self.travelers => r,
-            BrokerResponse::TravelerSave(r) if self.travelers => r,
+            BrokerResponse::CardAdd(r) | BrokerResponse::CardDelete(r) if !self.records => r,
+            BrokerResponse::RecordSave(r) if self.records => r,
             _ => return Err(HandlerError::backend("Invalid card ceremony response")),
         };
         record(&self.root, &id, &prepared)
@@ -207,7 +279,7 @@ impl Handler for CardsHandler {
         match segments.as_slice() {
             [] => Ok(vec![
                 Entry::file("index.json"),
-                Entry::writable_file(if self.travelers {
+                Entry::writable_file(if self.records {
                     "save.json"
                 } else {
                     "add.json"
@@ -232,6 +304,8 @@ pub struct CheckoutHandler {
     client: CheckoutClient,
     root: PathBuf,
     browse: parking_lot::Mutex<std::collections::BTreeMap<String, (std::time::Instant, Vec<u8>)>>,
+    /// Requests whose approval link a status read has already handed over.
+    linked: parking_lot::Mutex<std::collections::BTreeSet<String>>,
 }
 impl CheckoutHandler {
     pub fn new(client: CheckoutClient, root: PathBuf) -> Self {
@@ -239,6 +313,7 @@ impl CheckoutHandler {
             client,
             root,
             browse: parking_lot::Mutex::new(std::collections::BTreeMap::new()),
+            linked: parking_lot::Mutex::new(std::collections::BTreeSet::new()),
         }
     }
     async fn call(&self, request: Request) -> Result<Value, HandlerError> {
@@ -253,6 +328,16 @@ impl CheckoutHandler {
 struct CheckoutInput {
     #[serde(default)]
     card_id: Option<String>,
+    #[serde(default)]
+    record_id: Option<String>,
+    #[serde(default)]
+    fields: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    username_ref: Option<String>,
+    #[serde(default)]
+    total_label: Option<String>,
+    #[serde(default)]
+    pay_label: Option<String>,
     #[serde(default)]
     agent_description: String,
     #[serde(default)]
@@ -309,14 +394,31 @@ impl Handler for CheckoutHandler {
             }
             ["requests", id, "status.json"] => {
                 operation(id)?;
-                let status: bloom_checkout_api::Status = serde_json::from_value(
-                    self.call(Request::Status {
-                        operation_id: (*id).into(),
-                    })
-                    .await?,
-                )
-                .map_err(|_| HandlerError::backend("Invalid public checkout status"))?;
-                safe_json(status)
+                // The first read that shows the approval link answers at
+                // once and opens the page. A later read waits for the
+                // person, so the agent continues without asking them.
+                let until = std::time::Instant::now() + PERSON_WAIT;
+                loop {
+                    let status: bloom_checkout_api::Status = serde_json::from_value(
+                        self.call(Request::Status {
+                            operation_id: (*id).into(),
+                        })
+                        .await?,
+                    )
+                    .map_err(|_| HandlerError::backend("Invalid public checkout status"))?;
+                    let waiting = match (status.state.as_str(), &status.ceremony_url) {
+                        ("awaiting_approval", Some(url)) => {
+                            open_for_person(url);
+                            !self.linked.lock().insert((*id).into())
+                        }
+                        ("requested" | "preparing" | "release_started", _) => true,
+                        _ => false,
+                    };
+                    if !waiting || std::time::Instant::now() >= until {
+                        return safe_json(status);
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                }
             }
             _ => Err(HandlerError::not_found(path.to_string_path())),
         }
@@ -356,6 +458,13 @@ impl Handler for CheckoutHandler {
                     .call(Request::Checkout {
                         operation_id: (*id).into(),
                         card_id: request.card_id,
+                        record_id: request.record_id,
+                        fields: request.fields,
+                        username_ref: request.username_ref,
+                        words: bloom_checkout_api::PageWords {
+                            total_label: request.total_label,
+                            pay_label: request.pay_label,
+                        },
                         agent_description: request.agent_description,
                         take_over: request.take_over,
                         resolves: request.resolves,
@@ -413,6 +522,125 @@ impl Handler for CheckoutHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A hex ID that starts with a digit is refused by name, not as a card leak.
+    #[test]
+    fn an_id_that_starts_with_a_digit_is_named_in_the_refusal() {
+        let op = "a".repeat(64);
+        let refusal = |id: &str| {
+            let body = format!(
+                r#"{{"operation_id":"{op}","record_id":"{id}","kind":"person","label":"Home"}}"#
+            );
+            input::<RecordSaveRequest>(body.as_bytes())
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        };
+        assert!(refusal("home").is_ok());
+        assert!(refusal(&"b".repeat(64)).is_ok());
+        let error = refusal(&"1".repeat(64)).unwrap_err();
+        assert!(
+            error.contains("record_id must start with a lowercase letter"),
+            "{error}"
+        );
+        let error = input::<RecordSaveRequest>(b"{}")
+            .map(|_| ())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("never include card details"), "{error}");
+    }
+
+    /// The first read hands over the approval link at once. The next read
+    /// waits until the person has answered.
+    #[tokio::test]
+    async fn a_second_status_read_waits_for_the_person() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("checkout.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let id = "a".repeat(64);
+        let status = |state: &str, url: &str| {
+            format!(
+                "{{\"operation_id\":\"{id}\",\"state\":\"{state}\",\"ceremony_url\":{url},\"filled_fields\":[],\"outcome\":null}}\n"
+            )
+        };
+        let link = "\"bloom-test://approval\"";
+        let answers = [
+            status("preparing", "null"),
+            status("awaiting_approval", link),
+            status("awaiting_approval", link),
+            status("awaiting_approval", link),
+            status("details_filled", "null"),
+        ];
+        let served = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = served.clone();
+        tokio::spawn(async move {
+            for answer in answers {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (reader, mut writer) = stream.into_split();
+                let mut line = String::new();
+                tokio::io::BufReader::new(reader)
+                    .read_line(&mut line)
+                    .await
+                    .unwrap();
+                writer.write_all(answer.as_bytes()).await.unwrap();
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        let uid = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(dir.path()).unwrap());
+        let handler = CheckoutHandler::new(
+            CheckoutClient::new(socket, uid),
+            dir.path().join("requests"),
+        );
+        let path = VfsPath::parse(&format!("/requests/{id}/status.json")).unwrap();
+        let read = || async {
+            serde_json::from_slice::<Value>(&handler.read(&path).await.unwrap()).unwrap()
+        };
+        // Waits through "preparing", then answers with the link.
+        assert_eq!(read().await["state"], "awaiting_approval");
+        assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 2);
+        // Waits through two more "awaiting_approval" answers.
+        assert_eq!(read().await["state"], "details_filled");
+        assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 5);
+    }
+
+    /// The page's own labels reach Checkout; a misspelt field is refused.
+    #[tokio::test]
+    async fn a_payment_request_carries_the_quoted_labels() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("checkout.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let id = "a".repeat(64);
+        let reply = format!(
+            "{{\"operation_id\":\"{id}\",\"state\":\"awaiting_approval\",\"ceremony_url\":null,\"filled_fields\":[],\"outcome\":null}}\n"
+        );
+        let received = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = stream.into_split();
+            let mut line = String::new();
+            tokio::io::BufReader::new(reader)
+                .read_line(&mut line)
+                .await
+                .unwrap();
+            writer.write_all(reply.as_bytes()).await.unwrap();
+            serde_json::from_str::<Value>(&line).unwrap()
+        });
+        let uid = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(dir.path()).unwrap());
+        let handler = CheckoutHandler::new(
+            CheckoutClient::new(socket, uid),
+            dir.path().join("requests"),
+        );
+        let path = VfsPath::parse(&format!("/requests/{id}/in.json")).unwrap();
+        let misspelt = br#"{"card_id":"home","agent_description":"Tea","total_lable":"x"}"#;
+        assert!(handler.write(&path, misspelt).await.is_err());
+        let request = r#"{"card_id":"home","agent_description":"Tea","total_label":"合計","pay_label":"注文を確定する"}"#;
+        handler.write(&path, request.as_bytes()).await.unwrap();
+        let sent = received.await.unwrap();
+        assert_eq!(
+            sent["words"],
+            serde_json::json!({"total_label":"合計","pay_label":"注文を確定する"})
+        );
+    }
 
     /// Lookup, list, read and write agree on every operation path.
     #[tokio::test]
