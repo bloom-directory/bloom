@@ -97,6 +97,6 @@ minimum output need operator review. Do not use that mode for unattended
 value movement.
 
 The installed package is the authority for its current routes. Read
-`/petals/enso/README.md`, `/petals/enso/AGENTS.md`, and
+`/petals/enso/README.md` and
 `/petals/enso/meta/route-contract.json` when those documentation routes are
 present.

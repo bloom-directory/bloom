@@ -5248,6 +5248,10 @@ impl Daemon {
         // Cloned before the prices mount consumes the client.
         let views_prices = prices.clone();
 
+        let petal_signing_requests = Arc::new(PetalSigningRequestsHandler::new(
+            home.cache_dir().join("petal-signing-requests"),
+            broker.clone(),
+        ));
         let mut vfs_builder = Vfs::builder()
             .mount(
                 "petal-key-requests",
@@ -5257,10 +5261,7 @@ impl Daemon {
             )
             .mount(
                 "petal-signing-requests",
-                Arc::new(PetalSigningRequestsHandler::new(
-                    home.cache_dir().join("petal-signing-requests"),
-                    broker.clone(),
-                )) as _,
+                petal_signing_requests.clone() as _,
             )
             .mount("petals", petal_router as _)
             .mount(
@@ -5346,10 +5347,17 @@ impl Daemon {
         vfs_builder = vfs_builder.with_root_dynamic_async("next.md", move || {
             let projections = next_wallet_projections.clone();
             let wallet_tree = next_wallet_tree.clone();
+            let petal_signing = petal_signing_requests.clone();
             async move {
                 let packages = wallet_tree.clone();
                 let installed = move |petal: &str| packages.installed_petal_package(petal);
-                render_next_actions(projections.as_ref(), wallet_tree.as_ref(), &installed).await
+                render_next_actions(
+                    projections.as_ref(),
+                    wallet_tree.as_ref(),
+                    Some(petal_signing.as_ref()),
+                    &installed,
+                )
+                .await
             }
         });
 
@@ -5873,11 +5881,13 @@ type InstalledPetals = dyn Fn(&str) -> Option<String> + Send + Sync;
 async fn render_next_actions(
     projections: &dyn WalletProjectionReader,
     wallet_tree: &dyn Handler,
+    petal_signing: Option<&PetalSigningRequestsHandler>,
     installed: &InstalledPetals,
 ) -> Vec<u8> {
     render_next_actions_with_timeout(
         projections,
         wallet_tree,
+        petal_signing,
         installed,
         WALLET_PROJECTION_LIVE_TIMEOUT,
     )
@@ -5888,6 +5898,7 @@ async fn render_next_actions(
 async fn render_next_actions_with_timeout(
     projections: &dyn WalletProjectionReader,
     wallet_tree: &dyn Handler,
+    petal_signing: Option<&PetalSigningRequestsHandler>,
     installed: &InstalledPetals,
     live_timeout: Duration,
 ) -> Vec<u8> {
@@ -5935,7 +5946,14 @@ async fn render_next_actions_with_timeout(
             .map(|projection| projection.wallet.wallet_id.as_str().to_owned())
             .collect();
         md.push_str(
-            &render_pending_actions(wallet_tree, installed, &wallet_ids, live_timeout).await,
+            &render_pending_actions(
+                wallet_tree,
+                petal_signing,
+                installed,
+                &wallet_ids,
+                live_timeout,
+            )
+            .await,
         );
         md.push_str(&render_wallet_paths(wallet_tree, &wallet_ids, live_timeout).await);
     }
@@ -6058,11 +6076,14 @@ async fn render_wallet_paths(
         }
     }))
     .await;
+    let mut shown_policy_wallet: Option<&str> = None;
     for ((wallet, account, chains), (held, addrs)) in rows.iter().zip(held) {
         let Some(chains) = chains else {
             lines.push_str(account);
             continue;
         };
+        let show_policy = shown_policy_wallet != Some(wallet.as_str());
+        shown_policy_wallet = Some(wallet.as_str());
         let root = format!("wallets/{wallet}/{account}");
         let addr_part = if addrs.is_empty() {
             String::new()
@@ -6070,17 +6091,30 @@ async fn render_wallet_paths(
             format!(" `{}`", addrs.join("`, `"))
         };
         let Some(held) = held else {
-            lines.push_str(&format!(
-                "- `{wallet}` account `{account}`{addr_part}: balances `{root}/holdings.json`; send `{root}/chains/<chain>/outbox/send.tx` on {}\n",
-                chains.join(", ")
-            ));
+            if show_policy {
+                lines.push_str(&format!(
+                    "- `{wallet}` account `{account}`{addr_part}: policy `wallets/{wallet}/policy.json`; balances `{root}/holdings.json`; send `{root}/chains/<chain>/outbox/send.tx` on {}\n",
+                    chains.join(", ")
+                ));
+            } else {
+                lines.push_str(&format!(
+                    "- `{wallet}` account `{account}`{addr_part}: balances `{root}/holdings.json`; send `{root}/chains/<chain>/outbox/send.tx` on {}\n",
+                    chains.join(", ")
+                ));
+            }
             continue;
         };
         // Each funded chain with its balances and direct send.tx path, so the
         // agent can act without listing the tree or outbox first.
-        lines.push_str(&format!(
-            "- `{wallet}` account `{account}`{addr_part} (balances `{root}/holdings.json`):\n"
-        ));
+        if show_policy {
+            lines.push_str(&format!(
+                "- `{wallet}` account `{account}`{addr_part} (policy `wallets/{wallet}/policy.json`, balances `{root}/holdings.json`):\n"
+            ));
+        } else {
+            lines.push_str(&format!(
+                "- `{wallet}` account `{account}`{addr_part} (balances `{root}/holdings.json`):\n"
+            ));
+        }
         let (funded, empty): (Vec<&String>, Vec<&String>) = chains
             .iter()
             .partition(|chain| held.iter().any(|(on, _)| on == *chain));
@@ -6201,15 +6235,18 @@ async fn outbox_entry_line(tree: &dyn Handler, installed: &InstalledPetals, entr
 }
 
 /// Lists each wallet's pending outbox entries and policy updates by walking
-/// the `wallets/` routes an agent would list. A listing can omit an entry it
-/// cannot read, so the empty case reports what was listed, not an all-clear.
+/// the `wallets/` routes an agent would list, then the Petal signing requests
+/// that await the owner. A listing can omit an entry it cannot read, so the
+/// empty case reports what was listed, not an all-clear.
 async fn render_pending_actions(
     tree: &dyn Handler,
+    petal_signing: Option<&PetalSigningRequestsHandler>,
     installed: &InstalledPetals,
     wallets: &[String],
     timeout: Duration,
 ) -> String {
     let (mut outbox, mut policy, mut unreadable) = (Vec::new(), Vec::new(), Vec::new());
+    let mut signing = Vec::new();
     let scan = async {
         for wallet in wallets {
             let updates = format!("{wallet}/policy-updates/pending");
@@ -6249,6 +6286,32 @@ async fn render_pending_actions(
                 }
             }
         }
+        // `ceremony_url` is an owner capability, so it stays in the record.
+        let awaiting = match petal_signing {
+            Some(requests) => requests.awaiting_owner().await,
+            None => Ok(Vec::new()),
+        };
+        match awaiting {
+            Ok(requests) => {
+                for (name, request) in requests {
+                    match request {
+                        Ok(request) if request.status == "awaiting_owner_approval" => {
+                            signing.push(format!(
+                                "- `petal-signing-requests/{name}`: `{}` on wallet `{}` awaits the owner's approval. `ceremony_url` is in that file.\n",
+                                request.operation_class, request.wallet,
+                            ));
+                        }
+                        Ok(_) => {}
+                        Err(error) => unreadable.push(format!(
+                            "- `petal-signing-requests/{name}` could not be read: {error}\n"
+                        )),
+                    }
+                }
+            }
+            Err(error) => unreadable.push(format!(
+                "- `petal-signing-requests/` could not be read: {error}\n"
+            )),
+        }
     };
     if tokio::time::timeout(timeout, scan).await.is_err() {
         unreadable.push(format!(
@@ -6260,6 +6323,7 @@ async fn render_pending_actions(
     for (title, lines) in [
         ("Pending Outbox Entries", outbox),
         ("Pending Policy Updates", policy),
+        ("Pending Petal Signing Requests", signing),
         ("Not Checked", unreadable),
     ] {
         if !lines.is_empty() {
@@ -6267,7 +6331,9 @@ async fn render_pending_actions(
         }
     }
     if md.is_empty() {
-        md.push_str("No outbox entry or policy update is listed as pending.\n");
+        md.push_str(
+            "No outbox entry, policy update or Petal signing request is listed as pending.\n",
+        );
     }
     md
 }
@@ -6714,8 +6780,7 @@ fn render_petal_discovery_markdown(installed: &[bloom_petals::package::PetalDisc
              - Directory: `petals/{name}/`\n\
              - Summary: {summary}\n\
              - Declared capabilities: {capabilities}\n\
-             - Package documentation: `petals/{name}/README.md`, \
-             `petals/{name}/AGENTS.md`\n\n",
+             - Package documentation: `petals/{name}/README.md`\n\n",
             name = petal.name,
         ));
     }
@@ -7502,7 +7567,7 @@ mod tests {
         let text = render_wallet_paths(&tree, &["alice".to_owned()], Duration::from_secs(1)).await;
         assert_eq!(
             text,
-            "\n## Wallets\n\n- `alice` account `0` `0x1111111111111111111111111111111111111111` (balances `wallets/alice/0/holdings.json`):\n  \
+            "\n## Wallets\n\n- `alice` account `0` `0x1111111111111111111111111111111111111111` (policy `wallets/alice/policy.json`, balances `wallets/alice/0/holdings.json`):\n  \
              - base: 1.5 ETH; send `wallets/alice/0/chains/base/outbox/send.tx`\n  \
              - nothing held on arc, solana; send `wallets/alice/0/chains/<chain>/outbox/send.tx`\n"
         );
@@ -7585,6 +7650,7 @@ mod tests {
         let pendle = |petal: &str| (petal == "pendle").then(|| "aa".to_owned());
         let md = render_pending_actions(
             &alice_tree(),
+            None,
             &pendle,
             &["alice".into()],
             Duration::from_secs(5),
@@ -7643,7 +7709,9 @@ mod tests {
             "the ceremony URL stays in the challenge file: {md}"
         );
         assert!(
-            !md.contains("No outbox entry or policy update is listed as pending"),
+            !md.contains(
+                "No outbox entry, policy update or Petal signing request is listed as pending"
+            ),
             "{md}"
         );
     }
@@ -7654,22 +7722,126 @@ mod tests {
         tree.dirs.remove("alice/0/chains/base/outbox/pending");
         tree.dirs.remove("alice/policy-updates/pending");
         assert!(
-            render_pending_actions(&tree, &|_| None, &["alice".into()], Duration::from_secs(5))
-                .await
-                .contains("No outbox entry or policy update is listed as pending")
+            render_pending_actions(
+                &tree,
+                None,
+                &|_| None,
+                &["alice".into()],
+                Duration::from_secs(5)
+            )
+            .await
+            .contains(
+                "No outbox entry, policy update or Petal signing request is listed as pending"
+            )
         );
 
         tree.broken = Some("alice/0/chains/ethereum/outbox/pending");
-        let md =
-            render_pending_actions(&tree, &|_| None, &["alice".into()], Duration::from_secs(5))
-                .await;
+        let md = render_pending_actions(
+            &tree,
+            None,
+            &|_| None,
+            &["alice".into()],
+            Duration::from_secs(5),
+        )
+        .await;
         assert!(md.contains("## Not Checked"), "{md}");
         assert!(
             md.contains("`wallets/alice/0/chains/ethereum/outbox/pending/` could not be read: "),
             "{md}"
         );
         assert!(
-            !md.contains("No outbox entry or policy update is listed as pending"),
+            !md.contains(
+                "No outbox entry, policy update or Petal signing request is listed as pending"
+            ),
+            "{md}"
+        );
+    }
+
+    #[tokio::test]
+    async fn next_actions_lists_petal_signing_requests_awaiting_the_owner() {
+        let directory = tempfile::tempdir().unwrap();
+        let record = |id: &str, status: &str, expires: Option<u64>| {
+            std::fs::write(
+                directory.path().join(format!("{id}.json")),
+                serde_json::to_vec(&PetalSigningRequestProjection {
+                    schema: PETAL_SIGNING_STATE_SCHEMA.into(),
+                    request_id: id.into(),
+                    package_hash: "11".repeat(32),
+                    route_id: "onboard/begin".into(),
+                    wallet: "primary".into(),
+                    operation_class: "order.place".into(),
+                    payload_digest: "22".repeat(32),
+                    approval_id: Some("33".repeat(32)),
+                    status: status.into(),
+                    ceremony_url: None,
+                    ceremony_expires_at_ms: expires,
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        };
+        let (waiting, settled, expired) = ("aa".repeat(32), "bb".repeat(32), "cc".repeat(32));
+        record(&waiting, "awaiting_owner_approval", Some(u64::MAX));
+        record(&settled, "signed", None);
+        record(&expired, "awaiting_owner_approval", Some(1));
+        let broker = Arc::new(PetalExactBrokerFixture::new());
+        let requests = PetalSigningRequestsHandler::new(
+            directory.path().to_path_buf(),
+            Some(MachineBrokerClient::new(broker.clone())),
+        );
+        let tree = WalletTreeFixture::default();
+        let render = || {
+            render_pending_actions(
+                &tree,
+                Some(&requests),
+                &|_| None,
+                &[],
+                Duration::from_secs(5),
+            )
+        };
+
+        let md = render().await;
+        assert!(
+            md.contains(&format!(
+                "## Pending Petal Signing Requests\n\n- `petal-signing-requests/{waiting}.json`: `order.place` on wallet `primary` awaits the owner's approval. `ceremony_url` is in that file.\n"
+            )),
+            "{md}"
+        );
+        assert!(!md.contains(&settled) && !md.contains(&expired), "{md}");
+        assert!(
+            !md.contains("ceremony/"),
+            "the link stays in the record: {md}"
+        );
+        assert_eq!(
+            broker.requests.lock().unwrap().len(),
+            1,
+            "settled and expired records cost no Broker call"
+        );
+
+        // The owner approved: the request no longer waits.
+        broker
+            .active
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            render().await,
+            "No outbox entry, policy update or Petal signing request is listed as pending.\n"
+        );
+
+        // A request that cannot be checked is reported, not dropped.
+        record(&waiting, "awaiting_owner_approval", Some(u64::MAX));
+        let offline = PetalSigningRequestsHandler::new(directory.path().to_path_buf(), None);
+        let md = render_pending_actions(
+            &tree,
+            Some(&offline),
+            &|_| None,
+            &[],
+            Duration::from_secs(5),
+        )
+        .await;
+        assert!(
+            md.contains(&format!(
+                "## Not Checked\n\n- `petal-signing-requests/{waiting}.json` could not be read: "
+            )),
             "{md}"
         );
     }
@@ -7681,7 +7853,7 @@ mod tests {
         };
 
         let rendered =
-            render_next_actions(&projections, &WalletTreeFixture::default(), &|_| None).await;
+            render_next_actions(&projections, &WalletTreeFixture::default(), None, &|_| None).await;
 
         assert_eq!(
             projections.calls.load(std::sync::atomic::Ordering::SeqCst),
@@ -7704,6 +7876,7 @@ mod tests {
         let rendered = render_next_actions_with_timeout(
             &projections,
             &WalletTreeFixture::default(),
+            None,
             &|_| None,
             Duration::from_millis(10),
         )
@@ -7715,11 +7888,9 @@ mod tests {
                 .load(std::sync::atomic::Ordering::SeqCst),
             1
         );
-        assert!(
-            String::from_utf8(rendered)
-                .unwrap()
-                .contains("No outbox entry or policy update is listed as pending")
-        );
+        assert!(String::from_utf8(rendered).unwrap().contains(
+            "No outbox entry, policy update or Petal signing request is listed as pending"
+        ));
     }
 
     #[async_trait::async_trait]
