@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::AtomicI32;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// A non-failure exit code a command wants `main` to return.
 ///
@@ -56,7 +56,7 @@ use bloom_daemon::ipc::{
 };
 #[cfg(test)]
 use bloom_proto::AuditIdentity;
-use bloom_proto::{AuditLog, HomeDir, HomeWritePermit};
+use bloom_proto::{AuditLog, HomeDir, HomeError, HomeWritePermit};
 use bloom_service_observability::{LogOutput, SecureLogFile};
 use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::{Shell, generate};
@@ -3269,6 +3269,99 @@ fn structured_service_output() -> bool {
     )
 }
 
+/// Ask for, and save, the default wallet's Petal choices the first time setup
+/// runs. A setup already marked complete is left as the owner saved it.
+fn record_first_setup(
+    config: &mut bloom_proto::Config,
+    config_path: &Path,
+    machine_running: bool,
+) -> Result<()> {
+    if config.setup.complete {
+        return Ok(());
+    }
+    if !structured_service_output() && default_policy::interactive_setup_available() {
+        default_policy::run_setup_menu(
+            config.setup.main_mut(),
+            &mut std::io::stdin().lock(),
+            &mut std::io::stdout(),
+        )?;
+    } else {
+        default_policy::accept_setup_suggestions(config.setup.main_mut());
+        println!(
+            "{}",
+            default_policy::chosen_without_asking(config.setup.main())
+        );
+    }
+    config.setup.complete = true;
+    // Only `[setup]` is written: the rest of the owner's config, comments
+    // included, stays as they wrote it. A config Bloom cannot write, such as
+    // one the owner made read-only, does not stop the Petals installing:
+    // without the choices saved, no default policy is proposed, and the owner
+    // is told what to add.
+    // A running Machine reads `[setup]` from disk for every proposal, so it
+    // must never see the file half written.
+    let saved = if machine_running {
+        config.save_setup_atomically(config_path)
+    } else {
+        config.save_setup(config_path)
+    };
+    if let Err(error) = saved {
+        let setup = config.setup_toml().unwrap_or_default();
+        eprintln!(
+            "warning: could not save setup's choices to {}: {error}\n\
+             Bloom still installs its Petals, but proposes no default policy until \
+             the config has:\n\n{setup}",
+            config_path.display()
+        );
+    }
+    Ok(())
+}
+
+/// How long `bloom init` waits for a starting Machine to write its config.
+const MACHINE_CONFIG_WAIT: Duration = Duration::from_secs(30);
+
+/// Load the config a running Machine owns. On first startup Machine holds the
+/// home before it creates `config.toml`, so a missing file is retried until
+/// `wait` runs out. Machine creates the file whole (`Config::load_or_init`),
+/// so any other error, a parse error included, is the config's and returned
+/// at once.
+fn wait_for_machine_config(path: &Path, wait: Duration) -> Result<bloom_proto::Config> {
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        let error = match bloom_proto::Config::load(path) {
+            Ok(config) => return Ok(config),
+            Err(bloom_proto::ConfigError::Io(error))
+                if error.kind() == std::io::ErrorKind::NotFound =>
+            {
+                anyhow::Error::new(error).context("Machine has not written its config yet")
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if std::time::Instant::now() >= deadline {
+            return Err(error);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// `bloom init` while a running Machine holds the home. Only setup's choices
+/// are recorded; Machine installs the catalog Petals and reads `[setup]` from
+/// disk when it proposes the default policy, so no restart is needed.
+fn init_beside_running_machine(home: &HomeDir) -> Result<()> {
+    let config_path = home.config_path();
+    let mut config = wait_for_machine_config(&config_path, MACHINE_CONFIG_WAIT)
+        .with_context(|| format!("read {} for setup", config_path.display()))?;
+    record_first_setup(&mut config, &config_path, true)?;
+    println!("home: {}", home.root().display());
+    println!("config: {}", config_path.display());
+    println!("machine: running; it installs Bloom's catalog Petals itself");
+    println!("next: bloom petals ls, then bloom wallet new main");
+    println!("then: bloom wallet address main --qr");
+    println!("fallback: bloom vfs cat /docs/README.md");
+    println!("agent setup: https://bloom.directory/SKILL.md");
+    Ok(())
+}
+
 fn machine_log_output(cli: &Cli) -> Result<LogOutput> {
     use std::fs::OpenOptions;
     use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
@@ -4003,43 +4096,27 @@ async fn run(cli: Cli) -> Result<()> {
             if !structured_service_output() {
                 eprintln!("{ALPHA_DISCLOSURE}");
             }
-            let (_home_permit, mut d) = build_write_daemon(home.clone()).context("init daemon")?;
+            let (_home_permit, mut d) = match build_write_daemon(home.clone()) {
+                Ok(built) => built,
+                // A running Machine holds the home: packaged installs start it
+                // before the owner runs `bloom init`. Setup only edits
+                // `[setup]`, which Machine reads from disk when it proposes a
+                // policy, and Machine installs the catalog Petals itself.
+                Err(error)
+                    if matches!(
+                        error.downcast_ref::<HomeError>(),
+                        Some(HomeError::WriteLockHeld { .. })
+                    ) =>
+                {
+                    return init_beside_running_machine(&home);
+                }
+                Err(error) => return Err(error.context("init daemon")),
+            };
             // Building the daemon writes a default config when none exists, and
             // `bloom serve` does the same, so the file's presence says nothing
             // about setup. The marker is saved only together with the choices.
-            let first_setup = !d.config.setup.complete;
-            if first_setup {
-                if !structured_service_output() && default_policy::interactive_setup_available() {
-                    default_policy::run_setup_menu(
-                        d.config.setup.main_mut(),
-                        &mut std::io::stdin().lock(),
-                        &mut std::io::stdout(),
-                    )?;
-                } else {
-                    default_policy::accept_setup_suggestions(d.config.setup.main_mut());
-                    println!(
-                        "{}",
-                        default_policy::chosen_without_asking(d.config.setup.main())
-                    );
-                }
-                d.config.setup.complete = true;
-                // Only `[setup]` is written: the rest of the owner's config,
-                // comments included, stays as they wrote it. A config Bloom
-                // cannot write, such as one the owner made read-only, does
-                // not stop the Petals installing: without the choices saved,
-                // no default policy is proposed, and the owner is told what
-                // to add.
-                let config_path = d.home.config_path();
-                if let Err(error) = d.config.save_setup(&config_path) {
-                    let setup = d.config.setup_toml().unwrap_or_default();
-                    eprintln!(
-                        "warning: could not save setup's choices to {}: {error}\n\
-                         Bloom still installs its Petals, but proposes no default policy until \
-                         the config has:\n\n{setup}",
-                        config_path.display()
-                    );
-                }
-            }
+            let config_path = d.home.config_path();
+            record_first_setup(&mut d.config, &config_path, false)?;
             let preinstalled = github_source::ensure_preinstalled_petals(&home, &d)
                 .context("provision canonical pre-installed Petals")?;
             println!("home: {}", d.home.root().display());
@@ -4194,12 +4271,10 @@ async fn run(cli: Cli) -> Result<()> {
             {
                 println!("{report}");
             }
-            // A send.tx that staged and waits for the owner sent nothing:
-            // exit as `wallet confirm` does for the same state.
+            // A send.tx that staged did what it was asked: exit 0, so an
+            // agent's shell does not report the stage as a failed command.
             if let Some(text) = written["approval_pending"]["text"].as_str() {
                 println!("{text}");
-                EXIT_CODE_OVERRIDE
-                    .store(EXIT_APPROVAL_PENDING, std::sync::atomic::Ordering::SeqCst);
             }
             debug!(endpoint = %client_endpoint.display, "cli.vfs.write.via_ipc");
             Ok(())

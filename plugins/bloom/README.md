@@ -24,11 +24,14 @@ or in Codex with
 ## What it runs
 
 - `bloom vfs cat` and `bloom vfs ls`, or `cat` on the mounted `~/bloom`
-  directory, to read Bloom's operating guide (`/AGENTS.md`) and pending actions
-  (`/next.md`). These are the only commands the skill pre-approves.
+  directory, to read Bloom's operating guide (`/AGENTS.md`), which ends with
+  pending actions.
 - Other `bloom` commands and file writes that the mounted guide describes,
-  when the user asks for an action. Each one goes through the agent's normal
-  permission prompts.
+  when the user asks for an action.
+
+The skill pre-approves only the agent's Read tool. Every command, including
+`bloom vfs cat` and `bloom vfs ls`, goes through the agent's normal permission
+prompts.
 
 The skill sends nothing to any service itself. Bloom talks to the blockchain
 networks and services the user's request needs.
