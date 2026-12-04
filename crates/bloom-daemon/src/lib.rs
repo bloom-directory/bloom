@@ -6174,7 +6174,7 @@ async fn render_installed_petals(petal_router: &dyn Handler) -> String {
     }
     let formatted: Vec<String> = names.into_iter().map(|n| format!("`{n}`")).collect();
     format!(
-        "\n## Petals\n\n- Installed: {} (read `petals/<name>/SKILL.md`)\n",
+        "\n## Petals\n\n- Installed: {} (read `petals/<name>/README.md`)\n",
         formatted.join(", ")
     )
 }
