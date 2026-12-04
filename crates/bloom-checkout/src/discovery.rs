@@ -56,6 +56,8 @@ pub(crate) struct Discovery {
     pub frames: Vec<Frame>,
     pub main_world: i64,
     pub facts_session: String,
+    /// The agent's labels for this page, read again at every recheck.
+    words: bloom_checkout_api::PageWords,
 }
 
 /// Card number, expiry and CVC go into documents a payment provider serves,
@@ -317,6 +319,7 @@ pub(crate) enum Script<'a> {
     /// `fixture` honours the test-only total attribute on localhost pages.
     Facts {
         fixture: bool,
+        words: &'a bloom_checkout_api::PageWords,
     },
     Fields,
     Submit,
@@ -332,8 +335,9 @@ impl Script<'_> {
     /// Zeroizing, because a fill expression carries a card value.
     fn expression(&self) -> Result<zeroize::Zeroizing<String>> {
         Ok(zeroize::Zeroizing::new(match self {
-            Script::Facts { fixture } => crate::scripts::prepare(include_str!("facts.js"))
-                .replace("BLOOM_FIXTURE_TOTALS", &fixture.to_string()),
+            Script::Facts { fixture, words } => crate::scripts::prepare(include_str!("facts.js"))
+                .replace("BLOOM_FIXTURE_TOTALS", &fixture.to_string())
+                .replace("BLOOM_PAGE_WORDS", &serde_json::to_string(words)?),
             Script::Fields => crate::scripts::prepare(include_str!("fields.js")),
             Script::Submit => include_str!("submit.js").into(),
             Script::Valid => format!("({})()", include_str!("payment-valid.js").trim()),
@@ -406,19 +410,24 @@ async fn check_frame_owners(tab: &PrivateTab, owners: &[(String, String)]) -> Re
 
 impl Discovery {
     pub async fn read(tab: &PrivateTab) -> Result<Self> {
-        Self::read_retrying(tab, false).await
+        Self::read_with(tab, false, &Default::default()).await
     }
 
     /// Facts and the pay button only: the merchant charges the payment method
     /// saved in the buyer's account, so no card field is read or filled.
     pub async fn read_site(tab: &PrivateTab) -> Result<Self> {
-        Self::read_retrying(tab, true).await
+        Self::read_with(tab, true, &Default::default()).await
     }
 
-    async fn read_retrying(tab: &PrivateTab, site: bool) -> Result<Self> {
+    /// `words` adds the agent's labels for the total and the pay button.
+    pub async fn read_with(
+        tab: &PrivateTab,
+        site: bool,
+        words: &bloom_checkout_api::PageWords,
+    ) -> Result<Self> {
         let mut last_error = None;
         for _ in 0..3 {
-            match Self::read_once(tab, site).await {
+            match Self::read_once(tab, site, words).await {
                 Ok(discovery) => return Ok(discovery),
                 Err(error) => last_error = Some(error),
             }
@@ -427,7 +436,11 @@ impl Discovery {
         Err(last_error.unwrap())
     }
 
-    async fn read_once(tab: &PrivateTab, site: bool) -> Result<Self> {
+    async fn read_once(
+        tab: &PrivateTab,
+        site: bool,
+        words: &bloom_checkout_api::PageWords,
+    ) -> Result<Self> {
         let mut frames = Vec::new();
         let mut candidates = Vec::new();
         let mut refusal = PreparationReason::FactsUnreadable;
@@ -456,6 +469,7 @@ impl Discovery {
                     world,
                     Script::Facts {
                         fixture: fixture_totals(tab),
+                        words,
                     },
                 )
                 .await?;
@@ -595,6 +609,7 @@ impl Discovery {
             frames,
             main_world,
             facts_session,
+            words: words.clone(),
         })
     }
 
@@ -617,6 +632,7 @@ impl Discovery {
                 self.main_world,
                 Script::Facts {
                     fixture: fixture_totals(tab),
+                    words: &self.words,
                 },
             )
             .await?,
@@ -1542,8 +1558,9 @@ pub(crate) mod tests {
                 Some((56800, "NOK")),
             ),
             (
+                // "kr" follows the page's region.
                 lines("nb-NO", "", &["Beløp å betale", "kr568"], "Betal"),
-                None,
+                Some((56800, "NOK")),
             ),
             (
                 lines("hu-HU", "", &["Teljes összeg", "Részösszeg 28826 Forint", "Fizetendő összeg 28826 Forint"], "Fizetés"),
@@ -1746,6 +1763,92 @@ pub(crate) mod tests {
                 found,
                 expected.map(|(total, currency)| (total, currency.to_owned())),
                 "{html}"
+            );
+            browser.return_control().await.unwrap();
+            server.abort();
+        }
+    }
+
+    /// The agent quotes the page's label for the total and for the order
+    /// button; Checkout still reads the amount and finds the button itself.
+    #[tokio::test]
+    async fn quoted_labels_read_a_page_in_any_language() {
+        let browser = browser().await;
+        let page = |lang: &str, lines: &[&str], button: &str| {
+            let body: String = lines.iter().map(|l| format!("<div>{l}</div>")).collect();
+            format!(
+                "<!doctype html><html lang='{lang}'><body>{body}{}<button>{button}</button></body></html>",
+                inputs()
+            )
+        };
+        let words = |total: &str, pay: &str| bloom_checkout_api::PageWords {
+            total_label: (!total.is_empty()).then(|| total.to_owned()),
+            pay_label: (!pay.is_empty()).then(|| pay.to_owned()),
+        };
+        let japanese = page(
+            "ja",
+            &["小計", "¥1,000", "合計", "¥1,200"],
+            "注文を確定する",
+        );
+        let cases = [
+            (
+                japanese.clone(),
+                words("合計", "注文を確定する"),
+                Some((1200, "JPY")),
+            ),
+            // Without the labels, or with only one, the person pays privately.
+            (japanese.clone(), words("", ""), None),
+            (japanese.clone(), words("合計", ""), None),
+            (japanese.clone(), words("", "注文を確定する"), None),
+            // A label that is not on the page finds nothing.
+            (japanese.clone(), words("合計", "購入"), None),
+            (japanese, words("総額", "注文を確定する"), None),
+            (
+                page("sv", &["Att betala 1 299,00 kr"], "Slutför köp"),
+                words("Att betala", "slutför  köp"),
+                Some((129900, "SEK")),
+            ),
+            // "kr" is four currencies; an English page does not say which.
+            (
+                page("en", &["Total 1 299,00 kr"], "Pay"),
+                words("", ""),
+                None,
+            ),
+            (
+                page("th", &["ยอดรวม ฿350.00"], "ชำระเงิน"),
+                words("ยอดรวม", "ชำระเงิน"),
+                Some((35000, "THB")),
+            ),
+            // A currency sign needs no label from the agent.
+            (
+                page("en", &["Total ₹1,499.00"], "Pay"),
+                words("", ""),
+                Some((149900, "INR")),
+            ),
+            // A quoted label that disagrees with a total Checkout knows.
+            (
+                page("en", &["Total USD 10.00", "小計 USD 8.00"], "Pay"),
+                words("小計", ""),
+                None,
+            ),
+            // The quoted button never replaces one Checkout recognises.
+            (
+                page("en", &["Total USD 10.00"], "Buy now</button><button>Pay"),
+                words("", "Pay"),
+                None,
+            ),
+        ];
+        for (html, words, expected) in cases {
+            let (url, server) = fixture(html.clone()).await;
+            let tab = open(&browser, url).await;
+            let found = Discovery::read_with(&tab, false, &words)
+                .await
+                .ok()
+                .map(|d| (d.facts.total_minor, d.facts.currency.clone()));
+            assert_eq!(
+                found,
+                expected.map(|(total, currency)| (total, currency.to_owned())),
+                "{html} {words:?}"
             );
             browser.return_control().await.unwrap();
             server.abort();
@@ -2671,6 +2774,7 @@ pub(crate) mod tests {
             let tab = open(&browser, url).await;
             let expression = crate::scripts::prepare(include_str!("facts.js"))
                 .replace("BLOOM_FIXTURE_TOTALS", "false")
+                .replace("BLOOM_PAGE_WORDS", "{}")
                 .replacen("(async () => {", "(async () => { const location={origin:'https://buy.stripe.com',hostname:'buy.stripe.com',pathname:'/test_fixture'}; globalThis.__bloomHostedStripeFacts={total_minor:2000,currency:'USD',recurring:false};", 1);
             let result = tab.cdp.evaluate(&tab.session, expression).await.unwrap();
             assert_eq!(

@@ -335,6 +335,10 @@ struct CheckoutInput {
     #[serde(default)]
     username_ref: Option<String>,
     #[serde(default)]
+    total_label: Option<String>,
+    #[serde(default)]
+    pay_label: Option<String>,
+    #[serde(default)]
     agent_description: String,
     #[serde(default)]
     take_over: bool,
@@ -454,6 +458,10 @@ impl Handler for CheckoutHandler {
                         record_id: request.record_id,
                         fields: request.fields,
                         username_ref: request.username_ref,
+                        words: bloom_checkout_api::PageWords {
+                            total_label: request.total_label,
+                            pay_label: request.pay_label,
+                        },
                         agent_description: request.agent_description,
                         take_over: request.take_over,
                         resolves: request.resolves,

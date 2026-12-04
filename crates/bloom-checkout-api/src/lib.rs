@@ -12,6 +12,19 @@ pub enum BrowseRequest {
     Back,
 }
 
+/// Words the agent copies from a payment page in any language. Checkout
+/// adds them to the labels it knows; it still reads the amount and finds
+/// the button on the page itself.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageWords {
+    /// The words printed before the final total, such as `合計`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_label: Option<String>,
+    /// The label of the button that places the order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pay_label: Option<String>,
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "method", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
@@ -37,6 +50,9 @@ pub enum Request {
         /// For a login: the username box, when the page shows one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         username_ref: Option<String>,
+        /// For a payment: the page's own words, when Bloom may not know them.
+        #[serde(default)]
+        words: PageWords,
         agent_description: String,
         #[serde(default)]
         take_over: bool,

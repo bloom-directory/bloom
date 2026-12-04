@@ -241,6 +241,19 @@ impl Browser {
                 self.cdp
                     .call(Some(&tab.session), "Page.navigate", json!({"url":url}))
                     .await?;
+                // Let the page load, for three seconds at most, so the next
+                // snapshot shows it. A slower page loads on in stages.
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                    while !self
+                        .cdp
+                        .evaluate(&tab.session, "document.readyState === 'complete'".into())
+                        .await
+                        .is_ok_and(|loaded| loaded == true)
+                    {
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    }
+                })
+                .await;
                 tab.refs.clear();
                 tab.generation += 1;
                 Ok(json!({"state":"opened"}))
@@ -1059,7 +1072,6 @@ mod tests {
                 .browse(BrowseRequest::Open { url: url.clone() })
                 .await
                 .unwrap();
-            tokio::time::sleep(std::time::Duration::from_millis(700)).await;
             let text = browser
                 .browse(BrowseRequest::Snapshot)
                 .await
@@ -1129,7 +1141,6 @@ mod tests {
             .unwrap();
         });
         browser.browse(BrowseRequest::Open { url }).await.unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         let snapshot = browser.browse(BrowseRequest::Snapshot).await.unwrap();
         let reference = |label: &str| {
             snapshot["elements"]
@@ -1463,7 +1474,6 @@ mod tests {
                 .await.unwrap();
         });
         browser.browse(BrowseRequest::Open { url }).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(200)).await;
         let before = browser.browse(BrowseRequest::Snapshot).await.unwrap();
         let reference = |snapshot: &Value, label: &str| {
             snapshot["elements"]
@@ -1624,7 +1634,6 @@ mod tests {
                 .browse(BrowseRequest::Open { url: url.clone() })
                 .await
                 .unwrap();
-            tokio::time::sleep(Duration::from_millis(200)).await;
             let page = browser.browse(BrowseRequest::Snapshot).await.unwrap();
             serde_json::from_value::<bloom_checkout_api::BrowseResponse>(page.clone()).unwrap();
             let link = |label: &str| {
@@ -1659,7 +1668,6 @@ mod tests {
                 .browse(BrowseRequest::Open { url: url.clone() })
                 .await
                 .unwrap_or_else(|e| panic!("open after {label}: {e:#}"));
-            tokio::time::sleep(Duration::from_millis(200)).await;
             let again = browser
                 .browse(BrowseRequest::Snapshot)
                 .await
@@ -1884,7 +1892,6 @@ mod tests {
             .unwrap();
         });
         browser.browse(BrowseRequest::Open { url }).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(200)).await;
         let snapshot = browser.browse(BrowseRequest::Snapshot).await.unwrap();
         let elements = snapshot["elements"].as_array().unwrap();
         let find = |label: &str| {
@@ -2167,7 +2174,6 @@ mod tests {
                 .browse(BrowseRequest::Open { url: url.clone() })
                 .await
                 .unwrap();
-            tokio::time::sleep(Duration::from_millis(200)).await;
             browser.browse(BrowseRequest::Snapshot).await.unwrap()["text"]
                 .as_str()
                 .unwrap()
@@ -2310,7 +2316,6 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
         browser.browse(BrowseRequest::Open { url }).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(300)).await;
         let snapshot = browser.browse(BrowseRequest::Snapshot).await.unwrap();
         assert!(snapshot["text"].as_str().unwrap().contains("Fixture shop"));
         assert!(snapshot.to_string().contains("shown-input-value"));

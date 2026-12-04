@@ -598,6 +598,7 @@ impl CheckoutService {
                 record_id,
                 fields,
                 username_ref,
+                words,
                 agent_description,
                 take_over,
                 resolves,
@@ -631,6 +632,12 @@ impl CheckoutService {
                 }
                 if !fields.is_empty() || username_ref.is_some() {
                     bail!("\"fields\" and \"username_ref\" need a record_id");
+                }
+                // A label is a few words with a letter, not page content.
+                for label in [&words.total_label, &words.pay_label].into_iter().flatten() {
+                    if label.chars().count() > 60 || !label.chars().any(char::is_alphabetic) {
+                        bail!("\"total_label\" and \"pay_label\" are the page's own short labels");
+                    }
                 }
                 // Only the person can say an unknown payment did not go
                 // through, and only after looking. The approval page states
@@ -717,8 +724,8 @@ impl CheckoutService {
                 let mut prepared = false;
                 let setup: Result<(Value, bool)> = async {
                     let read = match mode {
-                        Mode::Card => Some(Discovery::read(&tab).await),
-                        Mode::Site => Some(Discovery::read_site(&tab).await),
+                        Mode::Card => Some(Discovery::read_with(&tab, false, &words).await),
+                        Mode::Site => Some(Discovery::read_with(&tab, true, &words).await),
                         Mode::TakeOver => None,
                     };
                     let discovery = match read {
@@ -2339,7 +2346,6 @@ mod tests {
             .browse(crate::browser::BrowseRequest::Open { url })
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(300)).await;
         let tab = browser.handoff().await.unwrap();
         if lose_shopping {
             browser.lose_shopping_context().await;
@@ -2705,6 +2711,7 @@ mod tests {
                     record_id: None,
                     fields: Default::default(),
                     username_ref: None,
+                    words: Default::default(),
                     agent_description: "Fixture".into(),
                     take_over: true,
                     resolves: None,
@@ -2773,6 +2780,7 @@ mod tests {
                 record_id: None,
                 fields: Default::default(),
                 username_ref: None,
+                words: Default::default(),
                 agent_description: "Check it".into(),
                 take_over: true,
                 resolves: Some(id.clone()),
@@ -2967,7 +2975,6 @@ mod tests {
             .browse(crate::browser::BrowseRequest::Open { url })
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(200)).await;
         let tab = browser.handoff().await.unwrap();
         browser.lose_shopping_context().await;
         let service = Arc::new(
@@ -3058,7 +3065,6 @@ mod tests {
             .browse(crate::browser::BrowseRequest::Open { url })
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(200)).await;
         let tab = browser.handoff().await.unwrap();
         let service = Arc::new(
             CheckoutService::new(
@@ -3414,7 +3420,6 @@ mod tests {
             .browse(crate::browser::BrowseRequest::Open { url })
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(200)).await;
         let tab = browser.handoff().await.unwrap();
         let service = Arc::new(
             CheckoutService::new(
@@ -3750,7 +3755,6 @@ mod tests {
         .await
         .unwrap();
         browser.browse(BrowseRequest::Open { url }).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(200)).await;
         let service = CheckoutService::new(
             browser.clone(),
             &root.join("state.db"),
@@ -3766,6 +3770,7 @@ mod tests {
                 record_id: None,
                 fields: Default::default(),
                 username_ref: None,
+                words: Default::default(),
                 agent_description: "Fixture".into(),
                 take_over: false,
                 resolves: None,
@@ -3832,6 +3837,7 @@ mod tests {
             record_id: None,
             fields: Default::default(),
             username_ref: None,
+            words: Default::default(),
             agent_description: "Fixture".into(),
             take_over: false,
             resolves: None,
@@ -3906,6 +3912,7 @@ mod tests {
                 record_id: None,
                 fields: Default::default(),
                 username_ref: None,
+                words: Default::default(),
                 agent_description: "Fixture".into(),
                 take_over: true,
                 resolves: None,
@@ -3982,6 +3989,7 @@ mod tests {
                 record_id: None,
                 fields: Default::default(),
                 username_ref: None,
+                words: Default::default(),
                 agent_description: "Fixture again".into(),
                 take_over: false,
                 resolves: None,
@@ -4003,6 +4011,7 @@ mod tests {
                 record_id: None,
                 fields: Default::default(),
                 username_ref: None,
+                words: Default::default(),
                 agent_description: "It went through".into(),
                 take_over: false,
                 resolves: Some(prior.clone()),
@@ -4018,6 +4027,7 @@ mod tests {
                 record_id: None,
                 fields: Default::default(),
                 username_ref: None,
+                words: Default::default(),
                 agent_description: "It went through".into(),
                 take_over: true,
                 resolves: Some(prior.clone()),
@@ -4078,7 +4088,6 @@ mod tests {
             .browse(BrowseRequest::Open { url: shop_url })
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(200)).await;
         let again = service
             .request(Request::Checkout {
                 operation_id: "c".repeat(64),
@@ -4086,6 +4095,7 @@ mod tests {
                 record_id: None,
                 fields: Default::default(),
                 username_ref: None,
+                words: Default::default(),
                 agent_description: "Fixture after resolve".into(),
                 take_over: false,
                 resolves: None,
@@ -4120,6 +4130,7 @@ mod tests {
                 record_id: None,
                 fields: Default::default(),
                 username_ref: None,
+                words: Default::default(),
                 agent_description: "Check it".into(),
                 take_over: true,
                 resolves: Some(pending.clone()),
@@ -4194,7 +4205,6 @@ mod tests {
             .browse(crate::browser::BrowseRequest::Open { url: origin })
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(200)).await;
         let tab = browser.handoff().await.unwrap();
         let view_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = view_listener.local_addr().unwrap().port();

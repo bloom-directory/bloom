@@ -151,6 +151,7 @@ mod tests {
                 record_id: None,
                 fields: Default::default(),
                 username_ref: None,
+                words: Default::default(),
                 agent_description: "Fixture".into(),
                 take_over: false,
                 resolves: None,
