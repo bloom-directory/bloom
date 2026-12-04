@@ -252,6 +252,11 @@ mod tests {
             -32001,
             "Resource not found"
         )));
+        // Anvil's answer to a block number above its head.
+        assert!(is_unknown_block_error(&err_resp(
+            -32602,
+            "BlockOutOfRangeError: block height is 3 but requested was 5"
+        )));
     }
 
     #[test]

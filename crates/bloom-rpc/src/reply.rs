@@ -76,10 +76,22 @@ pub(crate) fn is_unknown_block_reply<E>(payload: &ErrorPayload<E>) -> bool {
         && (payload.code == -32001 || mentions_unknown_block(&payload.message))
 }
 
+/// Whether a reply is geth's bare `"header not found"`, the one reply
+/// saying a node lacks a block that may be gone a moment later: a
+/// load-balanced provider such as Infura returns it while the backend that
+/// took the request lags the others, so alloy's retry policy matches this
+/// exact message. geth gives it for a block number above its head; for an
+/// unknown block hash it says "header for hash not found" instead.
+pub(crate) fn is_transient_lag_reply<E>(payload: &ErrorPayload<E>) -> bool {
+    payload.message == "header not found"
+}
+
 /// Whether an error's text says a block was not found, in any of the
 /// phrasings of geth and its forks (bor, op-geth), erigon, anvil, Alchemy,
 /// Infura and QuickNode. geth says "header not found" for a block number
 /// and "header for hash not found" for a block hash it does not have.
+/// anvil says `-32602 "BlockOutOfRangeError: block height is 3 but
+/// requested was 5"` for a block number above its head.
 pub(crate) fn mentions_unknown_block(text: &str) -> bool {
     let text = text.to_ascii_lowercase();
     [
@@ -88,6 +100,7 @@ pub(crate) fn mentions_unknown_block(text: &str) -> bool {
         "could not find block",
         "hash is not currently canonical",
         "resource not found",
+        "blockoutofrange",
     ]
     .iter()
     .any(|phrase| text.contains(phrase))
@@ -136,6 +149,12 @@ mod tests {
             // geth, bor and op-geth, for a block hash they do not have.
             (-32000, "header for hash not found", true),
             (-32000, "block #123 out of range", true),
+            // anvil, for a block number above its head.
+            (
+                -32602,
+                "BlockOutOfRangeError: block height is 3 but requested was 5",
+                true,
+            ),
             (
                 -32000,
                 "missing trie node 0xabc (path ) state 0xdef is not available",
@@ -177,6 +196,22 @@ mod tests {
                 is_timeout_reply(&payload(code, message)),
                 timed_out,
                 "{code} {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_geths_bare_header_not_found_may_pass_in_a_moment() {
+        assert!(is_transient_lag_reply(&payload(-32000, "header not found")));
+        for message in [
+            "header for hash not found",
+            "unknown block",
+            "Resource not found",
+            "BlockOutOfRangeError: block height is 3 but requested was 5",
+        ] {
+            assert!(
+                !is_transient_lag_reply(&payload(-32000, message)),
+                "{message}"
             );
         }
     }

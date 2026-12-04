@@ -53,6 +53,11 @@
 //!   and moves on as if the endpoint had failed. That reply is reported
 //!   only if no endpoint returns a result, ahead of any transport error,
 //!   so a pinned session still sees "unknown block" and falls back.
+//!   geth's bare "header not found", which a load-balanced provider
+//!   returns while one of its backends lags, is first retried on the same
+//!   endpoint (`BloomRetryPolicy`), since a chain may have no other
+//!   endpoint up. If every retry gets it, the endpoint's reply is what the
+//!   pool sees, not the exhausted retry ([`reply_behind_exhausted_retry`]).
 //! - So a read reports an error reply rather than a transport error: a
 //!   revert the node sends as a JSON-RPC reply is never reported as an
 //!   unreachable endpoint. Callers rely on this: a pre-broadcast simulation
@@ -146,6 +151,31 @@ fn error_reply_as_err(response: ResponsePacket) -> Result<ResponsePacket, Transp
             None => Ok(response),
         },
         ResponsePacket::Batch(_) => Ok(response),
+    }
+}
+
+/// The node's reply, when alloy's retry layer ran out of retries on a
+/// reply saying only that the node cannot serve the request: geth's bare
+/// "header not found", which it retries because a lagging backend behind a
+/// load balancer sends it. alloy keeps the last error as the source of its
+/// "Max retries exceeded" error. Taking the reply back out keeps the
+/// endpoint's answer an answer, as if it had not been retried: it is not
+/// counted against the endpoint's health, a read waits past it for the
+/// other endpoints, and if none returns a result it is what the read
+/// reports, so a pinned session falls back and a simulation sees a node's
+/// reply rather than an unreachable endpoint. Any other exhausted retry,
+/// such as one on a rate limit, stays a transport error.
+fn reply_behind_exhausted_retry(err: TransportError) -> TransportError {
+    let TransportError::Transport(TransportErrorKind::Custom(exhausted)) = &err else {
+        return err;
+    };
+    match exhausted
+        .source()
+        .and_then(|last| last.downcast_ref::<TransportError>())
+        .and_then(TransportError::as_error_resp)
+    {
+        Some(reply) if is_unavailable_here(reply) => TransportError::ErrorResp(reply.clone()),
+        _ => err,
     }
 }
 
@@ -352,7 +382,10 @@ impl PoolInner {
         let started = Instant::now();
         let call = transport.call(req);
         async move {
-            let result = call.await.and_then(error_reply_as_err);
+            let result = call
+                .await
+                .map_err(reply_behind_exhausted_retry)
+                .and_then(error_reply_as_err);
             match &result {
                 Ok(_) => self.health.record_success(idx, started.elapsed(), None),
                 // The endpoint answered, but whether the reply reflects on
@@ -457,6 +490,8 @@ mod tests {
         /// Replies with geth's exact wording for a block it does not have,
         /// which alloy's retry policy retries.
         HeaderNotFound,
+        /// Replies that the caller is rate limited, which alloy retries.
+        RateLimited,
         /// Replies with a JSON-RPC error, like a node reporting a revert.
         Reverts,
         /// Refuses a transaction with a JSON-RPC error, as a node does when
@@ -467,10 +502,12 @@ mod tests {
     }
 
     /// A transport that counts the calls it receives and handles each as
-    /// its [`Behaviour`] says, optionally after a delay.
+    /// its [`Behaviour`] says, optionally after a delay, and optionally
+    /// switching to another behaviour after a number of calls.
     #[derive(Clone)]
     struct MockEndpoint {
         behaviour: Behaviour,
+        later: Option<(usize, Behaviour)>,
         delay: Duration,
         calls: Arc<AtomicUsize>,
     }
@@ -487,6 +524,7 @@ mod tests {
         fn with(behaviour: Behaviour) -> Self {
             Self {
                 behaviour,
+                later: None,
                 delay: Duration::ZERO,
                 calls: Arc::new(AtomicUsize::new(0)),
             }
@@ -494,6 +532,12 @@ mod tests {
 
         fn after(mut self, delay: Duration) -> Self {
             self.delay = delay;
+            self
+        }
+
+        /// Behave as `behaviour` from call number `calls` + 1 on.
+        fn then_after(mut self, calls: usize, behaviour: Behaviour) -> Self {
+            self.later = Some((calls, behaviour));
             self
         }
 
@@ -512,8 +556,12 @@ mod tests {
         }
 
         fn call(&mut self, req: RequestPacket) -> Self::Future {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            let (behaviour, delay) = (self.behaviour, self.delay);
+            let earlier = self.calls.fetch_add(1, Ordering::SeqCst);
+            let behaviour = match self.later {
+                Some((calls, later)) if earlier >= calls => later,
+                _ => self.behaviour,
+            };
+            let delay = self.delay;
             Box::pin(async move {
                 if !delay.is_zero() {
                     tokio::time::sleep(delay).await;
@@ -546,6 +594,10 @@ mod tests {
                     ),
                     Behaviour::HeaderNotFound => ResponsePayload::Failure(
                         serde_json::from_str(r#"{"code":-32000,"message":"header not found"}"#)
+                            .unwrap(),
+                    ),
+                    Behaviour::RateLimited => ResponsePayload::Failure(
+                        serde_json::from_str(r#"{"code":-32005,"message":"rate limited"}"#)
                             .unwrap(),
                     ),
                     Behaviour::Unsupported => ResponsePayload::Failure(
@@ -968,6 +1020,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_lagging_backend_is_asked_again_when_no_other_endpoint_answers() {
+        // A load-balanced provider answers geth's bare "header not found"
+        // while the backend that took the request lags, then the block.
+        // With one endpoint, or the other one down, asking again is the
+        // only way the read succeeds, as it did on master.
+        let lone =
+            [MockEndpoint::with(Behaviour::HeaderNotFound).then_after(1, Behaviour::Answers)];
+        let beside_a_dead_one = [
+            MockEndpoint::with(Behaviour::HeaderNotFound).then_after(1, Behaviour::Answers),
+            MockEndpoint::with(Behaviour::Unreachable),
+        ];
+        for mocks in [&lone[..], &beside_a_dead_one[..]] {
+            let (pool, health) = pool_behind_retry_layer(mocks);
+            let response = send(&pool, "eth_getBalance")
+                .await
+                .expect("the lagging backend catches up");
+            assert!(response.as_error().is_none());
+            assert_eq!(mocks[0].calls(), 2);
+            assert_eq!(health.snapshot()[0].success_rate, 1.0);
+        }
+
+        // A reply that does not pass in a moment, such as anvil's for an
+        // unknown hash, is not asked again.
+        let mocks = [MockEndpoint::with(Behaviour::UnknownBlock)];
+        let (pool, _) = pool_behind_retry_layer(&mocks);
+        assert_eq!(
+            error_reply_code(send(&pool, "eth_getBalance").await),
+            Some(-32001)
+        );
+        assert_eq!(mocks[0].calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_exhausted_retry_on_a_rate_limit_stays_a_transport_error() {
+        // Only a reply saying the node cannot serve the request is taken
+        // out of an exhausted retry: a rate limit still counts against
+        // the endpoint and is never reported as the node's answer.
+        let mocks = [MockEndpoint::with(Behaviour::RateLimited)];
+        let (pool, health) = pool_behind_retry_layer(&mocks);
+        health.record_success(0, Duration::from_millis(5), None);
+        let err = send(&pool, "eth_getBalance").await.unwrap_err();
+        assert!(err.as_error_resp().is_none(), "{err}");
+        assert_eq!(mocks[0].calls(), 4);
+        assert!(health.snapshot()[0].success_rate < 1.0);
+    }
+
+    #[tokio::test]
     async fn a_read_no_endpoint_can_serve_reports_the_reply() {
         // "Unknown block" is what a pinned session falls back on, so it is
         // reported over a dead endpoint's transport error, in either order.
@@ -988,18 +1087,21 @@ mod tests {
             );
         }
 
-        // geth's exact "header not found" reaches the pool as the reply,
-        // not as retries exhausted on it.
+        // geth's bare "header not found" is retried, and when every retry
+        // gets it, the pool reports the reply, not the exhausted retry,
+        // and does not count it against the endpoint.
         let mocks = [
             MockEndpoint::with(Behaviour::HeaderNotFound),
             MockEndpoint::with(Behaviour::Down).after(Duration::from_millis(50)),
         ];
-        let (pool, _) = pool_behind_retry_layer(&mocks);
+        let (pool, health) = pool_behind_retry_layer(&mocks);
+        health.record_success(0, Duration::from_millis(5), None);
         assert_eq!(
             error_reply_code(send(&pool, "eth_getBalance").await),
             Some(-32000)
         );
-        assert_eq!(mocks[0].calls(), 1, "asked once, not retried");
+        assert_eq!(mocks[0].calls(), 4, "asked, then retried three times");
+        assert_eq!(health.snapshot()[0].success_rate, 1.0);
 
         // A revert still ends the read at once, whatever the others say.
         let mocks = [

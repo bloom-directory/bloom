@@ -30,7 +30,7 @@ use alloy::transports::layers::{RateLimitRetryPolicy, RetryPolicy};
 use bloom_rpc_common::retry::{RetrySignal, should_retry as shared_should_retry};
 
 use crate::redact::is_endpoint_failure;
-use crate::reply::{is_revert_reply, is_unavailable_here};
+use crate::reply::{is_revert_reply, is_transient_lag_reply, is_unavailable_here};
 
 /// The longest retry delay a server can choose, through a JSON-RPC
 /// payload such as Infura's `data.rate.backoff_seconds` or a "try again
@@ -62,11 +62,17 @@ impl RetryPolicy for BloomRetryPolicy {
         }
         // A reply saying only that this node lacks the block, the state or
         // the method is answered by moving on to another endpoint, not by
-        // asking this one again. alloy retries geth's "header not found",
-        // and after its last retry the pool would see a transport error,
-        // count it against the endpoint, and report it in place of the
-        // reply a pinned session or a simulation reads.
-        if error.as_error_resp().is_some_and(is_unavailable_here) {
+        // asking this one again. The exception is geth's bare "header not
+        // found", which a load-balanced provider returns while the backend
+        // that took the request lags the others: alloy retries it for that
+        // reason, and a chain with one endpoint, or one still up, has no
+        // other endpoint to move on to. If every retry gets it, the pool
+        // reports the reply, not the exhausted retry
+        // (`pool::reply_behind_exhausted_retry`).
+        if error
+            .as_error_resp()
+            .is_some_and(|reply| is_unavailable_here(reply) && !is_transient_lag_reply(reply))
+        {
             return false;
         }
         if self.inner.should_retry(error) {
@@ -140,12 +146,24 @@ mod tests {
     #[test]
     fn a_node_without_the_block_is_not_asked_again() {
         let policy = BloomRetryPolicy::default();
-        // alloy's own policy retries this exact reply.
-        assert!(!policy.should_retry(&err_resp(-32000, "header not found")));
+        assert!(!policy.should_retry(&err_resp(-32000, "header for hash not found")));
         assert!(!policy.should_retry(&err_resp(-32001, "Resource not found")));
+        assert!(!policy.should_retry(&err_resp(
+            -32602,
+            "BlockOutOfRangeError: block height is 3 but requested was 5"
+        )));
         assert!(!policy.should_retry(&err_resp(-32601, "method not found")));
         // A rate limit still is.
         assert!(policy.should_retry(&err_resp(-32005, "rate limited")));
+    }
+
+    #[test]
+    fn a_lagging_backend_is_asked_again() {
+        // A load-balanced provider returns geth's bare "header not found"
+        // while the backend that took the request lags; alloy retries it,
+        // as master did.
+        let policy = BloomRetryPolicy::default();
+        assert!(policy.should_retry(&err_resp(-32000, "header not found")));
     }
 
     #[test]

@@ -687,6 +687,28 @@ mod tests {
         url
     }
 
+    /// A local HTTP endpoint that answers its requests with `bodies` in
+    /// turn, all with 200, repeating the last one, and counts the requests
+    /// it served.
+    async fn endpoint_answering_in_turn(
+        bodies: &'static [&'static str],
+    ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let served = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&served);
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let turn = counter.fetch_add(1, Ordering::SeqCst);
+                let body = bodies[turn.min(bodies.len() - 1)];
+                tokio::spawn(answer(socket, "200 OK", body));
+            }
+        });
+        (url, served)
+    }
+
     /// Read one whole request from `socket`, so the client sees the answer
     /// rather than a reset connection, and answer it with `status` and
     /// `body`.
@@ -727,6 +749,52 @@ mod tests {
         spec.rpc_urls = urls;
         spec.rpc_endpoints.clear();
         RpcEngine::build(&spec).expect("build engine")
+    }
+
+    const HEADER_NOT_FOUND: &str =
+        r#"{"jsonrpc":"2.0","id":0,"error":{"code":-32000,"message":"header not found"}}"#;
+
+    /// A load-balanced provider answers geth's bare "header not found"
+    /// while the backend that took the request lags the others. On a
+    /// chain with that one endpoint the read is asked again and gets the
+    /// block, as it did on master.
+    #[tokio::test]
+    async fn a_lone_endpoint_is_asked_again_while_its_backend_lags() {
+        use alloy::providers::Provider;
+        use std::sync::atomic::Ordering;
+
+        let (url, served) = endpoint_answering_in_turn(&[
+            HEADER_NOT_FOUND,
+            r#"{"jsonrpc":"2.0","id":0,"result":"0x10"}"#,
+        ])
+        .await;
+        let engine = engine_over(vec![url]);
+        let block = engine
+            .provider()
+            .get_block_number()
+            .await
+            .expect("the backend catches up");
+        assert_eq!(block, 16);
+        assert_eq!(served.load(Ordering::SeqCst), 2);
+    }
+
+    /// If the endpoint keeps saying "header not found", the read reports
+    /// that reply, as a node's answer, not "max retries exceeded".
+    #[tokio::test]
+    async fn a_lasting_header_not_found_is_reported_as_the_reply() {
+        use alloy::providers::Provider;
+        use std::sync::atomic::Ordering;
+
+        let (url, served) = endpoint_answering_in_turn(&[HEADER_NOT_FOUND]).await;
+        let engine = engine_over(vec![url]);
+        let err = engine.provider().get_block_number().await.unwrap_err();
+        let payload = err.as_error_resp().expect("the node's reply");
+        assert_eq!(payload.message, "header not found");
+        assert_eq!(
+            served.load(Ordering::SeqCst),
+            4,
+            "asked, then retried three times"
+        );
     }
 
     /// Some nodes and providers send a JSON-RPC error, a revert among
