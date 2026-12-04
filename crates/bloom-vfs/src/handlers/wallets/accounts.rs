@@ -45,14 +45,15 @@ const EVM_MEMPOOL_LEAVES: [&str; 2] = ["pending_external.jsonl", "nonce_conflict
 /// How long `holdings.json` waits for each chain. Chains are read
 /// concurrently, so this bounds the whole read; reads finished by then are
 /// kept and the rest are named under `errors`.
-const HOLDINGS_CHAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const HOLDINGS_CHAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The token symbols `holdings.json` checks on each EVM chain. The token
 /// catalog lists hundreds of tokens on major chains, far too many reads for
 /// one file; this keeps each chain to a handful of `balanceOf` calls. Other
 /// tokens are read one at a time under `chains/<chain>/addresses/<a>/tokens/`.
-const HOLDINGS_SYMBOLS: [&str; 11] = [
-    "USDC", "USDC.e", "USDT", "USDT0", "DAI", "USDS", "pathUSD", "WETH", "wstETH", "WBTC", "cbBTC",
+const HOLDINGS_SYMBOLS: [&str; 12] = [
+    "USDC", "USDC.e", "USDT", "USDT0", "DAI", "USDS", "pathUSD", "WETH", "stETH", "wstETH", "WBTC",
+    "cbBTC",
 ];
 
 /// Token balance reads in flight per chain.
@@ -775,6 +776,28 @@ impl WalletsHandler {
         .map_err(err_be)
     }
 
+    /// `chains/<chain>/holdings.json`: one chain's non-zero balances, avoiding
+    /// fan-out across unrelated chains when callers only need a single chain.
+    async fn chain_holdings_json(
+        &self,
+        view: &AccountView,
+        chain: &str,
+    ) -> Result<Vec<u8>, HandlerError> {
+        let deadline = tokio::time::Instant::now() + HOLDINGS_CHAIN_TIMEOUT;
+        let read = self.chain_holdings(view, chain, deadline).await?;
+        let mut errors = serde_json::Map::new();
+        if !read.unread.is_empty() {
+            let prefix = if read.timed_out { "timed out; " } else { "" };
+            let message = format!("{prefix}could not read {}", read.unread.join(", "));
+            errors.insert(chain.to_string(), message.into());
+        }
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "holdings": read.found,
+            "errors": errors,
+        }))
+        .map_err(err_be)
+    }
+
     /// One chain's non-zero balances for `holdings.json`: the native asset
     /// (none on a chain without one) and, on EVM chains, the major tokens of
     /// `HOLDINGS_SYMBOLS`. Reads that fail or miss `deadline` are named in
@@ -1003,6 +1026,9 @@ impl WalletsHandler {
                     .find(|session| session.petal_mount == *mount && session.key_slot == *slot)
                     .map(|session| session.document.clone())
                     .ok_or_else(|| HandlerError::not_found(rest.join("/")))
+            }
+            [dir, chain, leaf] if dir == "chains" && leaf == "holdings.json" => {
+                self.chain_holdings_json(&view, chain).await
             }
             [dir, chain, chain_rest @ ..] if dir == "chains" => {
                 if self.is_solana_chain(chain) {
@@ -1461,7 +1487,7 @@ impl WalletsHandler {
             [leaf]
                 if matches!(
                     leaf.as_str(),
-                    "balance" | "balance.raw" | "balance.json" | "nonce"
+                    "balance" | "balance.raw" | "balance.json" | "holdings.json" | "nonce"
                 ) || EVM_MEMPOOL_LEAVES.contains(&leaf.as_str()) =>
             {
                 Ok(Entry::file(leaf))
@@ -2053,7 +2079,12 @@ impl WalletsHandler {
     ) -> Result<Entry, HandlerError> {
         match rest {
             [] => Ok(Entry::dir(chain)),
-            [leaf] if Self::SOLANA_ACCOUNT_LEAVES.contains(&leaf.as_str()) => Ok(Entry::file(leaf)),
+            [leaf]
+                if Self::SOLANA_ACCOUNT_LEAVES.contains(&leaf.as_str())
+                    || leaf == "holdings.json" =>
+            {
+                Ok(Entry::file(leaf))
+            }
             [dir, outbox_rest @ ..] if dir == "outbox" => {
                 self.solana_outbox_lookup(wallet, family, chain, outbox_rest)
                     .await

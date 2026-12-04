@@ -17,13 +17,19 @@ pub type Cancelled<'a> = &'a (dyn Fn() -> bool + Send + Sync);
 /// How long a `bloom vfs` or MCP confirm waits for the owner's approval before it returns.
 /// It stays under the 60 s request timeout common MCP clients default to.
 pub const APPROVAL_WAIT: Duration = Duration::from_secs(50);
-pub const APPROVAL_POLL: Duration = Duration::from_millis(500);
-pub const BATCH_APPROVAL_POLL: Duration = Duration::from_secs(2);
+/// Short grace wait on first write so fast out-of-band approvals (passkey
+/// watchers, policy reviewers) complete in one turn without stalling callers
+/// that need the approval URL printed.
+pub const HEADLESS_APPROVAL_WAIT: Duration = Duration::from_secs(3);
+pub const APPROVAL_POLL: Duration = Duration::from_millis(100);
+pub const BATCH_APPROVAL_POLL: Duration = Duration::from_millis(100);
 /// A receipt read waits this many polls (5 s) for the transaction to be mined.
-pub const RECEIPT_POLLS: u32 = 10;
+pub const RECEIPT_POLLS: u32 = 50;
 /// How long a confirm's report of what it sent may run past the approval
 /// wait. With [`APPROVAL_WAIT`] it stays under a 60 s request timeout.
 pub const REPORT_WAIT: Duration = Duration::from_secs(8);
+/// Cap the pre-send balance snapshot so a slow RPC never stalls broadcast.
+const HOLDINGS_BEFORE_WAIT: Duration = Duration::from_secs(2);
 
 pub enum WriteError {
     Handler(HandlerError),
@@ -81,11 +87,62 @@ async fn write_or_sent(vfs: &Vfs, path: &VfsPath, bytes: &[u8]) -> Result<(), Wr
     }
 }
 
+/// Whether `path` is `.../outbox/latest/confirm` (or `confirm.override`).
+fn is_latest_confirm(path: &VfsPath) -> bool {
+    matches!(
+        path.segments(),
+        [root, _, _, chains, _, outbox, latest, control]
+            if root == "wallets"
+                && chains == "chains"
+                && outbox == "outbox"
+                && latest == "latest"
+                && matches!(control.as_str(), "confirm" | "confirm.override")
+    )
+}
+
+/// Resolve `.../outbox/latest/confirm` to its concrete `.../outbox/pending/<id>/confirm`
+/// target so waiting, approval links, batching, and receipt reporting stay pinned to
+/// that entry even if another entry is staged mid-wait.
+async fn resolve_latest_confirm(vfs: &Vfs, path: &VfsPath) -> Option<VfsPath> {
+    let [
+        root,
+        wallet,
+        account,
+        chains,
+        chain,
+        outbox,
+        latest,
+        control,
+    ] = path.segments()
+    else {
+        return None;
+    };
+    if root != "wallets"
+        || chains != "chains"
+        || outbox != "outbox"
+        || latest != "latest"
+        || !matches!(control.as_str(), "confirm" | "confirm.override")
+    {
+        return None;
+    }
+    let link_path = VfsPath::parse(&format!(
+        "/wallets/{wallet}/{account}/chains/{chain}/outbox/latest"
+    ))
+    .ok()?;
+    let target = vfs.lookup(&link_path).await.ok()?.link_target?;
+    let id = target.strip_prefix("pending/")?;
+    VfsPath::parse(&format!(
+        "/wallets/{wallet}/{account}/chains/{chain}/outbox/pending/{id}/{control}"
+    ))
+    .ok()
+}
+
 /// Whether a write to `path` is one [`write`] may wait for the owner on.
 pub fn may_wait(path: &VfsPath) -> bool {
     matches!(path.segments(), [root, _, leaf] if root == "wallets" && leaf == "policy.json")
         || matches!(path.segments(), [root, _, _, leaf] if root == "wallets" && leaf == "confirm-batch")
         || confirm_challenge_path(path).is_some()
+        || is_latest_confirm(path)
 }
 
 /// What a successful [`write`] reports to a caller that can show text.
@@ -133,6 +190,12 @@ pub async fn write(
         write_batch_confirm(vfs, path, bytes, wait, cancelled).await?;
         return Ok(Written::Done);
     }
+    let resolved_latest = if is_latest_confirm(path) {
+        resolve_latest_confirm(vfs, path).await
+    } else {
+        None
+    };
+    let path = resolved_latest.as_ref().unwrap_or(path);
     let Some(challenge) = confirm_challenge_path(path) else {
         // `new.tx` only stages: answer with what will be signed and the
         // next step, or the caller searches `latest/` for a link.
@@ -141,18 +204,18 @@ pub async fn write(
         }
         return match vfs.write(path, bytes).await {
             // `outbox/send.tx` stages and asks the owner in one write:
-            // answer as a first confirm does, with the link.
+            // wait briefly for fast out-of-band approval; otherwise answer with the link.
             Err(HandlerError::ApprovalPending(challenge))
                 if path.segments().last().is_some_and(|leaf| leaf == "send.tx") =>
             {
-                let url = match VfsPath::parse(&format!("/{challenge}")) {
+                let challenge_doc = match VfsPath::parse(&format!("/{challenge}")) {
                     Ok(challenge) => vfs.read(&challenge).await.ok(),
                     Err(_) => None,
                 }
                 .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok());
                 // Several bodies were staged: say so, or the caller
                 // checks each entry before asking the owner.
-                let staged = url
+                let staged = challenge_doc
                     .as_ref()
                     .and_then(|doc| doc["entries"].as_array())
                     .filter(|entries| entries.len() > 1)
@@ -162,14 +225,14 @@ pub async fn write(
                     .unwrap_or_default();
                 // Name the entry: `latest` is whatever was staged last,
                 // which another writer may have changed since.
-                let id = url
+                let id = challenge_doc
                     .as_ref()
                     .and_then(|doc| doc["entries"].as_array()?.last()?.as_str())
                     .and_then(|entry| entry.split_once(':'))
                     .map(|(_, id)| id.to_owned())
                     .or_else(|| challenge.rsplit('/').nth(1).map(str::to_owned))
                     .unwrap_or_default();
-                let mut entries: Vec<String> = url
+                let mut entries: Vec<String> = challenge_doc
                     .as_ref()
                     .and_then(|doc| doc["entries"].as_array())
                     .into_iter()
@@ -180,8 +243,91 @@ pub async fn write(
                 if let ([.., chain, _, _], true) = (path.segments(), entries.is_empty()) {
                     entries.push(format!("{chain}:{id}"));
                 }
-                let url = url.and_then(|doc| doc["ceremony_url"].as_str().map(str::to_owned));
+                let url = challenge_doc
+                    .as_ref()
+                    .and_then(|doc| doc["ceremony_url"].as_str().map(str::to_owned));
                 let outbox = outbox_dir(path);
+                let grace = HEADLESS_APPROVAL_WAIT.min(wait);
+                if report
+                    && !grace.is_zero()
+                    && let Some(url) = &url
+                {
+                    let confirm_path =
+                        VfsPath::parse(&format!("/{outbox}/pending/{id}/confirm")).ok();
+                    let batch_path = challenge
+                        .ends_with("/confirm-batch")
+                        .then(|| VfsPath::parse(&format!("/{challenge}")).ok())
+                        .flatten();
+                    let chain = path
+                        .segments()
+                        .iter()
+                        .rev()
+                        .nth(2)
+                        .map(String::as_str)
+                        .unwrap_or("");
+                    let before =
+                        tokio::time::timeout(HOLDINGS_BEFORE_WAIT, holdings(vfs, path, chain))
+                            .await
+                            .ok()
+                            .flatten()
+                            .unwrap_or_default();
+                    let sent = if let Some(batch_path) = batch_path {
+                        let action = challenge_doc
+                            .as_ref()
+                            .and_then(|doc| doc["action_id"].as_str())
+                            .map(str::to_owned);
+                        let named = entries.join(" ");
+                        await_batch(vfs, &batch_path, named.as_bytes(), action, grace, cancelled)
+                            .await
+                            .is_ok()
+                    } else if let Some(confirm_path) = &confirm_path {
+                        let challenge_path = VfsPath::parse(&format!("/{challenge}")).ok();
+                        let action = challenge_doc
+                            .as_ref()
+                            .and_then(|doc| doc["approval_id"].as_str())
+                            .map(str::to_owned);
+                        if let Some(challenge_path) = challenge_path {
+                            await_approval(
+                                vfs,
+                                confirm_path,
+                                b"y",
+                                &challenge_path,
+                                action,
+                                HandlerError::ApprovalPending(challenge.clone()),
+                                grace,
+                                cancelled,
+                            )
+                            .await
+                            .is_ok()
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if sent {
+                        let report_text = sent_report(
+                            vfs,
+                            path,
+                            &entries,
+                            chain,
+                            before,
+                            tokio::time::Instant::now() + REPORT_WAIT,
+                        )
+                        .await;
+                        return Ok(report_text.map_or(Written::Done, |text| {
+                            Written::Sent(format!("Approved by owner; sent:\n{text}"))
+                        }));
+                    }
+                    let plans = staged_plans(vfs, path, &entries).await;
+                    return Ok(Written::ApprovalPending {
+                        text: format!(
+                            "{plans}Staged; owner approval{staged}: {url} . Write y to {outbox}/pending/{id}/confirm: it waits for their approval, then sends."
+                        ),
+                        id,
+                        ceremony_url: url.clone(),
+                    });
+                }
                 // Staging is not a failure: answer with what will be signed,
                 // so the caller need not read each plan before confirming.
                 // Nothing is sent, so it is never reported as `Sent`.
@@ -240,7 +386,12 @@ pub async fn write(
     let waiting_for = approval_id(vfs, &challenge).await;
     let reports = report && matches!(bytes.trim_ascii(), b"y" | b"override");
     let before = match (reports, batch_ref.split_once(':')) {
-        (true, Some((chain, _))) => holdings(vfs, path, chain).await,
+        (true, Some((chain, _))) => {
+            tokio::time::timeout(HOLDINGS_BEFORE_WAIT, holdings(vfs, path, chain))
+                .await
+                .ok()
+                .flatten()
+        }
         _ => None,
     };
     let written: Result<(), WriteError> = match vfs.write(path, bytes).await {
@@ -317,6 +468,7 @@ fn petal_pending_action(error: &HandlerError) -> Option<String> {
     [
         "\"action_id\":\"",
         "\"operation_id\":\"",
+        "action_id=\"",
         "action_id=",
         "for action ",
     ]
@@ -405,7 +557,11 @@ async fn petal_approval(vfs: &Vfs, action: &str) -> Option<PetalApproval> {
 
 /// Answer a Petal write the owner has not approved yet: with the link, and
 /// whether writing the same body again waits for them.
-fn ask_owner(error: &HandlerError, approval: Option<&PetalApproval>) -> WriteError {
+fn ask_owner(
+    action: &str,
+    error: &HandlerError,
+    approval: Option<&PetalApproval>,
+) -> Result<Written, WriteError> {
     let link = approval
         .and_then(|approval| approval.url.as_deref())
         .map(|url| format!(" Owner approval link: {url} ."))
@@ -415,14 +571,25 @@ fn ask_owner(error: &HandlerError, approval: Option<&PetalApproval>) -> WriteErr
     } else {
         "Tell the owner; once they approve, write the same body again."
     };
-    WriteError::Approval(format!("{error} .{link} {next}"))
+    let text = format!("{error} .{link} {next}");
+    if let Some(approval) = approval
+        && approval.awaiting()
+        && let Some(ceremony_url) = approval.url.clone()
+    {
+        return Ok(Written::ApprovalPending {
+            text,
+            id: action.to_owned(),
+            ceremony_url,
+        });
+    }
+    Err(WriteError::Approval(text))
 }
 
-/// A Petal write the owner must approve answers with an action id. The first
-/// time it answers at once, so the caller can tell the owner. The same write
-/// again waits while Bloom reports that approval live, then writes once: it is
-/// never repeated before then, since a Petal may rebuild its request on each
-/// write. A decline or expiry is reported; any other refusal is returned.
+/// A Petal write the owner must approve answers with an action id. On a first
+/// write it waits briefly ([`HEADLESS_APPROVAL_WAIT`]) for fast out-of-band
+/// approvals before returning the link; the same write again waits until
+/// `deadline`, then writes once. A decline or expiry is reported; any other
+/// refusal is returned.
 async fn petal_write_refused(
     vfs: &Vfs,
     path: &VfsPath,
@@ -436,11 +603,20 @@ async fn petal_write_refused(
         return Err(error.into());
     };
     let mut approval = petal_approval(vfs, &action).await;
-    if first_petal_ask(path, bytes, &action)
-        || !approval.as_ref().is_some_and(PetalApproval::awaiting)
-    {
-        return Err(ask_owner(&error, approval.as_ref()));
+    let first = first_petal_ask(path, bytes, &action);
+    if !approval.as_ref().is_some_and(PetalApproval::awaiting) {
+        return ask_owner(&action, &error, approval.as_ref());
     }
+    let now = tokio::time::Instant::now();
+    let wait_until = if first {
+        let grace = (now + HEADLESS_APPROVAL_WAIT).min(deadline);
+        if grace <= now {
+            return ask_owner(&action, &error, approval.as_ref());
+        }
+        grace
+    } else {
+        deadline
+    };
     // A read that fails mid-wait (Broker busy, say) keeps waiting.
     while !approval.as_ref().is_some_and(PetalApproval::approved) {
         if let Some(ended) = approval.as_ref().filter(|approval| !approval.awaiting()) {
@@ -458,7 +634,10 @@ async fn petal_write_refused(
                 ended.status
             )));
         }
-        if cancelled() || tokio::time::Instant::now() + BATCH_APPROVAL_POLL >= deadline {
+        if cancelled() || tokio::time::Instant::now() + BATCH_APPROVAL_POLL >= wait_until {
+            if first {
+                return ask_owner(&action, &error, approval.as_ref());
+            }
             return Err(WriteError::Approval(format!(
                 "{error} . The owner has not approved it yet: tell them, then write the same body again; it waits for their approval, then sends."
             )));
@@ -478,14 +657,14 @@ async fn petal_write_refused(
     let again = match again {
         Ok(()) => {
             forget_petal_ask(path, bytes);
-            return Ok(Written::Done);
+            return Ok(Written::Sent("Approved by owner; write succeeded.".into()));
         }
         Err(again) => again,
     };
     match petal_pending_action(&again) {
         Some(id) if id != action => {
             first_petal_ask(path, bytes, &id);
-            Err(ask_owner(&again, petal_approval(vfs, &id).await.as_ref()))
+            ask_owner(&id, &again, petal_approval(vfs, &id).await.as_ref())
         }
         _ => {
             forget_petal_ask(path, bytes);
@@ -652,13 +831,33 @@ async fn sent_report(
     Some(lines.join("\n"))
 }
 
-/// The account's holdings on `chain`, from its `holdings.json`.
+/// The account's holdings on `chain`, preferring the single-chain
+/// `chains/<chain>/holdings.json` leaf and falling back to all-chain
+/// `holdings.json` when a mock/older tree does not serve the per-chain leaf.
 async fn holdings(vfs: &Vfs, path: &VfsPath, chain: &str) -> Option<Vec<Value>> {
     let [root, wallet, number, ..] = path.segments() else {
         return None;
     };
-    let path = VfsPath::parse(&format!("/{root}/{wallet}/{number}/holdings.json")).ok()?;
-    let holdings: Value = serde_json::from_slice(&vfs.read(&path).await.ok()?).ok()?;
+    let chain_path = VfsPath::parse(&format!(
+        "/{root}/{wallet}/{number}/chains/{chain}/holdings.json"
+    ))
+    .ok();
+    let raw = match chain_path {
+        Some(ref p) => match vfs.read(p).await {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                let fallback =
+                    VfsPath::parse(&format!("/{root}/{wallet}/{number}/holdings.json")).ok()?;
+                vfs.read(&fallback).await.ok()?
+            }
+        },
+        None => {
+            let fallback =
+                VfsPath::parse(&format!("/{root}/{wallet}/{number}/holdings.json")).ok()?;
+            vfs.read(&fallback).await.ok()?
+        }
+    };
+    let holdings: Value = serde_json::from_slice(&raw).ok()?;
     Some(
         holdings["holdings"]
             .as_array()?
@@ -1000,8 +1199,13 @@ async fn write_policy(
     let Some(asked) = asked.filter(|update| update["status"] == WAITING) else {
         return Err(denied.into());
     };
-    if waiting_before.as_ref() == Some(&asked["action_id"]) {
-        let deadline = tokio::time::Instant::now() + wait;
+    let effective_wait = if waiting_before.as_ref() == Some(&asked["action_id"]) {
+        wait
+    } else {
+        HEADLESS_APPROVAL_WAIT.min(wait)
+    };
+    if !effective_wait.is_zero() {
+        let deadline = tokio::time::Instant::now() + effective_wait;
         while tokio::time::Instant::now() < deadline && !cancelled() {
             tokio::time::sleep(APPROVAL_POLL).await;
             let Some(now) = update().await else {
@@ -1376,12 +1580,15 @@ mod tests {
             async move { write(&vfs, &path, body, wait, &|| false, true).await }
         };
         let asks_at_once = |vfs: &Vfs, body: &'static [u8], says: &'static str| {
-            let asked = ask(vfs, body);
+            let (vfs, path) = (vfs.clone(), path.clone());
             async move {
                 let started = tokio::time::Instant::now();
-                let Err(WriteError::Approval(message)) = asked.await else {
-                    panic!("an unapproved Petal write must ask the owner");
-                };
+                let message =
+                    match write(&vfs, &path, body, Duration::ZERO, &|| false, true).await {
+                        Ok(Written::ApprovalPending { text, .. })
+                        | Err(WriteError::Approval(text)) => text,
+                        _ => panic!("an unapproved Petal write must ask the owner"),
+                    };
                 assert!(started.elapsed() < BATCH_APPROVAL_POLL, "{message}");
                 assert!(message.contains(says), "{message}");
                 message
@@ -1398,7 +1605,7 @@ mod tests {
             )],
         );
         asks_at_once(&vfs, b"1", "Owner approval link: http://localhost/c/a1").await;
-        assert_eq!(ask(&vfs, b"1").await.ok(), Some(Written::Done));
+        assert!(matches!(ask(&vfs, b"1").await, Ok(Written::Sent(_))));
         assert_eq!(petal.writes.load(std::sync::atomic::Ordering::SeqCst), 3);
 
         // A decline is reported, and the next write asks again at once.
@@ -1429,8 +1636,9 @@ mod tests {
             ],
         );
         asks_at_once(&vfs, b"3", "http://localhost/c/p1").await;
-        let Err(WriteError::Approval(message)) = ask(&vfs, b"3").await else {
-            panic!("the action's own approval must be asked for");
+        let message = match ask(&vfs, b"3").await {
+            Ok(Written::ApprovalPending { text, .. }) | Err(WriteError::Approval(text)) => text,
+            _ => panic!("the action's own approval must be asked for"),
         };
         assert!(
             message.contains("action r1") && message.contains("http://localhost/c/r1"),
@@ -1489,6 +1697,13 @@ mod tests {
                 "APPROVAL_PENDING action_id=act_1 ceremony_url=http://localhost/c/1".into()
             )),
             Some("act_1".into())
+        );
+        assert_eq!(
+            action(HandlerError::Backend(
+                "APPROVAL_PENDING action_id=\"act_quoted\" ceremony_url=http://localhost/c/1"
+                    .into()
+            )),
+            Some("act_quoted".into())
         );
         assert_eq!(
             action(HandlerError::Denied(
@@ -1667,9 +1882,9 @@ mod tests {
 
         let started = tokio::time::Instant::now();
         let Err(WriteError::Approval(first)) =
-            write(&vfs, &path, b"{}", wait, &|| false, true).await
+            write(&vfs, &path, b"{}", Duration::ZERO, &|| false, true).await
         else {
-            panic!("the first write is refused with the link");
+            panic!("the first write with zero wait is refused with the link");
         };
         assert!(first.contains("http://localhost/c/policy"), "{first}");
         assert!(started.elapsed() < APPROVAL_POLL);
@@ -1686,5 +1901,20 @@ mod tests {
         );
         assert!(started.elapsed() >= APPROVAL_POLL);
         assert_eq!(wallet.installed.load(Ordering::SeqCst), 1);
+
+        // First write with grace wait installs immediately when approved quickly.
+        let fast_wallet = Arc::new(PolicyUpdate::default());
+        let fast_vfs = Vfs::builder().mount("wallets", fast_wallet.clone()).build();
+        let fast_owner = fast_wallet.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(APPROVAL_POLL).await;
+            fast_owner.approved.store(true, Ordering::SeqCst);
+        });
+        assert!(
+            write(&fast_vfs, &path, b"{}", wait, &|| false, true)
+                .await
+                .is_ok()
+        );
+        assert_eq!(fast_wallet.installed.load(Ordering::SeqCst), 1);
     }
 }
