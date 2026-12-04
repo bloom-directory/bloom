@@ -374,7 +374,9 @@ pub async fn write_with_opener(
                                     report_by,
                                 )
                                 .await
-                                .map_or(Written::Done, Written::Sent));
+                                .map_or(Written::Done, |s| {
+                                    Written::Sent(format!("Approved by owner; sent:\n{s}"))
+                                }));
                             }
                             Err(WriteError::Handler(error)) => {
                                 return Err(WriteError::Handler(error));
@@ -424,7 +426,9 @@ pub async fn write_with_opener(
                                     report_by,
                                 )
                                 .await
-                                .map_or(Written::Done, Written::Sent));
+                                .map_or(Written::Done, |s| {
+                                    Written::Sent(format!("Approved by owner; sent:\n{s}"))
+                                }));
                             }
                             Err(WriteError::Handler(error)) => {
                                 return Err(WriteError::Handler(error));
