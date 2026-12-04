@@ -1138,7 +1138,10 @@ impl CheckoutService {
             }
             return Ok(());
         }
-        if discovery.recheck(&checkout.tab).await.is_err() {
+        if !matches!(
+            tokio::time::timeout(Duration::from_secs(5), discovery.recheck(&checkout.tab)).await,
+            Ok(Ok(()))
+        ) {
             // No card has been decrypted or filled at this point.
             status.state = "failed_before_release".into();
             self.store.update(&status)?;
@@ -1251,7 +1254,7 @@ pub enum ViewAction {
 /// a recorded result stays; anything else is uncertain until checked.
 fn closing_state(current: &str) -> &str {
     match current {
-        "paid" | "booked" | "declined" | "resolved" => current,
+        "paid" | "booked" | "declined" | "resolved" | "cancelled" => current,
         _ => "uncertain",
     }
 }

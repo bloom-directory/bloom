@@ -3460,7 +3460,7 @@ mod tests {
         // routes each), v0.2.0 and v0.2.1 (six each), Hyperliquid v0.1.7 and
         // v0.1.9 (sixteen each), Enso v0.1.6 (one), NEAR Intents v0.1.4 and
         // v0.1.5 (one each) and Safe v0.1.0 (one).
-        assert_eq!(petal_hashes.len(), 108);
+        assert_eq!(petal_hashes.len(), 109);
         for name in crate::github_source::DEFAULT_PETALS {
             let expected = crate::github_source::preinstalled_petal(name)
                 .unwrap()

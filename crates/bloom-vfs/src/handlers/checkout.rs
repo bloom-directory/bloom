@@ -451,6 +451,9 @@ impl Handler for CheckoutHandler {
             ["requests", id, "in.json"] => {
                 operation(id)?;
                 let request: CheckoutInput = input(bytes)?;
+                if request.agent_description.trim().is_empty() {
+                    return Err(HandlerError::invalid("agent_description must not be empty"));
+                }
                 let response = self
                     .call(Request::Checkout {
                         operation_id: (*id).into(),

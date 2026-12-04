@@ -155,11 +155,12 @@ impl CheckoutService {
                 }
                 // This acknowledgment concerns only this live navigation
                 // session. It cannot clear an older uncertain payment.
+                let (order_preview, order_fields) = self.approval_order_details(&tab).await;
                 let request = json!({"method":"prepare","operation_id":operation,"card_id":card_id,
                     "facts":discovery.facts,"recipient_key":recipient.public,
                     "agent_description":"Requested in your private browser. You checked the merchant order or your bank and confirmed this order has not been paid.",
-                    "challenge_url":challenge,"order_preview":crate::discovery::order_preview(&tab).await,
-                    "order_fields":crate::discovery::order_fields(&tab).await});
+                    "challenge_url":challenge,"order_preview":order_preview,
+                    "order_fields":order_fields});
                 (Release::Card(discovery, recipient), request, origin, true)
             }
         };

@@ -40,6 +40,8 @@ struct Args {
     egress_native_ipv6: bool,
     /// A NAT64 prefix on this network, such as 64:ff9b:1::/96. Repeat for
     /// each. Shopping judges these addresses by the IPv4 address inside.
+    /// Only 64:ff9b::/96 and 64:ff9b:1::/96 are auto-detected; pass other
+    /// sub-prefixes in 64:ff9b:1::/48 explicitly.
     #[arg(long)]
     egress_nat64_prefix: Vec<bloom_checkout::egress::Nat64Prefix>,
     #[cfg(feature = "triad-dev-harness")]
