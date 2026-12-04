@@ -39,17 +39,7 @@ fn spawn_browser_opener(cmd: &str, url: &str) -> bool {
     else {
         return false;
     };
-    // Give the launcher a brief window to report an immediate failure (e.g.
-    // missing browser or broken desktop handler) so the ceremony link is not
-    // withheld for the full approval wait.
-    for _ in 0..10 {
-        match child.try_wait() {
-            Ok(Some(status)) => return status.success(),
-            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
-            Err(_) => return false,
-        }
-    }
-    // Still running (e.g. cold-starting a browser): reap in the background.
+    // Reap in the background without blocking the caller's tokio worker thread.
     let _ = std::thread::Builder::new()
         .name("bloom-browser-reaper".into())
         .spawn(move || {
@@ -60,10 +50,11 @@ fn spawn_browser_opener(cmd: &str, url: &str) -> bool {
 
 /// Open a ceremony URL in the user's default browser when a local desktop
 /// session is available. Returns `false` in headless sessions, when the
-/// launcher exits with an error, or when `BLOOM_NO_BROWSER` is enabled.
+/// launcher fails to start, or when `BLOOM_NO_BROWSER` is enabled.
 pub fn open_in_default_browser(url: &str) -> bool {
     if !(url.starts_with("http://127.0.0.1:")
         || url.starts_with("http://localhost:")
+        || url.starts_with("http://[::1]:")
         || url.starts_with("https://"))
     {
         return false;
@@ -297,55 +288,63 @@ pub async fn write_with_opener(
                 let url = doc.and_then(|doc| doc["ceremony_url"].as_str().map(str::to_owned));
                 if let Some(open_url) = url.as_deref()
                     && entries.len() == 1
-                    && opener.is_some_and(|open| open(open_url))
-                    && let [root, wallet, number, chains, chain, outbox, _] = path.segments()
-                    && let (Ok(confirm_path), Ok(challenge_path)) = (
-                        VfsPath::parse(&format!(
-                            "/{root}/{wallet}/{number}/{chains}/{chain}/{outbox}/pending/{id}/confirm"
-                        )),
-                        VfsPath::parse(&format!("/{challenge}")),
-                    )
+                    && opener.is_some()
                 {
-                    let (before, awaited) = tokio::join!(
-                        async {
-                            if report {
-                                holdings(vfs, &confirm_path, chain).await
-                            } else {
-                                None
+                    if let [root, wallet, number, chains, chain, outbox, _] = path.segments() {
+                        if let (Ok(confirm_path), Ok(challenge_path)) = (
+                            VfsPath::parse(&format!(
+                                "/{root}/{wallet}/{number}/{chains}/{chain}/{outbox}/pending/{id}/confirm"
+                            )),
+                            VfsPath::parse(&format!("/{challenge}")),
+                        ) && opener.is_some_and(|open| open(open_url))
+                        {
+                            let (before, awaited) = tokio::join!(
+                                async {
+                                    if report {
+                                        holdings(vfs, &confirm_path, chain).await
+                                    } else {
+                                        None
+                                    }
+                                },
+                                await_approval(
+                                    vfs,
+                                    &confirm_path,
+                                    b"y",
+                                    &challenge_path,
+                                    approved_id,
+                                    HandlerError::ApprovalPending(challenge.clone()),
+                                    deadline,
+                                    cancelled,
+                                    None,
+                                )
+                            );
+                            match awaited {
+                                Ok(()) => {
+                                    return Ok(finish_sent(
+                                        vfs,
+                                        &confirm_path,
+                                        &entries,
+                                        chain,
+                                        before,
+                                        report,
+                                        report_by,
+                                    )
+                                    .await);
+                                }
+                                Err(AwaitApprovalError::Handler(error)) => {
+                                    return Err(WriteError::Handler(error));
+                                }
+                                Err(AwaitApprovalError::Terminal(message)) => {
+                                    return Err(WriteError::Approval(message));
+                                }
+                                Err(AwaitApprovalError::Pending(_)) => {}
                             }
-                        },
-                        await_approval(
-                            vfs,
-                            &confirm_path,
-                            b"y",
-                            &challenge_path,
-                            approved_id,
-                            HandlerError::ApprovalPending(challenge.clone()),
-                            deadline,
-                            cancelled,
-                            None,
-                        )
-                    );
-                    match awaited {
-                        Ok(()) => {
-                            return Ok(finish_sent(
-                                vfs,
-                                &confirm_path,
-                                &entries,
-                                chain,
-                                before,
-                                report,
-                                report_by,
-                            )
-                            .await);
                         }
-                        Err(AwaitApprovalError::Handler(error)) => {
-                            return Err(WriteError::Handler(error));
-                        }
-                        Err(AwaitApprovalError::Terminal(message)) => {
-                            return Err(WriteError::Approval(message));
-                        }
-                        Err(AwaitApprovalError::Pending(_)) => {}
+                    } else {
+                        tracing::debug!(
+                            path = %path.to_string_path(),
+                            "skipping auto-open approval wait: unexpected send.tx path shape"
+                        );
                     }
                 }
                 // Staging is not a failure: answer with what will be signed,
@@ -754,16 +753,6 @@ async fn await_approval(
         };
         let challenge: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
         let url = challenge["ceremony_url"].as_str().unwrap_or_default();
-        let mut new_approval = challenge["approval_id"].as_str() != waiting_for.as_deref();
-        if new_approval
-            && !browser_opened
-            && !url.is_empty()
-            && opener.is_some_and(|open| open(url))
-        {
-            browser_opened = true;
-            waiting_for = challenge["approval_id"].as_str().map(str::to_owned);
-            new_approval = false;
-        }
         // A Petal rechecks its conditions when it confirms, so its entries
         // are retried through it, never by rewriting this raw confirm.
         if challenge["staged_by"].is_string() {
@@ -776,6 +765,16 @@ async fn await_approval(
             return Err(AwaitApprovalError::Terminal(format!(
                 "permission denied: owner approval required.{link} {next} Details: {challenge_file}"
             )));
+        }
+        let mut new_approval = challenge["approval_id"].as_str() != waiting_for.as_deref();
+        if new_approval
+            && !browser_opened
+            && !url.is_empty()
+            && opener.is_some_and(|open| open(url))
+        {
+            browser_opened = true;
+            waiting_for = challenge["approval_id"].as_str().map(str::to_owned);
+            new_approval = false;
         }
         match challenge["state"].as_str().unwrap_or("unknown") {
             "active" if retried_active => {
