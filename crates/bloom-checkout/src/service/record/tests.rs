@@ -60,7 +60,7 @@ async fn fixture(
         .browse(BrowseRequest::Open { url: url.clone() })
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    snapshot(&browser).await;
     let socket = root.join("broker.sock");
     let service = CheckoutService::new(
         browser,
@@ -121,13 +121,20 @@ fn person(_: &str) -> Value {
         "fields":["given_name","family_name","address_line1","postal_code","country","document_number","document_kind"]})
 }
 
+/// A snapshot of the page, once it has loaded.
+async fn snapshot(browser: &Browser) -> Value {
+    for _ in 0..100 {
+        if let Ok(snapshot) = browser.browse(BrowseRequest::Snapshot).await {
+            return snapshot;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("the fixture page did not load")
+}
+
 /// The ref of the element labelled `label` in a fresh snapshot.
 async fn element(service: &CheckoutService, label: &str) -> String {
-    let snapshot = service
-        .browser
-        .browse(BrowseRequest::Snapshot)
-        .await
-        .unwrap();
+    let snapshot = snapshot(&service.browser).await;
     snapshot["elements"]
         .as_array()
         .unwrap()
@@ -140,11 +147,7 @@ async fn element(service: &CheckoutService, label: &str) -> String {
 }
 
 async fn refs(service: &CheckoutService, labels: &[(&str, &str)]) -> BTreeMap<String, String> {
-    let snapshot = service
-        .browser
-        .browse(BrowseRequest::Snapshot)
-        .await
-        .unwrap();
+    let snapshot = snapshot(&service.browser).await;
     labels
         .iter()
         .map(|(field, label)| {
