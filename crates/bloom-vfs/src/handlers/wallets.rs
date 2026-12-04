@@ -6907,6 +6907,8 @@ mod tests {
         let pendle = "ab".repeat(32);
         seed("0001-pendle", "pendle", &pendle);
         seed("0002-safe", "safe", &"cd".repeat(32));
+        // Staged by an older Safe package before upgrade; Safe only stages.
+        seed("0005-old-safe", "safe", &"12".repeat(32));
         // Staged by a Pendle package that an upgrade has since removed.
         seed("0003-old-pendle", "pendle", &"ef".repeat(32));
         // Its signing request was dispatched, so only a confirm can recover it.
@@ -6971,7 +6973,7 @@ mod tests {
             let plan = plan(id).await;
             assert!(plan.contains(says) && !plan.contains("Write `y`"), "{plan}");
         }
-        for id in ["0002-safe", "0004-signing"] {
+        for id in ["0002-safe", "0005-old-safe", "0004-signing"] {
             assert!(plan(id).await.contains("Write `y` to `confirm`."));
             f.handler
                 .require_outbox_account(w, 0, "anvil", id)
