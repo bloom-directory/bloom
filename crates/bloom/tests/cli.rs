@@ -1937,20 +1937,117 @@ fn serve_refuses_when_home_write_lock_is_live() {
 }
 
 #[test]
-fn init_refuses_when_home_write_lock_is_live() {
+fn init_records_setup_while_machine_holds_the_lock() {
     let home = fresh_home();
-    let _permit = bloom_proto::HomeWritePermit::acquire(&bloom_proto::HomeDir::at(home.path()))
-        .expect("hold home write permit");
-    let lock = home.path().join("run").join(".daemon.lock");
+    let home_dir = bloom_proto::HomeDir::at(home.path());
+    // A packaged Machine writes its config, then holds the home, before the
+    // owner first runs `bloom init`.
+    let config_path = home_dir.config_path();
+    bloom_proto::Config::load_or_init(&config_path).expect("write machine's config");
+    let _permit = bloom_proto::HomeWritePermit::acquire(&home_dir).expect("hold home write permit");
 
     bloom_cmd(home.path())
         .arg("init")
+        .write_stdin("")
         .assert()
-        .failure()
+        .success()
+        .stderr(predicate::str::contains("already open for writing").not())
+        .stdout(predicate::str::contains("machine: running"));
+
+    let config = std::fs::read_to_string(&config_path).expect("read config");
+    assert!(config.contains("complete = true"), "{config}");
+    assert!(
+        config.contains("[setup.wallets.main.petals.polymarket]"),
+        "{config}"
+    );
+    assert!(
+        !config.contains("[setup.wallets.main.petals.safe]"),
+        "{config}"
+    );
+}
+
+#[test]
+fn init_waits_for_a_starting_machine_to_write_its_config() {
+    let home = fresh_home();
+    let home_dir = bloom_proto::HomeDir::at(home.path());
+    // On first startup Machine holds the home before it writes its config.
+    let _permit = bloom_proto::HomeWritePermit::acquire(&home_dir).expect("hold home write permit");
+    let config_path = home_dir.config_path();
+    let machine = {
+        let config_path = config_path.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(700));
+            bloom_proto::Config::load_or_init(&config_path).expect("write machine's config");
+        })
+    };
+
+    bloom_cmd(home.path())
+        .arg("init")
+        .write_stdin("")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("machine: running"));
+    machine.join().expect("machine thread");
+
+    let config = std::fs::read_to_string(&config_path).expect("read config");
+    assert!(config.contains("complete = true"), "{config}");
+}
+
+#[cfg(unix)]
+#[test]
+fn init_beside_running_machine_never_writes_the_config_in_place() {
+    let home = fresh_home();
+    let home_dir = bloom_proto::HomeDir::at(home.path());
+    let config_path = home_dir.config_path();
+    bloom_proto::Config::load_or_init(&config_path).expect("write machine's config");
+    // A hard-linked config can only be written in place, where the running
+    // Machine could read part of `[setup]`.
+    std::fs::hard_link(&config_path, home.path().join("config-link.toml"))
+        .expect("hard-link config");
+    let written = std::fs::read_to_string(&config_path).expect("read config");
+    let _permit = bloom_proto::HomeWritePermit::acquire(&home_dir).expect("hold home write permit");
+
+    bloom_cmd(home.path())
+        .arg("init")
+        .write_stdin("")
+        .assert()
+        .success()
         .stderr(
-            predicate::str::contains("already open for writing")
-                .and(predicate::str::contains(lock.display().to_string())),
+            predicate::str::contains("cannot be replaced in one step").and(
+                predicate::str::contains("[setup.wallets.main.petals.polymarket]"),
+            ),
         );
+    assert_eq!(
+        std::fs::read_to_string(&config_path).expect("read config"),
+        written
+    );
+}
+
+#[test]
+fn init_beside_running_machine_keeps_earlier_setup() {
+    let home = fresh_home();
+    let home_dir = bloom_proto::HomeDir::at(home.path());
+    let config_path = home_dir.config_path();
+    bloom_proto::Config::load_or_init(&config_path).expect("write machine's config");
+    let _permit = bloom_proto::HomeWritePermit::acquire(&home_dir).expect("hold home write permit");
+
+    bloom_cmd(home.path())
+        .arg("init")
+        .write_stdin("")
+        .assert()
+        .success();
+    let first = std::fs::read_to_string(&config_path).expect("read config");
+
+    bloom_cmd(home.path())
+        .arg("init")
+        .write_stdin("")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("machine: running"));
+    assert_eq!(
+        std::fs::read_to_string(&config_path).expect("read config"),
+        first
+    );
 }
 
 #[test]
