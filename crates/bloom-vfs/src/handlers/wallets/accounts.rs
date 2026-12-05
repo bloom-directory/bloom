@@ -45,7 +45,7 @@ const EVM_MEMPOOL_LEAVES: [&str; 2] = ["pending_external.jsonl", "nonce_conflict
 /// How long `holdings.json` waits for each chain. Chains are read
 /// concurrently, so this bounds the whole read; reads finished by then are
 /// kept and the rest are named under `errors`.
-const HOLDINGS_CHAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+const HOLDINGS_CHAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The token symbols `holdings.json` checks on each EVM chain. The token
 /// catalog lists hundreds of tokens on major chains, far too many reads for
@@ -1576,7 +1576,12 @@ impl WalletsHandler {
             [] => Ok(
                 crate::handlers::balances::native_balance_leaves(client.spec())
                     .iter()
-                    .chain(&["nonce", "pending_external.jsonl", "nonce_conflicts.json"])
+                    .chain(&[
+                        "holdings.json",
+                        "nonce",
+                        "pending_external.jsonl",
+                        "nonce_conflicts.json",
+                    ])
                     .map(|leaf| Entry::file(leaf))
                     .chain([Entry::dir("outbox")])
                     .collect(),
@@ -2127,6 +2132,7 @@ impl WalletsHandler {
             [] => {
                 let mut entries: Vec<Entry> = Self::SOLANA_ACCOUNT_LEAVES
                     .iter()
+                    .chain(&["holdings.json"])
                     .map(|leaf| Entry::file(leaf))
                     .collect();
                 if engine.is_some() {

@@ -27,6 +27,7 @@
 //! - `wallets/<wallet>/<n>/address.sol.qr.{svg,png}`                — scannable QR images of that address
 //! - `wallets/<wallet>/<n>/public_key`                              — canonical public key hex (EVM key, else Solana)
 //! - `wallets/<wallet>/<n>/holdings.json`                           — non-zero native and major-token balances on every chain
+//! - `wallets/<wallet>/<n>/chains/<chain>/holdings.json`            — non-zero native and major-token balances on one chain
 //! - `wallets/<wallet>/<n>/chains/<chain>/{balance,balance.raw,balance.json}` — native balance of account n
 //! - `wallets/<wallet>/<n>/chains/<evm-chain>/nonce`
 //! - `wallets/<wallet>/<n>/chains/<evm-chain>/{pending_external.jsonl,nonce_conflicts.json}` — mempool views of account n's address
@@ -4032,7 +4033,7 @@ impl Handler for WalletsHandler {
                     && s == "chains"
                     && matches!(
                         leaf.as_str(),
-                        "balance" | "balance.raw" | "balance.json" | "nonce"
+                        "balance" | "balance.raw" | "balance.json" | "holdings.json" | "nonce"
                     ) =>
             {
                 Some(super::balances::LIVE_BALANCE_TTL)
@@ -13599,6 +13600,22 @@ value = "0""#,
             .lookup(&vfs(format!("/{w}/0/holdings.json")))
             .await
             .unwrap();
+        for chain in ["ethereum", "solana-devnet"] {
+            let chain_listed = handler
+                .list(&vfs(format!("/{w}/0/chains/{chain}")))
+                .await
+                .unwrap();
+            assert!(
+                chain_listed
+                    .iter()
+                    .any(|entry| entry.name == "holdings.json"),
+                "{chain} listing must include holdings.json"
+            );
+            handler
+                .lookup(&vfs(format!("/{w}/0/chains/{chain}/holdings.json")))
+                .await
+                .unwrap();
+        }
         assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 0);
         let body = handler
             .read(&vfs(format!("/{w}/0/holdings.json")))
