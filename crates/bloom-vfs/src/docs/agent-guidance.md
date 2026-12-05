@@ -14,6 +14,7 @@ send 0.25 ETH to 0x...
 {"kind":"raw","to":"0x...","data":"0x...","value":"0"}                  calldata you built
 ```
 
+On Solana, write `{"destination":"<base58>","lamports":250000000}` to `send.tx`.
 Prefer `call` over `raw` — `call` encodes args (structs as JSON arrays, 20-byte addresses left-padded for `bytes32`); `value` is wei.
 Multiple lines go under one approval in order (an approve, then the call that spends it); already-staged entries can be batched via `wallets/<wallet>/<n>/confirm-batch`.
 Swaps, loans, stakes and bridges are `approve` + `call` on the source chain (EVM chains share the account's address).
