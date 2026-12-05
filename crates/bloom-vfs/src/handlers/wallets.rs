@@ -13324,7 +13324,16 @@ value = "0""#,
                 .into_iter()
                 .map(|entry| entry.name)
                 .collect();
-            assert_eq!(names, ["address", "balance", "balance.raw", "balance.json"]);
+            assert_eq!(
+                names,
+                [
+                    "address",
+                    "balance",
+                    "balance.raw",
+                    "balance.json",
+                    "holdings.json"
+                ]
+            );
             for leaf in &names {
                 handler
                     .lookup(&vfs(format!("{chain}/{leaf}")))
