@@ -330,12 +330,9 @@ impl ToolSpec {
                 // Lead with NOT SENT, so a caller that reads only the first
                 // line or sees `isError: false` does not take it as sent.
                 let text = match (report, pending) {
-                    (Some(report), Some(_)) if path.ends_with("/send.tx") => format!(
+                    (Some(report), Some(_)) => format!(
                         "NOT SENT: owner approval required. Staged {written} byte(s) at {path}\n{report}"
                     ),
-                    (Some(report), Some(_)) => {
-                        format!("NOT SENT: owner approval required for {path}\n{report}")
-                    }
                     (Some(report), None) => format!("wrote {written} byte(s) to {path}\n{report}"),
                     (None, _) => format!("wrote {written} byte(s) to {path}"),
                 };

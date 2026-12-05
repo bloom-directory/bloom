@@ -740,6 +740,31 @@ impl WalletsHandler {
         names
     }
 
+    fn record_chain_holdings(
+        chain: &str,
+        read: ChainHoldings,
+        holdings: &mut Vec<serde_json::Value>,
+        errors: &mut serde_json::Map<String, serde_json::Value>,
+    ) {
+        holdings.extend(read.found);
+        if !read.unread.is_empty() {
+            let prefix = if read.timed_out { "timed out; " } else { "" };
+            let message = format!("{prefix}could not read {}", read.unread.join(", "));
+            errors.insert(chain.to_owned(), message.into());
+        }
+    }
+
+    fn encode_holdings_json(
+        holdings: Vec<serde_json::Value>,
+        errors: serde_json::Map<String, serde_json::Value>,
+    ) -> Result<Vec<u8>, HandlerError> {
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "holdings": holdings,
+            "errors": errors,
+        }))
+        .map_err(err_be)
+    }
+
     /// `holdings.json`: the account's non-zero native and major token
     /// balances on every chain it lists. Chains are read concurrently, each
     /// under one deadline; a chain keeps the rows it read and lists what it
@@ -756,24 +781,13 @@ impl WalletsHandler {
         let mut errors = serde_json::Map::new();
         for (chain, read) in reads {
             match read {
-                Ok(read) => {
-                    holdings.extend(read.found);
-                    if !read.unread.is_empty() {
-                        let prefix = if read.timed_out { "timed out; " } else { "" };
-                        let message = format!("{prefix}could not read {}", read.unread.join(", "));
-                        errors.insert(chain.clone(), message.into());
-                    }
-                }
+                Ok(read) => Self::record_chain_holdings(chain, read, &mut holdings, &mut errors),
                 Err(error) => {
                     errors.insert(chain.clone(), error.to_string().into());
                 }
             }
         }
-        serde_json::to_vec_pretty(&serde_json::json!({
-            "holdings": holdings,
-            "errors": errors,
-        }))
-        .map_err(err_be)
+        Self::encode_holdings_json(holdings, errors)
     }
 
     /// `chains/<chain>/holdings.json`: one chain's non-zero balances, avoiding
@@ -785,17 +799,10 @@ impl WalletsHandler {
     ) -> Result<Vec<u8>, HandlerError> {
         let deadline = tokio::time::Instant::now() + HOLDINGS_CHAIN_TIMEOUT;
         let read = self.chain_holdings(view, chain, deadline).await?;
+        let mut holdings = Vec::new();
         let mut errors = serde_json::Map::new();
-        if !read.unread.is_empty() {
-            let prefix = if read.timed_out { "timed out; " } else { "" };
-            let message = format!("{prefix}could not read {}", read.unread.join(", "));
-            errors.insert(chain.to_string(), message.into());
-        }
-        serde_json::to_vec_pretty(&serde_json::json!({
-            "holdings": read.found,
-            "errors": errors,
-        }))
-        .map_err(err_be)
+        Self::record_chain_holdings(chain, read, &mut holdings, &mut errors);
+        Self::encode_holdings_json(holdings, errors)
     }
 
     /// One chain's non-zero balances for `holdings.json`: the native asset
