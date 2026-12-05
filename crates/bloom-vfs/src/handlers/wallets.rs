@@ -4856,7 +4856,9 @@ impl WalletsHandler {
                 self.write_permit()?;
                 let mut intent: bloom_solana_tx::SolanaTransferIntent =
                     serde_json::from_slice(data).map_err(|e| {
-                        HandlerError::invalid(format!("invalid Solana intent: {e}"))
+                        HandlerError::invalid(format!(
+                            "invalid Solana intent: {e} (expected JSON like {{\"destination\":\"<base58>\",\"lamports\":250000000}})"
+                        ))
                     })?;
                 if let Some(named) = intent.account_fingerprint.as_deref()
                     && !pinned.fingerprint.starts_with(&named.to_ascii_lowercase())
