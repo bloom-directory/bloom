@@ -1,7 +1,9 @@
 //! Waiting for the owner, for every transport.
 //!
 //! A confirm refused for owner approval answers at once with the approval
-//! link the first time, and a repeat waits for the owner, then sends. This
+//! link the first time, and a repeat waits for the owner, then sends. When
+//! `BLOOM_HEADLESS_APPROVAL_WAIT_MS` is set for a headless/out-of-band
+//! approver, first writes wait briefly before returning the link. This
 //! lived in the IPC server, so a mount behaved differently from `bloom vfs`
 //! and MCP for the same write. Both now call [`write`].
 
@@ -18,13 +20,39 @@ pub type Cancelled<'a> = &'a (dyn Fn() -> bool + Send + Sync);
 /// It stays under the 60 s request timeout common MCP clients default to.
 pub const APPROVAL_WAIT: Duration = Duration::from_secs(50);
 pub const APPROVAL_POLL: Duration = Duration::from_millis(500);
+/// Faster poll used only inside an opt-in `BLOOM_HEADLESS_APPROVAL_WAIT_MS` grace window.
+const GRACE_APPROVAL_POLL: Duration = Duration::from_millis(100);
 pub const BATCH_APPROVAL_POLL: Duration = Duration::from_secs(2);
+const PETAL_APPROVAL_POLL: Duration = Duration::from_millis(500);
+/// Cap for a deferred pre-broadcast balance snapshot so a slow RPC never
+/// stalls broadcast after approval arrives.
+const BEFORE_HOLDINGS_TIMEOUT: Duration = Duration::from_millis(500);
 /// A receipt read waits this many polls (5 s) for the transaction to be mined.
 pub const RECEIPT_POLLS: u32 = 10;
 /// How long a confirm's report of what it sent may run past the approval
 /// wait. With [`APPROVAL_WAIT`] it stays under a 60 s request timeout.
 pub const REPORT_WAIT: Duration = Duration::from_secs(8);
 
+/// Opt-in grace wait on first write for headless/out-of-band approvers
+/// (`BLOOM_HEADLESS_APPROVAL_WAIT_MS`). Defaults to zero so human callers
+/// receive the approval link immediately.
+fn headless_approval_wait() -> Duration {
+    std::env::var("BLOOM_HEADLESS_APPROVAL_WAIT_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(Duration::from_millis)
+        .unwrap_or(Duration::ZERO)
+}
+
+/// Outcome of polling an approval wait.
+enum AwaitOutcome {
+    /// Approved and the confirm write succeeded.
+    Sent,
+    /// Still awaiting the owner when the wait ended (or was cancelled).
+    StillPending(String),
+}
+
+#[derive(Debug)]
 pub enum WriteError {
     Handler(HandlerError),
     /// The owner's approval did not arrive; the message says what to do.
@@ -81,11 +109,53 @@ async fn write_or_sent(vfs: &Vfs, path: &VfsPath, bytes: &[u8]) -> Result<(), Wr
     }
 }
 
+/// Segments of `.../outbox/latest/confirm` (or `confirm.override`).
+fn latest_confirm_parts(path: &VfsPath) -> Option<(&str, &str, &str, &str)> {
+    match path.segments() {
+        [
+            root,
+            wallet,
+            account,
+            chains,
+            chain,
+            outbox,
+            latest,
+            control,
+        ] if root == "wallets"
+            && chains == "chains"
+            && outbox == "outbox"
+            && latest == "latest"
+            && matches!(control.as_str(), "confirm" | "confirm.override") =>
+        {
+            Some((wallet, account, chain, control))
+        }
+        _ => None,
+    }
+}
+
+/// Resolve `.../outbox/latest/confirm` to its concrete `.../outbox/pending/<id>/confirm`
+/// target so waiting, approval links, batching, and receipt reporting stay pinned to
+/// that entry even if another entry is staged mid-wait.
+async fn resolve_latest_confirm(vfs: &Vfs, path: &VfsPath) -> Option<VfsPath> {
+    let (wallet, account, chain, control) = latest_confirm_parts(path)?;
+    let link_path = VfsPath::parse(&format!(
+        "/wallets/{wallet}/{account}/chains/{chain}/outbox/latest"
+    ))
+    .ok()?;
+    let target = vfs.lookup(&link_path).await.ok()?.link_target?;
+    let id = target.strip_prefix("pending/")?;
+    VfsPath::parse(&format!(
+        "/wallets/{wallet}/{account}/chains/{chain}/outbox/pending/{id}/{control}"
+    ))
+    .ok()
+}
+
 /// Whether a write to `path` is one [`write`] may wait for the owner on.
 pub fn may_wait(path: &VfsPath) -> bool {
     matches!(path.segments(), [root, _, leaf] if root == "wallets" && leaf == "policy.json")
         || matches!(path.segments(), [root, _, _, leaf] if root == "wallets" && leaf == "confirm-batch")
         || confirm_challenge_path(path).is_some()
+        || latest_confirm_parts(path).is_some()
 }
 
 /// What a successful [`write`] reports to a caller that can show text.
@@ -120,12 +190,33 @@ pub async fn write(
     cancelled: Cancelled<'_>,
     report: bool,
 ) -> Result<Written, WriteError> {
+    write_with_grace(
+        vfs,
+        path,
+        bytes,
+        wait,
+        headless_approval_wait(),
+        cancelled,
+        report,
+    )
+    .await
+}
+
+async fn write_with_grace(
+    vfs: &Vfs,
+    path: &VfsPath,
+    bytes: &[u8],
+    wait: Duration,
+    grace_limit: Duration,
+    cancelled: Cancelled<'_>,
+    report: bool,
+) -> Result<Written, WriteError> {
     let report_by = tokio::time::Instant::now() + wait + REPORT_WAIT;
     if let [root, wallet, leaf] = path.segments()
         && root == "wallets"
         && leaf == "policy.json"
     {
-        write_policy(vfs, wallet, path, bytes, wait, cancelled).await?;
+        write_policy(vfs, wallet, path, bytes, wait, grace_limit, cancelled).await?;
         return Ok(Written::Done);
     }
     if matches!(path.segments(), [root, _, _, leaf] if root == "wallets" && leaf == "confirm-batch")
@@ -133,6 +224,8 @@ pub async fn write(
         write_batch_confirm(vfs, path, bytes, wait, cancelled).await?;
         return Ok(Written::Done);
     }
+    let resolved_latest = resolve_latest_confirm(vfs, path).await;
+    let path = resolved_latest.as_ref().unwrap_or(path);
     let Some(challenge) = confirm_challenge_path(path) else {
         // `new.tx` only stages: answer with what will be signed and the
         // next step, or the caller searches `latest/` for a link.
@@ -141,18 +234,19 @@ pub async fn write(
         }
         return match vfs.write(path, bytes).await {
             // `outbox/send.tx` stages and asks the owner in one write:
-            // answer as a first confirm does, with the link.
+            // when a headless grace wait is configured, wait briefly for an
+            // out-of-band approval; otherwise answer with the link at once.
             Err(HandlerError::ApprovalPending(challenge))
                 if path.segments().last().is_some_and(|leaf| leaf == "send.tx") =>
             {
-                let url = match VfsPath::parse(&format!("/{challenge}")) {
+                let challenge_doc = match VfsPath::parse(&format!("/{challenge}")) {
                     Ok(challenge) => vfs.read(&challenge).await.ok(),
                     Err(_) => None,
                 }
                 .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok());
                 // Several bodies were staged: say so, or the caller
                 // checks each entry before asking the owner.
-                let staged = url
+                let staged = challenge_doc
                     .as_ref()
                     .and_then(|doc| doc["entries"].as_array())
                     .filter(|entries| entries.len() > 1)
@@ -162,37 +256,79 @@ pub async fn write(
                     .unwrap_or_default();
                 // Name the entry: `latest` is whatever was staged last,
                 // which another writer may have changed since.
-                let id = url
+                let id = challenge_doc
                     .as_ref()
                     .and_then(|doc| doc["entries"].as_array()?.last()?.as_str())
                     .and_then(|entry| entry.split_once(':'))
                     .map(|(_, id)| id.to_owned())
                     .or_else(|| challenge.rsplit('/').nth(1).map(str::to_owned))
                     .unwrap_or_default();
-                let mut entries: Vec<String> = url
+                let mut entries: Vec<String> = challenge_doc
                     .as_ref()
                     .and_then(|doc| doc["entries"].as_array())
                     .into_iter()
                     .flatten()
                     .filter_map(|entry| entry.as_str().map(str::to_owned))
                     .collect();
+                let chain = match path.segments() {
+                    [.., chain, _, _] => Some(chain.as_str()),
+                    _ => None,
+                };
                 // One entry's challenge lists no entries: it is this one.
-                if let ([.., chain, _, _], true) = (path.segments(), entries.is_empty()) {
+                if let (Some(chain), true) = (chain, entries.is_empty()) {
                     entries.push(format!("{chain}:{id}"));
                 }
-                let url = url.and_then(|doc| doc["ceremony_url"].as_str().map(str::to_owned));
+                let url = challenge_doc
+                    .as_ref()
+                    .and_then(|doc| doc["ceremony_url"].as_str().map(str::to_owned));
                 let outbox = outbox_dir(path);
+                let grace = grace_limit.min(wait);
+                if report
+                    && !grace.is_zero()
+                    && url.is_some()
+                    && let Some(chain) = chain
+                {
+                    let mut before = None;
+                    let outcome = await_staged_grace(
+                        vfs,
+                        path,
+                        &challenge,
+                        challenge_doc.as_ref(),
+                        &outbox,
+                        &id,
+                        &entries,
+                        chain,
+                        grace,
+                        cancelled,
+                        &mut before,
+                    )
+                    .await?;
+                    if matches!(outcome, AwaitOutcome::Sent) {
+                        let report_text = sent_report(
+                            vfs,
+                            path,
+                            &entries,
+                            chain,
+                            before.unwrap_or_default(),
+                            report_by,
+                        )
+                        .await;
+                        return Ok(report_text.map_or(Written::Done, |text| {
+                            Written::Sent(format!("Approved by owner; sent:\n{text}"))
+                        }));
+                    }
+                }
                 // Staging is not a failure: answer with what will be signed,
                 // so the caller need not read each plan before confirming.
                 // Nothing is sent, so it is never reported as `Sent`.
-                if report && let Some(url) = &url {
+                if report && let Some(url) = url {
                     let plans = staged_plans(vfs, path, &entries).await;
                     return Ok(Written::ApprovalPending {
                         text: format!(
                             "{plans}Staged; owner approval{staged}: {url} . Write y to {outbox}/pending/{id}/confirm: it waits for their approval, then sends."
                         ),
                         id,
-                        ceremony_url: url.clone(),
+                        ceremony_url: url,
                     });
                 }
                 Err(match url {
@@ -204,8 +340,16 @@ pub async fn write(
             }
             // A mount cannot wait or show the text, so it keeps the error.
             Err(error) if report && is_petal(path) => {
-                petal_write_refused(vfs, path, bytes, error, report_by - REPORT_WAIT, cancelled)
-                    .await
+                petal_write_refused(
+                    vfs,
+                    path,
+                    bytes,
+                    error,
+                    report_by - REPORT_WAIT,
+                    grace_limit,
+                    cancelled,
+                )
+                .await
             }
             written => {
                 if is_petal(path) {
@@ -237,13 +381,19 @@ pub async fn write(
         Some((_, _, entries)) => entries.clone(),
         None => vec![batch_ref.clone()],
     };
-    let waiting_for = approval_id(vfs, &challenge).await;
+    let (waiting_for, challenge_awaiting) = approval_state(vfs, &challenge).await;
     let reports = report && matches!(bytes.trim_ascii(), b"y" | b"override");
-    let before = match (reports, batch_ref.split_once(':')) {
-        (true, Some((chain, _))) => holdings(vfs, path, chain).await,
-        _ => None,
-    };
-    let written: Result<(), WriteError> = match vfs.write(path, bytes).await {
+    let chain = batch_ref.split_once(':').map_or("", |(chain, _)| chain);
+    // Only snapshot balances before the first write when the write may
+    // broadcast immediately; while awaiting approval, take the snapshot
+    // right before the post-approval broadcast instead.
+    let mut before =
+        if reports && !chain.is_empty() && (seen_batch.is_some() || !challenge_awaiting) {
+            holdings(vfs, path, chain).await
+        } else {
+            None
+        };
+    let outcome = match vfs.write(path, bytes).await {
         // An entry asked for as part of a batch waits as its batch does,
         // retrying exactly that batch's entries: a batch another writer
         // starts meanwhile is never sent in its place.
@@ -254,12 +404,23 @@ pub async fn write(
                 Some((_, _, entries)) if entries.contains(&batch_ref) => {
                     let seen = seen_batch.map(|(action, ..)| action);
                     let named = entries.join(" ");
-                    await_batch(vfs, &batch_path, named.as_bytes(), seen, wait, cancelled).await
+                    let snap = (reports && !chain.is_empty()).then_some((path, chain, &mut before));
+                    await_batch(
+                        vfs,
+                        &batch_path,
+                        named.as_bytes(),
+                        seen,
+                        wait,
+                        cancelled,
+                        snap,
+                    )
+                    .await?
                 }
-                _ => Err(pending().into()),
+                _ => return Err(pending().into()),
             }
         }
         Err(denied @ (HandlerError::PermissionDenied | HandlerError::ApprovalPending(_))) => {
+            let snap = (reports && !chain.is_empty()).then_some((chain, &mut before));
             await_approval(
                 vfs,
                 path,
@@ -268,23 +429,40 @@ pub async fn write(
                 waiting_for,
                 denied,
                 wait,
+                APPROVAL_POLL,
                 cancelled,
+                snap,
             )
-            .await
+            .await?
         }
-        result => Ok(result?),
+        result => {
+            result?;
+            AwaitOutcome::Sent
+        }
     };
-    written?;
+    if let AwaitOutcome::StillPending(mut message) = outcome {
+        if resolved_latest.is_some()
+            && let Some((_, id)) = batch_ref.split_once(':')
+        {
+            message = format!("Entry {id}: {message}");
+        }
+        return Err(WriteError::Approval(message));
+    }
     if !reports {
         return Ok(Written::Done);
     }
     // Balances are shown for the confirmed entry's chain, the one `before`
     // was read on, even when its batch spans chains.
-    let chain = batch_ref.split_once(':').map_or("", |(chain, _)| chain);
-    let before = before.unwrap_or_default();
-    Ok(sent_report(vfs, path, &sending, chain, before, report_by)
-        .await
-        .map_or(Written::Done, Written::Sent))
+    Ok(sent_report(
+        vfs,
+        path,
+        &sending,
+        chain,
+        before.unwrap_or_default(),
+        report_by,
+    )
+    .await
+    .map_or(Written::Done, Written::Sent))
 }
 
 fn is_petal(path: &VfsPath) -> bool {
@@ -317,6 +495,7 @@ fn petal_pending_action(error: &HandlerError) -> Option<String> {
     [
         "\"action_id\":\"",
         "\"operation_id\":\"",
+        "action_id=\"",
         "action_id=",
         "for action ",
     ]
@@ -418,17 +597,18 @@ fn ask_owner(error: &HandlerError, approval: Option<&PetalApproval>) -> WriteErr
     WriteError::Approval(format!("{error} .{link} {next}"))
 }
 
-/// A Petal write the owner must approve answers with an action id. The first
-/// time it answers at once, so the caller can tell the owner. The same write
-/// again waits while Bloom reports that approval live, then writes once: it is
-/// never repeated before then, since a Petal may rebuild its request on each
-/// write. A decline or expiry is reported; any other refusal is returned.
+/// A Petal write the owner must approve answers with an action id. On a first
+/// write it returns the link at once (or waits up to `grace_limit` when a
+/// headless approver is enabled); the same write again waits until `deadline`,
+/// then writes once. A decline or expiry is reported; any other refusal is
+/// returned.
 async fn petal_write_refused(
     vfs: &Vfs,
     path: &VfsPath,
     bytes: &[u8],
     error: HandlerError,
     deadline: tokio::time::Instant,
+    grace_limit: Duration,
     cancelled: Cancelled<'_>,
 ) -> Result<Written, WriteError> {
     let Some(action) = petal_pending_action(&error) else {
@@ -436,11 +616,20 @@ async fn petal_write_refused(
         return Err(error.into());
     };
     let mut approval = petal_approval(vfs, &action).await;
-    if first_petal_ask(path, bytes, &action)
-        || !approval.as_ref().is_some_and(PetalApproval::awaiting)
-    {
+    let first = first_petal_ask(path, bytes, &action);
+    if !approval.as_ref().is_some_and(PetalApproval::awaiting) {
         return Err(ask_owner(&error, approval.as_ref()));
     }
+    let now = tokio::time::Instant::now();
+    let (wait_until, poll) = if first {
+        let grace = (now + grace_limit).min(deadline);
+        if grace <= now {
+            return Err(ask_owner(&error, approval.as_ref()));
+        }
+        (grace, GRACE_APPROVAL_POLL)
+    } else {
+        (deadline, PETAL_APPROVAL_POLL)
+    };
     // A read that fails mid-wait (Broker busy, say) keeps waiting.
     while !approval.as_ref().is_some_and(PetalApproval::approved) {
         if let Some(ended) = approval.as_ref().filter(|approval| !approval.awaiting()) {
@@ -458,12 +647,15 @@ async fn petal_write_refused(
                 ended.status
             )));
         }
-        if cancelled() || tokio::time::Instant::now() + BATCH_APPROVAL_POLL >= deadline {
+        if cancelled() || tokio::time::Instant::now() + poll >= wait_until {
+            if first {
+                return Err(ask_owner(&error, approval.as_ref()));
+            }
             return Err(WriteError::Approval(format!(
                 "{error} . The owner has not approved it yet: tell them, then write the same body again; it waits for their approval, then sends."
             )));
         }
-        tokio::time::sleep(BATCH_APPROVAL_POLL).await;
+        tokio::time::sleep(poll).await;
         approval = petal_approval(vfs, &action).await.or(approval);
     }
     // Approved: write once. On first use Polymarket answers that it retired
@@ -478,7 +670,7 @@ async fn petal_write_refused(
     let again = match again {
         Ok(()) => {
             forget_petal_ask(path, bytes);
-            return Ok(Written::Done);
+            return Ok(Written::Sent("Approved by owner; write succeeded.".into()));
         }
         Err(again) => again,
     };
@@ -593,6 +785,14 @@ async fn staged_plans(vfs: &Vfs, path: &VfsPath, entries: &[String]) -> String {
     plans
 }
 
+/// A single chain's holdings snapshot and whether any token reads failed or
+/// timed out (`errors` non-empty).
+#[derive(Default)]
+struct HoldingsSnapshot {
+    items: Vec<Value>,
+    incomplete: bool,
+}
+
 /// One line per `chain:id` entry: its receipt, or where it is when it has
 /// none. The receipt is shown whole, since its fields differ by chain.
 /// Waits end at `deadline`, so the answer arrives before the caller's
@@ -602,7 +802,7 @@ async fn sent_report(
     path: &VfsPath,
     entries: &[String],
     chain: &str,
-    before: Vec<Value>,
+    before: HoldingsSnapshot,
     deadline: tokio::time::Instant,
 ) -> Option<String> {
     let [root, wallet, number, ..] = path.segments() else {
@@ -652,26 +852,35 @@ async fn sent_report(
     Some(lines.join("\n"))
 }
 
-/// The account's holdings on `chain`, from its `holdings.json`.
-async fn holdings(vfs: &Vfs, path: &VfsPath, chain: &str) -> Option<Vec<Value>> {
+/// The account's holdings on `chain` from the single-chain
+/// `chains/<chain>/holdings.json` leaf.
+async fn holdings(vfs: &Vfs, path: &VfsPath, chain: &str) -> Option<HoldingsSnapshot> {
     let [root, wallet, number, ..] = path.segments() else {
         return None;
     };
-    let path = VfsPath::parse(&format!("/{root}/{wallet}/{number}/holdings.json")).ok()?;
-    let holdings: Value = serde_json::from_slice(&vfs.read(&path).await.ok()?).ok()?;
-    Some(
-        holdings["holdings"]
-            .as_array()?
-            .iter()
-            .filter(|holding| holding["chain"] == chain)
-            .cloned()
-            .collect(),
-    )
+    let chain_path = VfsPath::parse(&format!(
+        "/{root}/{wallet}/{number}/chains/{chain}/holdings.json"
+    ))
+    .ok()?;
+    let raw = vfs.read(&chain_path).await.ok()?;
+    let doc: Value = serde_json::from_slice(&raw).ok()?;
+    let items = doc["holdings"]
+        .as_array()?
+        .iter()
+        .filter(|holding| holding["chain"] == chain)
+        .cloned()
+        .collect();
+    let incomplete = doc["errors"]
+        .as_object()
+        .is_some_and(|errors| !errors.is_empty());
+    Some(HoldingsSnapshot { items, incomplete })
 }
 
 /// Each holding as `display (+change)`, and a holding that is gone as
 /// `0 SYMBOL (-change)`. A holding without a change shows only its display.
-fn changes(before: &[Value], after: &[Value]) -> String {
+/// When either snapshot had unread tokens (`incomplete`), missing tokens are
+/// not treated as zero, so timeouts never fabricate gains or losses.
+fn changes(before: &HoldingsSnapshot, after: &HoldingsSnapshot) -> String {
     use alloy::primitives::{I256, U256};
     let raw = |h: &Value| h["raw"].as_str().and_then(|raw| raw.parse::<U256>().ok());
     // A token is its contract: two ERC-20s may share a symbol. The native
@@ -690,27 +899,31 @@ fn changes(before: &[Value], after: &[Value]) -> String {
     };
     let decimals = |h: &Value| h["decimals"].as_u64().unwrap_or(0) as u8;
     let mut shown: Vec<String> = after
+        .items
         .iter()
         .filter_map(|now| {
             let display = now["display"].as_str()?;
-            let was = before.iter().find(|was| same(was, now));
+            let was = before.items.iter().find(|was| same(was, now));
             let change = match was {
                 Some(was) => delta(raw(was), raw(now), decimals(now)),
-                None if before.is_empty() => None,
+                None if before.items.is_empty() || before.incomplete => None,
                 None => delta(None, raw(now), decimals(now)),
             };
             Some(format!("{display}{}", change.unwrap_or_default()))
         })
         .collect();
-    shown.extend(
-        before
-            .iter()
-            .filter(|was| !after.iter().any(|now| same(was, now)))
-            .filter_map(|was| {
-                let change = delta(raw(was), None, decimals(was))?;
-                Some(format!("0 {}{change}", was["symbol"].as_str()?))
-            }),
-    );
+    if !after.incomplete {
+        shown.extend(
+            before
+                .items
+                .iter()
+                .filter(|was| !after.items.iter().any(|now| same(was, now)))
+                .filter_map(|was| {
+                    let change = delta(raw(was), None, decimals(was))?;
+                    Some(format!("0 {}{change}", was["symbol"].as_str()?))
+                }),
+        );
+    }
     shown.join(", ")
 }
 
@@ -753,12 +966,83 @@ async fn write_batch_confirm(
         result => return Ok(result?),
     }
     let waiting_for = awaited.map(|(action, ..)| action);
-    await_batch(vfs, path, &named, waiting_for, wait, cancelled).await
+    match await_batch(vfs, path, &named, waiting_for, wait, cancelled, None).await? {
+        AwaitOutcome::Sent => Ok(()),
+        AwaitOutcome::StillPending(message) => Err(WriteError::Approval(message)),
+    }
+}
+
+/// Bounded pre-broadcast balance snapshot so a slow RPC never delays
+/// broadcast after approval arrives.
+async fn holdings_before(vfs: &Vfs, path: &VfsPath, chain: &str) -> Option<HoldingsSnapshot> {
+    tokio::time::timeout(BEFORE_HOLDINGS_TIMEOUT, holdings(vfs, path, chain))
+        .await
+        .ok()
+        .flatten()
+}
+
+/// Wait up to `grace` for an out-of-band approval on a freshly staged
+/// `send.tx` (single or batch) using the same `await_batch` / `await_approval`
+/// paths as an explicit confirm.
+#[allow(clippy::too_many_arguments)]
+async fn await_staged_grace(
+    vfs: &Vfs,
+    path: &VfsPath,
+    challenge: &str,
+    challenge_doc: Option<&Value>,
+    outbox: &str,
+    id: &str,
+    entries: &[String],
+    chain: &str,
+    grace: Duration,
+    cancelled: Cancelled<'_>,
+    before: &mut Option<HoldingsSnapshot>,
+) -> Result<AwaitOutcome, WriteError> {
+    if challenge.ends_with("/confirm-batch")
+        && let Ok(batch_path) = VfsPath::parse(&format!("/{challenge}"))
+    {
+        let action = challenge_doc
+            .and_then(|doc| doc["action_id"].as_str())
+            .map(str::to_owned);
+        let named = entries.join(" ");
+        return await_batch(
+            vfs,
+            &batch_path,
+            named.as_bytes(),
+            action,
+            grace,
+            cancelled,
+            Some((path, chain, before)),
+        )
+        .await;
+    }
+    if let Ok(confirm_path) = VfsPath::parse(&format!("/{outbox}/pending/{id}/confirm"))
+        && let Ok(challenge_path) = VfsPath::parse(&format!("/{challenge}"))
+    {
+        let action = challenge_doc
+            .and_then(|doc| doc["approval_id"].as_str())
+            .map(str::to_owned);
+        return await_approval(
+            vfs,
+            &confirm_path,
+            b"y",
+            &challenge_path,
+            action,
+            HandlerError::ApprovalPending(challenge.to_owned()),
+            grace,
+            GRACE_APPROVAL_POLL,
+            cancelled,
+            Some((chain, before)),
+        )
+        .await;
+    }
+    Ok(AwaitOutcome::StillPending(String::new()))
 }
 
 /// After a batch write was denied for approval: when the caller already
 /// saw that approval (`waiting_for`), repeat `bytes` until the owner
-/// approves; otherwise return the link.
+/// approves; otherwise return `StillPending`.
+#[allow(clippy::too_many_arguments)]
 async fn await_batch(
     vfs: &Vfs,
     path: &VfsPath,
@@ -766,7 +1050,8 @@ async fn await_batch(
     waiting_for: Option<String>,
     wait: Duration,
     cancelled: Cancelled<'_>,
-) -> Result<(), WriteError> {
+    mut before: Option<(&VfsPath, &str, &mut Option<HoldingsSnapshot>)>,
+) -> Result<AwaitOutcome, WriteError> {
     let deadline = tokio::time::Instant::now() + wait;
     loop {
         let (action, url, _) = awaited_batch(vfs, path).await.unwrap_or_default();
@@ -774,33 +1059,50 @@ async fn await_batch(
             || cancelled()
             || tokio::time::Instant::now() >= deadline
         {
-            return Err(WriteError::Approval(format!(
+            return Ok(AwaitOutcome::StillPending(format!(
                 "permission denied: owner approval required: {url} . Write y to confirm-batch: it waits for their approval, then sends."
             )));
+        }
+        if let Some((report_path, chain, slot)) = before.as_mut()
+            && slot.is_none()
+        {
+            **slot = holdings_before(vfs, report_path, chain).await;
         }
         // Each attempt is an audited request, so poll less often than a
         // single confirm does.
         tokio::time::sleep(BATCH_APPROVAL_POLL).await;
         match vfs.write(path, bytes).await {
             Err(HandlerError::ApprovalPending(_)) => {}
-            result => return Ok(result?),
+            result => {
+                result?;
+                return Ok(AwaitOutcome::Sent);
+            }
         }
     }
 }
 
-async fn approval_id(vfs: &Vfs, challenge_path: &VfsPath) -> Option<String> {
-    let raw = vfs.read(challenge_path).await.ok()?;
-    let challenge: Value = serde_json::from_slice(&raw).ok()?;
-    challenge["approval_id"].as_str().map(str::to_owned)
+/// The current challenge's `approval_id` and whether its state is explicitly
+/// awaiting the owner (not yet active).
+async fn approval_state(vfs: &Vfs, challenge_path: &VfsPath) -> (Option<String>, bool) {
+    let Ok(raw) = vfs.read(challenge_path).await else {
+        return (None, false);
+    };
+    let Ok(challenge) = serde_json::from_slice::<Value>(&raw) else {
+        return (None, false);
+    };
+    let id = challenge["approval_id"].as_str().map(str::to_owned);
+    let awaiting = challenge["state"].as_str() == Some("awaiting_ceremony");
+    (id, awaiting)
 }
 
-/// A confirm denied for owner approval returns the ceremony link at once
-/// when the approval is new to the caller. A confirm made after the
-/// caller already saw that approval waits, outside every VFS lock, for
-/// Broker to report it active, then repeats the same write. That retry is
-/// the ordinary confirm path: it re-verifies the approval with Broker and
-/// signs at most once under the entry's dispatch marker. Waiting never
-/// starts a ceremony or restages anything.
+/// A confirm denied for owner approval returns `StillPending` with the
+/// ceremony link at once when the approval is new to the caller. A confirm
+/// made after the caller already saw that approval (or during an opted-in
+/// headless grace wait) waits, outside every VFS lock, for Broker to report
+/// it active, then repeats the same write. That retry is the ordinary confirm
+/// path: it re-verifies the approval with Broker and signs at most once under
+/// the entry's dispatch marker. Waiting never starts a ceremony or restages
+/// anything.
 #[allow(clippy::too_many_arguments)] // the write, its challenge and the wait's limits
 async fn await_approval(
     vfs: &Vfs,
@@ -810,8 +1112,10 @@ async fn await_approval(
     waiting_for: Option<String>,
     denied: HandlerError,
     wait: Duration,
+    poll: Duration,
     cancelled: Cancelled<'_>,
-) -> Result<(), WriteError> {
+    mut before: Option<(&str, &mut Option<HoldingsSnapshot>)>,
+) -> Result<AwaitOutcome, WriteError> {
     let deadline = tokio::time::Instant::now() + wait;
     let challenge_file = challenge_path.to_string_path();
     let mut retried_active = false;
@@ -825,9 +1129,10 @@ async fn await_approval(
                 return Err(denied.into());
             }
             if sent_elsewhere(vfs, path).await {
-                return Ok(());
+                return Ok(AwaitOutcome::Sent);
             }
-            return write_or_sent(vfs, path, bytes).await;
+            write_or_sent(vfs, path, bytes).await?;
+            return Ok(AwaitOutcome::Sent);
         };
         let challenge: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
         let url = challenge["ceremony_url"].as_str().unwrap_or_default();
@@ -848,20 +1153,29 @@ async fn await_approval(
         match challenge["state"].as_str().unwrap_or("unknown") {
             "active" if retried_active => {
                 if sent_elsewhere(vfs, path).await {
-                    return Ok(());
+                    return Ok(AwaitOutcome::Sent);
                 }
                 return Err(HandlerError::PermissionDenied.into());
             }
             "active" => {
                 retried_active = true;
+                // Snapshot balances with a short cap if not already captured during the wait.
+                if let Some((chain, slot)) = before.as_mut()
+                    && slot.is_none()
+                {
+                    **slot = holdings_before(vfs, path, chain).await;
+                }
                 match vfs.write(path, bytes).await {
                     Err(HandlerError::PermissionDenied | HandlerError::ApprovalPending(_)) => {
                         continue;
                     }
                     // The write waited on the entry lock while the other
                     // confirm signed, then found the entry in sent/.
-                    Err(_) if sent_elsewhere(vfs, path).await => return Ok(()),
-                    result => return Ok(result?),
+                    Err(_) if sent_elsewhere(vfs, path).await => return Ok(AwaitOutcome::Sent),
+                    result => {
+                        result?;
+                        return Ok(AwaitOutcome::Sent);
+                    }
                 }
             }
             // Used while the entry is still pending: another confirm may
@@ -869,14 +1183,17 @@ async fn await_approval(
             // then reports where the entry went.
             "exhausted" => {
                 return match vfs.write(path, bytes).await {
-                    Err(_) if sent_elsewhere(vfs, path).await => Ok(()),
+                    Err(_) if sent_elsewhere(vfs, path).await => Ok(AwaitOutcome::Sent),
                     Err(HandlerError::PermissionDenied | HandlerError::ApprovalPending(_)) => {
                         let next = challenge["next"].as_str().unwrap_or_default();
                         Err(WriteError::Approval(format!(
                             "permission denied: owner approval exhausted. {next} Details: {challenge_file}"
                         )))
                     }
-                    result => Ok(result?),
+                    result => {
+                        result?;
+                        Ok(AwaitOutcome::Sent)
+                    }
                 };
             }
             "awaiting_ceremony" | "unknown" => retried_active = false,
@@ -895,12 +1212,19 @@ async fn await_approval(
             } else {
                 url.to_owned()
             };
-            return Err(WriteError::Approval(format!(
+            return Ok(AwaitOutcome::StillPending(format!(
                 "permission denied: owner approval required: {link} . Write confirm again: it waits for their approval, then sends."
             )));
         }
+        // Take the pre-broadcast snapshot while waiting for the owner, so
+        // broadcast runs immediately once approval arrives.
+        if let Some((chain, slot)) = before.as_mut()
+            && slot.is_none()
+        {
+            **slot = holdings_before(vfs, path, chain).await;
+        }
         first = false;
-        tokio::time::sleep(APPROVAL_POLL).await;
+        tokio::time::sleep(poll).await;
     }
 }
 
@@ -973,6 +1297,7 @@ async fn write_policy(
     path: &VfsPath,
     bytes: &[u8],
     wait: Duration,
+    grace_limit: Duration,
     cancelled: Cancelled<'_>,
 ) -> Result<(), WriteError> {
     const WAITING: &str = "awaiting_custody";
@@ -1000,10 +1325,15 @@ async fn write_policy(
     let Some(asked) = asked.filter(|update| update["status"] == WAITING) else {
         return Err(denied.into());
     };
-    if waiting_before.as_ref() == Some(&asked["action_id"]) {
-        let deadline = tokio::time::Instant::now() + wait;
+    let (effective_wait, poll) = if waiting_before.as_ref() == Some(&asked["action_id"]) {
+        (wait, APPROVAL_POLL)
+    } else {
+        (grace_limit.min(wait), GRACE_APPROVAL_POLL)
+    };
+    if !effective_wait.is_zero() {
+        let deadline = tokio::time::Instant::now() + effective_wait;
         while tokio::time::Instant::now() < deadline && !cancelled() {
-            tokio::time::sleep(APPROVAL_POLL).await;
+            tokio::time::sleep(poll).await;
             let Some(now) = update().await else {
                 continue;
             };
@@ -1102,7 +1432,7 @@ mod tests {
                     br#"{"outcome":"success","tx_hash":"0xaa","block_number":7,"revert_reason":null}"#.to_vec()
                 }
                 "/w/0/chains/base/outbox/sent/tx-2/tx_hash" => b"0xbb\n".to_vec(),
-                "/w/0/holdings.json" => br#"{"holdings":[{"chain":"base","display":"1.5 ETH"},{"chain":"arc","display":"9 USDC"},{"chain":"base","display":"20 USDC"}]}"#.to_vec(),
+                "/w/0/chains/base/holdings.json" => br#"{"holdings":[{"chain":"base","display":"1.5 ETH"},{"chain":"arc","display":"9 USDC"},{"chain":"base","display":"20 USDC"}]}"#.to_vec(),
                 other => return Err(HandlerError::not_found(other)),
             })
         }
@@ -1150,13 +1480,27 @@ mod tests {
             h("WETH", 18, "1", "0.000000000000000001 WETH"),
             h("DAI", 18, "1000000000000000000", "1 DAI"),
         ];
+        let snap = |items: &[Value], incomplete| HoldingsSnapshot {
+            items: items.to_vec(),
+            incomplete,
+        };
         assert_eq!(
-            changes(&before, &after),
+            changes(&snap(&before, false), &snap(&after, false)),
             "1.5 ETH (-0.5), 51144.0333 USDC (+1144.0333), 0.000000000000000001 WETH, 1 DAI (+1)"
         );
         assert_eq!(
-            changes(&after[..2], &after[..1]),
+            changes(&snap(&after[..2], false), &snap(&after[..1], false)),
             "1.5 ETH, 0 USDC (-51144.0333)"
+        );
+        // An incomplete post-send snapshot (timeout/error) must not report unread tokens as losses.
+        assert_eq!(
+            changes(&snap(&after[..2], false), &snap(&after[..1], true)),
+            "1.5 ETH"
+        );
+        // An incomplete pre-send snapshot must not report unread tokens as gains.
+        assert_eq!(
+            changes(&snap(&after[..1], true), &snap(&after[..2], false)),
+            "1.5 ETH, 51144.0333 USDC"
         );
     }
 
@@ -1190,9 +1534,16 @@ mod tests {
         let entries = ["base:tx-1".to_owned(), "base:tx-2".to_owned()];
         let started = tokio::time::Instant::now();
         let deadline = started + APPROVAL_POLL * 2;
-        let report = sent_report(&vfs, &path, &entries, "base", Vec::new(), deadline)
-            .await
-            .unwrap();
+        let report = sent_report(
+            &vfs,
+            &path,
+            &entries,
+            "base",
+            HoldingsSnapshot::default(),
+            deadline,
+        )
+        .await
+        .unwrap();
         assert!(
             started.elapsed() < APPROVAL_POLL * 4,
             "{:?}",
@@ -1234,9 +1585,16 @@ mod tests {
             VfsPath::parse("/wallets/w/0/chains/solana/outbox/pending/tx-1/confirm").unwrap();
         let entries = ["solana:tx-1".to_owned()];
         let deadline = tokio::time::Instant::now() + APPROVAL_POLL * 2;
-        let report = sent_report(&vfs, &path, &entries, "solana", Vec::new(), deadline)
-            .await
-            .unwrap();
+        let report = sent_report(
+            &vfs,
+            &path,
+            &entries,
+            "solana",
+            HoldingsSnapshot::default(),
+            deadline,
+        )
+        .await
+        .unwrap();
         assert!(
             report.starts_with("tx-1: broadcast tx 5sig; receipt not recorded yet"),
             "{report}"
@@ -1376,13 +1734,15 @@ mod tests {
             async move { write(&vfs, &path, body, wait, &|| false, true).await }
         };
         let asks_at_once = |vfs: &Vfs, body: &'static [u8], says: &'static str| {
-            let asked = ask(vfs, body);
+            let (vfs, path) = (vfs.clone(), path.clone());
             async move {
                 let started = tokio::time::Instant::now();
-                let Err(WriteError::Approval(message)) = asked.await else {
-                    panic!("an unapproved Petal write must ask the owner");
+                let Err(WriteError::Approval(message)) =
+                    write(&vfs, &path, body, wait, &|| false, true).await
+                else {
+                    panic!("an unapproved Petal write must return an approval error");
                 };
-                assert!(started.elapsed() < BATCH_APPROVAL_POLL, "{message}");
+                assert!(started.elapsed() < PETAL_APPROVAL_POLL, "{message}");
                 assert!(message.contains(says), "{message}");
                 message
             }
@@ -1398,7 +1758,7 @@ mod tests {
             )],
         );
         asks_at_once(&vfs, b"1", "Owner approval link: http://localhost/c/a1").await;
-        assert_eq!(ask(&vfs, b"1").await.ok(), Some(Written::Done));
+        assert!(matches!(ask(&vfs, b"1").await, Ok(Written::Sent(_))));
         assert_eq!(petal.writes.load(std::sync::atomic::Ordering::SeqCst), 3);
 
         // A decline is reported, and the next write asks again at once.
@@ -1489,6 +1849,13 @@ mod tests {
                 "APPROVAL_PENDING action_id=act_1 ceremony_url=http://localhost/c/1".into()
             )),
             Some("act_1".into())
+        );
+        assert_eq!(
+            action(HandlerError::Backend(
+                "APPROVAL_PENDING action_id=\"act_quoted\" ceremony_url=http://localhost/c/1"
+                    .into()
+            )),
+            Some("act_quoted".into())
         );
         assert_eq!(
             action(HandlerError::Denied(
@@ -1651,8 +2018,18 @@ mod tests {
         let h = |address: &str, raw: &str, display: &str| serde_json::json!({"asset": "erc20", "address": address, "symbol": "USDC", "decimals": 6, "raw": raw, "display": display});
         let before = [h("0xA", "1000000", "1 USDC"), h("0xB", "5000000", "5 USDC")];
         let after = [h("0xA", "3000000", "3 USDC"), h("0xB", "5000000", "5 USDC")];
-        assert_eq!(changes(&before, &after), "3 USDC (+2), 5 USDC");
-        assert_eq!(changes(&before, &after[..1]), "3 USDC (+2), 0 USDC (-5)");
+        let snap = |items: &[Value]| HoldingsSnapshot {
+            items: items.to_vec(),
+            incomplete: false,
+        };
+        assert_eq!(
+            changes(&snap(&before), &snap(&after)),
+            "3 USDC (+2), 5 USDC"
+        );
+        assert_eq!(
+            changes(&snap(&before), &snap(&after[..1])),
+            "3 USDC (+2), 0 USDC (-5)"
+        );
     }
 
     /// The first policy write answers with the link at once; the repeat
@@ -1686,5 +2063,211 @@ mod tests {
         );
         assert!(started.elapsed() >= APPROVAL_POLL);
         assert_eq!(wallet.installed.load(Ordering::SeqCst), 1);
+
+        // First write with opt-in grace wait installs immediately when approved quickly.
+        let fast_wallet = Arc::new(PolicyUpdate::default());
+        let fast_vfs = Vfs::builder().mount("wallets", fast_wallet.clone()).build();
+        let fast_owner = fast_wallet.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(APPROVAL_POLL).await;
+            fast_owner.approved.store(true, Ordering::SeqCst);
+        });
+        assert!(
+            write_with_grace(
+                &fast_vfs,
+                &path,
+                b"{}",
+                wait,
+                Duration::from_secs(3),
+                &|| false,
+                true,
+            )
+            .await
+            .is_ok()
+        );
+        assert_eq!(fast_wallet.installed.load(Ordering::SeqCst), 1);
+    }
+
+    /// Within the opt-in `send.tx` grace wait, a post-approval broadcast error
+    /// or an owner decline must propagate instead of returning `ApprovalPending`.
+    #[tokio::test]
+    async fn send_tx_grace_wait_propagates_broadcast_error_and_decline() {
+        struct GraceOutbox {
+            state: &'static str,
+            confirm_err: Option<&'static str>,
+        }
+        #[async_trait::async_trait]
+        impl Handler for GraceOutbox {
+            async fn lookup(&self, p: &VfsPath) -> Result<Entry, HandlerError> {
+                if p.to_string_path().contains("/sent/") {
+                    return Err(HandlerError::not_found(p.to_string_path()));
+                }
+                Ok(Entry::file(p.segments().last().unwrap()))
+            }
+            async fn read(&self, p: &VfsPath) -> Result<Vec<u8>, HandlerError> {
+                match p.to_string_path().as_str() {
+                    "/w/0/chains/base/outbox/pending/tx-1/approval_challenge.json" => Ok(format!(
+                        r#"{{"approval_id":"ap-1","state":"{}","ceremony_url":"http://localhost/c/1","next":"retry"}}"#,
+                        self.state
+                    )
+                    .into_bytes()),
+                    other => Err(HandlerError::not_found(other)),
+                }
+            }
+            async fn write(&self, p: &VfsPath, _data: &[u8]) -> Result<(), HandlerError> {
+                if p.segments().last().is_some_and(|leaf| leaf == "send.tx") {
+                    return Err(HandlerError::ApprovalPending(
+                        "wallets/w/0/chains/base/outbox/pending/tx-1/approval_challenge.json"
+                            .into(),
+                    ));
+                }
+                if let Some(msg) = self.confirm_err {
+                    return Err(HandlerError::Backend(msg.into()));
+                }
+                Ok(())
+            }
+        }
+
+        let path = VfsPath::parse("/wallets/w/0/chains/base/outbox/send.tx").unwrap();
+        let wait = Duration::from_secs(50);
+
+        // Approved within grace, then broadcast fails: must return Backend error.
+        let vfs = Vfs::builder()
+            .mount(
+                "wallets",
+                Arc::new(GraceOutbox {
+                    state: "active",
+                    confirm_err: Some("broadcast failed"),
+                }),
+            )
+            .build();
+        let err = write_with_grace(
+            &vfs,
+            &path,
+            b"send 1 ETH to 0xabc",
+            wait,
+            Duration::from_secs(3),
+            &|| false,
+            true,
+        )
+        .await;
+        assert!(
+            matches!(err, Err(WriteError::Handler(HandlerError::Backend(ref m))) if m == "broadcast failed"),
+            "expected broadcast failure, got {err:?}"
+        );
+
+        // Declined within grace: must return Approval error naming declined, not ApprovalPending.
+        let vfs = Vfs::builder()
+            .mount(
+                "wallets",
+                Arc::new(GraceOutbox {
+                    state: "declined",
+                    confirm_err: None,
+                }),
+            )
+            .build();
+        let err = write_with_grace(
+            &vfs,
+            &path,
+            b"send 1 ETH to 0xabc",
+            wait,
+            Duration::from_secs(3),
+            &|| false,
+            true,
+        )
+        .await;
+        assert!(
+            matches!(err, Err(WriteError::Approval(ref m)) if m.contains("declined")),
+            "expected declined error, got {err:?}"
+        );
+    }
+
+    /// A `latest/confirm` denial names the resolved pending entry id so the
+    /// caller knows which entry was targeted, and an `unknown` challenge state
+    /// still snapshots balances before broadcast.
+    #[tokio::test]
+    async fn latest_confirm_names_resolved_entry_and_unknown_state_keeps_deltas() {
+        struct LatestOutbox {
+            state: &'static str,
+            confirm_ok: bool,
+            reads: AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl Handler for LatestOutbox {
+            async fn lookup(&self, p: &VfsPath) -> Result<Entry, HandlerError> {
+                match p.to_string_path().as_str() {
+                    "/w/0/chains/base/outbox/latest" => {
+                        Ok(Entry::symlink("latest", "pending/tx-7"))
+                    }
+                    _ => Ok(Entry::file(p.segments().last().unwrap())),
+                }
+            }
+            async fn read(&self, p: &VfsPath) -> Result<Vec<u8>, HandlerError> {
+                match p.to_string_path().as_str() {
+                    "/w/0/chains/base/outbox/pending/tx-7/approval_challenge.json" => Ok(format!(
+                        r#"{{"approval_id":"ap-7","state":"{}","ceremony_url":"http://localhost/c/7"}}"#,
+                        self.state
+                    )
+                    .into_bytes()),
+                    "/w/0/chains/base/outbox/sent/tx-7/receipt.json" => {
+                        Ok(br#"{"status":"0x1"}"#.to_vec())
+                    }
+                    "/w/0/chains/base/holdings.json" => {
+                        let n = self.reads.fetch_add(1, Ordering::SeqCst);
+                        let raw = if n == 0 { "2000000" } else { "1000000" };
+                        let disp = if n == 0 { "2 USDC" } else { "1 USDC" };
+                        Ok(format!(
+                            r#"{{"holdings":[{{"chain":"base","asset":"erc20","address":"0xA","symbol":"USDC","decimals":6,"raw":"{raw}","display":"{disp}"}}],"errors":{{}}}}"#
+                        )
+                        .into_bytes())
+                    }
+                    other => Err(HandlerError::not_found(other)),
+                }
+            }
+            async fn write(&self, _p: &VfsPath, _data: &[u8]) -> Result<(), HandlerError> {
+                if self.confirm_ok {
+                    Ok(())
+                } else {
+                    Err(HandlerError::PermissionDenied)
+                }
+            }
+        }
+
+        let path = VfsPath::parse("/wallets/w/0/chains/base/outbox/latest/confirm").unwrap();
+        let vfs = Vfs::builder()
+            .mount(
+                "wallets",
+                Arc::new(LatestOutbox {
+                    state: "awaiting_ceremony",
+                    confirm_ok: false,
+                    reads: AtomicUsize::new(0),
+                }),
+            )
+            .build();
+        let Err(WriteError::Approval(msg)) =
+            write(&vfs, &path, b"y", Duration::ZERO, &|| false, true).await
+        else {
+            panic!("expected approval pending error");
+        };
+        assert!(msg.starts_with("Entry tx-7: "), "{msg}");
+
+        // Unknown challenge state: first write succeeds and still reports balance delta.
+        let vfs = Vfs::builder()
+            .mount(
+                "wallets",
+                Arc::new(LatestOutbox {
+                    state: "unknown",
+                    confirm_ok: true,
+                    reads: AtomicUsize::new(0),
+                }),
+            )
+            .build();
+        let Ok(Written::Sent(report)) =
+            write(&vfs, &path, b"y", Duration::from_secs(5), &|| false, true).await
+        else {
+            panic!("expected sent report");
+        };
+        assert!(report.contains("tx-7:"), "{report}");
+        assert!(report.contains("1 USDC (-1)"), "{report}");
     }
 }
