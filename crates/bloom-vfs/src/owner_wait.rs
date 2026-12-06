@@ -814,11 +814,12 @@ async fn petal_completed_output(vfs: &Vfs, path: &VfsPath) -> Written {
     }
 }
 
-/// If `path` ends with `drafts/<id>/submit`, read sibling `receipts/<id>/receipt.json`.
+/// If `path` ends with `drafts/<id>/post` or `drafts/<id>/submit`, read sibling
+/// `receipts/<id>/receipt.json`.
 async fn petal_submit_receipt(vfs: &Vfs, path: &VfsPath) -> Option<String> {
     let segs = path.segments();
     let n = segs.len();
-    if n < 4 || segs[n - 3] != "drafts" || segs[n - 1] != "submit" {
+    if n < 4 || segs[n - 3] != "drafts" || !matches!(segs[n - 1].as_str(), "post" | "submit") {
         return None;
     }
     let id = &segs[n - 2];
@@ -2522,7 +2523,8 @@ mod tests {
             }
             async fn write(&self, path: &VfsPath, _data: &[u8]) -> Result<(), HandlerError> {
                 match path.to_string_path().as_str() {
-                    "/polymarket/trade/main/0/drafts/0001/submit" => Ok(()),
+                    "/polymarket/trade/main/0/drafts/0001/post"
+                    | "/polymarket/trade/main/0/drafts/0001/submit" => Ok(()),
                     other => Err(HandlerError::not_found(other)),
                 }
             }
@@ -2531,12 +2533,16 @@ mod tests {
         let vfs = Vfs::builder()
             .mount("petals", Arc::new(SubmitPetal))
             .build();
-        let path = VfsPath::parse("/petals/polymarket/trade/main/0/drafts/0001/submit").unwrap();
-        let Ok(Written::Sent(report)) =
-            write(&vfs, &path, b"{\"submit\":true}", Duration::ZERO, &|| false, true).await
-        else {
-            panic!("draft submit must return sibling receipt.json when present");
-        };
-        assert!(report.contains("\"status\":\"filled\""), "{report}");
+        for leaf in ["post", "submit"] {
+            let path =
+                VfsPath::parse(&format!("/petals/polymarket/trade/main/0/drafts/0001/{leaf}"))
+                    .unwrap();
+            let Ok(Written::Sent(report)) =
+                write(&vfs, &path, b"{\"post\":true}", Duration::ZERO, &|| false, true).await
+            else {
+                panic!("draft {leaf} must return sibling receipt.json when present");
+            };
+            assert!(report.contains("\"status\":\"filled\""), "{report}");
+        }
     }
 }
