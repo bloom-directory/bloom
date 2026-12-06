@@ -912,7 +912,8 @@ impl WalletsHandler {
         Ok(read)
     }
 
-    /// Fence batch confirmation to the selected account, as single-item controls do.
+    /// Fence batch confirmation to the selected account, as single-item
+    /// controls do, and refuse an entry its Petal must confirm.
     pub async fn require_outbox_account(
         &self,
         wallet: &str,
@@ -933,7 +934,7 @@ impl WalletsHandler {
                 "account {number}/outbox/{id}"
             )));
         }
-        Ok(())
+        self.require_direct_confirm_allowed(wallet, number, chain, id)
     }
 
     pub(super) async fn lookup_account(
@@ -1646,6 +1647,27 @@ impl WalletsHandler {
                 let mut file = open_regular_outbox_artifact(&entry.dir, fname)?;
                 let mut bytes = Vec::new();
                 std::io::Read::read_to_end(&mut file, &mut bytes)?;
+                // The stored plan says to write this entry's `confirm`, which
+                // refuses an entry its Petal must confirm.
+                let petal = (fname == "plan.md")
+                    .then(|| self.confirming_petal(&entry))
+                    .flatten();
+                if let Some((petal, can_confirm)) = &petal {
+                    let section = b"\n## Confirm\n";
+                    if let Some(at) = bytes.windows(section.len()).position(|w| w == section) {
+                        bytes.truncate(at + 1);
+                    }
+                    let control = format!(
+                        "wallets/{wallet}/{number}/chains/{chain}/outbox/pending/{id}/confirm"
+                    );
+                    bytes.extend_from_slice(
+                        format!(
+                            "\n## Confirm\n\n{}\n",
+                            crate::handlers::outbox::confirm_through(petal, *can_confirm, &control)
+                        )
+                        .as_bytes(),
+                    );
+                }
                 // A write can only fail with an error code on a mount, so the
                 // plan says where the owner approves once they were asked.
                 let mut link = None;
@@ -1684,11 +1706,18 @@ impl WalletsHandler {
                         .as_bytes(),
                     );
                 } else if let Some(link) = link {
+                    let retry = match &petal {
+                        Some((petal, _)) => format!(
+                            "Once they have approved, confirm again {}.",
+                            crate::handlers::outbox::through_staging_petal(petal)
+                        ),
+                        None => {
+                            "Write `y` to `confirm` again: it sends once they have approved.".into()
+                        }
+                    };
                     bytes.extend_from_slice(
-                        format!(
-                            "\n## Approval\n\nThe owner was asked: {link}\nWrite `y` to `confirm` again: it sends once they have approved.\n"
-                        )
-                        .as_bytes(),
+                        format!("\n## Approval\n\nThe owner was asked: {link}\n{retry}\n")
+                            .as_bytes(),
                     );
                 }
                 Ok(bytes)
@@ -2824,7 +2853,7 @@ fn evm_approval_challenge(
     entry: &bloom_tx::outbox::OutboxEntry,
     signing: &serde_json::Value,
     outbox: &str,
-    installed: &dyn Fn(&str) -> Option<String>,
+    installed: &dyn Fn(&str) -> Option<(String, bool)>,
 ) -> Result<serde_json::Value, HandlerError> {
     use sha2::Digest as _;
     let mut staged = entry.staged.clone();
@@ -3331,7 +3360,7 @@ mod tests {
             })),
         );
         let signing = serde_json::json!({ "action_id": "42161:buy:confirm" });
-        let installed = |petal: &str| (petal == "pendle").then(|| "ab".repeat(32));
+        let installed = |petal: &str| (petal == "pendle").then(|| ("ab".repeat(32), true));
         let mut challenge = evm_approval_challenge(&petal, &signing, root, &installed).unwrap();
         assert!(challenge.get("retry_path").is_none(), "{challenge}");
         assert!(challenge.get("retry_body").is_none(), "{challenge}");
@@ -3352,9 +3381,9 @@ mod tests {
                 "petal_version": "v1-package"
             })),
         );
-        let upgraded = |_: &str| Some("cd".repeat(32));
+        let upgraded = |_: &str| Some(("cd".repeat(32), true));
         for (entry, installed) in [
-            (&petal, &upgraded as &dyn Fn(&str) -> Option<String>),
+            (&petal, &upgraded as &dyn Fn(&str) -> Option<(String, bool)>),
             (&legacy, &installed),
         ] {
             let mut challenge = evm_approval_challenge(entry, &signing, root, installed).unwrap();
@@ -3367,17 +3396,29 @@ mod tests {
             );
         }
 
-        // An entry staged directly through the wallet outbox keeps its control.
+        // An entry staged directly through the wallet outbox keeps its
+        // control, and so does one a Petal staged but does not confirm.
         let direct = staged("send", None);
-        let signing = serde_json::json!({ "action_id": "42161:send:confirm" });
-        let mut challenge = evm_approval_challenge(&direct, &signing, root, &|_| None).unwrap();
-        assert_eq!(
-            challenge["retry_path"],
-            format!("{root}/pending/send/confirm")
+        let safe = staged(
+            "deploy",
+            Some(serde_json::json!({
+                "petal_id": "petal:safe", "petal_digest": "ef".repeat(32),
+                "petal_version": "v1-package", "route_id": "r000001"
+            })),
         );
-        assert!(challenge.get("staged_by").is_none());
-        let next = active(&mut challenge);
-        assert!(next.contains("write retry_body to retry_path"), "{next}");
+        let stages_only = |petal: &str| (petal == "safe").then(|| ("ef".repeat(32), false));
+        for (entry, id) in [(&direct, "send"), (&safe, "deploy")] {
+            let signing = serde_json::json!({ "action_id": format!("42161:{id}:confirm") });
+            let mut challenge =
+                evm_approval_challenge(entry, &signing, root, &stages_only).unwrap();
+            assert_eq!(
+                challenge["retry_path"],
+                format!("{root}/pending/{id}/confirm")
+            );
+            assert!(challenge.get("staged_by").is_none(), "{challenge}");
+            let next = active(&mut challenge);
+            assert!(next.contains("write retry_body to retry_path"), "{next}");
+        }
     }
 
     #[test]

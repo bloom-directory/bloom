@@ -445,8 +445,16 @@ async fn petal_write_refused(
     while !approval.as_ref().is_some_and(PetalApproval::approved) {
         if let Some(ended) = approval.as_ref().filter(|approval| !approval.awaiting()) {
             forget_petal_ask(path, bytes);
+            let detail = match ended.status.as_str() {
+                "cancelled" | "expired" | "revoked" | "failed" => {
+                    "the owner declined it, or it ended. Tell the owner; write the same body again only if they want to retry, which asks them again."
+                }
+                _ => {
+                    "its outcome is unknown (it may already have been used). Read the result before asking the owner again."
+                }
+            };
             return Err(WriteError::Approval(format!(
-                "{error} . That approval is {}: the owner declined it, or it ended. Tell the owner; write the same body again only if they want to retry, which asks them again.",
+                "{error} . That approval is {}: {detail}",
                 ended.status
             )));
         }
@@ -766,10 +774,8 @@ async fn await_batch(
             || cancelled()
             || tokio::time::Instant::now() >= deadline
         {
-            let confirm = path.to_string_path();
-            let confirm = confirm.trim_start_matches('/');
             return Err(WriteError::Approval(format!(
-                "permission denied: owner approval required: {url} . Write y to {confirm}: it waits for their approval, then sends."
+                "permission denied: owner approval required: {url} . Write y to confirm-batch: it waits for their approval, then sends."
             )));
         }
         // Each attempt is an audited request, so poll less often than a
@@ -873,9 +879,6 @@ async fn await_approval(
                     result => Ok(result?),
                 };
             }
-            // A decline: the write reports it and discards a staged entry,
-            // so the caller is never invited to ask again for a dead one.
-            "cancelled" => return Ok(vfs.write(path, bytes).await?),
             "awaiting_ceremony" | "unknown" => retried_active = false,
             state => {
                 let next = challenge["next"].as_str().unwrap_or_default();
