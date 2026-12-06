@@ -5821,17 +5821,10 @@ fn decode_data(s: &str) -> Result<Bytes, TxEngineError> {
     Ok(Bytes::from(v))
 }
 
-fn looks_like_right_padded_address(b: &[u8]) -> bool {
-    b.len() == 32
-        && b[20..].iter().all(|&x| x == 0)
-        && b[..12].iter().any(|&x| x != 0)
-        && b[12..20].iter().any(|&x| x != 0)
-        && !b.iter().all(|&x| x == 0 || x.is_ascii_graphic() || x == b' ')
-}
-
 /// Guard against `cast to-bytes32 <address>` (which right-pads with 12 zero
 /// bytes) when raw calldata invokes Circle CCTP `depositForBurn*`.
 fn reject_right_padded_cctp_recipient(bytes: &[u8]) -> Result<(), TxEngineError> {
+    use bloom_tools::abi::looks_like_right_padded_address;
     const DEPOSIT_FOR_BURN: [u8; 4] = [0x6f, 0xd3, 0x50, 0x4e];
     const DEPOSIT_FOR_BURN_WITH_CALLER: [u8; 4] = [0xf8, 0x56, 0xdd, 0xb6];
     const DEPOSIT_FOR_BURN_V2: [u8; 4] = [0x8e, 0x02, 0x50, 0xee];

@@ -3758,10 +3758,6 @@ impl ipc::BatchConfirmationService for CanonicalBatchConfirmation {
                     | bloom_vfs::HandlerError::Denied(message) => {
                         bloom_tx::tx_engine::BatchConfirmError::Refused(message)
                     }
-                    bloom_vfs::HandlerError::OperationNotPermitted
-                    | bloom_vfs::HandlerError::PermissionDenied => {
-                        bloom_tx::tx_engine::BatchConfirmError::Refused(error.to_string())
-                    }
                     other => bloom_tx::tx_engine::BatchConfirmError::Failed(other.to_string()),
                 };
                 self.wallets

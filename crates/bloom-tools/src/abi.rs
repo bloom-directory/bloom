@@ -134,6 +134,19 @@ fn split_tuple(s: &str) -> Result<Vec<String>, ToolsError> {
     Ok(out)
 }
 
+/// True when a 32-byte word looks like a 20-byte EVM address right-padded with
+/// 12 zero bytes (for example from `cast --to-bytes32`), rather than a flag,
+/// `bytes4` id, or right-padded short ASCII string (`bytes32("ETH-A")`).
+pub fn looks_like_right_padded_address(b: &[u8]) -> bool {
+    b.len() == 32
+        && b[20..].iter().all(|&x| x == 0)
+        && b[..12].iter().any(|&x| x != 0)
+        && b[12..20].iter().any(|&x| x != 0)
+        && !b
+            .iter()
+            .all(|&x| x == 0 || x.is_ascii_graphic() || x == b' ')
+}
+
 pub fn json_to_sol(ty: &DynSolType, v: &serde_json::Value) -> Result<DynSolValue, String> {
     use serde_json::Value;
     match ty {
@@ -164,15 +177,7 @@ pub fn json_to_sol(ty: &DynSolType, v: &serde_json::Value) -> Result<DynSolValue
                 arr[12..32].copy_from_slice(&b);
                 return Ok(DynSolValue::FixedBytes(arr.into(), 32));
             }
-            if *n == 32
-                && b.len() == 32
-                && b[20..].iter().all(|&x| x == 0)
-                && b[..12].iter().any(|&x| x != 0)
-                // A flag or `bytes4` id has no non-zero byte where an address ends.
-                && b[12..20].iter().any(|&x| x != 0)
-                // A right-padded short string (`bytes32("ETH-A")`) is not an address.
-                && !b.iter().all(|&x| x == 0 || x.is_ascii_graphic() || x == b' ')
-            {
+            if *n == 32 && looks_like_right_padded_address(&b) {
                 return Err(
                     "bytes32 looks like a right-padded 20-byte address (12 trailing zero bytes, e.g. from `cast --to-bytes32`). If this parameter is an address, pass the 20-byte 0x address: it is left-padded. If you mean this exact right-aligned value (a conduit key or salt, say), send the calldata with `kind: raw`"
                         .into(),
