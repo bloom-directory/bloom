@@ -15,7 +15,17 @@ use crate::{Handler, HandlerError, Vfs, VfsPath};
 pub type Cancelled<'a> = &'a (dyn Fn() -> bool + Send + Sync);
 
 /// Opens a ceremony URL in the owner's browser; returns `true` when launched.
-pub type BrowserOpener<'a> = &'a (dyn Fn(&str) -> bool + Send + Sync);
+pub type BrowserOpener = std::sync::Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+async fn try_open_browser(opener: Option<&BrowserOpener>, url: &str) -> bool {
+    let Some(open) = opener.cloned() else {
+        return false;
+    };
+    let url = url.to_owned();
+    tokio::task::spawn_blocking(move || open(&url))
+        .await
+        .unwrap_or(false)
+}
 
 /// How long a `bloom vfs` or MCP confirm waits for the owner's approval before it returns.
 /// It stays under the 60 s request timeout common MCP clients default to.
@@ -39,7 +49,18 @@ fn spawn_browser_opener(cmd: &str, url: &str) -> bool {
     else {
         return false;
     };
-    // Reap in the background without blocking the caller's tokio worker thread.
+    // Give the launcher a brief window to report an immediate failure (e.g.
+    // stale DISPLAY or headless macOS) so the ceremony link is not withheld
+    // for the full approval wait. Called via `spawn_blocking` so it never
+    // blocks a tokio worker thread.
+    for _ in 0..8 {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+            Err(_) => return false,
+        }
+    }
+    // Still running (e.g. cold-starting a browser): reap in the background.
     let _ = std::thread::Builder::new()
         .name("bloom-browser-reaper".into())
         .spawn(move || {
@@ -157,10 +178,12 @@ async fn sent_elsewhere(vfs: &Vfs, confirm: &VfsPath) -> bool {
     }
 }
 
-/// Repeat the confirm; an entry that reached `sent/` meanwhile is the send.
+/// Repeat the confirm; an entry that moved to `sent/` meanwhile (no longer in
+/// `pending/`) is the send. Other errors (such as a failed simulation after
+/// Solana moved the entry to `sent/`) must be returned to the caller.
 async fn write_or_sent(vfs: &Vfs, path: &VfsPath, bytes: &[u8]) -> Result<(), HandlerError> {
     match vfs.write(path, bytes).await {
-        Err(_) if sent_elsewhere(vfs, path).await => Ok(()),
+        Err(HandlerError::NotFound(_)) if sent_elsewhere(vfs, path).await => Ok(()),
         result => result,
     }
 }
@@ -217,7 +240,7 @@ pub async fn write_with_opener(
     wait: Duration,
     cancelled: Cancelled<'_>,
     report: bool,
-    opener: Option<BrowserOpener<'_>>,
+    opener: Option<&BrowserOpener>,
 ) -> Result<Written, WriteError> {
     let deadline = tokio::time::Instant::now() + wait;
     let report_by = deadline + REPORT_WAIT;
@@ -296,7 +319,7 @@ pub async fn write_with_opener(
                                 "/{root}/{wallet}/{number}/{chains}/{chain}/{outbox}/pending/{id}/confirm"
                             )),
                             VfsPath::parse(&format!("/{challenge}")),
-                        ) && opener.is_some_and(|open| open(open_url))
+                        ) && try_open_browser(opener, open_url).await
                         {
                             let (before, awaited) = tokio::join!(
                                 async {
@@ -997,7 +1020,7 @@ async fn await_approval(
     denied: HandlerError,
     deadline: tokio::time::Instant,
     cancelled: Cancelled<'_>,
-    opener: Option<BrowserOpener<'_>>,
+    opener: Option<&BrowserOpener>,
 ) -> Result<(), AwaitApprovalError> {
     let challenge_file = challenge_path.to_string_path();
     let mut retried_active = false;
@@ -1035,7 +1058,7 @@ async fn await_approval(
         if new_approval
             && !browser_opened
             && !url.is_empty()
-            && opener.is_some_and(|open| open(url))
+            && try_open_browser(opener, url).await
         {
             browser_opened = true;
             waiting_for = challenge["approval_id"].as_str().map(str::to_owned);
@@ -1055,8 +1078,12 @@ async fn await_approval(
                         continue;
                     }
                     // The write waited on the entry lock while the other
-                    // confirm signed, then found the entry in sent/.
-                    Err(_) if sent_elsewhere(vfs, path).await => return Ok(()),
+                    // confirm signed, then found the entry no longer pending
+                    // and already in sent/. Do not swallow other errors (such
+                    // as a Solana simulation failure after moving to sent/).
+                    Err(HandlerError::NotFound(_)) if sent_elsewhere(vfs, path).await => {
+                        return Ok(());
+                    }
                     result => return Ok(result?),
                 }
             }
@@ -1065,7 +1092,7 @@ async fn await_approval(
             // then reports where the entry went.
             "exhausted" => {
                 return match vfs.write(path, bytes).await {
-                    Err(_) if sent_elsewhere(vfs, path).await => Ok(()),
+                    Err(HandlerError::NotFound(_)) if sent_elsewhere(vfs, path).await => Ok(()),
                     Err(HandlerError::PermissionDenied | HandlerError::ApprovalPending(_)) => {
                         let next = challenge["next"].as_str().unwrap_or_default();
                         Err(AwaitApprovalError::Terminal(format!(
@@ -1958,7 +1985,7 @@ mod tests {
         let opened = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let opener_ref = opened.clone();
         let owner = outbox.clone();
-        let opener = move |url: &str| {
+        let opener: BrowserOpener = Arc::new(move |url: &str| {
             opener_ref.lock().unwrap().push(url.to_owned());
             let owner = owner.clone();
             tokio::spawn(async move {
@@ -1966,7 +1993,7 @@ mod tests {
                 owner.approved.store(true, Ordering::SeqCst);
             });
             true
-        };
+        });
 
         let Ok(Written::Sent(report)) = write_with_opener(
             &vfs,
@@ -2005,7 +2032,7 @@ mod tests {
                 match path.to_string_path().as_str() {
                     "/w/0/chains/solana/outbox/pending/tx-1/approval_challenge.json" => {
                         let state = if self.denied.load(Ordering::SeqCst) {
-                            "denied"
+                            "cancelled"
                         } else {
                             "awaiting_ceremony"
                         };
@@ -2036,14 +2063,14 @@ mod tests {
         let vfs = Vfs::builder().mount("wallets", outbox.clone()).build();
         let path = VfsPath::parse("/wallets/w/0/chains/solana/outbox/send.tx").unwrap();
         let owner = outbox.clone();
-        let opener = move |_url: &str| {
+        let opener: BrowserOpener = Arc::new(move |_url: &str| {
             let owner = owner.clone();
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(25)).await;
                 owner.denied.store(true, Ordering::SeqCst);
             });
             true
-        };
+        });
 
         let Err(WriteError::Approval(message)) = write_with_opener(
             &vfs,
@@ -2056,9 +2083,9 @@ mod tests {
         )
         .await
         else {
-            panic!("a denied approval must return an error, not ApprovalPending");
+            panic!("a cancelled approval must return an error, not ApprovalPending");
         };
-        assert!(message.contains("owner approval denied"), "{message}");
+        assert!(message.contains("owner approval cancelled"), "{message}");
     }
 
     #[tokio::test]
@@ -2102,7 +2129,7 @@ mod tests {
             .build();
         let path = VfsPath::parse("/wallets/w/0/chains/solana/outbox/send.tx").unwrap();
         let started = tokio::time::Instant::now();
-        let opener = |_url: &str| true;
+        let opener: BrowserOpener = Arc::new(|_url: &str| true);
         let Ok(Written::ApprovalPending { id, .. }) = write_with_opener(
             &vfs,
             &path,
@@ -2122,6 +2149,95 @@ mod tests {
             "staging + wait exceeded shared budget: {:?}",
             started.elapsed()
         );
+    }
+
+    #[tokio::test]
+    async fn failed_solana_broadcast_in_sent_returns_error_not_success() {
+        struct SimFailSolanaOutbox {
+            approved: std::sync::atomic::AtomicBool,
+            moved_to_sent: std::sync::atomic::AtomicBool,
+        }
+
+        #[async_trait::async_trait]
+        impl Handler for SimFailSolanaOutbox {
+            async fn lookup(&self, path: &VfsPath) -> Result<Entry, HandlerError> {
+                if path.to_string_path() == "/w/0/chains/solana/outbox/sent/tx-1"
+                    && self.moved_to_sent.load(Ordering::SeqCst)
+                {
+                    return Ok(Entry::dir("tx-1"));
+                }
+                Err(HandlerError::not_found(path.to_string_path()))
+            }
+            async fn read(&self, path: &VfsPath) -> Result<Vec<u8>, HandlerError> {
+                match path.to_string_path().as_str() {
+                    "/w/0/chains/solana/outbox/pending/tx-1/approval_challenge.json" => {
+                        let state = if self.approved.load(Ordering::SeqCst) {
+                            "active"
+                        } else {
+                            "awaiting_ceremony"
+                        };
+                        Ok(serde_json::to_vec(&serde_json::json!({
+                            "approval_id": "ap-1",
+                            "ceremony_url": "http://127.0.0.1:18734/ceremony/abc",
+                            "state": state,
+                        }))
+                        .unwrap())
+                    }
+                    "/w/0/chains/solana/outbox/sent/tx-1/broadcast_attempted.json" => {
+                        Ok(br#"{"signature":"sig-failed"}"#.to_vec())
+                    }
+                    other => Err(HandlerError::not_found(other)),
+                }
+            }
+            async fn write(&self, path: &VfsPath, _data: &[u8]) -> Result<(), HandlerError> {
+                match path.to_string_path().as_str() {
+                    "/w/0/chains/solana/outbox/send.tx" => Err(HandlerError::ApprovalPending(
+                        "wallets/w/0/chains/solana/outbox/pending/tx-1/approval_challenge.json"
+                            .into(),
+                    )),
+                    "/w/0/chains/solana/outbox/pending/tx-1/confirm" => {
+                        // Solana moves the entry to sent/ before simulating.
+                        self.moved_to_sent.store(true, Ordering::SeqCst);
+                        Err(HandlerError::invalid("simulation failed: insufficient funds"))
+                    }
+                    other => Err(HandlerError::not_found(other)),
+                }
+            }
+        }
+
+        let outbox = Arc::new(SimFailSolanaOutbox {
+            approved: std::sync::atomic::AtomicBool::new(false),
+            moved_to_sent: std::sync::atomic::AtomicBool::new(false),
+        });
+        let vfs = Vfs::builder().mount("wallets", outbox.clone()).build();
+        let path = VfsPath::parse("/wallets/w/0/chains/solana/outbox/send.tx").unwrap();
+        let owner = outbox.clone();
+        let opener: BrowserOpener = Arc::new(move |_url: &str| {
+            let owner = owner.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                owner.approved.store(true, Ordering::SeqCst);
+            });
+            true
+        });
+
+        let err = write_with_opener(
+            &vfs,
+            &path,
+            b"{}",
+            Duration::from_secs(5),
+            &|| false,
+            true,
+            Some(&opener),
+        )
+        .await
+        .expect_err("simulation failure after moving to sent/ must not report success");
+        match err {
+            WriteError::Handler(HandlerError::Invalid(msg)) => {
+                assert!(msg.contains("insufficient funds"), "{msg}");
+            }
+            _ => panic!("expected HandlerError::Invalid from failed simulation"),
+        }
     }
 
     #[test]

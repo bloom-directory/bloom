@@ -1584,10 +1584,6 @@ impl IpcServer {
             return Err(HandlerError::PermissionDenied.into());
         }
         let bytes = parse_write_bytes(params)?;
-        let opener = self
-            .browser_opener
-            .as_deref()
-            .map(|f| f as owner_wait::BrowserOpener<'_>);
         owner_wait::write_with_opener(
             &self.vfs,
             &path,
@@ -1595,7 +1591,7 @@ impl IpcServer {
             self.approval_wait,
             &|| context.is_cancelled(),
             true,
-            opener,
+            self.browser_opener.as_ref(),
         )
         .await
     }
