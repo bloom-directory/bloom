@@ -72,6 +72,11 @@ button:hover{background:var(--soft)}
 <a id="saved-approval" target="_blank" rel="noopener noreferrer" hidden>Review approval</a>
 </section>
 <div class="footer">
+<div id="verdict-row" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;width:100%" hidden>
+<input type="text" id="verdict-code" maxlength="32" placeholder="Booking / order code (optional)" aria-label="Booking or order code">
+<button type="button" id="verdict-confirmed" class="primary">Confirmed / Paid</button>
+<button type="button" id="verdict-failed">Failed / No charge</button>
+</div>
 <button type="button" id="finish" class="primary">Close</button>
 <div class="notes">
 <label id="stay-row" class="stay-toggle" hidden><input type="checkbox" id="stay-signed-in"> Keep me signed in after closing</label>

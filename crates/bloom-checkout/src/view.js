@@ -23,6 +23,7 @@ function closeView(message) {
   document.getElementById('controls').hidden = true;
   document.getElementById('controls').disabled = true;
   document.getElementById('saved-tools').hidden = true;
+  document.getElementById('verdict-row').hidden = true;
   document.getElementById('task').hidden = true;
   document.getElementById('purpose').hidden = true;
   document.getElementById('saved-approval').removeAttribute('href');
@@ -79,6 +80,11 @@ stayCheckbox.addEventListener('change',()=>{
   act({action:'stay_signed_in',stay_signed_in:staySignedIn});
 });
 document.getElementById('finish').addEventListener('click',()=>act({action:'finish',stay_signed_in:staySignedIn}));
+document.getElementById('verdict-confirmed').addEventListener('click',()=>{
+  const code = document.getElementById('verdict-code').value.trim();
+  act({action:'finish',stay_signed_in:staySignedIn,verdict:'confirmed',order_id:code || null});
+});
+document.getElementById('verdict-failed').addEventListener('click',()=>act({action:'finish',stay_signed_in:staySignedIn,verdict:'not_charged'}));
 async function savedOptions() {
   const response = await privateFetch('/saved');
   if (!response.ok) return;
@@ -191,17 +197,26 @@ async function refresh() {
     // Label and note follow the current state: a later Pay click must not
     // leave "Close without paying" on screen.
     const note = document.getElementById('note');
-    document.getElementById('finish').textContent = 'Close';
+    const finishBtn = document.getElementById('finish');
+    const showVerdict = !state.closed && (
+      (!state.human_control && ['submitted','needs_input','manual_required','uncertain'].includes(state.state)) ||
+      Boolean(state.resolving)
+    );
+    document.getElementById('verdict-row').hidden = !showVerdict;
+    finishBtn.classList.toggle('primary', !showVerdict);
+    finishBtn.textContent = showVerdict ? 'Close (unsure)' : 'Close';
     note.textContent = state.state==='needs_input'
       ? 'Press the pay button once only. If you close without paying, check your email and bank before paying again.'
-      : 'Closing before the site confirms leaves the result unknown. Check your email and bank before paying again.';
+      : showVerdict
+        ? 'Confirm what you see on the page, or close as unsure to keep this shop locked until you check your bank.'
+        : 'Closing before the site confirms leaves the result unknown. Check your email and bank before paying again.';
     note.hidden = false;
     if(state.state==='human_control' || (state.human_control && state.state==='uncertain')){
       status.textContent="You're in control. The agent can't see this view.";
       document.getElementById('heading').textContent="Your turn in Bloom's browser";
       document.getElementById('purpose').hidden=true;
-      document.getElementById('finish').textContent='Done';
-      note.hidden=true;
+      finishBtn.textContent = showVerdict ? 'Done (unsure)' : 'Done';
+      note.hidden=!showVerdict;
     }
     if(state.closed) {
       closeView(describe(state) + ' You can close this tab and return to Bloom.');

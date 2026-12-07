@@ -384,6 +384,8 @@ pub struct CheckoutService {
     private: AsyncMutex<Option<PrivateCheckout>>,
     /// The operation and its top-document text before each submission.
     before_submit: Mutex<Option<(String, String)>>,
+    /// Active take-over operation ID mapped to the prior uncertain payment ID it resolves.
+    resolving: Mutex<Option<(String, String)>>,
     completed: Mutex<Option<CompletedView>>,
     /// Saved details the person released for a shop visit.
     kept: Mutex<Vec<record::Kept>>,
@@ -502,6 +504,7 @@ impl CheckoutService {
             store,
             private: AsyncMutex::new(None),
             before_submit: Mutex::new(None),
+            resolving: Mutex::new(None),
             completed: Mutex::new(None),
             kept: Mutex::new(Vec::new()),
             broker_socket,
@@ -872,6 +875,9 @@ impl CheckoutService {
                                 // Only the person keeps a session, by ticking the box.
                                 stay_signed_in: false,
                             });
+                            if let Some(prior) = resolves.clone() {
+                                *self.resolving.lock() = Some((operation_id.clone(), prior));
+                            }
                             let service = self.clone();
                             let operation_id = operation_id.clone();
                             tokio::spawn(async move {
@@ -1247,7 +1253,65 @@ pub enum ViewAction {
     Finish {
         #[serde(default)]
         stay_signed_in: bool,
+        #[serde(default)]
+        verdict: Option<HumanVerdict>,
+        #[serde(default)]
+        order_id: Option<String>,
     },
+}
+
+#[derive(Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HumanVerdict {
+    Confirmed,
+    NotCharged,
+    Unsure,
+}
+
+fn sanitize_order_id(raw: Option<String>) -> Option<String> {
+    let trimmed = raw?.trim().to_owned();
+    if trimmed.is_empty() || trimmed.chars().count() > 32 {
+        return None;
+    }
+    let digits = trimmed.chars().filter(|c| c.is_ascii_digit()).count();
+    let non_sep = trimmed.chars().filter(|c| *c != '-' && *c != ' ').count();
+    if digits >= 11 && digits == non_sep {
+        return None;
+    }
+    Some(trimmed)
+}
+
+/// Extracts only lines added after `before_submit` (plus URL path change),
+/// falling back to full text when `before` is empty or nothing new appeared.
+fn post_submit_shop_text(before: &str, after: &str, url: &str) -> String {
+    let mut before_lines = before.lines();
+    let before_url = before_lines.next().unwrap_or("");
+    let seen: std::collections::HashSet<String> = before_lines
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|l| !l.is_empty())
+        .collect();
+    let added: Vec<String> = after
+        .lines()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|l| !l.is_empty() && !seen.contains(&l.to_lowercase()))
+        .collect();
+    let body = if !added.is_empty() {
+        added.join(" ")
+    } else {
+        after.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    let current_path = url::Url::parse(url)
+        .ok()
+        .map(|u| format!("{}{}", u.origin().ascii_serialization(), u.path()).to_lowercase());
+    if let Some(cur) = current_path
+        && !before_url.is_empty()
+        && cur != before_url
+        && let Ok(parsed) = url::Url::parse(url)
+    {
+        format!("URL: {} | {body}", parsed.path())
+    } else {
+        body
+    }
 }
 
 /// The state a card or site checkout ends in when its private view closes:
@@ -1433,16 +1497,84 @@ impl CheckoutService {
     /// Closes the private view, keeping cookies when `stay_signed_in` is true
     /// and no saved traveler data was used.
     async fn finish(&self, operation_id: &str, mode: Mode, stay_signed_in: bool) -> Result<()> {
+        self.finish_with_verdict(operation_id, mode, stay_signed_in, None, None)
+            .await
+    }
+
+    async fn finish_with_verdict(
+        &self,
+        operation_id: &str,
+        mode: Mode,
+        stay_signed_in: bool,
+        verdict: Option<HumanVerdict>,
+        order_id: Option<String>,
+    ) -> Result<()> {
         self.return_with_consent(stay_signed_in).await?;
-        let current = self.store.get(operation_id)?.state;
-        self.set_state(
-            operation_id,
-            if mode == Mode::TakeOver && current == "human_control" {
-                "returned"
+        let prior = {
+            let mut resolving = self.resolving.lock();
+            if resolving
+                .as_ref()
+                .is_some_and(|(op, _)| op == operation_id)
+            {
+                resolving.take().map(|(_, p)| p)
             } else {
-                closing_state(&current)
-            },
-        );
+                None
+            }
+        };
+        let mut status = self.store.get(operation_id)?;
+        let can_verdict = mode != Mode::TakeOver || prior.is_some();
+        match verdict.filter(|_| can_verdict) {
+            Some(HumanVerdict::Confirmed) => {
+                let code = sanitize_order_id(order_id);
+                let state = if code.is_some() { "booked" } else { "paid" };
+                let outcome = bloom_checkout_api::Outcome {
+                    state: state.into(),
+                    source: "human-confirmed".into(),
+                    confirmation_reached: true,
+                    order_id: code,
+                    merchant_reported_total_minor: None,
+                    currency: None,
+                };
+                if let Some(prior_id) = prior {
+                    if let Ok(mut prior_status) = self.store.get(&prior_id) {
+                        prior_status.state = state.into();
+                        prior_status.outcome = Some(outcome.clone());
+                        prior_status.ceremony_url = None;
+                        let _ = self.store.update(&prior_status);
+                    }
+                    status.state = "resolved".into();
+                } else {
+                    status.state = state.into();
+                    status.outcome = Some(outcome);
+                }
+                status.ceremony_url = None;
+                let _ = self.store.update(&status);
+            }
+            Some(HumanVerdict::NotCharged) => {
+                if let Some(prior_id) = prior {
+                    if let Ok(mut prior_status) = self.store.get(&prior_id) {
+                        prior_status.state = "resolved".into();
+                        prior_status.outcome = None;
+                        prior_status.ceremony_url = None;
+                        let _ = self.store.update(&prior_status);
+                    }
+                }
+                status.state = "resolved".into();
+                status.outcome = None;
+                status.ceremony_url = None;
+                let _ = self.store.update(&status);
+            }
+            _ => {
+                self.set_state(
+                    operation_id,
+                    if mode == Mode::TakeOver && status.state == "human_control" {
+                        "returned"
+                    } else {
+                        closing_state(&status.state)
+                    },
+                );
+            }
+        }
         let mut private = self.private.lock().await;
         if let Some(checkout) = private
             .as_ref()
@@ -1608,8 +1740,14 @@ impl CheckoutService {
                     }
                     observed.push((is_top, outcome));
                 }
-                // The agent reads any language: give it the shop's own page
-                // after Bloom's pay click. Never evidence of payment.
+                // The agent reads any language: give it what changed on the
+                // shop's page after Bloom's pay click. Never evidence of payment.
+                let before_text = self
+                    .before_submit
+                    .lock()
+                    .as_ref()
+                    .filter(|(saved, before)| saved == &id && !before.contains(UNREADABLE))
+                    .map(|(_, before)| before.clone());
                 if matches!(mode, Mode::Card | Mode::Site)
                     && bloom_paid
                     && !self.browser.has_private_traveler_data()
@@ -1617,17 +1755,10 @@ impl CheckoutService {
                     && let Ok(Some(shop)) = self.store.shop(&id)
                     && url::Url::parse(&url)
                         .is_ok_and(|url| url.origin().ascii_serialization() == shop)
-                    && self
-                        .before_submit
-                        .lock()
-                        .as_ref()
-                        .is_some_and(|(saved, before)| {
-                            saved == &id
-                                && !before.contains(UNREADABLE)
-                                && !before.contains(&text.to_lowercase())
-                        })
+                    && let Some(before) = before_text.as_deref()
+                    && !before.contains(&text.to_lowercase())
                 {
-                    let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                    let words = post_submit_shop_text(before, &text, &url);
                     let words = self.browser.hide_text(hide_long_numbers(&words));
                     let words: String = words.chars().take(1000).collect();
                     if status.shop_text.as_deref() != Some(&words) {
@@ -1667,7 +1798,13 @@ impl CheckoutService {
                     .or_else(|| {
                         observed
                             .iter()
-                            .find(|(_, outcome)| outcome["state"] == "needs_input")
+                            .find(|(_, outcome)| {
+                                outcome["state"] == "needs_input"
+                                    && (outcome["reason"] != "session_expired"
+                                        || outcome["phrase"]
+                                            .as_str()
+                                            .is_some_and(|p| self.new_since_submit(&id, p)))
+                            })
                             .map(|(_, outcome)| ("needs_input", outcome))
                     });
                 // Success counts only when two reads in a row show it.
@@ -1912,10 +2049,15 @@ impl CheckoutService {
             let sign_in = self.sign_in.lock();
             sign_in.operation == operation_id && sign_in.secret_seen && sign_in.quiet == 0
         };
+        let resolving = self
+            .resolving
+            .lock()
+            .as_ref()
+            .is_some_and(|(op, _)| op == &operation_id);
         // The agent's words, shown as such: they explain the task, not facts.
         let agent_description = self.store.description(&operation_id)?;
         Ok(
-            json!({"state":status.state,"outcome":status.outcome,"pages":pages,"selected_page":selected_page,"closed":false,"saved":saved,"can_use_saved":can_use_saved,"can_stay_signed_in":can_stay_signed_in,"stay_signed_in":stay_signed_in,"human_control":can_use_saved,"signing_in":signing_in,"agent_description":agent_description}),
+            json!({"state":status.state,"outcome":status.outcome,"pages":pages,"selected_page":selected_page,"closed":false,"saved":saved,"can_use_saved":can_use_saved,"can_stay_signed_in":can_stay_signed_in,"stay_signed_in":stay_signed_in,"human_control":can_use_saved,"resolving":resolving,"signing_in":signing_in,"agent_description":agent_description}),
         )
     }
 
@@ -2198,7 +2340,11 @@ impl CheckoutService {
                 }
                 checkout.stay_signed_in = stay_signed_in;
             }
-            ViewAction::Finish { stay_signed_in } => {
+            ViewAction::Finish {
+                stay_signed_in,
+                verdict,
+                order_id,
+            } => {
                 let (operation_id, mode) = {
                     let private = self.private.lock().await;
                     let checkout = private.as_ref().context("No active private checkout")?;
@@ -2210,7 +2356,8 @@ impl CheckoutService {
                 if stay_signed_in && self.browser.has_private_traveler_data() {
                     bail!("Saved traveler details were used here; this session cannot be kept");
                 }
-                self.finish(&operation_id, mode, stay_signed_in).await?;
+                self.finish_with_verdict(&operation_id, mode, stay_signed_in, verdict, order_id)
+                    .await?;
             }
         }
         Ok(())
@@ -2749,6 +2896,8 @@ mod tests {
             parsed,
             ViewAction::Finish {
                 stay_signed_in: false,
+                verdict: None,
+                order_id: None,
             }
         ));
         let token = hex_token(&[46; 32]);
@@ -2804,7 +2953,11 @@ mod tests {
             // The view shows the person what the agent asked for.
             assert_eq!(state["agent_description"], "Fixture");
             let stay = |stay_signed_in| ViewAction::StaySignedIn { stay_signed_in };
-            let finish = |stay_signed_in| ViewAction::Finish { stay_signed_in };
+            let finish = |stay_signed_in| ViewAction::Finish {
+                stay_signed_in,
+                verdict: None,
+                order_id: None,
+            };
             if traveler {
                 // Pages that held traveler values are never kept, even on a
                 // direct request the view would not offer.
@@ -2868,6 +3021,8 @@ mod tests {
                 &token,
                 ViewAction::Finish {
                     stay_signed_in: false,
+                    verdict: None,
+                    order_id: None,
                 },
             )
             .await;
@@ -4402,6 +4557,8 @@ mod tests {
                 &token,
                 ViewAction::Finish {
                     stay_signed_in: false,
+                    verdict: None,
+                    order_id: None,
                 },
             )
             .await
@@ -4817,6 +4974,8 @@ mod tests {
                 session_token,
                 ViewAction::Finish {
                     stay_signed_in: false,
+                    verdict: None,
+                    order_id: None,
                 },
             )
             .await
@@ -4937,6 +5096,8 @@ mod tests {
                 &token,
                 ViewAction::Finish {
                     stay_signed_in: false,
+                    verdict: None,
+                    order_id: None,
                 },
             )
             .await
@@ -5124,5 +5285,27 @@ mod tests {
             "uncertain"
         );
         assert!(reopened.consume("legacy-not-submitted-operation").is_err());
+    }
+
+    #[test]
+    fn post_submit_shop_text_surfaces_only_new_lines_and_url_change() {
+        let before = "https://booking.jetsmart.com/v2/payment\nequipaje\nbolso o mochila\npago";
+        let after = "Equipaje\nBolso o mochila\nPago\nTu sesión se ha agotado\nEmpezar de nuevo";
+        let diff = post_submit_shop_text(before, after, "https://booking.jetsmart.com/V2/Payment");
+        assert_eq!(diff, "Tu sesión se ha agotado Empezar de nuevo");
+
+        let navigated = post_submit_shop_text(
+            before,
+            "Equipaje\nReserva confirmada: AB12CD",
+            "https://booking.jetsmart.com/V2/Confirmation",
+        );
+        assert_eq!(navigated, "URL: /V2/Confirmation | Reserva confirmada: AB12CD");
+    }
+
+    #[test]
+    fn sanitize_order_id_rejects_card_numbers_and_keeps_booking_codes() {
+        assert_eq!(sanitize_order_id(Some("  AB12CD  ".into())).as_deref(), Some("AB12CD"));
+        assert_eq!(sanitize_order_id(Some("4242-4242-4242-4242".into())), None);
+        assert_eq!(sanitize_order_id(Some("   ".into())), None);
     }
 }
