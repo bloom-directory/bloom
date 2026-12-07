@@ -206,12 +206,19 @@ async fn sent_elsewhere(vfs: &Vfs, confirm: &VfsPath) -> bool {
     }
 }
 
+/// Whether `err` means the staged entry already moved to `sent/` before this
+/// confirm ran (as opposed to a broadcast or simulation failure after signing).
+fn is_already_sent_error(err: &HandlerError) -> bool {
+    matches!(err, HandlerError::NotFound(_))
+        || matches!(err, HandlerError::Backend(msg) if msg.contains("is in 'sent', not 'pending'"))
+}
+
 /// Repeat the confirm; an entry that moved to `sent/` meanwhile (no longer in
 /// `pending/`) is the send. Other errors (such as a failed simulation after
 /// Solana moved the entry to `sent/`) must be returned to the caller.
 async fn write_or_sent(vfs: &Vfs, path: &VfsPath, bytes: &[u8]) -> Result<(), HandlerError> {
     match vfs.write(path, bytes).await {
-        Err(HandlerError::NotFound(_)) if sent_elsewhere(vfs, path).await => Ok(()),
+        Err(ref err) if is_already_sent_error(err) && sent_elsewhere(vfs, path).await => Ok(()),
         result => result,
     }
 }
@@ -1454,7 +1461,9 @@ async fn await_approval(
                     // confirm signed, then found the entry no longer pending
                     // and already in sent/. Do not swallow other errors (such
                     // as a Solana simulation failure after moving to sent/).
-                    Err(HandlerError::NotFound(_)) if sent_elsewhere(vfs, path).await => {
+                    Err(ref err)
+                        if is_already_sent_error(err) && sent_elsewhere(vfs, path).await =>
+                    {
                         return Ok(());
                     }
                     result => return Ok(result?),
@@ -1465,7 +1474,11 @@ async fn await_approval(
             // then reports where the entry went.
             "exhausted" => {
                 return match vfs.write(path, bytes).await {
-                    Err(HandlerError::NotFound(_)) if sent_elsewhere(vfs, path).await => Ok(()),
+                    Err(ref err)
+                        if is_already_sent_error(err) && sent_elsewhere(vfs, path).await =>
+                    {
+                        Ok(())
+                    }
                     Err(HandlerError::PermissionDenied | HandlerError::ApprovalPending(_)) => {
                         let next = challenge["next"].as_str().unwrap_or_default();
                         Err(AwaitApprovalError::Terminal(format!(
