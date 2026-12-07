@@ -2990,8 +2990,11 @@ fn reconcile_approval_challenge(
         (None, None) => "write retry_body to retry_path".into(),
     };
     let direct = petal.is_none() && command.is_none();
+    let is_solana = challenge["retry_path"]
+        .as_str()
+        .is_some_and(|p| p.contains("/chains/solana"));
     let (state, mut next) = match live {
-        Some(status) => approval_next_step(status.state, &retry, direct),
+        Some(status) => approval_next_step(status.state, &retry, direct, is_solana),
         None => (
             "unknown",
             format!(
@@ -3034,6 +3037,7 @@ fn approval_next_step(
     state: bloom_broker_api::ApprovalLifecycleState,
     retry: &str,
     direct: bool,
+    is_solana: bool,
 ) -> (&'static str, String) {
     use bloom_broker_api::ApprovalLifecycleState as S;
     match state {
@@ -3059,7 +3063,11 @@ fn approval_next_step(
         ),
         S::Cancelled => (
             "cancelled",
-            format!("The owner declined this approval, or Bloom cancelled it. Tell the owner. Writing it again only reports the decline: a confirm also discards the staged transaction; a cancel or fee replacement asks the owner again on the write after that, if they want it ({retry})."),
+            if is_solana {
+                "The owner declined this approval, or Bloom cancelled it. Tell the owner.".into()
+            } else {
+                format!("The owner declined this approval, or Bloom cancelled it. Tell the owner. Writing it again only reports the decline: a confirm also discards the staged transaction; a cancel or fee replacement asks the owner again on the write after that, if they want it ({retry}).")
+            },
         ),
         S::Orphaned | S::Revoked | S::Failed => (
             "refused",

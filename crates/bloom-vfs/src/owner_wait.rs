@@ -881,9 +881,18 @@ async fn await_approval(
                     result => Ok(result?),
                 };
             }
-            // A decline: the write reports it and discards a staged entry,
-            // so the caller is never invited to ask again for a dead one.
-            "cancelled" => return Ok(vfs.write(path, bytes).await?),
+            // A decline on EVM: the write reports it and discards a staged
+            // entry, so the caller is never invited to ask again for a dead
+            // one. Solana does not discard on confirm, so fall through to the
+            // state arm below.
+            "cancelled"
+                if !matches!(
+                    path.segments(),
+                    [_, _, _, chains, chain, ..] if chains == "chains" && chain.starts_with("solana")
+                ) =>
+            {
+                return Ok(vfs.write(path, bytes).await?)
+            }
             "awaiting_ceremony" | "unknown" => retried_active = false,
             state => {
                 let next = challenge["next"].as_str().unwrap_or_default();
