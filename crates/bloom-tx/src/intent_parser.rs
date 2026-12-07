@@ -329,6 +329,22 @@ pub fn parse(input: &str) -> Result<RawIntent, ParseError> {
             "this write holds {bodies} bodies; `send.tx` takes several, one per line, under one approval"
         )));
     }
+    // A header or comment line beside `send` or JSON bodies, before or after
+    // them: name it, rather than fail inside one form's parser. One
+    // pretty-printed object spans lines and is not checked.
+    let non_empty: Vec<&str> = s.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let opens = |line: &&str| line.starts_with("send ") || line.starts_with('{');
+    let one_object = serde_json::from_str::<serde::de::IgnoredAny>(s).is_ok();
+    if !one_object
+        && non_empty.len() > 1
+        && non_empty.iter().any(opens)
+        && let Some(idx) = non_empty.iter().position(|line| !opens(line))
+    {
+        return Err(ParseError::Invalid(format!(
+            "line {} is not a transaction body; write one JSON object or 'send ...' per line with no header or comment lines",
+            idx + 1
+        )));
+    }
     if s.starts_with('{') {
         let loose: LooseIntent = serde_json::from_str(s)?;
         return loose.into_raw();
@@ -382,9 +398,23 @@ pub fn parse(input: &str) -> Result<RawIntent, ParseError> {
     if s.starts_with("nft ") {
         return parse_nft_shell(s);
     }
+    if !s.contains('=') {
+        return Err(ParseError::Invalid(format!(
+            "unrecognized intent; expected {SHAPES}"
+        )));
+    }
     // Try TOML.
     let loose: LooseIntent = toml::from_str(s)?;
     loose.into_raw()
+}
+
+/// Validate every body in a multi-line batch before staging any of them.
+pub fn validate_batch(bodies: &[&str]) -> Result<(), ParseError> {
+    for (n, body) in bodies.iter().enumerate() {
+        parse(body)
+            .map_err(|e| ParseError::Invalid(format!("line {} of {}: {e}", n + 1, bodies.len())))?;
+    }
+    Ok(())
 }
 
 /// Parse the shell-style NFT intents:
@@ -896,5 +926,57 @@ usd_value_hint = "42.5""#,
     fn shell_send_has_no_usd_value_hint() {
         let r = parse("send 1 eth to 0xabc on base").unwrap();
         assert!(r.usd_value_hint.is_none());
+    }
+
+    #[test]
+    fn header_line_above_json_reports_invalid_not_toml() {
+        let input = "repay all Aave USDC debt\n{\"kind\":\"approve\",\"token\":\"0xUSDC\",\"spender\":\"0xPool\",\"amount\":\"100\"}";
+        let err = parse(input).unwrap_err();
+        assert!(matches!(err, ParseError::Invalid(_)), "{err}");
+        let msg = err.to_string();
+        assert!(msg.contains("line 1 is not a transaction body"), "{msg}");
+        assert!(!msg.contains("toml"), "{msg}");
+    }
+
+    #[test]
+    fn trailing_comment_after_bodies_reports_invalid() {
+        let send = "send 1 USDC to 0x1111111111111111111111111111111111111111";
+        let json = r#"{"kind":"send","to":"0x1111111111111111111111111111111111111111","token":"USDC","amount":"1"}"#;
+        for input in [
+            format!("{send}\n{send}\n# note"),
+            format!("{json}\n{json}\n# note"),
+        ] {
+            let err = parse(&input).unwrap_err();
+            assert!(
+                err.to_string().contains("line 3 is not a transaction body"),
+                "{err}"
+            );
+        }
+        // One pretty-printed object is a single body.
+        assert!(parse("{\n  \"kind\": \"send\",\n  \"to\": \"0x1111111111111111111111111111111111111111\",\n  \"token\": \"USDC\",\n  \"amount\": \"1\"\n}").is_ok());
+    }
+
+    #[test]
+    fn plain_text_without_equals_reports_invalid_not_toml() {
+        let err = parse("repay all Aave USDC debt").unwrap_err();
+        assert!(matches!(err, ParseError::Invalid(_)), "{err}");
+        assert!(!err.to_string().contains("toml"), "{err}");
+    }
+
+    #[test]
+    fn batch_allows_mixed_shell_and_json_send() {
+        let distinct = "send 100 USDC to 0x1111111111111111111111111111111111111111\n{\"kind\":\"send\",\"to\":\"0x2222222222222222222222222222222222222222\",\"token\":\"USDC\",\"amount\":\"100\"}";
+        let parts = bodies(distinct);
+        assert_eq!(parts.len(), 2);
+        validate_batch(&parts).unwrap();
+    }
+
+    #[test]
+    fn batch_allows_uniform_sends_and_approve_plus_call() {
+        let shell_sends = "send 100 USDC to 0x1111111111111111111111111111111111111111\nsend 200 USDC to 0x2222222222222222222222222222222222222222";
+        validate_batch(&bodies(shell_sends)).unwrap();
+
+        let defi = "{\"kind\":\"approve\",\"token\":\"0xUSDC\",\"spender\":\"0xPool\",\"amount\":\"100\"}\n{\"kind\":\"call\",\"contract\":\"0xPool\",\"method\":\"supply(address,uint256)\",\"args\":[\"0xUSDC\",\"100\"]}";
+        validate_batch(&bodies(defi)).unwrap();
     }
 }

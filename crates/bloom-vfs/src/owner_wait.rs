@@ -774,8 +774,10 @@ async fn await_batch(
             || cancelled()
             || tokio::time::Instant::now() >= deadline
         {
+            let confirm = path.to_string_path();
+            let confirm = confirm.trim_start_matches('/');
             return Err(WriteError::Approval(format!(
-                "permission denied: owner approval required: {url} . Write y to confirm-batch: it waits for their approval, then sends."
+                "permission denied: owner approval required: {url} . Write y to {confirm}: it waits for their approval, then sends."
             )));
         }
         // Each attempt is an audited request, so poll less often than a
@@ -878,6 +880,18 @@ async fn await_approval(
                     }
                     result => Ok(result?),
                 };
+            }
+            // A decline on EVM: the write reports it and discards a staged
+            // entry, so the caller is never invited to ask again for a dead
+            // one. Solana does not discard on confirm, so fall through to the
+            // state arm below.
+            "cancelled"
+                if !matches!(
+                    path.segments(),
+                    [_, _, _, chains, chain, ..] if chains == "chains" && chain.starts_with("solana")
+                ) =>
+            {
+                return Ok(vfs.write(path, bytes).await?)
             }
             "awaiting_ceremony" | "unknown" => retried_active = false,
             state => {

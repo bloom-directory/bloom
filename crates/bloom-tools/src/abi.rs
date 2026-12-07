@@ -134,6 +134,19 @@ fn split_tuple(s: &str) -> Result<Vec<String>, ToolsError> {
     Ok(out)
 }
 
+/// True when a 32-byte word looks like a 20-byte EVM address right-padded with
+/// 12 zero bytes (for example from `cast --to-bytes32`), rather than a flag,
+/// `bytes4` id, or right-padded short ASCII string (`bytes32("ETH-A")`).
+pub fn looks_like_right_padded_address(b: &[u8]) -> bool {
+    b.len() == 32
+        && b[20..].iter().all(|&x| x == 0)
+        && b[..12].iter().any(|&x| x != 0)
+        && b[12..20].iter().any(|&x| x != 0)
+        && !b
+            .iter()
+            .all(|&x| x == 0 || x.is_ascii_graphic() || x == b' ')
+}
+
 pub fn json_to_sol(ty: &DynSolType, v: &serde_json::Value) -> Result<DynSolValue, String> {
     use serde_json::Value;
     match ty {
@@ -157,6 +170,19 @@ pub fn json_to_sol(ty: &DynSolType, v: &serde_json::Value) -> Result<DynSolValue
         DynSolType::FixedBytes(n) => {
             let s = v.as_str().ok_or("bytes must be hex string")?;
             let b = decode_hex_str(s)?;
+            if *n == 32 && b.len() == 20 {
+                // Accept a 20-byte EVM address for a bytes32 parameter (e.g.
+                // CCTP mintRecipient) and left-pad it with 12 zero bytes.
+                let mut arr = [0u8; 32];
+                arr[12..32].copy_from_slice(&b);
+                return Ok(DynSolValue::FixedBytes(arr.into(), 32));
+            }
+            if *n == 32 && looks_like_right_padded_address(&b) {
+                return Err(
+                    "bytes32 looks like a right-padded 20-byte address (12 trailing zero bytes, e.g. from `cast --to-bytes32`). If this parameter is an address, pass the 20-byte 0x address: it is left-padded. If you mean this exact right-aligned value (a conduit key or salt, say), send the calldata with `kind: raw`"
+                        .into(),
+                );
+            }
             if b.len() != *n {
                 return Err(format!("expected {} bytes, got {}", n, b.len()));
             }
@@ -325,5 +351,51 @@ mod tests {
             h,
             "0x25c3d40a39e639a4d0b6e4d2ace5e1281e039c88494d97d8d08f99a6ea75d775"
         );
+    }
+
+    #[test]
+    fn bytes32_left_pads_20_byte_address_and_rejects_right_padded_address() {
+        let addr = "0xa0066F3b71eFa96D0Dc37cE59ccD60bA50b2d7Bc";
+        let encoded = abi_encode(
+            "depositForBurn(uint256,uint32,bytes32,address)",
+            &serde_json::json!(["2000000000", 6, addr, addr]),
+        )
+        .unwrap();
+        let expected_left_padded =
+            "000000000000000000000000a0066f3b71efa96d0dc37ce59ccd60ba50b2d7bc";
+        assert!(encoded.contains(expected_left_padded), "{encoded}");
+
+        // Right-padded address (what `cast --to-bytes32 <addr>` produces) must be refused,
+        // including addresses ending in four zero bytes.
+        for right_padded in [
+            "0xa0066f3b71efa96d0dc37ce59ccd60ba50b2d7bc000000000000000000000000",
+            "0xa0066f3b71efa96d0dc37ce59ccd60ba00000000000000000000000000000000",
+        ] {
+            let err = abi_encode(
+                "depositForBurn(uint256,uint32,bytes32,address)",
+                &serde_json::json!(["2000000000", 6, right_padded, addr]),
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("right-padded") && err.to_string().contains("kind: raw"),
+                "{right_padded}: {err}"
+            );
+        }
+
+        // Plain left-padded 32-byte address, all-zero and a short string still work.
+        let left_padded = format!("0x{expected_left_padded}");
+        let all_zero = "0x0000000000000000000000000000000000000000000000000000000000000000";
+        let short_string = "0x4554482d41000000000000000000000000000000000000000000000000000000";
+        let flag = format!("0x01{}", "00".repeat(31));
+        for valid in [left_padded.as_str(), all_zero, short_string, flag.as_str()] {
+            assert!(
+                abi_encode(
+                    "depositForBurn(uint256,uint32,bytes32,address)",
+                    &serde_json::json!(["2000000000", 6, valid, addr]),
+                )
+                .is_ok(),
+                "{valid}"
+            );
+        }
     }
 }
