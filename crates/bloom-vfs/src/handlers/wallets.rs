@@ -4929,7 +4929,23 @@ impl WalletsHandler {
                         "confirm requires non-empty content (e.g. 'y')",
                     ));
                 }
-                let entry = self.solana_pending_entry(engine, wallet, chain, id, &pinned)?;
+                let entry = match self.solana_pending_entry(engine, wallet, chain, id, &pinned) {
+                    Ok(entry) => entry,
+                    // Bloom sent the entry already, on the owner's approval
+                    // or through a confirm that got there first. This confirm
+                    // asked for exactly that, so it is answered as the send,
+                    // as a confirm that waited for the approval is; an IPC
+                    // confirm then reports the signature. `cancel` of a sent
+                    // entry stays refused, with where the entry went.
+                    Err(error) => {
+                        if !confirm_text.eq_ignore_ascii_case("cancel")
+                            && self.solana_entry_was_sent(engine, wallet, chain, id, &pinned)
+                        {
+                            return Ok(());
+                        }
+                        return Err(error);
+                    }
+                };
                 // As on EVM, `cancel` written to confirm discards the entry
                 // instead of signing it.
                 if confirm_text.eq_ignore_ascii_case("cancel") {
@@ -5056,6 +5072,26 @@ impl WalletsHandler {
             return Err(not_found());
         }
         Ok(entry)
+    }
+
+    /// Whether `id` is in `sent/` and was staged by `pinned`.
+    fn solana_entry_was_sent(
+        &self,
+        engine: &bloom_solana_tx::engine::SolanaTransferEngine,
+        wallet: &str,
+        chain: &str,
+        id: &str,
+        pinned: &SolanaSender<'_>,
+    ) -> bool {
+        engine
+            .outbox()
+            .read_in_state(
+                wallet,
+                chain,
+                id,
+                bloom_solana_tx::outbox::SolanaOutboxState::Sent,
+            )
+            .is_ok_and(|entry| solana_entry_belongs(&entry.staged, pinned))
     }
 
     /// Sign a pending Solana entry through the Broker and broadcast it, or
@@ -5187,22 +5223,32 @@ impl WalletsHandler {
                     .outbox()
                     .clear_approval_challenge(entry)
                     .map_err(solana_outbox_err)?;
-                engine
-                    .broadcast(wallet, id, now)
-                    .await
-                    .map_err(|error| match error {
-                        // Another confirm of the same entry (Bloom's own, on
-                        // the owner's approval, or a second agent) won the
-                        // broadcast between this one's sign and broadcast:
-                        // say where the entry went, as a late confirm is told.
-                        bloom_solana_tx::engine::EngineError::Outbox(
-                            bloom_solana_tx::outbox::OutboxError::StateMismatch { actual, .. },
-                        ) => HandlerError::not_found(format!(
+                match engine.broadcast(wallet, id, now).await {
+                    Ok(_) => {
+                        tracing::info!(wallet, chain, id, "solana_outbox.broadcast");
+                    }
+                    // Another confirm of the same entry (Bloom's own, on the
+                    // owner's approval, or a second agent) won the broadcast
+                    // between this one's sign and broadcast. The transfer
+                    // this confirm asked for was sent, so that is its answer.
+                    Err(bloom_solana_tx::engine::EngineError::Outbox(
+                        bloom_solana_tx::outbox::OutboxError::StateMismatch {
+                            actual: "sent", ..
+                        },
+                    )) => {
+                        tracing::info!(wallet, chain, id, "solana_outbox.sent_by_other_confirm");
+                    }
+                    // Cancelled or swept between sign and broadcast: say
+                    // where the entry went, as a late confirm is told.
+                    Err(bloom_solana_tx::engine::EngineError::Outbox(
+                        bloom_solana_tx::outbox::OutboxError::StateMismatch { actual, .. },
+                    )) => {
+                        return Err(HandlerError::not_found(format!(
                             "pending/{id}: it is no longer pending; its result is in `{actual}/{id}/`"
-                        )),
-                        error => HandlerError::backend(error.to_string()),
-                    })?;
-                tracing::info!(wallet, chain, id, "solana_outbox.broadcast");
+                        )));
+                    }
+                    Err(error) => return Err(HandlerError::backend(error.to_string())),
+                }
                 Ok(SolanaConfirm::Sent)
             }
         }
@@ -5211,19 +5257,23 @@ impl WalletsHandler {
     /// Watch one Solana approval and confirm its entry the moment the Broker
     /// reports it active.
     ///
-    /// A Solana message is valid for roughly a minute of block production,
-    /// so the signing and broadcast that follow the owner's approval cannot
-    /// wait for an agent to notice the approval and write `confirm` again:
-    /// by then the blockhash has often expired, and the owner is asked to
-    /// approve the same transfer a second time. Bloom therefore finishes the
-    /// confirm itself, within one poll of the approval turning active, from
-    /// the same code path a repeated `confirm` would run. Nothing here signs
-    /// without that approval, and a repeated `confirm` meanwhile is harmless:
-    /// signing is idempotent under the entry's lock.
+    /// Two clocks run here. The ceremony stays open for the approval TTL
+    /// (`SIGN_TTL_MS`, 90 s), but the message it approves is valid for about
+    /// 150 blocks: roughly a minute on mainnet-beta, about 40 s on devnet. The
+    /// signing and broadcast that follow the owner's approval therefore
+    /// cannot wait for an agent to notice the approval and write `confirm`
+    /// again: by then the blockhash has often expired, and the owner is asked
+    /// to approve the same transfer a second time. Bloom finishes the confirm
+    /// itself, within one poll of the approval turning active, from the same
+    /// code path a repeated `confirm` would run. Nothing here signs without
+    /// that approval, and a repeated `confirm` meanwhile is harmless: signing
+    /// is idempotent under the entry's lock.
     ///
     /// The completer stops when the ceremony ends, when the approval reaches
     /// a terminal state, when the entry leaves `pending/`, or when a later
-    /// confirm replaced the ceremony it watches.
+    /// confirm replaced the ceremony it watches. It is in-memory state: a
+    /// Machine restart ends every watch, and the entry's `pending/<id>/confirm`
+    /// is then the way to finish or re-ask it, as before the completer.
     #[allow(clippy::too_many_arguments)]
     fn spawn_solana_approval_completer(
         &self,
@@ -9485,14 +9535,26 @@ value = "0""#,
             .unwrap();
         assert!(listed.iter().any(|entry| entry.name == id), "{listed:?}");
 
-        // A confirm written after that is told where the entry went.
-        let error = handler.write(&confirm, b"y").await.unwrap_err();
+        // A confirm written after that asked for what already happened: it
+        // is answered as the send, and signs nothing more. A mount sees a
+        // successful write, not ENOENT.
+        handler.write(&confirm, b"y").await.unwrap();
+        assert_eq!(broker.signs.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Cancelling a sent entry is still refused, with where it went.
+        let error = handler.write(&confirm, b"cancel").await.unwrap_err();
         assert!(
             matches!(
                 &error,
                 HandlerError::NotFound(message)
                     if message.contains("no longer pending") && message.contains("sent/")
             ),
+            "{error:?}"
+        );
+        let cancel = VfsPath::parse(&format!("{outbox_path}/pending/{id}/cancel")).unwrap();
+        let error = handler.write(&cancel, b"y").await.unwrap_err();
+        assert!(
+            matches!(&error, HandlerError::NotFound(message) if message.contains("sent/")),
             "{error:?}"
         );
         assert_eq!(broker.signs.load(std::sync::atomic::Ordering::SeqCst), 1);

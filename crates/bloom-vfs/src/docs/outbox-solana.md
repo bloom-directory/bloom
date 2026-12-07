@@ -8,7 +8,11 @@ Write one JSON body to `send.tx` to send SOL:
 
 The write asks the owner and gives their approval link. Then write `y` to
 the `confirm` it names: it sends once they have approved. Writing `cancel`
-there discards the entry.
+there discards the entry. The approval page stays open 90 s, but the message
+it approves is valid for about a minute of blocks (about 40 s on devnet), so
+the owner should approve promptly; a `confirm` written after Bloom has sent
+the entry succeeds and sends nothing more. If Bloom restarts while the owner
+is approving, write `confirm` again.
 
 `new.tx` takes the same body and only stages it. `latest/` is the entry
 staged last, and `plan.md` in it is what will be signed.

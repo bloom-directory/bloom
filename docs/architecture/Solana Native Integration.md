@@ -97,8 +97,10 @@ same signature before advancing durable state.
 
 ## Approval completion is Machine's job, not the agent's
 
-The approval binds the exact message bytes, blockhash included, and the
-Broker approval expires about a minute after it is prepared, so everything
+The approval binds the exact message bytes, blockhash included. Two clocks
+bound it: the ceremony stays open for the approval TTL (`SIGN_TTL_MS`, 90 s),
+while the blockhash it binds is valid for about 150 blocks, roughly a minute
+on mainnet-beta and about 40 s on devnet. The shorter one wins, so everything
 between the owner's approval and `sendTransaction` competes with the blockhash
 window. An agent that has to notice the approval and write `confirm` again
 routinely loses that race, and the owner is asked to approve the same transfer
@@ -120,9 +122,16 @@ Two properties make the repeated `confirm` harmless while a completer runs:
 `SolanaTransferEngine::sign` holds the entry's operation lock, and it returns
 an already recorded signature instead of asking the Broker to sign a second
 time (which the Broker would refuse as a replay of a used approval). A
-confirm that arrives after the entry has been sent is answered with where the
-entry now is, and an IPC confirm that was waiting on the approval returns
-success when the entry reaches `sent/` meanwhile.
+confirm that arrives after the entry has been sent asked for what already
+happened, so it is answered as the send (an IPC confirm reports the
+signature); `cancel` of a sent entry is refused with where the entry now is.
+An IPC confirm that was waiting on the approval returns success when the
+entry reaches `sent/` meanwhile.
+
+The completer is in-memory state. A Machine restart ends every watch, and no
+watcher is started for entries already in `pending/`: an entry whose ceremony
+is still open is finished by the next `confirm`, and one whose ceremony has
+expired is swept and must be staged again, exactly as before the completer.
 
 This does not lengthen the window itself. A multi-minute ceremony still needs
 the approval decoupled from the blockhash (durable nonces or a normalized
