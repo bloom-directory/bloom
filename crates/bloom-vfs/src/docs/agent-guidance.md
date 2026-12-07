@@ -7,8 +7,7 @@ action on a Broker browser page; Bloom signs and sends. Reach paths with
 under Next Actions; `docs/` has one short file per refused or failed write.
 
 To send, approve or call a contract, use the account's outbox,
-`wallets/<wallet>/<n>/chains/<chain>/outbox/`. Write a body to `send.tx`, in
-one of these forms (no header or comment lines):
+`wallets/<wallet>/<n>/chains/<chain>/outbox/`. Write a body to `send.tx`:
 
 ```text
 send 0.25 ETH to 0x...
@@ -19,11 +18,10 @@ send 0.25 ETH to 0x...
 ```
 
 `call` encodes the arguments (a struct is a JSON array); `value` is in wei.
-Multiple transactions on separate lines go under one approval, in order (an
-approve, then the call that spends it); where the node can, Bloom simulates
-them first and names the entry that would revert. A swap, loan, stake or bridge
-is an approve and a `call` to the protocol's contract on the source chain (EVM
-chains share the account's address). `petals/` holds venue packages; read one's `README.md`
+Bodies on separate lines go under one approval, in order (an approve, then the
+call that spends it); where the node can, Bloom simulates them first and names
+the entry that would revert. A swap, loan, stake or bridge is an approve and a `call` to the
+protocol's contract. `petals/` holds venue packages; read one's `README.md`
 only when the request names its venue. Outbox `send.tx` signs only on-chain
 transactions (no permits or EIP-712 data); named-venue petals may sign venue
 payloads after the owner approves.
@@ -43,8 +41,7 @@ refused: read `latest/plan.md`, write `y` to `latest/confirm`, then read
   confirm in the same turn: the confirm waits for them.
 - A Petal write that needs the owner's approval answers at once with their
   link: give it to them, then write the same body again as the answer says.
-- A refusal (`Operation not permitted`, `policy denied`, or `the owner declined` / cancelled approval)
-  is final. Do not
+- A refusal (`Operation not permitted`, or `policy denied`) is final. Do not
   change policy, switch accounts or try another interface to get around it.
   If it refused a contract you chose, such as a router, use one for the same
   action that `wallets/<wallet>/policy.json` allows; never change a payee.
