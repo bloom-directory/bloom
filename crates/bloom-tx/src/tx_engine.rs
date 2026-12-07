@@ -1061,6 +1061,10 @@ impl TxEngine {
                 let to_addr = self.resolve_recipient_async(to, address_book).await?;
                 if let Some(v) = Self::native_send_value(chain.spec(), value, token, amount)? {
                     let data = data.clone().unwrap_or_else(|| "0x".into());
+                    if !data.is_empty() && data != "0x" {
+                        let bytes = decode_data(&data)?;
+                        reject_right_padded_cctp_recipient(&bytes)?;
+                    }
                     Ok((Some(to_addr), v, data, None, None))
                 } else {
                     if amount.trim().is_empty() {
@@ -1122,6 +1126,10 @@ impl TxEngine {
                 } else {
                     parse_eth(value).map_err(|e| TxEngineError::Amount(e.to_string()))?
                 };
+                if !data.is_empty() && data != "0x" {
+                    let bytes = decode_data(data)?;
+                    reject_right_padded_cctp_recipient(&bytes)?;
+                }
                 Ok((Some(to_addr), v, data.clone(), None, None))
             }
             RawIntentBody::Call {
@@ -5721,6 +5729,55 @@ fn decode_data(s: &str) -> Result<Bytes, TxEngineError> {
     let s = s.strip_prefix("0x").unwrap_or(s);
     let v = hex::decode(s).map_err(|e| TxEngineError::Data(e.to_string()))?;
     Ok(Bytes::from(v))
+}
+
+fn looks_like_right_padded_address(b: &[u8]) -> bool {
+    b.len() == 32
+        && b[20..].iter().all(|&x| x == 0)
+        && b[..12].iter().any(|&x| x != 0)
+        && b[12..20].iter().any(|&x| x != 0)
+        && !b
+            .iter()
+            .all(|&x| x == 0 || x.is_ascii_graphic() || x == b' ')
+}
+
+/// Guard against `cast to-bytes32 <address>` (which right-pads with 12 zero
+/// bytes) when raw calldata invokes Circle CCTP `depositForBurn*`.
+fn reject_right_padded_cctp_recipient(bytes: &[u8]) -> Result<(), TxEngineError> {
+    const DEPOSIT_FOR_BURN: [u8; 4] = [0x6f, 0xd3, 0x50, 0x4e];
+    const DEPOSIT_FOR_BURN_WITH_CALLER: [u8; 4] = [0xf8, 0x56, 0xdd, 0xb6];
+    const DEPOSIT_FOR_BURN_V2: [u8; 4] = [0x8e, 0x02, 0x50, 0xee];
+    const DEPOSIT_FOR_BURN_WITH_HOOK: [u8; 4] = [0x77, 0x9b, 0x43, 0x2d];
+
+    if bytes.len() < 100 {
+        return Ok(());
+    }
+    let selector = &bytes[..4];
+    let has_destination_caller = selector == DEPOSIT_FOR_BURN_WITH_CALLER
+        || selector == DEPOSIT_FOR_BURN_V2
+        || selector == DEPOSIT_FOR_BURN_WITH_HOOK;
+    if selector == DEPOSIT_FOR_BURN || has_destination_caller {
+        if looks_like_right_padded_address(&bytes[68..100]) {
+            return Err(TxEngineError::Call(
+                "depositForBurn mintRecipient looks like a right-padded 20-byte address \
+                 (12 trailing zero bytes, e.g. from `cast to-bytes32`). Use `kind: \"call\"` \
+                 with the 20-byte 0x address (Bloom left-pads it), or left-pad with 12 leading zero bytes"
+                    .into(),
+            ));
+        }
+        if has_destination_caller
+            && bytes.len() >= 164
+            && looks_like_right_padded_address(&bytes[132..164])
+        {
+            return Err(TxEngineError::Call(
+                "depositForBurn destinationCaller looks like a right-padded 20-byte address \
+                 (12 trailing zero bytes, e.g. from `cast to-bytes32`). Use `kind: \"call\"` \
+                 with the 20-byte 0x address (Bloom left-pads it), or left-pad with 12 leading zero bytes"
+                    .into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn now_ms() -> u128 {
@@ -12714,6 +12771,50 @@ mod tests {
         let error = decode_data("0xabc").unwrap_err().to_string();
         assert!(error.starts_with("invalid data: "), "{error}");
         assert_eq!(decode_data("0xabcd").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn raw_cctp_deposit_for_burn_rejects_right_padded_recipient() {
+        let mut right_padded = vec![0x6f, 0xd3, 0x50, 0x4e];
+        right_padded.extend_from_slice(&[0u8; 64]); // amount + destinationDomain
+        let addr = hex::decode("a0066F3b71eFa96D0Dc37cE59ccD60bA50b2d7Bc").unwrap();
+        right_padded.extend_from_slice(&addr);
+        right_padded.extend_from_slice(&[0u8; 12]); // right-padded like `cast to-bytes32`
+        right_padded.extend_from_slice(&[0u8; 32]); // burnToken
+        let err = reject_right_padded_cctp_recipient(&right_padded)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("right-padded 20-byte address"), "{err}");
+
+        let mut left_padded = vec![0x6f, 0xd3, 0x50, 0x4e];
+        left_padded.extend_from_slice(&[0u8; 64]);
+        left_padded.extend_from_slice(&[0u8; 12]);
+        left_padded.extend_from_slice(&addr);
+        left_padded.extend_from_slice(&[0u8; 32]);
+        assert!(reject_right_padded_cctp_recipient(&left_padded).is_ok());
+
+        // depositForBurnWithHook: rejects right-padded mintRecipient and destinationCaller.
+        let mut with_hook_recipient = vec![0x77, 0x9b, 0x43, 0x2d];
+        with_hook_recipient.extend_from_slice(&[0u8; 64]);
+        with_hook_recipient.extend_from_slice(&addr);
+        with_hook_recipient.extend_from_slice(&[0u8; 12]);
+        with_hook_recipient.extend_from_slice(&[0u8; 64]);
+        let err = reject_right_padded_cctp_recipient(&with_hook_recipient)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("mintRecipient"), "{err}");
+
+        let mut with_hook_caller = vec![0x77, 0x9b, 0x43, 0x2d];
+        with_hook_caller.extend_from_slice(&[0u8; 64]);
+        with_hook_caller.extend_from_slice(&[0u8; 12]);
+        with_hook_caller.extend_from_slice(&addr); // valid left-padded mintRecipient
+        with_hook_caller.extend_from_slice(&[0u8; 32]); // burnToken
+        with_hook_caller.extend_from_slice(&addr);
+        with_hook_caller.extend_from_slice(&[0u8; 12]); // right-padded destinationCaller
+        let err = reject_right_padded_cctp_recipient(&with_hook_caller)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("destinationCaller"), "{err}");
     }
 
     /// The node takes a send but its answer is lost. When the chain knows the
