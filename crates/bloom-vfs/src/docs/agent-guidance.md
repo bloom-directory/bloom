@@ -14,6 +14,7 @@ send 100 USDC to 0x...
 {"kind":"raw","to":"0x...","data":"0x...","value":"0"}                  calldata you built
 ```
 
+On Solana, write `{"destination":"<base58>","lamports":250000000}` to `send.tx`.
 Prefer `call` over `raw` — `call` encodes args (structs as JSON arrays); `value` is wei.
 Multiple lines go under one approval in order (an approve, then the call that spends it); where the node can, Bloom simulates them first and names the entry that would revert.
 Swaps, loans, stakes and bridges are `approve` + `call` on the source chain (EVM chains share the account's address; non-EVM chains do not).

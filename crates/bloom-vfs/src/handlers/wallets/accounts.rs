@@ -51,8 +51,9 @@ const HOLDINGS_CHAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_se
 /// catalog lists hundreds of tokens on major chains, far too many reads for
 /// one file; this keeps each chain to a handful of `balanceOf` calls. Other
 /// tokens are read one at a time under `chains/<chain>/addresses/<a>/tokens/`.
-const HOLDINGS_SYMBOLS: [&str; 11] = [
-    "USDC", "USDC.e", "USDT", "USDT0", "DAI", "USDS", "pathUSD", "WETH", "wstETH", "WBTC", "cbBTC",
+const HOLDINGS_SYMBOLS: [&str; 12] = [
+    "USDC", "USDC.e", "USDT", "USDT0", "DAI", "USDS", "pathUSD", "WETH", "stETH", "wstETH", "WBTC",
+    "cbBTC",
 ];
 
 /// Token balance reads in flight per chain.
@@ -746,6 +747,31 @@ impl WalletsHandler {
         names
     }
 
+    fn record_chain_holdings(
+        chain: &str,
+        read: ChainHoldings,
+        holdings: &mut Vec<serde_json::Value>,
+        errors: &mut serde_json::Map<String, serde_json::Value>,
+    ) {
+        holdings.extend(read.found);
+        if !read.unread.is_empty() {
+            let prefix = if read.timed_out { "timed out; " } else { "" };
+            let message = format!("{prefix}could not read {}", read.unread.join(", "));
+            errors.insert(chain.to_owned(), message.into());
+        }
+    }
+
+    fn encode_holdings_json(
+        holdings: Vec<serde_json::Value>,
+        errors: serde_json::Map<String, serde_json::Value>,
+    ) -> Result<Vec<u8>, HandlerError> {
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "holdings": holdings,
+            "errors": errors,
+        }))
+        .map_err(err_be)
+    }
+
     /// `holdings.json`: the account's non-zero native and major token
     /// balances on every chain it lists. Chains are read concurrently, each
     /// under one deadline; a chain keeps the rows it read and lists what it
@@ -762,24 +788,28 @@ impl WalletsHandler {
         let mut errors = serde_json::Map::new();
         for (chain, read) in reads {
             match read {
-                Ok(read) => {
-                    holdings.extend(read.found);
-                    if !read.unread.is_empty() {
-                        let prefix = if read.timed_out { "timed out; " } else { "" };
-                        let message = format!("{prefix}could not read {}", read.unread.join(", "));
-                        errors.insert(chain.clone(), message.into());
-                    }
-                }
+                Ok(read) => Self::record_chain_holdings(chain, read, &mut holdings, &mut errors),
                 Err(error) => {
                     errors.insert(chain.clone(), error.to_string().into());
                 }
             }
         }
-        serde_json::to_vec_pretty(&serde_json::json!({
-            "holdings": holdings,
-            "errors": errors,
-        }))
-        .map_err(err_be)
+        Self::encode_holdings_json(holdings, errors)
+    }
+
+    /// `chains/<chain>/holdings.json`: one chain's non-zero balances, avoiding
+    /// fan-out across unrelated chains when callers only need a single chain.
+    async fn chain_holdings_json(
+        &self,
+        view: &AccountView,
+        chain: &str,
+    ) -> Result<Vec<u8>, HandlerError> {
+        let deadline = tokio::time::Instant::now() + HOLDINGS_CHAIN_TIMEOUT;
+        let read = self.chain_holdings(view, chain, deadline).await?;
+        let mut holdings = Vec::new();
+        let mut errors = serde_json::Map::new();
+        Self::record_chain_holdings(chain, read, &mut holdings, &mut errors);
+        Self::encode_holdings_json(holdings, errors)
     }
 
     /// One chain's non-zero balances for `holdings.json`: the native asset
@@ -1010,6 +1040,9 @@ impl WalletsHandler {
                     .find(|session| session.petal_mount == *mount && session.key_slot == *slot)
                     .map(|session| session.document.clone())
                     .ok_or_else(|| HandlerError::not_found(rest.join("/")))
+            }
+            [dir, chain, leaf] if dir == "chains" && leaf == "holdings.json" => {
+                self.chain_holdings_json(&view, chain).await
             }
             [dir, chain, chain_rest @ ..] if dir == "chains" => {
                 if self.is_solana_chain(chain) {
@@ -1463,7 +1496,7 @@ impl WalletsHandler {
             [leaf]
                 if matches!(
                     leaf.as_str(),
-                    "balance" | "balance.raw" | "balance.json" | "nonce"
+                    "balance" | "balance.raw" | "balance.json" | "holdings.json" | "nonce"
                 ) || EVM_MEMPOOL_LEAVES.contains(&leaf.as_str()) =>
             {
                 Ok(Entry::file(leaf))
@@ -1552,7 +1585,12 @@ impl WalletsHandler {
             [] => Ok(
                 crate::handlers::balances::native_balance_leaves(client.spec())
                     .iter()
-                    .chain(&["nonce", "pending_external.jsonl", "nonce_conflicts.json"])
+                    .chain(&[
+                        "holdings.json",
+                        "nonce",
+                        "pending_external.jsonl",
+                        "nonce_conflicts.json",
+                    ])
                     .map(|leaf| Entry::file(leaf))
                     .chain([Entry::dir("outbox")])
                     .collect(),
@@ -2055,7 +2093,12 @@ impl WalletsHandler {
     ) -> Result<Entry, HandlerError> {
         match rest {
             [] => Ok(Entry::dir(chain)),
-            [leaf] if Self::SOLANA_ACCOUNT_LEAVES.contains(&leaf.as_str()) => Ok(Entry::file(leaf)),
+            [leaf]
+                if Self::SOLANA_ACCOUNT_LEAVES.contains(&leaf.as_str())
+                    || leaf == "holdings.json" =>
+            {
+                Ok(Entry::file(leaf))
+            }
             [dir, outbox_rest @ ..] if dir == "outbox" => {
                 self.solana_outbox_lookup(wallet, family, chain, outbox_rest)
                     .await
@@ -2098,6 +2141,7 @@ impl WalletsHandler {
             [] => {
                 let mut entries: Vec<Entry> = Self::SOLANA_ACCOUNT_LEAVES
                     .iter()
+                    .chain(&["holdings.json"])
                     .map(|leaf| Entry::file(leaf))
                     .collect();
                 if engine.is_some() {
