@@ -77,8 +77,15 @@ executes the Machine action as part of the browser POST. Execution is a
 subsequent operation with its own operation identity. An IPC confirm (CLI,
 `bloom vfs`, MCP) that prepares an approval returns its ceremony link at
 once. A later confirm of that same approval waits up to 50 seconds for Broker
-to report it active, then performs that execution itself. Mounted writes do
-not wait.
+to report it active, then performs that execution itself. An IPC write to a
+Petal route that the Petal refuses only for owner approval of an action
+returns at once, with the ceremony link Machine holds for that action id. The
+same write repeated for that action reads the approval's status every 2
+seconds, up to 50 seconds after the write began, without writing. Once it is
+approved, Machine writes once (twice when Polymarket retires a policy hint)
+and returns that answer. A decline or expiry is reported. Actions whose
+status Machine cannot read live, such as Petal key requests, never wait.
+Mounted writes do not wait.
 
 ## Mode matrix
 
