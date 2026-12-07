@@ -2784,6 +2784,7 @@ dependencies = [
  "alloy 2.4.2",
  "bloom-proto",
  "bloom-rpc-common",
+ "futures",
  "parking_lot",
  "serde",
  "serde_json",
@@ -2791,6 +2792,7 @@ dependencies = [
  "tokio",
  "tower",
  "tracing",
+ "tracing-subscriber 0.3.23",
  "url",
 ]
 
