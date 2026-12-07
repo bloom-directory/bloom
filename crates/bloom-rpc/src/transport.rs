@@ -691,6 +691,28 @@ mod tests {
         url
     }
 
+    /// A local HTTP endpoint that answers every request with `status` and
+    /// a body quoting the request's target, as Express's `Cannot POST
+    /// /v2/KEY` does. Returns its address, `host:port`.
+    async fn endpoint_echoing_the_request(status: &'static str) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let Some(request) = read_request(&mut socket).await else {
+                        return;
+                    };
+                    let request = String::from_utf8_lossy(&request).into_owned();
+                    let target = request.split(' ').nth(1).unwrap_or_default();
+                    let body = format!("<pre>Cannot POST {target}</pre>");
+                    respond(&mut socket, status, &body).await;
+                });
+            }
+        });
+        addr
+    }
+
     /// A local HTTP endpoint that answers its requests with `bodies` in
     /// turn, all with 200, repeating the last one, and counts the requests
     /// it served.
@@ -717,13 +739,21 @@ mod tests {
     /// rather than a reset connection, and answer it with `status` and
     /// `body`.
     async fn answer(mut socket: tokio::net::TcpStream, status: &str, body: &str) {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        if read_request(&mut socket).await.is_some() {
+            respond(&mut socket, status, body).await;
+        }
+    }
+
+    /// Read one whole request from `socket`, or `None` if the client went
+    /// away first.
+    async fn read_request(socket: &mut tokio::net::TcpStream) -> Option<Vec<u8>> {
+        use tokio::io::AsyncReadExt;
 
         let mut request = Vec::new();
         let mut buf = [0u8; 4096];
         loop {
             match socket.read(&mut buf).await {
-                Ok(0) | Err(_) => return,
+                Ok(0) | Err(_) => return None,
                 Ok(n) => request.extend_from_slice(&buf[..n]),
             }
             let Some(head) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
@@ -735,9 +765,14 @@ mod tests {
                 .find_map(|line| line.strip_prefix("content-length:")?.trim().parse().ok())
                 .unwrap_or(0usize);
             if request.len() >= head + 4 + length {
-                break;
+                return Some(request);
             }
         }
+    }
+
+    async fn respond(socket: &mut tokio::net::TcpStream, status: &str, body: &str) {
+        use tokio::io::AsyncWriteExt;
+
         let response = format!(
             "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n\
              content-length: {}\r\nconnection: close\r\n\r\n{body}",
@@ -1027,6 +1062,44 @@ mod tests {
             err.contains(&format!("connection failed ({origin})")),
             "{err}"
         );
+    }
+
+    /// A server or proxy may quote the request line back in a body it sends
+    /// with an error. The body still reaches the error, but the URL's path
+    /// and query, where vendors put keys, do not: not in an HTTP error, a
+    /// broadcast's gateway error, or a 200 whose body is not JSON-RPC.
+    #[tokio::test]
+    async fn a_key_the_server_echoes_does_not_reach_the_error() {
+        use alloy::providers::Provider;
+
+        for status in ["404 Not Found", "502 Bad Gateway", "200 OK"] {
+            let addr = endpoint_echoing_the_request(status).await;
+            let engine = engine_over(vec![format!(
+                "http://user:USERINFO-KEY@{addr}/v2/PATH-KEY?apikey=QUERY-KEY"
+            )]);
+            let read = engine
+                .provider()
+                .get_block_number()
+                .await
+                .unwrap_err()
+                .to_string();
+            let send = engine
+                .provider()
+                .raw_request::<_, alloy::primitives::B256>(
+                    "eth_sendRawTransaction".into(),
+                    ("0x0201",),
+                )
+                .await
+                .unwrap_err()
+                .to_string();
+            for err in [read, send] {
+                assert_no_keys(&err);
+                assert!(
+                    err.contains("Cannot POST <redacted>?<redacted>"),
+                    "{status}: {err}"
+                );
+            }
+        }
     }
 
     /// Collects everything a tracing subscriber writes.

@@ -188,14 +188,17 @@ fn ends_a_read(err: &TransportError) -> bool {
 
 /// The errors a request's endpoints produced, kept so the right one is
 /// returned.
+///
+/// A read records only replies saying the endpoint cannot serve it, and
+/// transport errors: any other reply ends the read ([`ends_a_read`]). So
+/// `error_reply` and `already_known` are a submission's alone.
 #[derive(Default)]
 struct Outcome {
-    /// The first error reply other than those below: for a submission, a
-    /// refusal.
+    /// A submission's first error reply other than those below: a refusal.
     error_reply: Option<TransportError>,
     /// The first reply saying the endpoint cannot serve the request.
     unavailable: Option<TransportError>,
-    /// A reply saying the node already has the transaction.
+    /// A submission's reply saying the node already has the transaction.
     already_known: Option<TransportError>,
     /// The last transport error after which the request may have reached a
     /// node, or reply saying the node gave up on it.
@@ -206,7 +209,7 @@ struct Outcome {
 }
 
 impl Outcome {
-    fn record(&mut self, err: TransportError) {
+    fn record(&mut self, err: TransportError, dispatch: Dispatch) {
         match err.as_error_resp() {
             None if never_reached_a_node(&err) => {
                 // A provider refusing the key says more than a failed
@@ -218,13 +221,17 @@ impl Outcome {
                 }
             }
             None => self.transport_error = Some(err),
+            // Every reply a read records says the endpoint cannot serve it,
+            // whatever else its wording matches below.
+            Some(_) if dispatch == Dispatch::Read => {
+                self.unavailable.get_or_insert(err);
+            }
             Some(payload) if is_already_known(payload) => {
                 self.already_known.get_or_insert(err);
             }
             // The node gave up on the request without saying whether it
             // took the transaction, so this is an unknown outcome, ranked
-            // as a transport error that may have followed delivery. Only a
-            // submission records it: a read ends on any such reply.
+            // as a transport error that may have followed delivery.
             Some(payload) if is_timeout_reply(payload) => self.transport_error = Some(err),
             Some(payload) if is_unavailable_here(payload) => {
                 self.unavailable.get_or_insert(err);
@@ -236,20 +243,17 @@ impl Outcome {
     }
 
     /// The error that reports a request no endpoint answered. A read
-    /// reports an error reply, since that is a node's answer to what it
-    /// asked. A submission reports "already known" if it got it, since the
-    /// transaction was accepted; then a transport error after which the
-    /// transaction may have reached a node, since that node may have
-    /// accepted it and the outcome is unknown; then a refusal; and last an
-    /// error proving the transaction never reached a node.
+    /// reports a reply saying an endpoint cannot serve it, since that is a
+    /// node's answer and a pinned session falls back on it; then a
+    /// transport error. A submission reports "already known" if it got it,
+    /// since the transaction was accepted; then a transport error after
+    /// which the transaction may have reached a node, since that node may
+    /// have accepted it and the outcome is unknown; then a refusal; then a
+    /// reply saying the node cannot serve it; and last an error proving the
+    /// transaction never reached a node.
     fn into_error(self, dispatch: Dispatch) -> TransportError {
         let reported = match dispatch {
-            Dispatch::Read => self
-                .error_reply
-                .or(self.unavailable)
-                .or(self.already_known)
-                .or(self.transport_error)
-                .or(self.not_sent),
+            Dispatch::Read => self.unavailable.or(self.transport_error).or(self.not_sent),
             Dispatch::Submission => self
                 .already_known
                 .or(self.transport_error)
@@ -361,7 +365,7 @@ impl PoolInner {
                 Err(err) if dispatch == Dispatch::Read && ends_a_read(&err) => {
                     return Some(Err(err));
                 }
-                Err(err) => outcome.record(err),
+                Err(err) => outcome.record(err, dispatch),
             }
         }
         None
@@ -1064,6 +1068,34 @@ mod tests {
         assert!(err.as_error_resp().is_none(), "{err}");
         assert_eq!(mocks[0].calls(), 4);
         assert!(health.snapshot()[0].success_rate < 1.0);
+    }
+
+    #[test]
+    fn a_read_reports_the_reply_it_waited_past_whatever_else_it_says() {
+        // A node without the block is one that cannot serve the read even
+        // if its reply also says it timed out or that something is already
+        // known: the read reports that reply over a later transport error,
+        // so a pinned session still falls back.
+        for message in [
+            "Resource not found: upstream request timed out",
+            "Resource not found: already known",
+        ] {
+            let reply: ErrorPayload =
+                serde_json::from_value(serde_json::json!({ "code": -32001, "message": message }))
+                    .unwrap();
+            let mut outcome = Outcome::default();
+            outcome.record(TransportError::ErrorResp(reply), Dispatch::Read);
+            outcome.record(
+                TransportErrorKind::custom_str("request timed out"),
+                Dispatch::Read,
+            );
+            let reported = outcome.into_error(Dispatch::Read);
+            assert_eq!(
+                reported.as_error_resp().map(|payload| payload.code),
+                Some(-32001),
+                "{message}: {reported}"
+            );
+        }
     }
 
     #[tokio::test]

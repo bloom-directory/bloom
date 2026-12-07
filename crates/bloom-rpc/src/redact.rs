@@ -9,9 +9,13 @@
 //! - alloy records it in a debug span around every request, so with debug
 //!   logging on, every log line emitted inside a request carries it.
 //!
+//! A server can let the path and query out a third way, by quoting the
+//! request back in the body of an error, which alloy puts in the error.
+//!
 //! So each endpoint is called through [`EndpointHttp`], which sends requests
 //! as alloy's `Http<reqwest::Client>` does but names the endpoint only by
-//! its origin, and every log line names an endpoint by [`redact_url`].
+//! its origin and scrubs its path and query from the bodies it quotes, and
+//! every log line names an endpoint by [`redact_url`].
 
 use std::error::Error as StdError;
 use std::fmt;
@@ -61,23 +65,43 @@ fn origin(url: &Url) -> String {
 /// so.
 ///
 /// Unlike alloy's, neither its tracing span nor its errors contain the URL,
-/// and it does not turn a `Retry-After` header into a retry delay: the pool
-/// moves a call on to another endpoint rather than wait out whatever delay
-/// a server asks for.
+/// not even where the server quotes it back in a body it sends with an
+/// error ([`Self::scrub`]), and it does not turn a `Retry-After` header into
+/// a retry delay: the pool moves a call on to another endpoint rather than
+/// wait out whatever delay a server asks for.
 #[derive(Clone)]
 pub(crate) struct EndpointHttp {
     client: reqwest::Client,
     url: Url,
     origin: Arc<str>,
+    /// The URL's path, unless it is only `/`, and its query: the parts of
+    /// the request line that may hold an API key.
+    request_target: Arc<[String]>,
 }
 
 impl EndpointHttp {
     pub(crate) fn new(client: reqwest::Client, url: Url) -> Self {
+        let path = Some(url.path()).filter(|path| !path.is_empty() && *path != "/");
+        let query = url.query().filter(|query| !query.is_empty());
         Self {
             client,
             origin: origin(&url).into(),
+            request_target: path.into_iter().chain(query).map(str::to_owned).collect(),
             url,
         }
+    }
+
+    /// `body` with each quote of the URL's path or query replaced. A body
+    /// sent with an error goes into the error's text, and from there into
+    /// logs and the `ChainError` users and agents read, and a server or
+    /// proxy may echo the request in it, as Express's `Cannot POST
+    /// /v2/KEY` does.
+    fn scrub(&self, body: &[u8]) -> String {
+        self.request_target
+            .iter()
+            .fold(String::from_utf8_lossy(body).into_owned(), |body, part| {
+                body.replace(part.as_str(), "<redacted>")
+            })
     }
 
     async fn request(self, req: RequestPacket) -> TransportResult<ResponsePacket> {
@@ -106,7 +130,7 @@ impl EndpointHttp {
             {
                 return Ok(reply);
             }
-            let body = String::from_utf8_lossy(&body).into_owned();
+            let body = self.scrub(&body);
             // A gateway may have forwarded a broadcast before it failed. The
             // retry layer passes up only its last attempt's error, so a
             // retry that then failed to connect would hide this one behind
@@ -119,8 +143,10 @@ impl EndpointHttp {
             }
             return Err(TransportErrorKind::http_error(status.as_u16(), body));
         }
+        // A 200 whose body is not JSON-RPC, such as a proxy's HTML page, is
+        // quoted in the error too.
         serde_json::from_slice(&body)
-            .map_err(|err| TransportError::deser_err(err, String::from_utf8_lossy(&body)))
+            .map_err(|err| TransportError::deser_err(err, self.scrub(&body)))
     }
 }
 
@@ -295,6 +321,23 @@ impl StdError for EndpointFailure {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scrub_replaces_the_path_and_query_but_not_a_bare_slash() {
+        let scrub = |url: &str, body: &str| {
+            EndpointHttp::new(reqwest::Client::new(), url.parse().unwrap()).scrub(body.as_bytes())
+        };
+        assert_eq!(
+            scrub("https://rpc.example.com/v3/KEY?x=1", "no /v3/KEY here, x=1"),
+            "no <redacted> here, <redacted>"
+        );
+        // A root path is every URL's, and quoting it gives nothing away.
+        assert_eq!(
+            scrub("https://rpc.example.com/", "Cannot POST /"),
+            "Cannot POST /"
+        );
+        assert_eq!(scrub("https://rpc.example.com", "a/b?c"), "a/b?c");
+    }
 
     #[test]
     fn redact_url_keeps_only_scheme_host_and_port() {
