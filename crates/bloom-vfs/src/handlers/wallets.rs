@@ -538,8 +538,6 @@ pub struct WalletsHandler {
     bitcoin: Option<
         Arc<std::collections::BTreeMap<String, Arc<bloom_bitcoin_tx::BitcoinTransferEngine>>>,
     >,
-    /// Read-only Bitcoin Esplora clients keyed by chain name.
-    bitcoin_reads: Option<bloom_bitcoin::BitcoinChainRegistry>,
     /// Late-bound: the Petal runtime is built after this handler because its
     /// host needs this handler, so there is exactly one of each and the
     /// session seam is attached once both exist.
@@ -580,7 +578,6 @@ impl WalletsHandler {
             solana: None,
             solana_reads: None,
             bitcoin: None,
-            bitcoin_reads: None,
             account_petals: Arc::new(parking_lot::RwLock::new(None)),
             default_policy_packages: None,
             batch_confirm: Arc::new(parking_lot::RwLock::new(None)),
@@ -675,17 +672,6 @@ impl WalletsHandler {
         self
     }
 
-    pub fn with_bitcoin_reads(mut self, chains: bloom_bitcoin::BitcoinChainRegistry) -> Self {
-        self.bitcoin_reads = Some(chains);
-        self
-    }
-
-    fn bitcoin_client(&self, chain: &str) -> Option<Arc<bloom_bitcoin::BitcoinClient>> {
-        self.bitcoin_reads
-            .as_ref()
-            .and_then(|chains| chains.get(chain))
-    }
-
     fn bitcoin_engine(&self, chain: &str) -> Option<Arc<bloom_bitcoin_tx::BitcoinTransferEngine>> {
         self.bitcoin
             .as_ref()
@@ -693,13 +679,13 @@ impl WalletsHandler {
     }
 
     fn is_bitcoin_chain(&self, chain: &str) -> bool {
-        self.bitcoin_client(chain).is_some() || self.bitcoin_engine(chain).is_some()
+        self.bitcoin_engine(chain).is_some()
     }
 
     fn bitcoin_chain_names(&self) -> Vec<String> {
-        self.bitcoin_reads
+        self.bitcoin
             .as_ref()
-            .map(|chains| chains.names())
+            .map(|engines| engines.keys().cloned().collect())
             .unwrap_or_default()
     }
 
@@ -6418,9 +6404,9 @@ mod tests {
 
         // The prepared request carried the multi-family list and terms.
         let prepared = shared_service.prepared.lock().unwrap().clone().unwrap();
-        assert_eq!(prepared.derivation_requests.len(), 2);
+        assert_eq!(prepared.derivation_requests.len(), 3);
         let terms = prepared.account_terms.unwrap();
-        assert_eq!(terms.derivations.len(), 2);
+        assert_eq!(terms.derivations.len(), 3);
 
         // A retry with the same request id returns the same account without
         // allocating again.

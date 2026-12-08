@@ -48,6 +48,18 @@ pub enum OutboxError {
     Json(#[from] serde_json::Error),
 }
 
+/// Validate that a Bitcoin outbox entry ID has the canonical `btc-...` form
+/// with no path traversal characters.
+pub fn validate_entry_id(id: &str) -> Result<(), String> {
+    if !id.starts_with("btc-")
+        || id.len() > 64
+        || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return Err(format!("invalid Bitcoin outbox entry id '{id}'"));
+    }
+    Ok(())
+}
+
 /// Durable on-disk Bitcoin outbox: `<root>/<wallet>/<chain>/{pending,sent,failed}/<id>/`.
 #[derive(Debug, Clone)]
 pub struct BitcoinOutbox {
@@ -113,13 +125,16 @@ impl BitcoinOutbox {
         })?;
         let status_bytes = serde_json::to_vec_pretty(staged)?;
         Self::write_atomic(&dir.join(STATUS_FILE), &status_bytes)?;
-        let intent_json = serde_json::json!({
+        let mut intent_json = serde_json::json!({
             "to": staged.to,
             "amount_sats": staged.amount_sats,
             "fee_sats": staged.fee_sats,
             "fee_rate_sat_vb": staged.fee_rate_sat_vb,
             "replaces_unresolved_id": staged.replaces_unresolved_id,
         });
+        if let Some(ref txid) = staged.txid {
+            intent_json["tx_hash"] = serde_json::Value::String(txid.clone());
+        }
         Self::write_atomic(
             &dir.join(INTENT_FILE),
             &serde_json::to_vec_pretty(&intent_json)?,
@@ -267,7 +282,10 @@ impl BitcoinOutbox {
             }
         }
         for entry in self.list_entries(wallet, chain, BitcoinOutboxState::Sent)? {
-            if entry.status == BitcoinTxStatus::Confirmed {
+            if matches!(
+                entry.status,
+                BitcoinTxStatus::Confirmed | BitcoinTxStatus::Superseded
+            ) {
                 continue;
             }
             if entry.status == BitcoinTxStatus::Unresolved
@@ -331,5 +349,20 @@ impl BitcoinOutbox {
             .entry_dir(wallet, chain, BitcoinOutboxState::Sent, id)
             .join(UNRESOLVED_FILE);
         Self::write_atomic(&path, markdown.as_bytes())
+    }
+
+    pub fn remove_unresolved(
+        &self,
+        wallet: &str,
+        chain: &str,
+        id: &str,
+    ) -> Result<(), OutboxError> {
+        let path = self
+            .entry_dir(wallet, chain, BitcoinOutboxState::Sent, id)
+            .join(UNRESOLVED_FILE);
+        if path.exists() {
+            fs::remove_file(&path).map_err(|source| OutboxError::Io { path, source })?;
+        }
+        Ok(())
     }
 }

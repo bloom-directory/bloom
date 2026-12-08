@@ -10,8 +10,6 @@ pub enum BitcoinError {
         expected: String,
         actual: String,
     },
-    #[error("chain '{0}' has no expected_genesis_hex configured")]
-    UnpinnedGenesis(String),
     #[error("all Esplora endpoints failed for {operation}: {last_error}")]
     AllEndpointsFailed {
         operation: &'static str,

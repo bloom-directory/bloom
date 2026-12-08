@@ -67,15 +67,25 @@ async fn spawn_esplora(state: Arc<RwLock<MockEsploraState>>) -> String {
             }),
         )
         .route(
-            "/tx/{txid}/status",
+            "/tx/{txid}",
             get(move |Path(txid): Path<String>| {
                 let s = s3.clone();
                 async move {
                     match s.read().tx_statuses.get(&txid).cloned().flatten() {
-                        Some(json) => (StatusCode::OK, json),
+                        Some(json) => (
+                            StatusCode::OK,
+                            format!(r#"{{"txid":"{txid}","status":{json}}}"#),
+                        ),
                         None => (StatusCode::NOT_FOUND, "Transaction not found".to_owned()),
                     }
                 }
+            }),
+        )
+        .route(
+            "/tx/{txid}/status",
+            get(|Path(_txid): Path<String>| async {
+                // Live Esplora returns 200 {"confirmed":false} even for unknown txids.
+                (StatusCode::OK, r#"{"confirmed":false}"#.to_owned())
             }),
         )
         .route(
@@ -196,10 +206,16 @@ async fn stage_sign_assemble_confirm_and_cascade_eviction_unresolved() {
     assert!(parent.change_sats > 100_000);
     assert_eq!(parent.prev_txs_hex.len(), 1);
 
-    // Sign each sighash with k256 and assemble the signed SegWit transaction.
+    // Sign each double-SHA256 sighash (derived from preimage_sha256) with k256
+    // and assemble the signed SegWit transaction.
     let mut sigs = Vec::new();
-    for sighash_hex in &parent.sighashes_hex {
-        let digest: [u8; 32] = hex::decode(sighash_hex).unwrap().try_into().unwrap();
+    for preimage_sha256_hex in &parent.preimage_sha256s_hex {
+        use sha2::{Digest as _, Sha256};
+        let first_sha: [u8; 32] = hex::decode(preimage_sha256_hex)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let digest: [u8; 32] = Sha256::digest(first_sha).into();
         let (sig, rec) = sk.sign_prehash_recoverable(&digest);
         let mut out = [0u8; 65];
         out[..64].copy_from_slice(&sig.to_bytes());
@@ -306,20 +322,77 @@ async fn stage_sign_assemble_confirm_and_cascade_eviction_unresolved() {
             .exists()
     );
 
+    // Path traversal in replaces_unresolved_id is rejected (F19).
+    let bad_replace = engine
+        .stage(
+            &pin,
+            &BitcoinTransferIntent {
+                to: sender_addr.clone(),
+                amount: "20000 sats".into(),
+                fee_rate: Some("10".into()),
+                replaces_unresolved_id: Some("../escape".into()),
+            },
+        )
+        .await;
+    assert!(bad_replace.is_err());
+
     // Parent's inputs remain locked after becoming unresolved!
     let locked = outbox.locked_outpoints("main", "bitcoin", None).unwrap();
-    assert!(locked.contains(&(funding_txid, 0)));
+    assert!(locked.contains(&(funding_txid.clone(), 0)));
 
-    // Finally, verify receipt.json writing when a sent tx confirms.
-    let mut confirmed_entry = parent.clone();
-    confirmed_entry.id = "btc-confirm-test".into();
-    confirmed_entry.status = BitcoinTxStatus::Sent;
-    confirmed_entry.txid = Some(hex::encode([0x55u8; 32]));
+    // Stage one replacement for the unresolved parent (reusing funding_txid:0).
+    state.write().utxos_json = serde_json::json!([{
+        "txid": funding_txid,
+        "vout": 0,
+        "status": {"confirmed": true, "block_height": 890100},
+        "value": 200_000
+    }])
+    .to_string();
+    client.invalidate_address_cache(&sender_addr);
+    let (mut replacement, _) = engine
+        .stage(
+            &pin,
+            &BitcoinTransferIntent {
+                to: sender_addr.clone(),
+                amount: "50000 sats".into(),
+                fee_rate: Some("12".into()),
+                replaces_unresolved_id: Some(parent.id.clone()),
+            },
+        )
+        .await
+        .unwrap();
+    // A second concurrent replacement of the same unresolved tx is rejected (F9).
+    let second_replacement = engine
+        .stage(
+            &pin,
+            &BitcoinTransferIntent {
+                to: sender_addr.clone(),
+                amount: "50000 sats".into(),
+                fee_rate: Some("15".into()),
+                replaces_unresolved_id: Some(parent.id.clone()),
+            },
+        )
+        .await;
+    assert!(
+        second_replacement.is_err(),
+        "second concurrent replacement must be rejected"
+    );
+
+    // When the replacement confirms, the original unresolved entry is marked
+    // Superseded, its unresolved.md is removed, and its inputs are released (F10).
+    replacement.status = BitcoinTxStatus::Sent;
+    replacement.txid = Some(hex::encode([0x55u8; 32]));
     outbox
-        .save(BitcoinOutboxState::Sent, &confirmed_entry, None)
+        .transition(
+            "main",
+            "bitcoin",
+            BitcoinOutboxState::Pending,
+            BitcoinOutboxState::Sent,
+            &replacement,
+        )
         .unwrap();
     state.write().tx_statuses.insert(
-        confirmed_entry.txid.clone().unwrap(),
+        replacement.txid.clone().unwrap(),
         Some(r#"{"confirmed":true,"block_height":890124,"block_hash":"0000000000000000000123456789abcdef0123456789abcdef0123456789abcd","block_time":1700000100}"#.to_owned()),
     );
     let updated2 = reconciler
@@ -329,13 +402,18 @@ async fn stage_sign_assemble_confirm_and_cascade_eviction_unresolved() {
     assert_eq!(updated2, 1);
     assert!(
         outbox
-            .entry_dir(
-                "main",
-                "bitcoin",
-                BitcoinOutboxState::Sent,
-                "btc-confirm-test"
-            )
+            .entry_dir("main", "bitcoin", BitcoinOutboxState::Sent, &replacement.id)
             .join(RECEIPT_FILE)
+            .exists()
+    );
+    let orig_after = outbox
+        .load("main", "bitcoin", BitcoinOutboxState::Sent, &parent.id)
+        .unwrap();
+    assert_eq!(orig_after.status, BitcoinTxStatus::Superseded);
+    assert!(
+        !outbox
+            .entry_dir("main", "bitcoin", BitcoinOutboxState::Sent, &parent.id)
+            .join(UNRESOLVED_FILE)
             .exists()
     );
 }

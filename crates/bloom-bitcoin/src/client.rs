@@ -66,11 +66,6 @@ impl BitcoinClient {
         })
     }
 
-    pub fn with_cache_ttl(mut self, ttl: Duration) -> Self {
-        self.cache_ttl = ttl;
-        self
-    }
-
     pub fn chain_name(&self) -> &str {
         &self.spec.name
     }
@@ -319,19 +314,34 @@ impl BitcoinClient {
         Ok(hex_str)
     }
 
-    /// Fetch transaction confirmation status; returns `Ok(None)` if Esplora returns 404 (not found / evicted).
+    /// Fetch transaction confirmation status via `GET /tx/<txid>`.
+    ///
+    /// Uses `/tx/<txid>` rather than `/tx/<txid>/status` because live Esplora
+    /// hosts (mempool.space, blockstream.info) return `200 {"confirmed":false}`
+    /// for unknown txids on `/status`, whereas `/tx/<txid>` returns `404` when
+    /// a transaction is unknown or evicted from the mempool.
     pub async fn tx_status(&self, txid: &str) -> Result<Option<EsploraTxStatus>, BitcoinError> {
-        let path = format!("/tx/{txid}/status");
+        #[derive(serde::Deserialize)]
+        struct EsploraTxEnvelope {
+            status: EsploraTxStatus,
+        }
+        let path = format!("/tx/{txid}");
         let (status, body) = self.get_text("tx_status", &path).await?;
         if status == StatusCode::NOT_FOUND {
             return Ok(None);
         }
-        let parsed: EsploraTxStatus =
+        if status != StatusCode::OK {
+            return Err(BitcoinError::MalformedResponse {
+                operation: "tx_status",
+                detail: format!("tx {txid} returned HTTP {status}"),
+            });
+        }
+        let parsed: EsploraTxEnvelope =
             serde_json::from_str(&body).map_err(|e| BitcoinError::MalformedResponse {
                 operation: "tx_status",
                 detail: e.to_string(),
             })?;
-        Ok(Some(parsed))
+        Ok(Some(parsed.status))
     }
 
     /// Broadcast a signed raw transaction (hex) via `POST /tx`, returning the txid.

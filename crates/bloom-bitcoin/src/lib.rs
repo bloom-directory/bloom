@@ -9,8 +9,6 @@ pub mod types;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use bloom_proto::BitcoinSpec;
-
 pub use client::BitcoinClient;
 pub use error::BitcoinError;
 pub use types::{BitcoinChainStatus, EsploraTxStatus, EsploraUtxo, FeeEstimates};
@@ -22,14 +20,6 @@ pub struct BitcoinChainRegistry {
 }
 
 impl BitcoinChainRegistry {
-    pub fn from_specs(specs: &BTreeMap<String, BitcoinSpec>) -> Result<Self, BitcoinError> {
-        let mut clients = BTreeMap::new();
-        for (name, spec) in specs {
-            clients.insert(name.clone(), Arc::new(BitcoinClient::new(spec.clone())?));
-        }
-        Ok(Self { clients })
-    }
-
     pub fn insert(&mut self, name: impl Into<String>, client: Arc<BitcoinClient>) {
         self.clients.insert(name.into(), client);
     }
@@ -60,7 +50,7 @@ mod tests {
     use super::*;
     use axum::routing::{get, post};
     use axum::{Router, extract::Path};
-    use bloom_proto::{BITCOIN_MAINNET_GENESIS_HASH, EndpointSpec};
+    use bloom_proto::{BITCOIN_MAINNET_GENESIS_HASH, BitcoinSpec, EndpointSpec};
     use tokio::net::TcpListener;
 
     async fn spawn_mock_esplora(genesis: &'static str) -> String {
@@ -82,16 +72,27 @@ mod tests {
                 get(|Path(_txid): Path<String>| async { "02000000000100000000" }),
             )
             .route(
-                "/tx/{txid}/status",
+                "/tx/{txid}",
                 get(|Path(txid): Path<String>| async move {
                     if txid.starts_with("missing") {
-                        (axum::http::StatusCode::NOT_FOUND, "Transaction not found".to_owned())
+                        (
+                            axum::http::StatusCode::NOT_FOUND,
+                            "Transaction not found".to_owned(),
+                        )
                     } else {
                         (
                             axum::http::StatusCode::OK,
-                            r#"{"confirmed":true,"block_height":890120}"#.to_owned(),
+                            r#"{"txid":"ok","status":{"confirmed":true,"block_height":890120}}"#
+                                .to_owned(),
                         )
                     }
+                }),
+            )
+            .route(
+                "/tx/{txid}/status",
+                get(|Path(_txid): Path<String>| async move {
+                    // Live Esplora returns 200 {"confirmed":false} even for unknown txids.
+                    (axum::http::StatusCode::OK, r#"{"confirmed":false}"#.to_owned())
                 }),
             )
             .route(

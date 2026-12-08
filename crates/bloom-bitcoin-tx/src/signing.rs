@@ -39,12 +39,12 @@ pub struct SignBitcoinTransferRequest<'a> {
     pub unsigned_tx_hex: &'a str,
     pub prev_txs_hex: &'a [String],
     pub preimage_sha256s: &'a [[u8; 32]],
-    pub sighashes: &'a [[u8; 32]],
     pub destination: &'a str,
     pub amount_sats: u64,
     pub fee_sats: u64,
     pub genesis_hash: &'a str,
     pub approval_id: Option<Digest32>,
+    pub approval_attempt: u32,
     pub issued_at_ms: u64,
     pub expires_at_ms: u64,
     pub canonical_plan_facts_digest: Digest32,
@@ -94,9 +94,9 @@ impl BitcoinTransferSigner {
         let evidence_digest = Digest32::from_bytes(Sha256::digest(&evidence_bytes).into());
 
         let ordered_hashes: Vec<Digest32> = request
-            .sighashes
+            .preimage_sha256s
             .iter()
-            .map(|h| Digest32::from_bytes(*h))
+            .map(|p| Digest32::from_bytes(Sha256::digest(p).into()))
             .collect();
         let preimages: Vec<Vec<u8>> = request
             .preimage_sha256s
@@ -109,11 +109,22 @@ impl BitcoinTransferSigner {
             .checked_add(request.fee_sats)
             .ok_or_else(|| "Bitcoin transfer amount plus fee overflows u64".to_owned())?;
 
-        let request_nonce = deterministic_nonce(BITCOIN_REQUEST_NONCE_DOMAIN, &evidence_bytes);
-        let approval_operation_id =
-            deterministic_op_id(BITCOIN_APPROVAL_OPERATION_DOMAIN, &evidence_bytes);
-        let signing_operation_id =
-            deterministic_op_id(BITCOIN_SIGNING_OPERATION_DOMAIN, &evidence_bytes);
+        let attempt_bytes = request.approval_attempt.to_le_bytes();
+        let request_nonce = deterministic_nonce(
+            BITCOIN_REQUEST_NONCE_DOMAIN,
+            &evidence_bytes,
+            &attempt_bytes,
+        );
+        let approval_operation_id = deterministic_op_id(
+            BITCOIN_APPROVAL_OPERATION_DOMAIN,
+            &evidence_bytes,
+            &attempt_bytes,
+        );
+        let signing_operation_id = deterministic_op_id(
+            BITCOIN_SIGNING_OPERATION_DOMAIN,
+            &evidence_bytes,
+            &attempt_bytes,
+        );
 
         let system_use_claim = SystemUseClaim {
             component_id: Token::new("bloom-machine").map_err(|e| e.to_string())?,
@@ -194,11 +205,11 @@ impl BitcoinTransferSigner {
 
         match outcome {
             ExactPayloadSignOutcome::Signed(signed) => {
-                if signed.signatures.len() != request.sighashes.len() {
+                if signed.signatures.len() != request.preimage_sha256s.len() {
                     return Err(format!(
                         "Signer returned {} signatures for {} inputs",
                         signed.signatures.len(),
-                        request.sighashes.len()
+                        request.preimage_sha256s.len()
                     ));
                 }
                 let mut sigs = Vec::with_capacity(signed.signatures.len());
@@ -222,16 +233,18 @@ impl BitcoinTransferSigner {
     }
 }
 
-fn deterministic_op_id(domain: &[u8], evidence_bytes: &[u8]) -> OperationId {
+fn deterministic_op_id(domain: &[u8], evidence_bytes: &[u8], attempt_bytes: &[u8]) -> OperationId {
     let mut h = Sha256::new();
     h.update(domain);
     h.update(evidence_bytes);
+    h.update(attempt_bytes);
     OperationId::new(hex::encode(h.finalize())).expect("64-hex sha256 is a valid OperationId")
 }
 
-fn deterministic_nonce(domain: &[u8], evidence_bytes: &[u8]) -> RequestNonce {
+fn deterministic_nonce(domain: &[u8], evidence_bytes: &[u8], attempt_bytes: &[u8]) -> RequestNonce {
     let mut h = Sha256::new();
     h.update(domain);
     h.update(evidence_bytes);
+    h.update(attempt_bytes);
     RequestNonce::new(hex::encode(h.finalize())).expect("64-hex sha256 is a valid RequestNonce")
 }

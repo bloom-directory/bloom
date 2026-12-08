@@ -1383,12 +1383,6 @@ impl StatusHandler {
                     .map(|l| Entry::file(l))
                     .collect())
             }
-            [a, name] if a == "chains" && self.bitcoin_client(name).is_some() => {
-                Ok(Self::BITCOIN_CHAIN_LEAVES
-                    .iter()
-                    .map(|l| Entry::file(l))
-                    .collect())
-            }
             [a, name] if a == "chains" => {
                 if self.chains.get(name).is_none() {
                     return Err(HandlerError::not_found(name.clone()));

@@ -167,10 +167,66 @@ pub struct BuiltUnsignedTx {
     pub fee_sats: u64,
     pub estimated_vbytes: u64,
     pub preimage_sha256s: Vec<[u8; 32]>,
-    pub sighashes: Vec<[u8; 32]>,
     pub ancestor_depth: u32,
     pub parent_txids: Vec<String>,
     pub remaining_utxos: usize,
+}
+
+/// Classification of a UTXO against our outbox lock/change state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UtxoSpendability {
+    /// Confirmed UTXO (spendable if not locked).
+    Confirmed { locked: bool },
+    /// Our own unconfirmed change UTXO at `parent_depth` (spendable if not locked and `parent_depth + 1 <= MAX_ANCESTOR_DEPTH`).
+    OwnUnconfirmedChange { parent_depth: u32, locked: bool },
+    /// Unconfirmed third-party incoming UTXO (never spendable until confirmed).
+    UnconfirmedIncoming { locked: bool },
+}
+
+impl UtxoSpendability {
+    pub fn is_locked(self) -> bool {
+        match self {
+            Self::Confirmed { locked }
+            | Self::OwnUnconfirmedChange { locked, .. }
+            | Self::UnconfirmedIncoming { locked } => locked,
+        }
+    }
+
+    /// Returns `Some((parent_depth, is_unconfirmed_change))` when the UTXO is
+    /// eligible to be spent (treating `allow_locked` as true for required
+    /// conflict inputs of a replacement).
+    pub fn spendable_depth(self, allow_locked: bool) -> Option<(u32, bool)> {
+        match self {
+            Self::Confirmed { locked } if allow_locked || !locked => Some((0, false)),
+            Self::OwnUnconfirmedChange {
+                parent_depth,
+                locked,
+            } if (allow_locked || !locked) && parent_depth < MAX_ANCESTOR_DEPTH => {
+                Some((parent_depth, true))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Classify a single Esplora UTXO using the shared spendability rules.
+pub fn classify_utxo(
+    utxo: &EsploraUtxo,
+    locked_outpoints: &HashSet<(String, u32)>,
+    own_unconfirmed_change: &HashMap<(String, u32), u32>,
+) -> UtxoSpendability {
+    let key = (utxo.txid.clone(), utxo.vout);
+    let locked = locked_outpoints.contains(&key);
+    if utxo.status.confirmed {
+        UtxoSpendability::Confirmed { locked }
+    } else if let Some(&parent_depth) = own_unconfirmed_change.get(&key) {
+        UtxoSpendability::OwnUnconfirmedChange {
+            parent_depth,
+            locked,
+        }
+    } else {
+        UtxoSpendability::UnconfirmedIncoming { locked }
+    }
 }
 
 /// Estimate virtual bytes of a P2WPKH-input transaction with `outputs` outputs.
@@ -248,35 +304,19 @@ pub fn select_and_build_unsigned_tx(
     for utxo in esplora_utxos {
         let key = (utxo.txid.clone(), utxo.vout);
         let is_conflict = required_conflict_inputs.contains(&key);
-        if locked_outpoints.contains(&key) && !is_conflict {
-            continue;
-        }
-        if utxo.status.confirmed {
+        let class = classify_utxo(utxo, locked_outpoints, own_unconfirmed_change);
+        if let Some((parent_depth, is_unconfirmed_change)) = class.spendable_depth(is_conflict) {
             candidates.push(Candidate {
                 outpoint: BitcoinOutpoint {
                     txid: utxo.txid.clone(),
                     vout: utxo.vout,
                     value_sats: utxo.value,
                 },
-                parent_depth: 0,
-                is_unconfirmed_change: false,
+                parent_depth,
+                is_unconfirmed_change,
                 is_required_conflict: is_conflict,
             });
-        } else if let Some(&depth) = own_unconfirmed_change.get(&key) {
-            if depth + 1 <= MAX_ANCESTOR_DEPTH {
-                candidates.push(Candidate {
-                    outpoint: BitcoinOutpoint {
-                        txid: utxo.txid.clone(),
-                        vout: utxo.vout,
-                        value_sats: utxo.value,
-                    },
-                    parent_depth: depth,
-                    is_unconfirmed_change: true,
-                    is_required_conflict: is_conflict,
-                });
-            }
         }
-        // Unconfirmed incoming third-party UTXOs are intentionally excluded.
     }
 
     if candidates.is_empty() {
@@ -475,7 +515,6 @@ pub fn select_and_build_unsigned_tx(
 
     let mut cache = SighashCache::new(&tx);
     let mut preimage_sha256s = Vec::with_capacity(selected.len());
-    let mut sighashes = Vec::with_capacity(selected.len());
     for (idx, cand) in selected.iter().enumerate() {
         let mut preimage = Vec::new();
         cache
@@ -488,9 +527,7 @@ pub fn select_and_build_unsigned_tx(
             )
             .map_err(|e| format!("failed to encode BIP-143 preimage for input {idx}: {e}"))?;
         let first_sha: [u8; 32] = Sha256::digest(&preimage).into();
-        let sighash: [u8; 32] = Sha256::digest(first_sha).into();
         preimage_sha256s.push(first_sha);
-        sighashes.push(sighash);
     }
 
     Ok(BuiltUnsignedTx {
@@ -502,7 +539,6 @@ pub fn select_and_build_unsigned_tx(
         fee_sats,
         estimated_vbytes,
         preimage_sha256s,
-        sighashes,
         ancestor_depth,
         parent_txids,
         remaining_utxos,

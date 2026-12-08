@@ -83,7 +83,7 @@ mod tests {
             dest,
             BitcoinAmount::Sats(20_000),
             5,
-            &[incoming.clone()],
+            std::slice::from_ref(&incoming),
             &HashSet::new(),
             &HashMap::new(),
             &HashSet::new(),

@@ -50,8 +50,8 @@ pub enum BitcoinTxStatus {
     Sent,
     Confirmed,
     Unresolved,
+    Superseded,
     Cancelled,
-    Failed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,9 +95,8 @@ pub struct StagedBitcoinTransfer {
     pub unsigned_tx_hex: String,
     pub prev_txs_hex: Vec<String>,
     /// Single-SHA256 of each input's BIP-143 sighash preimage (hex, 32 bytes each).
+    /// The BIP-143 double-SHA256 sighash for input `i` is `SHA256(preimage_sha256s[i])`.
     pub preimage_sha256s_hex: Vec<String>,
-    /// Double-SHA256 BIP-143 sighash for each input (hex, 32 bytes each).
-    pub sighashes_hex: Vec<String>,
     pub genesis_hash: String,
     pub ancestor_depth: u32,
     pub parent_txids: Vec<String>,
@@ -107,6 +106,10 @@ pub struct StagedBitcoinTransfer {
     pub txid: Option<String>,
     pub signed_tx_hex: Option<String>,
     pub approval_id: Option<Digest32>,
+    #[serde(default)]
+    pub approval_expires_at_ms: Option<u64>,
+    #[serde(default)]
+    pub approval_attempt: u32,
     pub created_at_ms: u64,
     pub broadcast_at_ms: Option<u64>,
     pub error: Option<String>,

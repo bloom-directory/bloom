@@ -5228,7 +5228,6 @@ impl Daemon {
             .with_solana(solana_engines)
             .with_solana_reads(solana_chain_registry.clone())
             .with_bitcoin(bitcoin_engines)
-            .with_bitcoin_reads(bitcoin_chain_registry.clone())
             .with_default_policy_packages(default_policy_packages),
         );
         let petal_registry = Arc::new(
