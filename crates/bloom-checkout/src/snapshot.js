@@ -51,9 +51,36 @@
   const pictured = e => [...e.querySelectorAll('img[alt],[title]')].map(i => i.alt || i.title).filter(Boolean).join(' ');
   const namedBy = e => (e.getAttribute('aria-labelledby') || '').split(/\s+/).filter(Boolean)
     .map(id => { const node = e.getRootNode().getElementById(id); return node ? text(node) : ''; }).join(' ').trim();
+  // Small icon-only clickable controls (e.g. passenger +/- steppers, calendar
+  // next/prev arrows) often carry their meaning only in a CSS icon class, and
+  // may contain only an icon-font PUA glyph or inherit cursor:pointer.
+  const iconLabel = e => {
+    const raw = text(e);
+    const t = raw.replace(/[\uE000-\uF8FF\s]+/g, '');
+    if (field(e) || e.children.length > 1) return '';
+    if (t && !/^[+\-\u2212<>«»‹›×✕]$/.test(t)) return '';
+    const p = e.parentElement;
+    const pt = p ? text(p).replace(/[\uE000-\uF8FF\s]+/g, '') : '';
+    if (!t && p && pt && pt.length <= 30 && p.children.length <= 2 && getComputedStyle(p).cursor === 'pointer') return '';
+    const r = e.getBoundingClientRect();
+    if (r.width === 0 || r.height === 0 || r.width > 64 || r.height > 64) return '';
+    if (t) return t;
+    const cls = [e, ...e.querySelectorAll('i,span,svg')].map(n => typeof n.className === 'string' ? n.className : (n.getAttribute?.('class') || '')).join(' ');
+    const m = cls.match(/(?:^|[\s_-])(plus|add|increment|minus|sub|subtract|decrement|next|prev|previous|right|left|forward|back|more|less|up|down|mas|menos|arrow[-_](?:right|left|next|prev)|chevron[-_](?:right|left))(?=$|[\s_-])/i);
+    if (m) return m[1].toLowerCase();
+    const before = getComputedStyle(e, '::before').content;
+    const after = getComputedStyle(e, '::after').content;
+    const hasPseudo = (before && before !== 'none' && before !== 'normal' && before !== '""')
+      || (after && after !== 'none' && after !== 'normal' && after !== '""');
+    if (/^[\uE000-\uF8FF]+$/.test(raw) || (r.width <= 48 && r.height <= 48 && (hasPseudo || e.querySelector('svg')))) {
+      return cls.split(/\s+/).find(c => /icon|btn|button|qty|pax|step|arrow|next|prev|plus|minus|more|less|chevron/i.test(c))
+        || cls.split(/\s+/).find(Boolean) || 'icon';
+    }
+    return '';
+  };
   const label = e => (namedBy(e) || e.getAttribute('aria-label') || (e.labels?.[0] && text(e.labels[0]))
-    || (e.matches('input[type="button"],input[type="submit"],input[type="reset"]') ? e.value : '') || (field(e) ? '' : text(e)) || e.placeholder
-    || (field(e) ? caption(e) || e.name : pictured(e)) || '').replace(/\s+/g, ' ').trim();
+    || (e.matches('input[type="button"],input[type="submit"],input[type="reset"]') ? e.value : '') || (field(e) ? '' : text(e).replace(/[\uE000-\uF8FF]+/g, '').trim()) || e.placeholder
+    || (field(e) ? caption(e) || e.name : pictured(e)) || iconLabel(e) || '').replace(/\s+/g, ' ').trim();
   // Card and password values never leave the page.
   const secret = BLOOM_CARD_SECRET;
   // Actions use this same live classifier, including slotted labels and
@@ -68,7 +95,7 @@
   const descendants = root => [...root.querySelectorAll('*')].flatMap(e =>
     [e, ...(e.shadowRoot ? descendants(e.shadowRoot) : [])]);
   const candidates = descendants(document.body).filter(e =>
-    (control(e) || (pointer(e) && label(e))) &&
+    (control(e) || (pointer(e) && label(e)) || (getComputedStyle(e).cursor === 'pointer' && iconLabel(e))) &&
     visible(e) && !e.disabled && e.getAttribute('aria-disabled') !== 'true' && e.type !== 'hidden');
   // A styled container around other controls is layout, not a control.
   // Retained earlier steps (for example, a seat map) can sit above the current

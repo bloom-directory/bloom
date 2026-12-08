@@ -373,6 +373,8 @@ struct SignIn {
     operation: String,
     secret_seen: bool,
     quiet: u8,
+    challenge_seen: bool,
+    challenge_quiet: u8,
 }
 
 pub struct CheckoutService {
@@ -1651,7 +1653,13 @@ impl CheckoutService {
         } else if sign_in.secret_seen && page["ready"] == true {
             sign_in.quiet += 1;
         }
-        sign_in.quiet >= 6
+        if page["challenge"] == true {
+            sign_in.challenge_seen = true;
+            sign_in.challenge_quiet = 0;
+        } else if sign_in.challenge_seen && !sign_in.secret_seen && page["ready"] == true {
+            sign_in.challenge_quiet += 1;
+        }
+        sign_in.quiet >= 6 || sign_in.challenge_quiet >= 1
     }
 
     async fn watch_outcome(&self, id: String) {
