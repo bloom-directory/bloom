@@ -138,6 +138,8 @@ impl EndpointHealth {
     /// Composite score: 70 % success rate, 30 % latency. Both
     /// components are clamped to `[0, 1]` and the latency component
     /// degrades linearly from 0 ms (1.0) to `LATENCY_FLOOR_MS` (0.0).
+    /// Reported in `status/`; routing does not use it (see
+    /// [`HealthRegistry::selection_order`]).
     pub fn score(&self) -> f64 {
         let stability = self.success_rate();
         let latency_ms = self.avg_latency.as_millis() as f64;
@@ -324,9 +326,12 @@ impl HealthRegistry {
     ///
     /// Endpoints are grouped by tier: most recent outcome a success,
     /// then never called, then most recent outcome a failure, then in
-    /// cooldown. Within a tier, a higher [`EndpointHealth::score`] ranks
-    /// first and configured order breaks the remaining ties. Every index
-    /// is returned exactly once, so a caller that works through the whole
+    /// cooldown. Within a tier, a higher [`EndpointHealth::success_rate`]
+    /// ranks first and configured order breaks ties. Latency does not rank
+    /// endpoints: an operator lists a paid or private endpoint first so
+    /// that it is used, and a faster public backup must not take its reads
+    /// and signed transactions while both are healthy. Every index is
+    /// returned exactly once, so a caller that works through the whole
     /// order reaches every configured endpoint.
     pub fn selection_order(&self) -> Vec<usize> {
         let guard = self.inner.read();
@@ -336,7 +341,7 @@ impl HealthRegistry {
             let (ha, hb) = (&guard[a], &guard[b]);
             ha.selection_tier(now)
                 .cmp(&hb.selection_tier(now))
-                .then_with(|| hb.score().total_cmp(&ha.score()))
+                .then_with(|| hb.success_rate().total_cmp(&ha.success_rate()))
                 .then_with(|| a.cmp(&b))
         });
         order
@@ -479,12 +484,24 @@ mod tests {
     }
 
     #[test]
-    fn selection_order_ranks_proven_endpoints_by_score() {
+    fn selection_order_keeps_configured_order_among_healthy_endpoints() {
+        // A faster backup must not take traffic from a healthy endpoint
+        // configured before it, such as an operator's private primary.
         let reg = registry_of(3);
         reg.record_success(0, Duration::from_millis(1_500), None);
         reg.record_success(1, Duration::from_millis(900), None);
         reg.record_success(2, Duration::from_millis(50), None);
-        assert_eq!(reg.selection_order(), vec![2, 1, 0]);
+        assert_eq!(reg.selection_order(), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn selection_order_ranks_healthy_endpoints_by_success_rate() {
+        let reg = registry_of(3);
+        reg.record_failure(0, true, None);
+        reg.record_success(0, Duration::from_millis(50), None);
+        reg.record_success(1, Duration::from_millis(1_500), None);
+        reg.record_success(2, Duration::from_millis(900), None);
+        assert_eq!(reg.selection_order(), vec![1, 2, 0]);
     }
 
     #[test]

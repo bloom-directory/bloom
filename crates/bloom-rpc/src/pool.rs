@@ -794,13 +794,41 @@ mod tests {
             MockEndpoint::new(true),
         ];
         let (pool, health) = pool_of(&mocks);
-        // Probe results: endpoint 2 is the fastest, endpoint 1 the slowest.
+        // Probe results: endpoint 1 failed one of its two probes, though it
+        // is the fastest; endpoint 2 answered every probe.
         health.record_success(0, Duration::from_millis(900), None);
-        health.record_success(1, Duration::from_millis(1_500), None);
+        health.record_failure(1, true, None);
+        health.record_success(1, Duration::from_millis(50), None);
+        health.record_success(2, Duration::from_millis(1_500), None);
+        send(&pool, "eth_chainId").await.unwrap();
+        assert_eq!(
+            mocks[1].calls(),
+            0,
+            "the less reliable endpoint is not raced"
+        );
+        assert_eq!(mocks[2].calls(), 1, "the reliable later endpoint is raced");
+    }
+
+    #[tokio::test]
+    async fn a_faster_backup_does_not_displace_healthy_earlier_endpoints() {
+        let mocks = [
+            MockEndpoint::new(true),
+            MockEndpoint::new(true),
+            MockEndpoint::new(true),
+        ];
+        let (pool, health) = pool_of(&mocks);
+        // An operator's private primary and secondary, then a faster public
+        // backup, all answering every probe.
+        health.record_success(0, Duration::from_millis(1_500), None);
+        health.record_success(1, Duration::from_millis(900), None);
         health.record_success(2, Duration::from_millis(50), None);
         send(&pool, "eth_chainId").await.unwrap();
-        assert_eq!(mocks[1].calls(), 0, "the slowest endpoint is not raced");
-        assert_eq!(mocks[2].calls(), 1, "the fastest endpoint is raced");
+        assert_eq!(
+            mocks[0].calls(),
+            1,
+            "the first configured endpoint is raced"
+        );
+        assert_eq!(mocks[2].calls(), 0, "the faster backup is not raced");
     }
 
     #[tokio::test]

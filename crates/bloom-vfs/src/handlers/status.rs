@@ -363,7 +363,7 @@ impl StatusHandler {
     /// than a stable scalar.
     fn solana_endpoint_dto(snap: &EndpointHealthSnapshot) -> serde_json::Value {
         serde_json::json!({
-            "url": Self::redact_url(&snap.url),
+            "url": bloom_rpc::redact_url(&snap.url),
             "score": snap.score,
             "latency_ms": snap.latency_ms,
             "success_rate": snap.success_rate,
@@ -393,7 +393,7 @@ impl StatusHandler {
                 .unwrap_or(tail.len());
             let (candidate, remainder) = tail.split_at(end);
             if candidate.starts_with("http://") || candidate.starts_with("https://") {
-                out.push_str(&Self::redact_url(candidate));
+                out.push_str(&bloom_rpc::redact_url(candidate));
             } else {
                 out.push_str(candidate);
             }
@@ -554,13 +554,6 @@ impl StatusHandler {
             .write()
             .insert(name.to_string(), probe.clone());
         probe
-    }
-
-    /// An endpoint URL as safe to show: its scheme, host and port. Vendors
-    /// put API keys in the userinfo, any path segment or any query
-    /// parameter, under names no list covers, so none of those is shown.
-    fn redact_url(raw: &str) -> String {
-        bloom_rpc::redact_url(raw)
     }
 
     fn etherscan_entries(&self) -> u64 {
@@ -963,7 +956,7 @@ impl StatusHandler {
                             .next()
                             .map(|endpoint| endpoint.url)
                             .unwrap_or_default();
-                        Ok(format!("{}\n", Self::redact_url(&raw)).into_bytes())
+                        Ok(format!("{}\n", bloom_rpc::redact_url(&raw)).into_bytes())
                     }
                     "connected" => {
                         let probe = self.probe_chain(name).await;
@@ -1018,7 +1011,7 @@ impl StatusHandler {
                     .get(i)
                     .ok_or_else(|| HandlerError::not_found(path.to_string_path()))?;
                 match leaf.as_str() {
-                    "url" => Ok(format!("{}\n", Self::redact_url(&snap.url)).into_bytes()),
+                    "url" => Ok(format!("{}\n", bloom_rpc::redact_url(&snap.url)).into_bytes()),
                     "score" => Ok(format!("{:.3}\n", snap.score).into_bytes()),
                     "latency_ms" => Ok(format!("{}\n", snap.latency_ms).into_bytes()),
                     "success_rate" => Ok(format!("{:.3}\n", snap.success_rate).into_bytes()),
@@ -2036,12 +2029,12 @@ mod tests {
 
     #[test]
     fn redacts_obvious_api_key() {
-        let red = StatusHandler::redact_url(
+        let red = bloom_rpc::redact_url(
             "https://eth-mainnet.g.alchemy.com/v2/abcdefghij1234567890ZZZZZZ",
         );
         assert_eq!(red, "https://eth-mainnet.g.alchemy.com");
 
-        let red2 = StatusHandler::redact_url("https://api.example.com/api?apikey=topsecret123");
+        let red2 = bloom_rpc::redact_url("https://api.example.com/api?apikey=topsecret123");
         assert_eq!(red2, "https://api.example.com");
     }
 
@@ -2066,14 +2059,14 @@ mod tests {
                 "UNPARSEABLEKEY",
             ),
         ] {
-            let shown = StatusHandler::redact_url(raw);
+            let shown = bloom_rpc::redact_url(raw);
             assert!(!shown.contains(key), "{raw} shown as {shown}");
         }
     }
 
     #[test]
     fn redacts_url_userinfo_and_secret_query_params() {
-        let red = StatusHandler::redact_url(
+        let red = bloom_rpc::redact_url(
             "https://rpc_user:rpc_password@rpc.example.com/path?auth=letmein&signature=abc123&chain=base",
         );
 
