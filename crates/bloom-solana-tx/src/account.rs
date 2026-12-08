@@ -123,6 +123,7 @@ pub fn canonical_initial<'a>(
     let zero_path = match profile {
         DerivationProfile::Bip44EvmSecp256k1V1 => "m/44'/60'/0'/0/0",
         DerivationProfile::Bip44SolanaSlip10Ed25519V1 => "m/44'/501'/0'/0'",
+        DerivationProfile::Bip84BitcoinSecp256k1V1 => "m/84'/0'/0'/0/0",
     };
     active
         .iter()

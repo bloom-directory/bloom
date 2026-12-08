@@ -229,6 +229,32 @@ fn every_installer_provenance_catalog_authorizes_native_solana_transfers() {
 }
 
 #[test]
+fn every_installer_provenance_catalog_authorizes_native_bitcoin_transfers() {
+    for platform in ["linux", "macos"] {
+        let path = workspace().join(format!(
+            "packaging/triad/{platform}/config/provenance-catalog.unsigned.json"
+        ));
+        let catalog: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let record = catalog["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|record| record["subject"]["operation_class"] == "bitcoin.transfer.confirm")
+            .unwrap_or_else(|| panic!("{platform} catalog lacks bitcoin.transfer.confirm"));
+        assert_eq!(record["subject"]["kind"], "system");
+        assert_eq!(record["subject"]["component_id"], "bloom-machine");
+        assert_eq!(
+            record["operation_classes"],
+            serde_json::json!([{
+                "operation_class": "bitcoin.native-transfer",
+                "fee_asset": {"chain": "bitcoin", "asset": "native"}
+            }])
+        );
+    }
+}
+
+#[test]
 fn tag_release_builds_the_locked_triad_and_isolates_production_signing() {
     let workflow = fs::read_to_string(workspace().join(".github/workflows/release.yml")).unwrap();
     assert!(workflow.contains("repository: bloom-directory/bloom-broker"));

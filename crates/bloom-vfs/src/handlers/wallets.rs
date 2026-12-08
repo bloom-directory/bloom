@@ -534,6 +534,12 @@ pub struct WalletsHandler {
     /// client, while staging needs the whole signing seam. A chain present
     /// here but absent from `solana` is readable but cannot stage.
     solana_reads: Option<bloom_solana::SolanaChainRegistry>,
+    /// Bitcoin transfer engines keyed by chain name.
+    bitcoin: Option<
+        Arc<std::collections::BTreeMap<String, Arc<bloom_bitcoin_tx::BitcoinTransferEngine>>>,
+    >,
+    /// Read-only Bitcoin Esplora clients keyed by chain name.
+    bitcoin_reads: Option<bloom_bitcoin::BitcoinChainRegistry>,
     /// Late-bound: the Petal runtime is built after this handler because its
     /// host needs this handler, so there is exactly one of each and the
     /// session seam is attached once both exist.
@@ -573,6 +579,8 @@ impl WalletsHandler {
             passkey_enrollment_lock: Arc::new(tokio::sync::Mutex::new(())),
             solana: None,
             solana_reads: None,
+            bitcoin: None,
+            bitcoin_reads: None,
             account_petals: Arc::new(parking_lot::RwLock::new(None)),
             default_policy_packages: None,
             batch_confirm: Arc::new(parking_lot::RwLock::new(None)),
@@ -657,6 +665,42 @@ impl WalletsHandler {
         self.solana
             .as_ref()
             .and_then(|engines| engines.get(chain).cloned())
+    }
+
+    pub fn with_bitcoin(
+        mut self,
+        engines: std::collections::BTreeMap<String, Arc<bloom_bitcoin_tx::BitcoinTransferEngine>>,
+    ) -> Self {
+        self.bitcoin = Some(Arc::new(engines));
+        self
+    }
+
+    pub fn with_bitcoin_reads(mut self, chains: bloom_bitcoin::BitcoinChainRegistry) -> Self {
+        self.bitcoin_reads = Some(chains);
+        self
+    }
+
+    fn bitcoin_client(&self, chain: &str) -> Option<Arc<bloom_bitcoin::BitcoinClient>> {
+        self.bitcoin_reads
+            .as_ref()
+            .and_then(|chains| chains.get(chain))
+    }
+
+    fn bitcoin_engine(&self, chain: &str) -> Option<Arc<bloom_bitcoin_tx::BitcoinTransferEngine>> {
+        self.bitcoin
+            .as_ref()
+            .and_then(|engines| engines.get(chain).cloned())
+    }
+
+    fn is_bitcoin_chain(&self, chain: &str) -> bool {
+        self.bitcoin_client(chain).is_some() || self.bitcoin_engine(chain).is_some()
+    }
+
+    fn bitcoin_chain_names(&self) -> Vec<String> {
+        self.bitcoin_reads
+            .as_ref()
+            .map(|chains| chains.names())
+            .unwrap_or_default()
     }
 
     pub fn with_projection_reader(mut self, projections: Arc<dyn WalletProjectionReader>) -> Self {
@@ -3693,6 +3737,9 @@ fn projected_family_address(
         bloom_broker_api::DerivationProfile::Bip44SolanaSlip10Ed25519V1 => {
             ("solana", bloom_broker_api::AddressEncoding::Base58)
         }
+        bloom_broker_api::DerivationProfile::Bip84BitcoinSecp256k1V1 => {
+            ("bitcoin", bloom_broker_api::AddressEncoding::Bech32)
+        }
     };
     // The derivation profile defines the account family. `chain_family` is
     // Broker-owned routing metadata and may name a custom compatible family,
@@ -3713,7 +3760,8 @@ fn projected_family_address(
             )));
         }
         let agrees = match account.derivation_profile {
-            bloom_broker_api::DerivationProfile::Bip44EvmSecp256k1V1 => {
+            bloom_broker_api::DerivationProfile::Bip44EvmSecp256k1V1
+            | bloom_broker_api::DerivationProfile::Bip84BitcoinSecp256k1V1 => {
                 projection.address.eq_ignore_ascii_case(&first.address)
             }
             bloom_broker_api::DerivationProfile::Bip44SolanaSlip10Ed25519V1 => {
@@ -3739,6 +3787,13 @@ fn projected_family_address(
             })?;
             if bytes.len() != 32 {
                 return Err(integrity("projected Solana address is not 32 bytes"));
+            }
+        }
+        bloom_broker_api::DerivationProfile::Bip84BitcoinSecp256k1V1 => {
+            if !first.address.starts_with("bc1q") {
+                return Err(integrity(
+                    "projected Bitcoin address must be a bc1q Bech32 address",
+                ));
             }
         }
     }
@@ -6018,6 +6073,14 @@ mod tests {
                     bloom_broker_api::AddressEncoding::Base58,
                 )
             }
+            Profile::Bip84BitcoinSecp256k1V1 => (
+                KeySpec::Secp256k1,
+                bloom_broker_api::PublicKeyEncoding::Secp256k1SpkiDer,
+                vec![seed; 88],
+                "bitcoin",
+                "bip122:000000000019d6689c085ae165831e93",
+                bloom_broker_api::AddressEncoding::Bech32,
+            ),
         };
         let fingerprint = Digest32::from_bytes(sha2::Sha256::digest(&spki).into());
         bloom_broker_api::DerivedAccountPublic {

@@ -1,0 +1,428 @@
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use bloom_bitcoin::BitcoinClient;
+use bloom_broker_api::{Digest32, KeyRef};
+use rand::Rng as _;
+use sha2::{Digest as _, Sha256};
+
+use crate::outbox::{BitcoinOutbox, BitcoinOutboxState};
+use crate::reconcile::BitcoinReconciler;
+use crate::signing::{BitcoinSignOutcome, BitcoinTransferSigner, SignBitcoinTransferRequest};
+use crate::tx::{
+    MAX_ANCESTOR_DEPTH, assemble_signed_p2wpkh_tx, derive_p2wpkh_address, format_btc, parse_amount,
+    parse_fee_rate, resolve_fee_rate_sat_vb, select_and_build_unsigned_tx,
+};
+use crate::types::{
+    BitcoinBalanceBreakdown, BitcoinTransferIntent, BitcoinTxStatus, StagedBitcoinTransfer,
+};
+
+pub struct BitcoinAccountPin {
+    pub wallet: String,
+    pub chain: String,
+    pub compressed_pubkey: [u8; 33],
+    pub key_ref: KeyRef,
+}
+
+pub struct BitcoinTransferEngine {
+    client: Arc<BitcoinClient>,
+    outbox: BitcoinOutbox,
+    signer: Option<Arc<BitcoinTransferSigner>>,
+}
+
+impl BitcoinTransferEngine {
+    pub fn new(
+        client: Arc<BitcoinClient>,
+        outbox: BitcoinOutbox,
+        signer: Option<Arc<BitcoinTransferSigner>>,
+    ) -> Self {
+        Self {
+            client,
+            outbox,
+            signer,
+        }
+    }
+
+    pub fn client(&self) -> &Arc<BitcoinClient> {
+        &self.client
+    }
+
+    pub fn outbox(&self) -> &BitcoinOutbox {
+        &self.outbox
+    }
+
+    /// Compute the balance breakdown for an address:
+    /// - `confirmed_sats`: confirmed UTXOs
+    /// - `unconfirmed_incoming_sats`: unconfirmed third-party UTXOs (not spendable)
+    /// - `unconfirmed_change_sats`: our own unconfirmed change UTXOs (spendable up to depth 25)
+    /// - `locked_sats`: inputs locked by pending, sent, or unresolved outbox entries
+    /// - `spendable_sats`: confirmed + eligible own unconfirmed change - locked
+    pub async fn balance_breakdown(
+        &self,
+        wallet: &str,
+        chain: &str,
+        address: &str,
+    ) -> Result<BitcoinBalanceBreakdown, String> {
+        let utxos = self
+            .client
+            .address_utxos(address)
+            .await
+            .map_err(|e| e.to_string())?;
+        let locked = self
+            .outbox
+            .locked_outpoints(wallet, chain, None)
+            .map_err(|e| e.to_string())?;
+        let own_change = self
+            .outbox
+            .own_unconfirmed_change_outpoints(wallet, chain)
+            .map_err(|e| e.to_string())?;
+
+        let mut confirmed_sats = 0u64;
+        let mut unconfirmed_incoming_sats = 0u64;
+        let mut unconfirmed_change_sats = 0u64;
+        let mut locked_sats = 0u64;
+        let mut spendable_sats = 0u64;
+
+        for utxo in &utxos {
+            let key = (utxo.txid.clone(), utxo.vout);
+            let is_locked = locked.contains(&key);
+            if is_locked {
+                locked_sats = locked_sats.saturating_add(utxo.value);
+            }
+            if utxo.status.confirmed {
+                confirmed_sats = confirmed_sats.saturating_add(utxo.value);
+                if !is_locked {
+                    spendable_sats = spendable_sats.saturating_add(utxo.value);
+                }
+            } else if let Some(&depth) = own_change.get(&key) {
+                unconfirmed_change_sats = unconfirmed_change_sats.saturating_add(utxo.value);
+                if !is_locked && depth + 1 <= MAX_ANCESTOR_DEPTH {
+                    spendable_sats = spendable_sats.saturating_add(utxo.value);
+                }
+            } else {
+                unconfirmed_incoming_sats = unconfirmed_incoming_sats.saturating_add(utxo.value);
+            }
+        }
+
+        Ok(BitcoinBalanceBreakdown {
+            confirmed_sats,
+            unconfirmed_incoming_sats,
+            unconfirmed_change_sats,
+            locked_sats,
+            spendable_sats,
+        })
+    }
+
+    /// Stage a new Bitcoin transfer intent into `outbox/pending/<id>/`.
+    pub async fn stage(
+        &self,
+        pin: &BitcoinAccountPin,
+        intent: &BitcoinTransferIntent,
+    ) -> Result<(StagedBitcoinTransfer, String), String> {
+        let sender_address = derive_p2wpkh_address(&pin.compressed_pubkey)?;
+        let amount = parse_amount(&intent.amount)?;
+        let fee_choice = parse_fee_rate(intent.fee_rate.as_deref())?;
+
+        let genesis_hash = self
+            .client
+            .genesis_hash()
+            .await
+            .map_err(|e| e.to_string())?;
+        let estimates = self
+            .client
+            .fee_estimates()
+            .await
+            .map_err(|e| e.to_string())?;
+        let fee_rate_sat_vb = resolve_fee_rate_sat_vb(fee_choice, &estimates);
+
+        let esplora_utxos = self
+            .client
+            .address_utxos(&sender_address)
+            .await
+            .map_err(|e| e.to_string())?;
+
+        let mut required_conflict_inputs: HashSet<(String, u32)> = HashSet::new();
+        if let Some(ref unresolved_id) = intent.replaces_unresolved_id {
+            let unresolved = self
+                .outbox
+                .load(
+                    &pin.wallet,
+                    &pin.chain,
+                    BitcoinOutboxState::Sent,
+                    unresolved_id,
+                )
+                .map_err(|e| format!("replaces_unresolved_id '{unresolved_id}': {e}"))?;
+            if unresolved.status != BitcoinTxStatus::Unresolved {
+                return Err(format!(
+                    "transfer '{unresolved_id}' is not unresolved (status: {:?})",
+                    unresolved.status
+                ));
+            }
+            for inp in &unresolved.inputs {
+                required_conflict_inputs.insert((inp.txid.clone(), inp.vout));
+            }
+        }
+
+        let locked = self
+            .outbox
+            .locked_outpoints(
+                &pin.wallet,
+                &pin.chain,
+                intent.replaces_unresolved_id.as_deref(),
+            )
+            .map_err(|e| e.to_string())?;
+        let own_change = self
+            .outbox
+            .own_unconfirmed_change_outpoints(&pin.wallet, &pin.chain)
+            .map_err(|e| e.to_string())?;
+
+        let built = select_and_build_unsigned_tx(
+            &pin.compressed_pubkey,
+            &intent.to,
+            amount,
+            fee_rate_sat_vb,
+            &esplora_utxos,
+            &locked,
+            &own_change,
+            &required_conflict_inputs,
+        )?;
+
+        // Fetch unique previous transactions for Broker's prev_tx verification.
+        let mut seen_prev = HashSet::new();
+        let mut prev_txs_hex = Vec::new();
+        for inp in &built.inputs {
+            if seen_prev.insert(inp.txid.clone()) {
+                let raw = self
+                    .client
+                    .raw_tx_hex(&inp.txid)
+                    .await
+                    .map_err(|e| format!("failed to fetch prev_tx {}: {e}", inp.txid))?;
+                prev_txs_hex.push(raw);
+            }
+        }
+
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let rand_suffix: u32 = rand::thread_rng().r#gen();
+        let id = format!("btc-{now_ms}-{rand_suffix:08x}");
+
+        let staged = StagedBitcoinTransfer {
+            id,
+            wallet: pin.wallet.clone(),
+            chain: pin.chain.clone(),
+            sender_address,
+            sender_compressed_pubkey_hex: hex::encode(pin.compressed_pubkey),
+            account_key_ref: pin.key_ref.clone(),
+            to: intent.to.trim().to_owned(),
+            amount_sats: built.amount_sats,
+            change_sats: built.change_sats,
+            change_vout: built.change_vout,
+            fee_sats: built.fee_sats,
+            fee_rate_sat_vb,
+            estimated_vbytes: built.estimated_vbytes,
+            inputs: built.inputs,
+            unsigned_tx_hex: built.unsigned_tx_hex,
+            prev_txs_hex,
+            preimage_sha256s_hex: built.preimage_sha256s.iter().map(hex::encode).collect(),
+            sighashes_hex: built.sighashes.iter().map(hex::encode).collect(),
+            genesis_hash,
+            ancestor_depth: built.ancestor_depth,
+            parent_txids: built.parent_txids,
+            remaining_utxos: built.remaining_utxos,
+            replaces_unresolved_id: intent.replaces_unresolved_id.clone(),
+            status: BitcoinTxStatus::Pending,
+            txid: None,
+            signed_tx_hex: None,
+            approval_id: None,
+            created_at_ms: now_ms,
+            broadcast_at_ms: None,
+            error: None,
+        };
+
+        let plan_md = render_plan_md(&staged);
+        self.outbox
+            .save(BitcoinOutboxState::Pending, &staged, Some(&plan_md))
+            .map_err(|e| e.to_string())?;
+        Ok((staged, plan_md))
+    }
+
+    /// Confirm a staged transfer: obtain Broker/Signer approval + signatures,
+    /// assemble the signed SegWit transaction, and broadcast to Esplora.
+    pub async fn confirm(
+        &self,
+        wallet: &str,
+        chain: &str,
+        id: &str,
+    ) -> Result<BitcoinSignOutcome, String> {
+        let signer = self
+            .signer
+            .as_ref()
+            .ok_or_else(|| "Bitcoin transfer signer is not configured".to_owned())?;
+        let mut staged = self
+            .outbox
+            .load(wallet, chain, BitcoinOutboxState::Pending, id)
+            .map_err(|e| e.to_string())?;
+
+        let preimage_sha256s: Vec<[u8; 32]> = staged
+            .preimage_sha256s_hex
+            .iter()
+            .map(|h| {
+                hex::decode(h)
+                    .ok()
+                    .and_then(|b| b.try_into().ok())
+                    .ok_or_else(|| "corrupt preimage_sha256 hex".to_owned())
+            })
+            .collect::<Result<_, _>>()?;
+        let sighashes: Vec<[u8; 32]> = staged
+            .sighashes_hex
+            .iter()
+            .map(|h| {
+                hex::decode(h)
+                    .ok()
+                    .and_then(|b| b.try_into().ok())
+                    .ok_or_else(|| "corrupt sighash hex".to_owned())
+            })
+            .collect::<Result<_, _>>()?;
+        let compressed_pubkey: [u8; 33] = hex::decode(&staged.sender_compressed_pubkey_hex)
+            .ok()
+            .and_then(|b| b.try_into().ok())
+            .ok_or_else(|| "corrupt sender_compressed_pubkey_hex".to_owned())?;
+
+        let plan_md = render_plan_md(&staged);
+        let plan_digest = Digest32::from_bytes(Sha256::digest(plan_md.as_bytes()).into());
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+
+        let outcome = signer
+            .sign_transfer(SignBitcoinTransferRequest {
+                wallet_id: wallet,
+                account_key_ref: staged.account_key_ref.clone(),
+                unsigned_tx_hex: &staged.unsigned_tx_hex,
+                prev_txs_hex: &staged.prev_txs_hex,
+                preimage_sha256s: &preimage_sha256s,
+                sighashes: &sighashes,
+                destination: &staged.to,
+                amount_sats: staged.amount_sats,
+                fee_sats: staged.fee_sats,
+                genesis_hash: &staged.genesis_hash,
+                approval_id: staged.approval_id.clone(),
+                issued_at_ms: now_ms,
+                expires_at_ms: now_ms + 300_000,
+                canonical_plan_facts_digest: plan_digest,
+            })
+            .await?;
+
+        match outcome {
+            BitcoinSignOutcome::ApprovalRequired {
+                ref approval_id, ..
+            } => {
+                staged.approval_id = Some(approval_id.clone());
+                self.outbox
+                    .save(BitcoinOutboxState::Pending, &staged, None)
+                    .map_err(|e| e.to_string())?;
+                Ok(outcome)
+            }
+            BitcoinSignOutcome::Signed { ref signatures } => {
+                let (signed_hex, txid) = assemble_signed_p2wpkh_tx(
+                    &staged.unsigned_tx_hex,
+                    &compressed_pubkey,
+                    signatures,
+                )?;
+                let broadcast_txid = self
+                    .client
+                    .broadcast_tx(&signed_hex)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if broadcast_txid != txid {
+                    tracing::warn!(
+                        expected = %txid,
+                        returned = %broadcast_txid,
+                        "Esplora returned different txid string than computed"
+                    );
+                }
+                staged.status = BitcoinTxStatus::Sent;
+                staged.txid = Some(txid);
+                staged.signed_tx_hex = Some(signed_hex);
+                staged.broadcast_at_ms = Some(now_ms);
+                self.outbox
+                    .transition(
+                        wallet,
+                        chain,
+                        BitcoinOutboxState::Pending,
+                        BitcoinOutboxState::Sent,
+                        &staged,
+                    )
+                    .map_err(|e| e.to_string())?;
+                self.client.invalidate_address_cache(&staged.sender_address);
+                Ok(outcome)
+            }
+        }
+    }
+
+    /// Cancel a pending transfer, releasing its locked UTXOs.
+    pub fn cancel(&self, wallet: &str, chain: &str, id: &str) -> Result<(), String> {
+        let mut staged = self
+            .outbox
+            .load(wallet, chain, BitcoinOutboxState::Pending, id)
+            .map_err(|e| e.to_string())?;
+        staged.status = BitcoinTxStatus::Cancelled;
+        self.outbox
+            .transition(
+                wallet,
+                chain,
+                BitcoinOutboxState::Pending,
+                BitcoinOutboxState::Failed,
+                &staged,
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub async fn reconcile_wallet(&self, wallet: &str, chain: &str) -> Result<usize, String> {
+        let reconciler = BitcoinReconciler::new(self.client.clone(), self.outbox.clone());
+        reconciler.reconcile_wallet_chain(wallet, chain).await
+    }
+}
+
+pub fn render_plan_md(staged: &StagedBitcoinTransfer) -> String {
+    let mut out = format!(
+        "# Bitcoin Transfer Plan `{}`\n\n\
+         - **Chain:** `{}`\n\
+         - **From:** `{}`\n\
+         - **To:** `{}`\n\
+         - **Amount:** `{} BTC` ({} sats)\n\
+         - **Fee:** `{} BTC` ({} sats, {} sat/vB, ~{} vB)\n\
+         - **Change:** `{} BTC` ({} sats)\n\
+         - **Inputs:** {} UTXO(s) (RBF enabled)\n",
+        staged.id,
+        staged.chain,
+        staged.sender_address,
+        staged.to,
+        format_btc(staged.amount_sats),
+        staged.amount_sats,
+        format_btc(staged.fee_sats),
+        staged.fee_sats,
+        staged.fee_rate_sat_vb,
+        staged.estimated_vbytes,
+        format_btc(staged.change_sats),
+        staged.change_sats,
+        staged.inputs.len(),
+    );
+    if staged.remaining_utxos > 0 {
+        out.push_str(&format!(
+            "- **Note:** Sweep capped at 32 inputs; **{}** smaller spendable UTXO(s) remain unspent.\n",
+            staged.remaining_utxos
+        ));
+    }
+    if let Some(ref replaced) = staged.replaces_unresolved_id {
+        out.push_str(&format!(
+            "- **Replaces unresolved transfer:** `{replaced}` (reuses locked conflicting input)\n"
+        ));
+    }
+    out
+}

@@ -1627,11 +1627,14 @@ async fn execute_machine_command(
                     "solana" | "bip44-solana-slip10-ed25519-v1" => {
                         bloom_broker_api::DerivationProfile::Bip44SolanaSlip10Ed25519V1
                     }
+                    "bitcoin" | "btc" | "bip84-bitcoin-secp256k1-v1" => {
+                        bloom_broker_api::DerivationProfile::Bip84BitcoinSecp256k1V1
+                    }
                     other => {
                         return Err(machine_error(
                             MachineErrorKind::InvalidParams,
                             format!(
-                                "unknown wallet address profile '{other}'; expected evm or solana"
+                                "unknown wallet address profile '{other}'; expected evm, solana, or bitcoin"
                             ),
                         )
                         .into());
