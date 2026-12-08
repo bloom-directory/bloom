@@ -1303,6 +1303,10 @@ impl CheckoutService {
         drop(card);
         status.state = "filled".into();
         self.store.update(status)?;
+        // Give payment widgets (e.g. Yuno/MercadoPago) time to complete async
+        // BIN lookups and render installment selectors before clicking Pay.
+        #[cfg(not(test))]
+        tokio::time::sleep(Duration::from_secs(3)).await;
         // Rehearsals with made-up cards on live sites stop before paying.
         #[cfg(feature = "triad-dev-harness")]
         if std::env::var_os("BLOOM_CHECKOUT_REHEARSAL_NO_SUBMIT").is_some() {
