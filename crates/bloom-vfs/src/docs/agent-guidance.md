@@ -15,8 +15,9 @@ send 0.25 ETH to 0x...
 {"kind":"approve","token":"0x...","spender":"0x...","amount":"1000000"}  raw units; "0" revokes
 {"kind":"call","contract":"0x...","method":"supply(address,uint256,address,uint16)","args":["0x...","1000000","0x...",0]}
 {"kind":"raw","to":"0x...","data":"0x...","value":"0"}                  calldata you built
-{"to":"bc1q...","amount":"0.001 BTC","fee_rate":"fast"}                 Bitcoin L1 send
 ```
+
+For Bitcoin (`chains/bitcoin/outbox/send.tx`), write `{"to":"bc1q...","amount":"0.001 BTC","fee_rate":"fast"}`.
 
 `call` encodes the arguments (a struct is a JSON array); `value` is in wei.
 Bodies on separate lines go under one approval, in order (an approve, then the
