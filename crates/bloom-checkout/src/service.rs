@@ -887,10 +887,12 @@ impl CheckoutService {
                             submitted: false,
                             stay_signed_in: false,
                         };
-                        let mut consumed = self.store.consume(&operation_id)?;
-                        self.fill_card_and_submit(&mut checkout, kept_card, &mut consumed)
+                        status.state = "release_started".into();
+                        status.ceremony_url = None;
+                        self.store.update(&status)?;
+                        self.fill_card_and_submit(&mut checkout, kept_card, &mut status)
                             .await?;
-                        let value = serde_json::to_value(&consumed)?;
+                        let value = serde_json::to_value(&status)?;
                         *private = Some(checkout);
                         let service = self.clone();
                         let op_id = operation_id.clone();
