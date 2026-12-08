@@ -62,8 +62,8 @@
     const x = rect.x + rect.width / 2;
     const y = rect.y + rect.height / 2;
     // Prefer a real trusted browser mouse click at the element's visible point
-    // when in the top document and unobstructed.
-    if (window === window.top && rect.width > 0 && rect.height > 0 && x >= 0 && y >= 0 && x < window.innerWidth && y < window.innerHeight) {
+    // when in the top document, unobstructed, and not a label-bound checkbox/radio.
+    if (target === e && window === window.top && rect.width > 0 && rect.height > 0 && x >= 0 && y >= 0 && x < window.innerWidth && y < window.innerHeight) {
       const hit = document.elementFromPoint(x, y);
       if (hit && (target.contains(hit) || hit.contains(target) || e.contains(hit))) {
         return {state: 'click_point', x, y};

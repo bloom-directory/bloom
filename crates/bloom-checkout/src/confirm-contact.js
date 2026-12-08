@@ -29,6 +29,7 @@
     if (!k || !reentry(e) || e.value || !visible(e) || !sources[k]) continue;
     e.focus(); e.select();
     if (!document.execCommand('insertText', false, sources[k])) continue;
+    e.dispatchEvent(new Event('input', {bubbles: true}));
     e.dispatchEvent(new KeyboardEvent('keyup', {key: sources[k].slice(-1), bubbles: true}));
     e.dispatchEvent(new Event('change', {bubbles: true}));
     e.blur();
