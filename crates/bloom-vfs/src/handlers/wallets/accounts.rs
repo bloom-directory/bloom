@@ -443,10 +443,33 @@ impl WalletsHandler {
         Ok(family)
     }
 
+    fn bitcoin_latest_target(
+        &self,
+        wallet: &str,
+        family: &FamilyKey,
+        chain: &str,
+    ) -> Result<Option<String>, HandlerError> {
+        let engine = self.bitcoin_engine(chain).ok_or_else(|| {
+            HandlerError::not_found(format!(
+                "chain '{chain}' is configured for reads only; staging is unavailable"
+            ))
+        })?;
+        let entries = engine
+            .outbox()
+            .list_entries(wallet, chain, bloom_bitcoin_tx::BitcoinOutboxState::Pending)
+            .map_err(|e| HandlerError::backend(e.to_string()))?;
+        let pending: Vec<(u128, String)> = entries
+            .into_iter()
+            .filter(|entry| entry.account_key_ref == family.key_ref)
+            .map(|entry| (u128::from(entry.created_at_ms), entry.id))
+            .collect();
+        Ok(newest_pending_target(pending))
+    }
+
     async fn lookup_account_bitcoin_chain(
         &self,
         wallet: &str,
-        _family: &FamilyKey,
+        family: &FamilyKey,
         chain: &str,
         rest: &[String],
     ) -> Result<Entry, HandlerError> {
@@ -464,8 +487,14 @@ impl WalletsHandler {
             [dir, leaf] if dir == "outbox" && leaf == OUTBOX_README => {
                 Ok(outbox_readme_entry(BITCOIN_OUTBOX_README))
             }
-            [dir, leaf] if dir == "outbox" && leaf == "new.tx" => {
-                Ok(Entry::writable_file("new.tx"))
+            [dir, leaf] if dir == "outbox" && (leaf == "new.tx" || leaf == SEND_TX) => {
+                Ok(Entry::writable_file(leaf))
+            }
+            [dir, leaf] if dir == "outbox" && leaf == "latest" => {
+                let target = self
+                    .bitcoin_latest_target(wallet, family, chain)?
+                    .ok_or_else(|| HandlerError::not_found("outbox/latest"))?;
+                Ok(Entry::symlink("latest", &target))
             }
             [dir, state]
                 if dir == "outbox"
@@ -481,10 +510,13 @@ impl WalletsHandler {
                     HandlerError::not_found(format!("Bitcoin engine unavailable for '{chain}'"))
                 })?;
                 let st = bloom_bitcoin_tx::BitcoinOutboxState::parse(state).unwrap();
-                engine
+                let entry = engine
                     .outbox()
                     .load(wallet, chain, st, id)
                     .map_err(|e| HandlerError::not_found(e.to_string()))?;
+                if entry.account_key_ref != family.key_ref {
+                    return Err(HandlerError::not_found(id.clone()));
+                }
                 Ok(Entry::dir(id))
             }
             [dir, state, id, leaf]
@@ -501,6 +533,7 @@ impl WalletsHandler {
                         "plan.md"
                         | "status.json"
                         | "intent.json"
+                        | "tx_hash"
                         | "receipt.json"
                         | "unresolved.md"
                         | "approval_challenge.json",
@@ -510,6 +543,13 @@ impl WalletsHandler {
                                 "Bitcoin engine unavailable for '{chain}'"
                             ))
                         })?;
+                        let entry = engine
+                            .outbox()
+                            .load(wallet, chain, st, id)
+                            .map_err(|_| HandlerError::not_found(id.clone()))?;
+                        if entry.account_key_ref != family.key_ref {
+                            return Err(HandlerError::not_found(id.clone()));
+                        }
                         let path = engine.outbox().entry_dir(wallet, chain, st, id).join(leaf);
                         if !path.exists() {
                             return Err(HandlerError::not_found(leaf.clone()));
@@ -538,13 +578,20 @@ impl WalletsHandler {
                 Entry::file("balance.json"),
                 Entry::dir("outbox"),
             ]),
-            [dir] if dir == "outbox" => Ok(vec![
-                outbox_readme_entry(BITCOIN_OUTBOX_README),
-                Entry::writable_file("new.tx"),
-                Entry::dir("pending"),
-                Entry::dir("sent"),
-                Entry::dir("failed"),
-            ]),
+            [dir] if dir == "outbox" => {
+                let mut entries = vec![
+                    outbox_readme_entry(BITCOIN_OUTBOX_README),
+                    Entry::writable_file("new.tx"),
+                    Entry::writable_file(SEND_TX),
+                    Entry::dir("pending"),
+                    Entry::dir("sent"),
+                    Entry::dir("failed"),
+                ];
+                if let Ok(Some(target)) = self.bitcoin_latest_target(wallet, family, chain) {
+                    entries.push(Entry::symlink("latest", &target));
+                }
+                Ok(entries)
+            }
             [dir, state]
                 if dir == "outbox"
                     && bloom_bitcoin_tx::BitcoinOutboxState::parse(state).is_some() =>
@@ -584,6 +631,7 @@ impl WalletsHandler {
                     "plan.md",
                     "intent.json",
                     "status.json",
+                    "tx_hash",
                     "receipt.json",
                     "unresolved.md",
                     "approval_challenge.json",
@@ -623,13 +671,15 @@ impl WalletsHandler {
                     .balance_breakdown(wallet, chain, address)
                     .await
                     .map_err(HandlerError::backend)?;
+                let total_sats = breakdown
+                    .confirmed_sats
+                    .saturating_add(breakdown.unconfirmed_incoming_sats)
+                    .saturating_add(breakdown.unconfirmed_change_sats);
                 match leaf.as_str() {
-                    "balance" => Ok(format!(
-                        "{} BTC\n",
-                        bloom_bitcoin_tx::format_btc(breakdown.spendable_sats)
-                    )
-                    .into_bytes()),
-                    "balance.raw" => Ok(format!("{}\n", breakdown.spendable_sats).into_bytes()),
+                    "balance" => Ok(
+                        format!("{} BTC\n", bloom_bitcoin_tx::format_btc(total_sats)).into_bytes(),
+                    ),
+                    "balance.raw" => Ok(format!("{total_sats}\n").into_bytes()),
                     "balance.json" => {
                         let mut v = serde_json::to_vec_pretty(&breakdown).map_err(err_be)?;
                         v.push(b'\n');
@@ -663,9 +713,11 @@ impl WalletsHandler {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn write_bitcoin_outbox(
         &self,
         wallet: &str,
+        account: u32,
         chain: &str,
         family: &FamilyKey,
         rest: &[String],
@@ -674,7 +726,7 @@ impl WalletsHandler {
     ) -> Result<(), HandlerError> {
         self.write_permit()?;
         match rest {
-            [leaf] if leaf == "new.tx" => {
+            [leaf] if leaf == "new.tx" || leaf == SEND_TX => {
                 let intent: bloom_bitcoin_tx::BitcoinTransferIntent = serde_json::from_slice(data)
                     .map_err(|e| {
                         HandlerError::invalid(format!("invalid Bitcoin intent JSON: {e}"))
@@ -730,9 +782,9 @@ impl WalletsHandler {
                         .map_err(HandlerError::backend)?;
                     return Ok(());
                 }
-                if !matches!(lower.as_str(), "y" | "yes") {
+                if !matches!(lower.as_str(), "y" | "yes" | "confirm") {
                     return Err(HandlerError::invalid(
-                        "write 'y' to confirm or 'cancel' to discard",
+                        "write 'y' or 'confirm' to confirm, or 'cancel' to discard",
                     ));
                 }
                 match engine
@@ -745,6 +797,8 @@ impl WalletsHandler {
                         ceremony_url,
                         ceremony_expires_at_ms,
                     } => {
+                        let outbox_path =
+                            format!("wallets/{wallet}/{account}/chains/{chain}/outbox");
                         let challenge_path = engine
                             .outbox()
                             .entry_dir(
@@ -755,14 +809,23 @@ impl WalletsHandler {
                             )
                             .join(bloom_bitcoin_tx::APPROVAL_CHALLENGE_FILE);
                         let payload = serde_json::json!({
-                            "approval_id": approval_id,
+                            "schema": "bloom.bitcoin-approval-challenge/1",
+                            "action_id": id,
+                            "tx_id": id,
+                            "wallet": wallet,
+                            "chain": chain,
+                            "approval_id": approval_id.as_str(),
                             "ceremony_url": ceremony_url,
                             "expiry_ms": ceremony_expires_at_ms,
-                            "ceremony_expires_at_ms": ceremony_expires_at_ms,
+                            "destination": entry.to,
+                            "amount_sats": entry.amount_sats,
+                            "fee_sats": entry.fee_sats,
+                            "plan_path": format!("{outbox_path}/pending/{id}/plan.md"),
+                            "retry_path": format!("{outbox_path}/pending/{id}/confirm"),
                         });
                         let bytes = serde_json::to_vec_pretty(&payload).map_err(err_be)?;
                         std::fs::write(&challenge_path, bytes).map_err(err_be)?;
-                        Ok(())
+                        Err(approval_pending(&outbox_path, id))
                     }
                     bloom_bitcoin_tx::BitcoinSignOutcome::Signed { .. } => Ok(()),
                 }
@@ -1106,9 +1169,6 @@ impl WalletsHandler {
         }
         if view.bitcoin.as_ref().and_then(FamilyKey::address).is_some() {
             names.extend(self.bitcoin_chain_names());
-            if let Some(bitcoin) = &self.bitcoin {
-                names.extend(bitcoin.keys().cloned());
-            }
         }
         names
     }
@@ -1200,12 +1260,16 @@ impl WalletsHandler {
             .await
             {
                 Ok(Ok(breakdown)) => {
+                    let total_sats = breakdown
+                        .confirmed_sats
+                        .saturating_add(breakdown.unconfirmed_incoming_sats)
+                        .saturating_add(breakdown.unconfirmed_change_sats);
                     read.found.push(amount_fields(
                         chain,
                         "native",
                         "BTC",
                         8,
-                        U256::from(breakdown.spendable_sats),
+                        U256::from(total_sats),
                     ));
                 }
                 Ok(Err(err)) => return Err(HandlerError::backend(err)),
@@ -1579,7 +1643,7 @@ impl WalletsHandler {
                 ))
             })?;
             return self
-                .write_bitcoin_outbox(wallet, chain, family, chain_rest, data, &engine)
+                .write_bitcoin_outbox(wallet, number, chain, family, chain_rest, data, &engine)
                 .await;
         }
         let family = Self::evm_family(&view, chain)?;
@@ -3112,7 +3176,7 @@ impl WalletsHandler {
             .wallet_id
             .as_ref()
             .is_none_or(|wallet| wallet.as_str() != record.wallet_id)
-            || receipt.public_key_refs.len() != 2
+            || !matches!(receipt.public_key_refs.len(), 2 | 3)
         {
             return Err(HandlerError::backend(
                 "account-creation receipt contradicts the stored request",

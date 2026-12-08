@@ -30,6 +30,7 @@ struct MockEsploraState {
     raw_txs: HashMap<String, String>,
     tx_statuses: HashMap<String, Option<String>>,
     broadcasts: Vec<String>,
+    reject_broadcast: bool,
 }
 
 async fn spawn_esplora(state: Arc<RwLock<MockEsploraState>>) -> String {
@@ -93,10 +94,13 @@ async fn spawn_esplora(state: Arc<RwLock<MockEsploraState>>) -> String {
             post(move |body: String| {
                 let s = s4.clone();
                 async move {
+                    if s.read().reject_broadcast {
+                        return (StatusCode::BAD_REQUEST, "min relay fee not met".to_owned());
+                    }
                     let tx: Transaction = deserialize_hex(body.trim()).unwrap();
                     let txid = tx.compute_txid().to_string();
                     s.write().broadcasts.push(body);
-                    txid
+                    (StatusCode::OK, txid)
                 }
             }),
         );
@@ -295,12 +299,17 @@ async fn stage_sign_assemble_confirm_and_cascade_eviction_unresolved() {
         )
         .unwrap();
 
-    // Evict parent from Esplora -> reconciler marks BOTH parent and child unresolved!
-    state.write().tx_statuses.insert(parent_txid.clone(), None);
-    state.write().tx_statuses.insert(
-        child.txid.clone().unwrap(),
-        Some(r#"{"confirmed":false}"#.to_owned()),
-    );
+    // Evict parent from Esplora (and reject rebroadcast, e.g. min relay fee) ->
+    // reconciler marks BOTH parent and child unresolved!
+    {
+        let mut guard = state.write();
+        guard.reject_broadcast = true;
+        guard.tx_statuses.insert(parent_txid.clone(), None);
+        guard.tx_statuses.insert(
+            child.txid.clone().unwrap(),
+            Some(r#"{"confirmed":false}"#.to_owned()),
+        );
+    }
     let reconciler =
         BitcoinReconciler::new(client.clone(), outbox.clone()).with_eviction_grace_ms(0);
     let updated = reconciler
@@ -337,7 +346,9 @@ async fn stage_sign_assemble_confirm_and_cascade_eviction_unresolved() {
     assert!(bad_replace.is_err());
 
     // Parent's inputs remain locked after becoming unresolved!
-    let locked = outbox.locked_outpoints("main", "bitcoin", None).unwrap();
+    let locked = outbox
+        .locked_outpoints("main", "bitcoin", &std::collections::HashSet::new())
+        .unwrap();
     assert!(locked.contains(&(funding_txid.clone(), 0)));
 
     // Stage one replacement for the unresolved parent (reusing funding_txid:0).
@@ -399,7 +410,7 @@ async fn stage_sign_assemble_confirm_and_cascade_eviction_unresolved() {
         .reconcile_wallet_chain("main", "bitcoin")
         .await
         .unwrap();
-    assert_eq!(updated2, 1);
+    assert!(updated2 >= 1);
     assert!(
         outbox
             .entry_dir("main", "bitcoin", BitcoinOutboxState::Sent, &replacement.id)
@@ -415,5 +426,178 @@ async fn stage_sign_assemble_confirm_and_cascade_eviction_unresolved() {
             .entry_dir("main", "bitcoin", BitcoinOutboxState::Sent, &parent.id)
             .join(UNRESOLVED_FILE)
             .exists()
+    );
+    // tx_hash file is written on transition to sent/ (I7).
+    assert!(
+        outbox
+            .entry_dir("main", "bitcoin", BitcoinOutboxState::Sent, &replacement.id)
+            .join(bloom_bitcoin_tx::TX_HASH_FILE)
+            .exists()
+    );
+}
+
+#[tokio::test]
+async fn replacing_a_replacement_refuses_if_ancestor_confirmed_and_sweep_expires_pending() {
+    let dir = tempfile::tempdir().unwrap();
+    let outbox = BitcoinOutbox::new(dir.path().join("btc-outbox")).unwrap();
+    let sk = SigningKey::from_slice(&[0x22u8; 32]).unwrap();
+    let compressed_pubkey: [u8; 33] = sk
+        .verifying_key()
+        .to_sec1_point(true)
+        .as_bytes()
+        .try_into()
+        .unwrap();
+    let sender_addr = derive_p2wpkh_address(&compressed_pubkey).unwrap();
+    let sender_pk = CompressedPublicKey::from_slice(&compressed_pubkey).unwrap();
+    let sender_script = ScriptBuf::new_p2wpkh(&sender_pk.wpubkey_hash());
+
+    let make_funding = |tag: u32, sats: u64| Transaction {
+        version: Version::TWO,
+        lock_time: LockTime::from_consensus(tag),
+        input: vec![TxIn {
+            previous_output: OutPoint::null(),
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::MAX,
+            witness: Witness::new(),
+        }],
+        output: vec![TxOut {
+            value: Amount::from_sat(sats),
+            script_pubkey: sender_script.clone(),
+        }],
+    };
+    let funding_a = make_funding(10, 50_000);
+    let funding_b = make_funding(11, 200_000);
+    let txid_a = funding_a.compute_txid().to_string();
+    let txid_b = funding_b.compute_txid().to_string();
+
+    let state = Arc::new(RwLock::new(MockEsploraState::default()));
+    {
+        let mut guard = state.write();
+        guard
+            .raw_txs
+            .insert(txid_a.clone(), serialize_hex(&funding_a));
+        guard
+            .raw_txs
+            .insert(txid_b.clone(), serialize_hex(&funding_b));
+        guard.utxos_json = serde_json::json!([
+            {"txid": txid_a, "vout": 0, "status": {"confirmed": true, "block_height": 890100}, "value": 50_000},
+            {"txid": txid_b, "vout": 0, "status": {"confirmed": true, "block_height": 890100}, "value": 200_000}
+        ])
+        .to_string();
+    }
+    let base_url = spawn_esplora(state.clone()).await;
+    let spec = BitcoinSpec {
+        name: "bitcoin".into(),
+        endpoints: vec![EndpointSpec {
+            url: base_url,
+            weight: 100,
+            cu_per_sec: None,
+            max_rps: None,
+            http_only: true,
+        }],
+        expected_genesis_hex: Some(BITCOIN_MAINNET_GENESIS_HASH.into()),
+    };
+    let client = Arc::new(BitcoinClient::new(spec).unwrap());
+    let engine = BitcoinTransferEngine::new(client.clone(), outbox.clone(), None);
+    let pin = BitcoinAccountPin {
+        wallet: "main".into(),
+        chain: "bitcoin".into(),
+        compressed_pubkey,
+        key_ref: dummy_key_ref(),
+    };
+
+    // Stage A spending txid_b:0 (largest), mark Unresolved, then B replaces A spending both UTXOs.
+    let (mut a, _) = engine
+        .stage(
+            &pin,
+            &BitcoinTransferIntent {
+                to: sender_addr.clone(),
+                amount: "30000 sats".into(),
+                fee_rate: Some("5".into()),
+                replaces_unresolved_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    a.status = BitcoinTxStatus::Unresolved;
+    a.txid = Some(hex::encode([0xa1u8; 32]));
+    outbox
+        .transition(
+            "main",
+            "bitcoin",
+            BitcoinOutboxState::Pending,
+            BitcoinOutboxState::Sent,
+            &a,
+        )
+        .unwrap();
+
+    // Stage B replacing A (spends both a's input and the other UTXO).
+    let (mut b, _) = engine
+        .stage(
+            &pin,
+            &BitcoinTransferIntent {
+                to: sender_addr.clone(),
+                amount: "210000 sats".into(),
+                fee_rate: Some("5".into()),
+                replaces_unresolved_id: Some(a.id.clone()),
+            },
+        )
+        .await
+        .unwrap();
+    b.status = BitcoinTxStatus::Unresolved;
+    b.txid = Some(hex::encode([0xb2u8; 32]));
+    outbox
+        .transition(
+            "main",
+            "bitcoin",
+            BitcoinOutboxState::Pending,
+            BitcoinOutboxState::Sent,
+            &b,
+        )
+        .unwrap();
+
+    // Now A confirms on-chain!
+    a.status = BitcoinTxStatus::Confirmed;
+    outbox.save(BitcoinOutboxState::Sent, &a, None).unwrap();
+
+    // Attempting to stage C with replaces_unresolved_id = B must be refused (I1).
+    let err = engine
+        .stage(
+            &pin,
+            &BitcoinTransferIntent {
+                to: sender_addr.clone(),
+                amount: "100000 sats".into(),
+                fee_rate: Some("10".into()),
+                replaces_unresolved_id: Some(b.id.clone()),
+            },
+        )
+        .await
+        .expect_err("must refuse replacing B when ancestor A is already confirmed");
+    assert!(err.contains("already confirmed"), "unexpected error: {err}");
+
+    // Verify sweep_expired removes stale pending entries (I22).
+    // Unlock inputs by marking B Superseded so a fresh pending entry can stage.
+    b.status = BitcoinTxStatus::Superseded;
+    outbox.save(BitcoinOutboxState::Sent, &b, None).unwrap();
+    let (stale, _) = engine
+        .stage(
+            &pin,
+            &BitcoinTransferIntent {
+                to: sender_addr,
+                amount: "10000 sats".into(),
+                fee_rate: Some("5".into()),
+                replaces_unresolved_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    let swept = outbox
+        .sweep_expired(stale.created_at_ms + 3_600_000, 1_800_000)
+        .unwrap();
+    assert_eq!(swept, 1);
+    assert!(
+        outbox
+            .load("main", "bitcoin", BitcoinOutboxState::Pending, &stale.id)
+            .is_err()
     );
 }

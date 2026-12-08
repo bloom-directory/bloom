@@ -2041,6 +2041,7 @@ impl MachineBrokerClient {
                     .filter(|account| {
                         account.lifecycle == bloom_broker_api::AccountLifecycleState::Active
                             && account.key_ref.key_spec == suite.key_spec()
+                            && account.supported_crypto_suites.contains(&suite)
                     })
                     .collect();
                 match selected {
@@ -2074,30 +2075,40 @@ impl MachineBrokerClient {
                             })?;
                         (chosen.key_ref.clone(), KeyRole::Derived)
                     }
-                    None => match matching.as_slice() {
-                        [account] => (account.key_ref.clone(), KeyRole::Derived),
-                        [] => {
-                            return Err(ProtocolError::new(
-                                ProtocolErrorCode::KeyrefMismatch,
-                                "BIP-39 wallet has no active derived child for the requested CryptoSuite",
-                            ));
+                    None => {
+                        let implicit: Vec<&DerivedAccountPublic> = matching
+                            .iter()
+                            .copied()
+                            .filter(|account| {
+                                account.derivation_profile
+                                    != bloom_broker_api::DerivationProfile::Bip84BitcoinSecp256k1V1
+                            })
+                            .collect();
+                        match implicit.as_slice() {
+                            [account] => (account.key_ref.clone(), KeyRole::Derived),
+                            [] => {
+                                return Err(ProtocolError::new(
+                                    ProtocolErrorCode::KeyrefMismatch,
+                                    "BIP-39 wallet has no active derived child for the requested CryptoSuite",
+                                ));
+                            }
+                            // Never fall back to the first match. The candidates
+                            // are named so the caller can pick one, because an
+                            // error that only says "ambiguous" leaves no way
+                            // forward.
+                            candidates => {
+                                return Err(ProtocolError::new(
+                                    ProtocolErrorCode::KeyrefMismatch,
+                                    format!(
+                                        "BIP-39 wallet has {} active derived children for the \
+                                         requested CryptoSuite; select one by account fingerprint: {}",
+                                        candidates.len(),
+                                        describe_accounts(candidates),
+                                    ),
+                                ));
+                            }
                         }
-                        // Never fall back to the first match. The candidates
-                        // are named so the caller can pick one, because an
-                        // error that only says "ambiguous" leaves no way
-                        // forward.
-                        candidates => {
-                            return Err(ProtocolError::new(
-                                ProtocolErrorCode::KeyrefMismatch,
-                                format!(
-                                    "BIP-39 wallet has {} active derived children for the \
-                                     requested CryptoSuite; select one by account fingerprint: {}",
-                                    candidates.len(),
-                                    describe_accounts(candidates),
-                                ),
-                            ));
-                        }
-                    },
+                    }
                 }
             }
         };

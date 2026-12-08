@@ -6181,8 +6181,14 @@ mod tests {
                             0x32,
                             &bs58::encode([0x32; 32]).into_string(),
                         );
+                        let bitcoin = derived_account(
+                            bloom_broker_api::DerivationProfile::Bip84BitcoinSecp256k1V1,
+                            "m/84'/0'/2'/0/0",
+                            0x33,
+                            "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu",
+                        );
                         let mut key_refs = Vec::new();
-                        for account in [evm, solana] {
+                        for account in [evm, solana, bitcoin] {
                             let mut key = account.key_ref.clone();
                             key.derivation =
                                 Some(bloom_broker_api::DerivationRef::Bip39Multicurve {

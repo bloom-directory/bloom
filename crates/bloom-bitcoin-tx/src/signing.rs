@@ -34,6 +34,7 @@ pub enum BitcoinSignOutcome {
 }
 
 pub struct SignBitcoinTransferRequest<'a> {
+    pub entry_id: &'a str,
     pub wallet_id: &'a str,
     pub account_key_ref: KeyRef,
     pub unsigned_tx_hex: &'a str,
@@ -110,18 +111,22 @@ impl BitcoinTransferSigner {
             .ok_or_else(|| "Bitcoin transfer amount plus fee overflows u64".to_owned())?;
 
         let attempt_bytes = request.approval_attempt.to_le_bytes();
+        let entry_id_bytes = request.entry_id.as_bytes();
         let request_nonce = deterministic_nonce(
             BITCOIN_REQUEST_NONCE_DOMAIN,
+            entry_id_bytes,
             &evidence_bytes,
             &attempt_bytes,
         );
         let approval_operation_id = deterministic_op_id(
             BITCOIN_APPROVAL_OPERATION_DOMAIN,
+            entry_id_bytes,
             &evidence_bytes,
             &attempt_bytes,
         );
         let signing_operation_id = deterministic_op_id(
             BITCOIN_SIGNING_OPERATION_DOMAIN,
+            entry_id_bytes,
             &evidence_bytes,
             &attempt_bytes,
         );
@@ -233,17 +238,31 @@ impl BitcoinTransferSigner {
     }
 }
 
-fn deterministic_op_id(domain: &[u8], evidence_bytes: &[u8], attempt_bytes: &[u8]) -> OperationId {
+fn deterministic_op_id(
+    domain: &[u8],
+    entry_id_bytes: &[u8],
+    evidence_bytes: &[u8],
+    attempt_bytes: &[u8],
+) -> OperationId {
     let mut h = Sha256::new();
     h.update(domain);
+    h.update(entry_id_bytes);
+    h.update([0u8]);
     h.update(evidence_bytes);
     h.update(attempt_bytes);
     OperationId::new(hex::encode(h.finalize())).expect("64-hex sha256 is a valid OperationId")
 }
 
-fn deterministic_nonce(domain: &[u8], evidence_bytes: &[u8], attempt_bytes: &[u8]) -> RequestNonce {
+fn deterministic_nonce(
+    domain: &[u8],
+    entry_id_bytes: &[u8],
+    evidence_bytes: &[u8],
+    attempt_bytes: &[u8],
+) -> RequestNonce {
     let mut h = Sha256::new();
     h.update(domain);
+    h.update(entry_id_bytes);
+    h.update([0u8]);
     h.update(evidence_bytes);
     h.update(attempt_bytes);
     RequestNonce::new(hex::encode(h.finalize())).expect("64-hex sha256 is a valid RequestNonce")

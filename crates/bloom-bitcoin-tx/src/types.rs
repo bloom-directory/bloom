@@ -7,6 +7,7 @@ pub const PLAN_FILE: &str = "plan.md";
 pub const RECEIPT_FILE: &str = "receipt.json";
 pub const UNRESOLVED_FILE: &str = "unresolved.md";
 pub const APPROVAL_CHALLENGE_FILE: &str = "approval_challenge.json";
+pub const TX_HASH_FILE: &str = "tx_hash";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BitcoinAmount {
@@ -22,8 +23,9 @@ pub enum BitcoinFeeRate {
     SatPerVb(u64),
 }
 
-/// User/agent intent written to `outbox/new.tx`.
+/// User/agent intent written to `outbox/new.tx` or `outbox/send.tx`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BitcoinTransferIntent {
     pub to: String,
     pub amount: String,

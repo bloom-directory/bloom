@@ -257,8 +257,9 @@ fn estimate_vbytes(input_count: usize, outputs: &[TxOut]) -> u64 {
 /// - Confirmed UTXOs and our own unconfirmed change (up to ancestor depth 25)
 ///   are spendable. Unconfirmed incoming third-party UTXOs are excluded.
 /// - Locked UTXOs (pending, sent, or unresolved) are excluded unless
-///   `required_conflict_inputs` is non-empty (replacement of an `unresolved.md`
-///   tx), in which case at least one input must come from that set.
+///   `required_conflict_groups` is non-empty (replacement of an `unresolved.md`
+///   tx or replacement chain), in which case at least one input must come from
+///   every group in the chain so no earlier unconfirmed tx can also confirm.
 /// - At most 32 inputs. `BitcoinAmount::All` sweeps the 32 largest spendable UTXOs.
 #[allow(clippy::too_many_arguments)]
 pub fn select_and_build_unsigned_tx(
@@ -269,7 +270,7 @@ pub fn select_and_build_unsigned_tx(
     esplora_utxos: &[EsploraUtxo],
     locked_outpoints: &HashSet<(String, u32)>,
     own_unconfirmed_change: &HashMap<(String, u32), u32>,
-    required_conflict_inputs: &HashSet<(String, u32)>,
+    required_conflict_groups: &[HashSet<(String, u32)>],
 ) -> Result<BuiltUnsignedTx, String> {
     if !(MIN_FEE_RATE_SAT_VB..=MAX_FEE_RATE_SAT_VB).contains(&fee_rate_sat_vb) {
         return Err(format!(
@@ -297,15 +298,20 @@ pub fn select_and_build_unsigned_tx(
         outpoint: BitcoinOutpoint,
         parent_depth: u32,
         is_unconfirmed_change: bool,
-        is_required_conflict: bool,
+        conflict_group_hits: usize,
     }
 
     let mut candidates = Vec::new();
     for utxo in esplora_utxos {
         let key = (utxo.txid.clone(), utxo.vout);
-        let is_conflict = required_conflict_inputs.contains(&key);
+        let conflict_group_hits = required_conflict_groups
+            .iter()
+            .filter(|group| group.contains(&key))
+            .count();
         let class = classify_utxo(utxo, locked_outpoints, own_unconfirmed_change);
-        if let Some((parent_depth, is_unconfirmed_change)) = class.spendable_depth(is_conflict) {
+        if let Some((parent_depth, is_unconfirmed_change)) =
+            class.spendable_depth(conflict_group_hits > 0)
+        {
             candidates.push(Candidate {
                 outpoint: BitcoinOutpoint {
                     txid: utxo.txid.clone(),
@@ -314,7 +320,7 @@ pub fn select_and_build_unsigned_tx(
                 },
                 parent_depth,
                 is_unconfirmed_change,
-                is_required_conflict: is_conflict,
+                conflict_group_hits,
             });
         }
     }
@@ -325,18 +331,26 @@ pub fn select_and_build_unsigned_tx(
         );
     }
 
-    // Sort: required conflict inputs first (if replacing an unresolved tx), then largest value first.
+    // Sort: inputs covering the most required conflict groups first, then largest value first.
     candidates.sort_by(|a, b| {
-        b.is_required_conflict
-            .cmp(&a.is_required_conflict)
+        b.conflict_group_hits
+            .cmp(&a.conflict_group_hits)
             .then_with(|| b.outpoint.value_sats.cmp(&a.outpoint.value_sats))
             .then_with(|| a.outpoint.txid.cmp(&b.outpoint.txid))
             .then_with(|| a.outpoint.vout.cmp(&b.outpoint.vout))
     });
 
-    if !required_conflict_inputs.is_empty() && !candidates.iter().any(|c| c.is_required_conflict) {
+    let all_groups_covered = |chosen: &[Candidate]| -> bool {
+        required_conflict_groups.iter().all(|group| {
+            chosen
+                .iter()
+                .any(|c| group.contains(&(c.outpoint.txid.clone(), c.outpoint.vout)))
+        })
+    };
+
+    if !all_groups_covered(&candidates) {
         return Err(
-            "replacement requires reusing at least one locked input from the unresolved transaction, but none are spendable".into(),
+            "replacement requires reusing at least one locked input from every unresolved ancestor, but one or more are no longer spendable".into(),
         );
     }
 
@@ -387,6 +401,10 @@ pub fn select_and_build_unsigned_tx(
                     .checked_add(cand.outpoint.value_sats)
                     .ok_or_else(|| "input value overflow".to_owned())?;
 
+                if !all_groups_covered(&chosen) {
+                    continue;
+                }
+
                 let outputs_with_change = vec![
                     TxOut {
                         value: Amount::from_sat(target),
@@ -431,8 +449,10 @@ pub fn select_and_build_unsigned_tx(
         }
     };
 
-    if !required_conflict_inputs.is_empty() && !selected.iter().any(|c| c.is_required_conflict) {
-        return Err("replacement transaction failed to include a conflicting input".into());
+    if !all_groups_covered(&selected) {
+        return Err(
+            "replacement transaction failed to include a conflicting input for every unresolved ancestor".into(),
+        );
     }
 
     let mut tx_inputs = Vec::with_capacity(selected.len());
@@ -543,6 +563,20 @@ pub fn select_and_build_unsigned_tx(
         parent_txids,
         remaining_utxos,
     })
+}
+
+/// Strip SegWit witness data from a raw transaction hex string.
+///
+/// Bitcoin's `txid` is computed over the non-witness serialization, so
+/// stripping witnesses preserves `compute_txid()` identically while keeping
+/// previous-transaction evidence compact for Broker's RPC wire limit.
+pub fn strip_tx_witness_hex(raw_hex: &str) -> Result<String, String> {
+    let mut tx: Transaction =
+        deserialize_hex(raw_hex).map_err(|e| format!("invalid prev_tx hex: {e}"))?;
+    for input in &mut tx.input {
+        input.witness.clear();
+    }
+    Ok(serialize_hex(&tx))
 }
 
 /// Assemble a signed SegWit P2WPKH transaction from Signer's 65-byte `(r, s, v)`

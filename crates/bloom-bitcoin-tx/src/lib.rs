@@ -24,7 +24,7 @@ pub use tx::{
 pub use types::{
     APPROVAL_CHALLENGE_FILE, BitcoinAmount, BitcoinBalanceBreakdown, BitcoinFeeRate,
     BitcoinOutpoint, BitcoinReceipt, BitcoinTransferIntent, BitcoinTxStatus, INTENT_FILE,
-    PLAN_FILE, RECEIPT_FILE, STATUS_FILE, StagedBitcoinTransfer, UNRESOLVED_FILE,
+    PLAN_FILE, RECEIPT_FILE, STATUS_FILE, StagedBitcoinTransfer, TX_HASH_FILE, UNRESOLVED_FILE,
 };
 
 #[cfg(test)]
@@ -86,7 +86,7 @@ mod tests {
             std::slice::from_ref(&incoming),
             &HashSet::new(),
             &HashMap::new(),
-            &HashSet::new(),
+            &[],
         )
         .unwrap_err();
         assert!(err.contains("no spendable UTXOs"));
@@ -102,7 +102,7 @@ mod tests {
             &[incoming.clone(), own.clone()],
             &HashSet::new(),
             &own_map,
-            &HashSet::new(),
+            &[],
         )
         .unwrap();
         assert_eq!(built.ancestor_depth, 25);
@@ -120,7 +120,7 @@ mod tests {
                 &[own],
                 &HashSet::new(),
                 &own_map,
-                &HashSet::new(),
+                &[],
             )
             .is_err()
         );
@@ -140,7 +140,7 @@ mod tests {
             &utxos,
             &HashSet::new(),
             &HashMap::new(),
-            &HashSet::new(),
+            &[],
         )
         .unwrap();
         assert_eq!(built.inputs.len(), 32);
@@ -168,9 +168,15 @@ mod tests {
             &[u1.clone(), u2],
             &locked,
             &HashMap::new(),
-            &required,
+            &[required],
         )
         .unwrap();
         assert!(built.inputs.iter().any(|i| i.txid == u1.txid));
+    }
+
+    #[test]
+    fn intent_rejects_unknown_fields() {
+        let bad = r#"{"to":"bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu","amount":"10000 sats","replaces_unresolved":"btc-1"}"#;
+        assert!(serde_json::from_str::<BitcoinTransferIntent>(bad).is_err());
     }
 }

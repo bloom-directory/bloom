@@ -5806,6 +5806,8 @@ impl Daemon {
         // The sweep terminalizes entries from blockhash liveness, so it needs
         // the same read registry the reconciler uses.
         let solana_chains = self.solana_chains.clone();
+        let bitcoin_outbox =
+            bloom_bitcoin_tx::BitcoinOutbox::new(self.home.bitcoin_outbox_dir()).ok();
         let (tx, mut rx) = watch::channel(false);
         let interval = Duration::from_secs(60);
         let background_span = tracing::Span::current();
@@ -5875,6 +5877,14 @@ impl Daemon {
                                 Ok(0) => tracing::trace!("solana_outbox.sweep_expired.empty"),
                                 Ok(n) => info!(swept = n, "solana_outbox.sweep_expired"),
                                 Err(e) => warn!(error = %e, "solana_outbox.sweep_expired_failed"),
+                            }
+                        }
+                        if let Some(bitcoin_outbox) = &bitcoin_outbox {
+                            const BITCOIN_PENDING_TTL_MS: u64 = 30 * 60 * 1_000;
+                            match bitcoin_outbox.sweep_expired(now_ms as u64, BITCOIN_PENDING_TTL_MS) {
+                                Ok(0) => tracing::trace!("bitcoin_outbox.sweep_expired.empty"),
+                                Ok(n) => info!(swept = n, "bitcoin_outbox.sweep_expired"),
+                                Err(e) => warn!(error = %e, "bitcoin_outbox.sweep_expired_failed"),
                             }
                         }
                     }

@@ -74,7 +74,7 @@ impl BitcoinTransferEngine {
             .map_err(|e| e.to_string())?;
         let locked = self
             .outbox
-            .locked_outpoints(wallet, chain, None)
+            .locked_outpoints(wallet, chain, &HashSet::new())
             .map_err(|e| e.to_string())?;
         let own_change = self
             .outbox
@@ -147,12 +147,13 @@ impl BitcoinTransferEngine {
             .await
             .map_err(|e| e.to_string())?;
 
-        let mut required_conflict_inputs: HashSet<(String, u32)> = HashSet::new();
+        let mut required_conflict_groups: Vec<HashSet<(String, u32)>> = Vec::new();
+        let mut exempt_unresolved_ids: HashSet<String> = HashSet::new();
         if let Some(ref unresolved_id) = intent.replaces_unresolved_id {
             validate_entry_id(unresolved_id)?;
             // Forbid a second concurrent replacement of the same unresolved
-            // transaction so two replacements cannot pick disjoint inputs and
-            // both confirm (double payment).
+            // transaction (including an already-Unresolved replacement) so two
+            // replacements cannot pick disjoint inputs and both confirm.
             for state in [BitcoinOutboxState::Pending, BitcoinOutboxState::Sent] {
                 for existing in self
                     .outbox
@@ -164,6 +165,7 @@ impl BitcoinTransferEngine {
                             existing.status,
                             BitcoinTxStatus::Pending
                                 | BitcoinTxStatus::Sent
+                                | BitcoinTxStatus::Unresolved
                                 | BitcoinTxStatus::Confirmed
                         )
                     {
@@ -174,33 +176,52 @@ impl BitcoinTransferEngine {
                     }
                 }
             }
-            let unresolved = self
-                .outbox
-                .load(
-                    &pin.wallet,
-                    &pin.chain,
-                    BitcoinOutboxState::Sent,
-                    unresolved_id,
-                )
-                .map_err(|e| format!("replaces_unresolved_id '{unresolved_id}': {e}"))?;
-            if unresolved.status != BitcoinTxStatus::Unresolved {
-                return Err(format!(
-                    "transfer '{unresolved_id}' is not unresolved (status: {:?})",
-                    unresolved.status
-                ));
-            }
-            for inp in &unresolved.inputs {
-                required_conflict_inputs.insert((inp.txid.clone(), inp.vout));
+            // Walk the entire replacement chain so replacing a replacement
+            // cannot bypass an earlier ancestor that already confirmed or
+            // omit a conflicting input from an earlier unconfirmed ancestor.
+            let mut cursor = Some(unresolved_id.clone());
+            let mut visited = HashSet::new();
+            let mut is_tip = true;
+            while let Some(cur_id) = cursor {
+                if !visited.insert(cur_id.clone()) {
+                    return Err(format!("replacement chain cycle detected at '{cur_id}'"));
+                }
+                let entry = self
+                    .outbox
+                    .load(&pin.wallet, &pin.chain, BitcoinOutboxState::Sent, &cur_id)
+                    .map_err(|e| format!("replaces_unresolved_id '{cur_id}': {e}"))?;
+                if entry.status == BitcoinTxStatus::Confirmed {
+                    return Err(format!(
+                        "cannot replace '{unresolved_id}': ancestor '{cur_id}' is already confirmed"
+                    ));
+                }
+                if is_tip && entry.status != BitcoinTxStatus::Unresolved {
+                    return Err(format!(
+                        "transfer '{cur_id}' is not unresolved (status: {:?})",
+                        entry.status
+                    ));
+                }
+                is_tip = false;
+                if entry.status != BitcoinTxStatus::Superseded {
+                    let group: HashSet<(String, u32)> = entry
+                        .inputs
+                        .iter()
+                        .map(|inp| (inp.txid.clone(), inp.vout))
+                        .collect();
+                    if !group.is_empty() {
+                        required_conflict_groups.push(group);
+                    }
+                    if entry.status == BitcoinTxStatus::Unresolved {
+                        exempt_unresolved_ids.insert(cur_id);
+                    }
+                }
+                cursor = entry.replaces_unresolved_id;
             }
         }
 
         let locked = self
             .outbox
-            .locked_outpoints(
-                &pin.wallet,
-                &pin.chain,
-                intent.replaces_unresolved_id.as_deref(),
-            )
+            .locked_outpoints(&pin.wallet, &pin.chain, &exempt_unresolved_ids)
             .map_err(|e| e.to_string())?;
         let own_change = self
             .outbox
@@ -215,10 +236,13 @@ impl BitcoinTransferEngine {
             &esplora_utxos,
             &locked,
             &own_change,
-            &required_conflict_inputs,
+            &required_conflict_groups,
         )?;
 
-        // Fetch unique previous transactions for Broker's prev_tx verification.
+        // Fetch unique previous transactions for Broker's prev_tx verification,
+        // stripping SegWit witness bytes (txid is invariant) and enforcing
+        // Broker's 256 KiB RPC base64url string limit at stage time.
+        const MAX_EVIDENCE_RAW_JSON_BYTES: usize = 196_608;
         let mut seen_prev = HashSet::new();
         let mut prev_txs_hex = Vec::new();
         for inp in &built.inputs {
@@ -228,8 +252,20 @@ impl BitcoinTransferEngine {
                     .raw_tx_hex(&inp.txid)
                     .await
                     .map_err(|e| format!("failed to fetch prev_tx {}: {e}", inp.txid))?;
-                prev_txs_hex.push(raw);
+                let stripped = crate::tx::strip_tx_witness_hex(&raw)?;
+                prev_txs_hex.push(stripped);
             }
+        }
+        let evidence_json_len = serde_json::to_vec(&serde_json::json!({
+            "unsigned_tx_hex": &built.unsigned_tx_hex,
+            "prev_txs_hex": &prev_txs_hex,
+        }))
+        .map_err(|e| e.to_string())?
+        .len();
+        if evidence_json_len > MAX_EVIDENCE_RAW_JSON_BYTES {
+            return Err(format!(
+                "previous-transaction evidence ({evidence_json_len} bytes) exceeds Broker wire limit ({MAX_EVIDENCE_RAW_JSON_BYTES} bytes); send a smaller amount or fewer inputs"
+            ));
         }
 
         let now_ms = SystemTime::now()
@@ -341,6 +377,7 @@ impl BitcoinTransferEngine {
 
         let outcome = match signer
             .sign_transfer(SignBitcoinTransferRequest {
+                entry_id: &staged.id,
                 wallet_id: wallet,
                 account_key_ref: staged.account_key_ref.clone(),
                 unsigned_tx_hex: &staged.unsigned_tx_hex,
@@ -353,7 +390,7 @@ impl BitcoinTransferEngine {
                 approval_id: staged.approval_id.clone(),
                 approval_attempt: staged.approval_attempt,
                 issued_at_ms: now_ms,
-                expires_at_ms: now_ms + 300_000,
+                expires_at_ms: now_ms + 600_000,
                 canonical_plan_facts_digest: plan_digest,
             })
             .await

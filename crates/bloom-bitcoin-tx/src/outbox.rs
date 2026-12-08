@@ -6,7 +6,7 @@ use thiserror::Error;
 
 use crate::types::{
     BitcoinReceipt, BitcoinTxStatus, INTENT_FILE, PLAN_FILE, RECEIPT_FILE, STATUS_FILE,
-    StagedBitcoinTransfer, UNRESOLVED_FILE,
+    StagedBitcoinTransfer, TX_HASH_FILE, UNRESOLVED_FILE,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,7 +93,14 @@ impl BitcoinOutbox {
             .join(id)
     }
 
+    fn fsync_dir(dir: &Path) {
+        if let Ok(d) = fs::File::open(dir) {
+            let _ = d.sync_all();
+        }
+    }
+
     fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), OutboxError> {
+        use std::io::Write as _;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|source| OutboxError::Io {
                 path: parent.to_path_buf(),
@@ -101,14 +108,26 @@ impl BitcoinOutbox {
             })?;
         }
         let tmp = path.with_extension("tmp");
-        fs::write(&tmp, bytes).map_err(|source| OutboxError::Io {
+        let mut file = fs::File::create(&tmp).map_err(|source| OutboxError::Io {
             path: tmp.clone(),
             source,
         })?;
+        file.write_all(bytes).map_err(|source| OutboxError::Io {
+            path: tmp.clone(),
+            source,
+        })?;
+        file.sync_all().map_err(|source| OutboxError::Io {
+            path: tmp.clone(),
+            source,
+        })?;
+        drop(file);
         fs::rename(&tmp, path).map_err(|source| OutboxError::Io {
             path: path.to_path_buf(),
             source,
         })?;
+        if let Some(parent) = path.parent() {
+            Self::fsync_dir(parent);
+        }
         Ok(())
     }
 
@@ -134,6 +153,7 @@ impl BitcoinOutbox {
         });
         if let Some(ref txid) = staged.txid {
             intent_json["tx_hash"] = serde_json::Value::String(txid.clone());
+            Self::write_atomic(&dir.join(TX_HASH_FILE), format!("{txid}\n").as_bytes())?;
         }
         Self::write_atomic(
             &dir.join(INTENT_FILE),
@@ -170,19 +190,44 @@ impl BitcoinOutbox {
     ) -> Result<PathBuf, OutboxError> {
         let src = self.entry_dir(wallet, chain, from, &staged.id);
         let dst = self.entry_dir(wallet, chain, to, &staged.id);
+        if src == dst || !src.exists() {
+            return self.save(to, staged, None);
+        }
+        // Persist updated status/tx_hash in `src` BEFORE renaming so a crash
+        // mid-transition never leaves `sent/<id>` with status `pending`.
+        self.save(from, staged, None)?;
         if let Some(parent) = dst.parent() {
             fs::create_dir_all(parent).map_err(|source| OutboxError::Io {
                 path: parent.to_path_buf(),
                 source,
             })?;
         }
-        if src.exists() && src != dst {
-            fs::rename(&src, &dst).map_err(|source| OutboxError::Io {
-                path: dst.clone(),
-                source,
-            })?;
+        fs::rename(&src, &dst).map_err(|source| OutboxError::Io {
+            path: dst.clone(),
+            source,
+        })?;
+        if let Some(parent) = dst.parent() {
+            Self::fsync_dir(parent);
         }
-        self.save(to, staged, None)
+        Ok(dst)
+    }
+
+    /// Expire unapproved `pending/` entries older than `ttl_ms`, releasing
+    /// their locked UTXOs.
+    pub fn sweep_expired(&self, now_ms: u64, ttl_ms: u64) -> Result<usize, OutboxError> {
+        let mut swept = 0usize;
+        for (wallet, chain) in self.list_wallets_and_chains()? {
+            for entry in self.list_entries(&wallet, &chain, BitcoinOutboxState::Pending)? {
+                if now_ms.saturating_sub(entry.created_at_ms) >= ttl_ms {
+                    let dir =
+                        self.entry_dir(&wallet, &chain, BitcoinOutboxState::Pending, &entry.id);
+                    if dir.exists() && fs::remove_dir_all(&dir).is_ok() {
+                        swept += 1;
+                    }
+                }
+            }
+        }
+        Ok(swept)
     }
 
     pub fn list_ids(
@@ -273,7 +318,7 @@ impl BitcoinOutbox {
         &self,
         wallet: &str,
         chain: &str,
-        exclude_unresolved_id: Option<&str>,
+        exclude_unresolved_ids: &HashSet<String>,
     ) -> Result<HashSet<(String, u32)>, OutboxError> {
         let mut locked = HashSet::new();
         for entry in self.list_entries(wallet, chain, BitcoinOutboxState::Pending)? {
@@ -289,7 +334,7 @@ impl BitcoinOutbox {
                 continue;
             }
             if entry.status == BitcoinTxStatus::Unresolved
-                && exclude_unresolved_id == Some(entry.id.as_str())
+                && exclude_unresolved_ids.contains(&entry.id)
             {
                 continue;
             }

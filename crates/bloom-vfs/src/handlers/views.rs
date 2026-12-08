@@ -294,7 +294,10 @@ impl ViewsHandler {
             if projection.freshness == ProjectionFreshness::Stale {
                 portfolio.stale = true;
             }
-            if inventory.evm.is_empty() && inventory.solana.is_empty() {
+            if inventory.evm.is_empty()
+                && inventory.solana.is_empty()
+                && inventory.bitcoin.is_empty()
+            {
                 tracing::debug!(wallet = %wallet, "views.address_unavailable");
             }
             for (account, address_text) in inventory.evm {
@@ -1199,11 +1202,31 @@ impl ViewsHandler {
                 account = html_escape(account),
             ));
         }
-        let families = match (inventory.evm.is_empty(), inventory.solana.is_empty()) {
-            (false, false) => "Ethereum & EVM · Solana",
-            (false, true) => "Ethereum & EVM",
-            (true, false) => "Solana",
-            (true, true) => "Addresses unavailable",
+        for (account, address) in &inventory.bitcoin {
+            card.push_str(&format!(
+                "<article class=\"card receiving-card\"><h3>{mark}</h3>{qr}\
+                 <code class=\"address\">{address}</code>\
+                 <p class=\"receiving-network\">Account <code>{account}</code>. Send on Bitcoin mainnet only (Native SegWit BIP-84).</p></article>",
+                mark = asset_label("Bitcoin"),
+                qr = receiving_qr(address),
+                address = html_escape(address),
+                account = html_escape(account),
+            ));
+        }
+        let mut family_names = Vec::new();
+        if !inventory.evm.is_empty() {
+            family_names.push("Ethereum & EVM");
+        }
+        if !inventory.solana.is_empty() {
+            family_names.push("Solana");
+        }
+        if !inventory.bitcoin.is_empty() {
+            family_names.push("Bitcoin");
+        }
+        let families = if family_names.is_empty() {
+            "Addresses unavailable".to_owned()
+        } else {
+            family_names.join(" · ")
         };
         format!(
             "<details class=\"receiving-wallet\" name=\"receiving-wallet\" id=\"wallet-{id_attr}\">\
@@ -1212,9 +1235,9 @@ impl ViewsHandler {
              <div class=\"grid\">{card}</div></details>",
             id_attr = html_escape(id),
             id_text = html_escape(id),
-            families = html_escape(families),
+            families = html_escape(&families),
             count = count_noun(
-                inventory.evm.len() + inventory.solana.len(),
+                inventory.evm.len() + inventory.solana.len() + inventory.bitcoin.len(),
                 "address",
                 "addresses"
             ),
@@ -1722,15 +1745,19 @@ struct WalletAddresses {
     /// `(account label, Solana base58 address)`, labelled by derivation path
     /// or by the projected key they came from.
     solana: Vec<(String, String)>,
+    /// `(account label, Bitcoin mainnet bc1q address)`, labelled by derivation path.
+    bitcoin: Vec<(String, String)>,
 }
 
 fn wallet_addresses(projection: &WalletProjection) -> WalletAddresses {
     let mut out = WalletAddresses {
         evm: Vec::new(),
         solana: Vec::new(),
+        bitcoin: Vec::new(),
     };
     let mut seen_evm = BTreeSet::new();
     let mut seen_sol = BTreeSet::new();
+    let mut seen_btc = BTreeSet::new();
     if let Ok(primary) = projection.primary_address()
         && primary.parse::<alloy::primitives::Address>().is_ok()
         && seen_evm.insert(primary.to_ascii_lowercase())
@@ -1744,6 +1771,12 @@ fn wallet_addresses(projection: &WalletProjection) -> WalletAddresses {
                 if chain.chain_family.as_str() == "solana" {
                     if is_solana_address(&chain.address) && seen_sol.insert(chain.address.clone()) {
                         out.solana.push((label.clone(), chain.address.clone()));
+                    }
+                } else if chain.chain_family.as_str() == "bitcoin" {
+                    if chain.address.starts_with("bc1q")
+                        && seen_btc.insert(chain.address.to_ascii_lowercase())
+                    {
+                        out.bitcoin.push((label.clone(), chain.address.clone()));
                     }
                 } else if chain.address.parse::<alloy::primitives::Address>().is_ok()
                     && seen_evm.insert(chain.address.to_ascii_lowercase())

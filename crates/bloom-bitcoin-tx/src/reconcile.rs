@@ -96,29 +96,54 @@ impl BitcoinReconciler {
                     self.outbox
                         .save(BitcoinOutboxState::Sent, &entry, None)
                         .map_err(|e| e.to_string())?;
-                    // If this confirmed transaction replaced an earlier
-                    // unresolved entry, mark that entry Superseded so its
-                    // unused inputs are released.
-                    if let Some(ref replaced_id) = entry.replaces_unresolved_id
-                        && let Ok(mut orig) =
-                            self.outbox
-                                .load(wallet, chain, BitcoinOutboxState::Sent, replaced_id)
-                        && orig.status == BitcoinTxStatus::Unresolved
+                    // Mark EVERY other non-Confirmed/non-Superseded sent entry
+                    // that spent any of the same inputs as Superseded so losing
+                    // transfers (original, replacement, or sibling) release
+                    // their remaining locked inputs immediately.
+                    let confirmed_inputs: HashSet<(String, u32)> = entry
+                        .inputs
+                        .iter()
+                        .map(|inp| (inp.txid.clone(), inp.vout))
+                        .collect();
+                    if let Ok(all_sent) =
+                        self.outbox
+                            .list_entries(wallet, chain, BitcoinOutboxState::Sent)
                     {
-                        orig.status = BitcoinTxStatus::Superseded;
-                        orig.error = Some(format!(
-                            "Superseded by confirmed replacement {} ({txid})",
-                            entry.id
-                        ));
-                        let _ = self.outbox.remove_unresolved(wallet, chain, &orig.id);
-                        let _ = self.outbox.save(BitcoinOutboxState::Sent, &orig, None);
+                        for mut other in all_sent {
+                            if other.id == entry.id
+                                || matches!(
+                                    other.status,
+                                    BitcoinTxStatus::Confirmed | BitcoinTxStatus::Superseded
+                                )
+                            {
+                                continue;
+                            }
+                            let shares_input = other.inputs.iter().any(|inp| {
+                                confirmed_inputs.contains(&(inp.txid.clone(), inp.vout))
+                            });
+                            if shares_input {
+                                other.status = BitcoinTxStatus::Superseded;
+                                other.error = Some(format!(
+                                    "Superseded by confirmed transfer {} ({txid})",
+                                    entry.id
+                                ));
+                                let _ = self.outbox.remove_unresolved(wallet, chain, &other.id);
+                                let _ = self.outbox.save(BitcoinOutboxState::Sent, &other, None);
+                            }
+                        }
                     }
                     self.client.invalidate_address_cache(&entry.sender_address);
                     updated += 1;
                 }
                 Ok(Some(_unconfirmed)) => {
                     if was_unresolved {
-                        newly_unresolved_txids.insert(txid);
+                        // Transaction reappeared in the mempool: restore Sent
+                        // status and remove unresolved.md.
+                        entry.status = BitcoinTxStatus::Sent;
+                        entry.error = None;
+                        let _ = self.outbox.remove_unresolved(wallet, chain, &entry.id);
+                        let _ = self.outbox.save(BitcoinOutboxState::Sent, &entry, None);
+                        updated += 1;
                     } else if entry.error.is_some() {
                         entry.error = None;
                         let _ = self.outbox.save(BitcoinOutboxState::Sent, &entry, None);
@@ -126,25 +151,27 @@ impl BitcoinReconciler {
                     }
                 }
                 Ok(None) => {
-                    if was_unresolved {
-                        newly_unresolved_txids.insert(txid);
-                        continue;
-                    }
-                    let broadcast_at = entry.broadcast_at_ms.unwrap_or(entry.created_at_ms);
-                    // If the initial broadcast failed/timed out and we are
-                    // still inside the grace period, attempt one rebroadcast
-                    // of the persisted signed bytes.
-                    if entry.error.is_some()
-                        && now_ms.saturating_sub(broadcast_at) < self.eviction_grace_ms
-                        && let Some(ref signed_hex) = entry.signed_tx_hex
+                    // Always attempt idempotent rebroadcast of persisted signed
+                    // bytes on 404 (both Sent and Unresolved, regardless of age
+                    // or error flag) so crashes or outages self-heal.
+                    if let Some(ref signed_hex) = entry.signed_tx_hex
                         && self.client.broadcast_tx(signed_hex).await.is_ok()
                     {
+                        entry.status = BitcoinTxStatus::Sent;
                         entry.error = None;
+                        if was_unresolved {
+                            let _ = self.outbox.remove_unresolved(wallet, chain, &entry.id);
+                        }
                         let _ = self.outbox.save(BitcoinOutboxState::Sent, &entry, None);
                         self.client.invalidate_address_cache(&entry.sender_address);
                         updated += 1;
                         continue;
                     }
+                    if was_unresolved {
+                        newly_unresolved_txids.insert(txid);
+                        continue;
+                    }
+                    let broadcast_at = entry.broadcast_at_ms.unwrap_or(entry.created_at_ms);
                     if now_ms.saturating_sub(broadcast_at) >= self.eviction_grace_ms {
                         let msg = format!(
                             "Transaction `{txid}` was not found on Esplora (possibly evicted from mempool).\n\n\
