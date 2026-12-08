@@ -23,8 +23,8 @@ bloom-solana-tx.workspace = true
 bloom-machine-client.workspace = true
 bloom-broker-api.workspace = true
 bloom-service-activation.workspace = true
-bloom-signer-api = { git = "https://github.com/bloom-directory/bloom-signer.git", rev = "ea1f7bc9bb9d47f0b8ec57718ce695e8171577ce" }
-bloom-signer-derive = { git = "https://github.com/bloom-directory/bloom-signer.git", rev = "ea1f7bc9bb9d47f0b8ec57718ce695e8171577ce" }
+bloom-signer-api = { git = "https://github.com/bloom-directory/bloom-signer.git", rev = "39b04374a25bda03cc8286942aec96116b2e97cf" }
+bloom-signer-derive = { git = "https://github.com/bloom-directory/bloom-signer.git", rev = "39b04374a25bda03cc8286942aec96116b2e97cf" }
 ed25519-dalek.workspace = true
 bs58.workspace = true
 bloom-revert.workspace = true

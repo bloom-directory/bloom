@@ -2934,7 +2934,7 @@ dependencies = [
 [[package]]
 name = "bloom-signer-api"
 version = "0.1.0"
-source = "git+https://github.com/bloom-directory/bloom-signer.git?rev=ea1f7bc9bb9d47f0b8ec57718ce695e8171577ce#ea1f7bc9bb9d47f0b8ec57718ce695e8171577ce"
+source = "git+https://github.com/bloom-directory/bloom-signer.git?rev=39b04374a25bda03cc8286942aec96116b2e97cf#39b04374a25bda03cc8286942aec96116b2e97cf"
 dependencies = [
  "bloom-rpc-wire",
  "ed25519-dalek",
@@ -2950,7 +2950,7 @@ dependencies = [
 [[package]]
 name = "bloom-signer-derive"
 version = "0.1.0"
-source = "git+https://github.com/bloom-directory/bloom-signer.git?rev=ea1f7bc9bb9d47f0b8ec57718ce695e8171577ce#ea1f7bc9bb9d47f0b8ec57718ce695e8171577ce"
+source = "git+https://github.com/bloom-directory/bloom-signer.git?rev=39b04374a25bda03cc8286942aec96116b2e97cf#39b04374a25bda03cc8286942aec96116b2e97cf"
 dependencies = [
  "bip39",
  "ed25519-dalek",
