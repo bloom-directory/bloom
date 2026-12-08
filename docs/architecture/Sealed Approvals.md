@@ -376,6 +376,7 @@ fee against the approval's value limits instead of refusing it.
 | Fee-bearing class | Fee asset | Fee-free sibling |
 |---|---|---|
 | `hyperliquid.builder_order` | `hyperliquid` / `usdc` | `hyperliquid.order`, `hyperliquid.agent_action` |
+| `pumpfun.buy`, `pumpfun.sell`, `pumpfun.close_token_account`, `pumpfun.launch` | `solana` / `native` | none (every Pump.fun Solana write pays a Solana network fee) |
 
 Polymarket's builder-code class is deliberately not catalogued. Its fee cannot
 be bounded from what the owner signs: CLOB V2 removed `feeRateBps`, so the

@@ -768,11 +768,36 @@ const HYPERLIQUID_BUILDER_ORDER_CLASS: &str = "hyperliquid.builder_order";
 /// does not, and what Broker must bound first are recorded under
 /// "Operation-class granularity and `fee_asset`" in
 /// `docs/architecture/Sealed Approvals.md`.
-const FEE_BEARING_OPERATION_CLASSES: &[CataloguedFeeAsset] = &[CataloguedFeeAsset {
-    operation_class: HYPERLIQUID_BUILDER_ORDER_CLASS,
-    chain: "hyperliquid",
-    asset: "usdc",
-}];
+const FEE_BEARING_OPERATION_CLASSES: &[CataloguedFeeAsset] = &[
+    CataloguedFeeAsset {
+        operation_class: HYPERLIQUID_BUILDER_ORDER_CLASS,
+        chain: "hyperliquid",
+        asset: "usdc",
+    },
+    // Pump.fun Solana trades and launches declare their Solana network fee on
+    // every claim, and Broker independently decodes the signed Solana message
+    // for all four classes (`bloom_broker_api::pumpfun_review_required`).
+    CataloguedFeeAsset {
+        operation_class: "pumpfun.buy",
+        chain: "solana",
+        asset: "native",
+    },
+    CataloguedFeeAsset {
+        operation_class: "pumpfun.sell",
+        chain: "solana",
+        asset: "native",
+    },
+    CataloguedFeeAsset {
+        operation_class: "pumpfun.close_token_account",
+        chain: "solana",
+        asset: "native",
+    },
+    CataloguedFeeAsset {
+        operation_class: "pumpfun.launch",
+        chain: "solana",
+        asset: "native",
+    },
+];
 
 /// A fee-bearing operation class and the asset its declared fee must name.
 struct CataloguedFeeAsset {
@@ -1847,13 +1872,12 @@ mod tests {
             );
         }
 
-        // Hyperliquid's builder-order class is the only catalogued row, now
-        // that Polymarket's is deliberately fee-free. Pinned by count as well
-        // as by name, so that cataloguing any further class has to come here
-        // and be argued for rather than ride in on a table edit alone.
+        // Pinned by count as well as by name, so that cataloguing any further
+        // class has to come here and be argued for rather than ride in on a
+        // table edit alone.
         assert_eq!(
             FEE_BEARING_OPERATION_CLASSES.len(),
-            1,
+            5,
             "a new fee-bearing row needs its own case in this test"
         );
         let class = "hyperliquid.builder_order";
@@ -1862,6 +1886,19 @@ mod tests {
             .unwrap_or_else(|| panic!("{class} declares a fee on every claim"));
         assert_eq!(fee.chain.as_str(), "hyperliquid", "{class} fee chain");
         assert_eq!(fee.asset, "usdc", "{class} fee asset");
+
+        for class in [
+            "pumpfun.buy",
+            "pumpfun.sell",
+            "pumpfun.close_token_account",
+            "pumpfun.launch",
+        ] {
+            let fee = catalogued_fee_asset(class)
+                .unwrap()
+                .unwrap_or_else(|| panic!("{class} declares a Solana network fee on every claim"));
+            assert_eq!(fee.chain.as_str(), "solana", "{class} fee chain");
+            assert_eq!(fee.asset, "native", "{class} fee asset");
+        }
     }
 
     fn release_catalog_for(
