@@ -155,6 +155,9 @@ mod tests {
                 agent_description: "Fixture".into(),
                 take_over: false,
                 resolves: None,
+                bundle_records: vec![],
+                max_total_minor: None,
+                currency: None,
             })
             .await
             .unwrap_err();

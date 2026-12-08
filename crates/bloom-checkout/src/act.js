@@ -80,7 +80,17 @@
       if (!target.isConnected || target.disabled) throw Error('stale');
       guardPayment();
     }
-    target.click();
+    if (target.type === 'checkbox' || target.type === 'radio') {
+      const was = target.checked;
+      target.click();
+      if (target.checked === was) {
+        target.checked = target.type === 'radio' ? true : !was;
+        target.dispatchEvent(new Event('input', {bubbles: true}));
+        target.dispatchEvent(new Event('change', {bubbles: true}));
+      }
+    } else {
+      target.click();
+    }
   } else {
     const privateInput = globalThis.__bloomPrivateInput;
     if (typeof privateInput !== 'function') throw Error('stale');

@@ -377,6 +377,27 @@ struct SignIn {
     challenge_quiet: u8,
 }
 
+/// A single-use card + CVC released by a one-passkey Checkout Bundle, scoped
+/// to one shop origin and hard-capped at `max_total_minor` in `currency`.
+struct KeptCard {
+    card_id: String,
+    origin: String,
+    currency: String,
+    max_total_minor: u64,
+    card: crate::discovery::CardInput,
+    until: tokio::time::Instant,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BundlePayload {
+    card: crate::discovery::CardInput,
+    records: std::collections::BTreeMap<
+        String,
+        std::collections::BTreeMap<String, zeroize::Zeroizing<String>>,
+    >,
+}
+
 pub struct CheckoutService {
     action_gate: AsyncMutex<()>,
     sign_in: Mutex<SignIn>,
@@ -391,6 +412,8 @@ pub struct CheckoutService {
     completed: Mutex<Option<CompletedView>>,
     /// Saved details the person released for a shop visit.
     kept: Mutex<Vec<record::Kept>>,
+    /// Single-use card released by a Checkout Bundle for one shop purchase.
+    kept_card: Mutex<Option<KeptCard>>,
     broker_socket: PathBuf,
     broker_uid: u32,
     pub view_port: u16,
@@ -509,6 +532,7 @@ impl CheckoutService {
             resolving: Mutex::new(None),
             completed: Mutex::new(None),
             kept: Mutex::new(Vec::new()),
+            kept_card: Mutex::new(None),
             broker_socket,
             broker_uid,
             view_port,
@@ -642,11 +666,37 @@ impl CheckoutService {
                 agent_description,
                 take_over,
                 resolves,
+                bundle_records,
+                max_total_minor,
+                currency,
             } => {
                 OperationId::new(&operation_id)
                     .map_err(|_| anyhow::anyhow!("Invalid operation ID"))?;
                 if agent_description.len() > 1024 {
                     bail!("Description exceeds limit");
+                }
+                if !bundle_records.is_empty() {
+                    let card_id = card_id
+                        .context("A checkout bundle requires card_id")?;
+                    let max_total_minor = max_total_minor
+                        .filter(|&v| v > 0)
+                        .context("A checkout bundle requires a positive max_total_minor")?;
+                    let currency = currency
+                        .context("A checkout bundle requires a 3-letter currency")?;
+                    if record_id.is_some() || take_over || resolves.is_some() || !fields.is_empty()
+                    {
+                        return Err(Refusal::OneAction.into());
+                    }
+                    return self
+                        .request_bundle(
+                            operation_id,
+                            card_id,
+                            bundle_records,
+                            max_total_minor,
+                            currency,
+                            agent_description,
+                        )
+                        .await;
                 }
                 if [card_id.is_some(), record_id.is_some(), take_over]
                     .into_iter()
@@ -809,6 +859,46 @@ impl CheckoutService {
                             .map(|d| (d.facts.total_minor, d.facts.currency.as_str())),
                         discovery.as_ref().and_then(|d| renewal_terms(&d.facts)),
                     )?;
+                    // If a one-passkey Checkout Bundle already authorized this card for this
+                    // shop up to this total, consume it immediately with zero extra ceremony.
+                    if mode == Mode::Card
+                        && let (Some(cid), Some(disc)) = (&card_id, &discovery)
+                        && let Some(kept_card) = self.take_kept_card(
+                            cid,
+                            &disc.facts.origin,
+                            disc.facts.total_minor,
+                            &disc.facts.currency,
+                        )?
+                    {
+                        let capability = new_view_token();
+                        let mut checkout = PrivateCheckout {
+                            operation_id: operation_id.clone(),
+                            mode,
+                            view_target: tab.target.clone(),
+                            view_session: tab.session.clone(),
+                            seen_pages: std::collections::HashSet::from([tab.target.clone()]),
+                            tab,
+                            discovery,
+                            recipient: None,
+                            capability,
+                            session: None,
+                            approved: true,
+                            manual_submission: false,
+                            submitted: false,
+                            stay_signed_in: false,
+                        };
+                        let mut consumed = self.store.consume(&operation_id)?;
+                        self.fill_card_and_submit(&mut checkout, kept_card, &mut consumed)
+                            .await?;
+                        let value = serde_json::to_value(&consumed)?;
+                        *private = Some(checkout);
+                        let service = self.clone();
+                        let op_id = operation_id.clone();
+                        tokio::spawn(async move {
+                            service.watch_outcome(op_id).await;
+                        });
+                        return Ok((value, true));
+                    }
                     let recipient =
                         (mode == Mode::Card && discovery.is_some()).then(Recipient::generate);
                     let capability = new_view_token();
@@ -1177,7 +1267,22 @@ impl CheckoutService {
             &aad.canonical_bytes()
                 .map_err(|_| anyhow::anyhow!("Invalid release binding"))?,
         )?;
-        let card = serde_json::from_slice(&plaintext).context("Invalid card release")?;
+        let card: crate::discovery::CardInput =
+            serde_json::from_slice(&plaintext).context("Invalid card release")?;
+        drop(plaintext);
+        self.fill_card_and_submit(checkout, card, &mut status).await
+    }
+
+    async fn fill_card_and_submit(
+        &self,
+        checkout: &mut PrivateCheckout,
+        card: crate::discovery::CardInput,
+        status: &mut Status,
+    ) -> Result<()> {
+        let discovery = checkout
+            .discovery
+            .as_ref()
+            .context("Missing payment discovery")?;
         if let Err(error) = discovery
             .fill(&checkout.tab, &card, &mut status.filled_fields)
             .await
@@ -1190,13 +1295,12 @@ impl CheckoutService {
                 "partially_filled"
             }
             .into();
-            self.store.update(&status)?;
+            self.store.update(status)?;
             return Ok(());
         }
         drop(card);
-        drop(plaintext);
         status.state = "filled".into();
-        self.store.update(&status)?;
+        self.store.update(status)?;
         // Rehearsals with made-up cards on live sites stop before paying.
         #[cfg(feature = "triad-dev-harness")]
         if std::env::var_os("BLOOM_CHECKOUT_REHEARSAL_NO_SUBMIT").is_some() {
@@ -1206,23 +1310,254 @@ impl CheckoutService {
             .await;
         // Record the submission attempt first; a lost response must not cause a second click.
         status.state = "submitted".into();
-        self.store.update(&status)?;
+        self.store.update(status)?;
         match discovery.submit(&checkout.tab).await {
             Ok(true) => checkout.submitted = true,
             Ok(false) => {
                 status.state = "needs_input".into();
-                self.store.update(&status)?;
+                self.store.update(status)?;
             }
             Err(error) => {
                 // The card was disclosed, so the result stays uncertain. A
                 // stop before the click is not an attempted payment.
                 checkout.submitted = error.downcast_ref::<BeforeSubmit>().is_none();
                 status.state = "uncertain".into();
-                self.store.update(&status)?;
+                self.store.update(status)?;
             }
         }
         // Outcome watching and private user interaction are handled by the view worker.
         Ok(())
+    }
+
+    fn take_kept_card(
+        &self,
+        card_id: &str,
+        origin: &str,
+        total_minor: u64,
+        currency: &str,
+    ) -> Result<Option<crate::discovery::CardInput>> {
+        let mut slot = self.kept_card.lock();
+        let Some(kept) = slot.as_ref() else {
+            return Ok(None);
+        };
+        if kept.until <= tokio::time::Instant::now() {
+            *slot = None;
+            return Ok(None);
+        }
+        if kept.card_id != card_id || kept.origin != origin {
+            return Ok(None);
+        }
+        if kept.currency != currency || total_minor > kept.max_total_minor {
+            bail!(
+                "Payment total ({currency} {total_minor}) exceeds authorized bundle maximum ({} {})",
+                kept.currency,
+                kept.max_total_minor
+            );
+        }
+        Ok(slot.take().map(|k| k.card))
+    }
+
+    async fn request_bundle(
+        self: &Arc<Self>,
+        operation_id: String,
+        card_id: String,
+        record_ids: Vec<String>,
+        max_total_minor: u64,
+        currency: String,
+        agent_description: String,
+    ) -> Result<Value> {
+        Token::new(&card_id).map_err(|_| anyhow::anyhow!("Invalid card ID"))?;
+        for rid in &record_ids {
+            Token::new(rid).map_err(|_| anyhow::anyhow!("Invalid record ID"))?;
+        }
+        if self.private.lock().await.is_some() {
+            return Err(Refusal::PrivateViewBusy.into());
+        }
+        if self.store.get(&operation_id).is_ok() {
+            return Err(Refusal::IdUsed.into());
+        }
+        let (_, shop_origin) = self.browser.shopping_scope().await?;
+        if !shop_origin.starts_with("https://") {
+            bail!("Checkout bundle requires an https:// shop page");
+        }
+        if let Some(prior) = self.store.unresolved(&shop_origin)? {
+            return Err(Refusal::Blocked {
+                operation_id: prior,
+            }
+            .into());
+        }
+        let mut status = Status {
+            operation_id: operation_id.clone(),
+            state: "requested".into(),
+            ceremony_url: None,
+            filled_fields: vec![],
+            unfilled_fields: vec![],
+            outcome: None,
+            paused: false,
+            reason: None,
+            view_url: None,
+            shop_text: None,
+        };
+        self.store.insert(&status, "card", &agent_description)?;
+        status.state = "preparing".into();
+        self.store.update(&status)?;
+        self.store.record_order(
+            &operation_id,
+            Some(&shop_origin),
+            Some((max_total_minor, currency.as_str())),
+            None,
+        )?;
+        let recipient = Recipient::generate();
+        let capability = new_view_token();
+        let challenge_url = challenge_url(self.view_port, &capability);
+        let req = json!({
+            "method": "bundle",
+            "operation_id": operation_id,
+            "card_id": card_id,
+            "record_ids": record_ids,
+            "shop_origin": shop_origin,
+            "max_total_minor": max_total_minor,
+            "currency": currency,
+            "recipient_key": recipient.public,
+            "agent_description": agent_description,
+            "challenge_url": challenge_url,
+        });
+        match self.intake(req).await {
+            Ok(IntakeResponse::Prepared { ceremony_url }) => {
+                status.state = "awaiting_approval".into();
+                status.ceremony_url = Some(ceremony_url);
+                self.store.update(&status)?;
+                let service = self.clone();
+                let op_id = operation_id.clone();
+                tokio::spawn(async move {
+                    service
+                        .finish_bundle(
+                            op_id,
+                            card_id,
+                            shop_origin,
+                            max_total_minor,
+                            currency,
+                            recipient,
+                        )
+                        .await;
+                });
+                Ok(serde_json::to_value(status)?)
+            }
+            response => {
+                eprintln!(
+                    "checkout bundle approval was not prepared: {:#}",
+                    response
+                        .err()
+                        .unwrap_or_else(|| anyhow::anyhow!("unexpected reply"))
+                );
+                let _ = self
+                    .intake(json!({"method":"cancel","operation_id":operation_id}))
+                    .await;
+                status.state = "failed_before_release".into();
+                self.store.update(&status)?;
+                Ok(serde_json::to_value(status)?)
+            }
+        }
+    }
+
+    async fn finish_bundle(
+        self: Arc<Self>,
+        operation_id: String,
+        card_id: String,
+        shop_origin: String,
+        max_total_minor: u64,
+        currency: String,
+        recipient: Recipient,
+    ) {
+        let deadline = tokio::time::Instant::now() + APPROVAL_RESULT_WAIT;
+        let mut delivered = (None, None);
+        loop {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            if let Ok(IntakeResponse::Result {
+                status,
+                receipt,
+                output_aad,
+            }) = self
+                .intake(json!({"method":"result","operation_id":operation_id}))
+                .await
+            {
+                if receipt.is_some() {
+                    delivered = (receipt, output_aad);
+                }
+                match status.state {
+                    CardOperationState::Succeeded => {
+                        let (receipt, output_aad) = std::mem::take(&mut delivered);
+                        let res: Result<()> = (|| {
+                            let receipt = receipt.context("Missing bundle receipt")?;
+                            let aad = output_aad.context("Missing bundle AAD")?;
+                            if receipt.custody_operation_id.as_str() != operation_id
+                                || aad.custody_operation_id.as_str() != operation_id
+                                || receipt.surface.as_ref() != Some(&aad.surface)
+                            {
+                                bail!("Bundle release binding mismatch");
+                            }
+                            let plaintext = recipient.open(
+                                receipt
+                                    .encrypted_browser_result
+                                    .as_ref()
+                                    .context("Missing bundle payload")?,
+                                &aad.canonical_bytes()
+                                    .map_err(|_| anyhow::anyhow!("Invalid bundle binding"))?,
+                            )?;
+                            let payload: BundlePayload = serde_json::from_slice(&plaintext)
+                                .context("Invalid bundle payload")?;
+                            let until = tokio::time::Instant::now() + Duration::from_secs(15 * 60);
+                            {
+                                let mut kept = self.kept.lock();
+                                kept.retain(|k| k.until > tokio::time::Instant::now());
+                                for (rid, values) in payload.records {
+                                    kept.retain(|k| !(k.record_id == rid && k.origin == shop_origin));
+                                    kept.push(record::Kept {
+                                        record_id: rid,
+                                        origin: shop_origin.clone(),
+                                        frames: Vec::new(),
+                                        values,
+                                        until,
+                                    });
+                                }
+                            }
+                            *self.kept_card.lock() = Some(KeptCard {
+                                card_id,
+                                origin: shop_origin,
+                                currency,
+                                max_total_minor,
+                                card: payload.card,
+                                until,
+                            });
+                            Ok(())
+                        })();
+                        match res {
+                            Ok(()) => self.set_state(&operation_id, "bundle_ready"),
+                            Err(err) => {
+                                eprintln!("checkout bundle consume failed: {err:#}");
+                                self.set_state(&operation_id, "disclosure_unknown");
+                            }
+                        }
+                        return;
+                    }
+                    CardOperationState::Cancelled
+                    | CardOperationState::Expired
+                    | CardOperationState::Failed
+                    | CardOperationState::Missing => {
+                        self.set_state(&operation_id, "failed_before_release");
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                let _ = self
+                    .intake(json!({"method":"cancel","operation_id":operation_id}))
+                    .await;
+                self.set_state(&operation_id, "disclosure_unknown");
+                return;
+            }
+        }
     }
 }
 
@@ -2996,6 +3331,9 @@ mod tests {
                     agent_description: "Tea".into(),
                     take_over: false,
                     resolves: None,
+                    bundle_records: vec![],
+                    max_total_minor: None,
+                    currency: None,
                 })
                 .await
                 .unwrap_err();
@@ -3128,6 +3466,9 @@ mod tests {
                     agent_description: "Fixture".into(),
                     take_over: true,
                     resolves: None,
+                    bundle_records: vec![],
+                    max_total_minor: None,
+                    currency: None,
                 })
                 .await
                 .is_err()
@@ -3199,6 +3540,9 @@ mod tests {
                 agent_description: "Check it".into(),
                 take_over: true,
                 resolves: Some(id.clone()),
+                bundle_records: vec![],
+                max_total_minor: None,
+                currency: None,
             })
             .await
             .unwrap_err();
@@ -4378,6 +4722,9 @@ mod tests {
                 agent_description: "Fixture".into(),
                 take_over: false,
                 resolves: None,
+                bundle_records: vec![],
+                max_total_minor: None,
+                currency: None,
             })
             .await
             .unwrap_err();
@@ -4446,6 +4793,9 @@ mod tests {
             agent_description: "Fixture".into(),
             take_over: false,
             resolves: None,
+            bundle_records: vec![],
+            max_total_minor: None,
+            currency: None,
         };
         let mut bytes = serde_json::to_vec(&request).unwrap();
         bytes.push(b'\n');
@@ -4521,6 +4871,9 @@ mod tests {
                 agent_description: "Fixture".into(),
                 take_over: true,
                 resolves: None,
+                bundle_records: vec![],
+                max_total_minor: None,
+                currency: None,
             })
             .await
             .unwrap_err();
@@ -4598,6 +4951,9 @@ mod tests {
                 agent_description: "Fixture again".into(),
                 take_over: false,
                 resolves: None,
+                bundle_records: vec![],
+                max_total_minor: None,
+                currency: None,
             })
             .await
             .unwrap_err()
@@ -4620,6 +4976,9 @@ mod tests {
                 agent_description: "It went through".into(),
                 take_over: false,
                 resolves: Some(prior.clone()),
+                bundle_records: vec![],
+                max_total_minor: None,
+                currency: None,
             })
             .await
             .unwrap_err()
@@ -4636,6 +4995,9 @@ mod tests {
                 agent_description: "It went through".into(),
                 take_over: true,
                 resolves: Some(prior.clone()),
+                bundle_records: vec![],
+                max_total_minor: None,
+                currency: None,
             })
             .await
             .unwrap();
@@ -4707,6 +5069,9 @@ mod tests {
                 agent_description: "Fixture after resolve".into(),
                 take_over: false,
                 resolves: None,
+                bundle_records: vec![],
+                max_total_minor: None,
+                currency: None,
             })
             .await
             .unwrap_err();
@@ -4743,6 +5108,9 @@ mod tests {
                 agent_description: "Check it".into(),
                 take_over: true,
                 resolves: Some(pending.clone()),
+                bundle_records: vec![],
+                max_total_minor: None,
+                currency: None,
             })
             .await
             .unwrap_err()

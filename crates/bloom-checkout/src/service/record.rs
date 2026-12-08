@@ -27,12 +27,13 @@ const SHOP_VISIT: Duration = Duration::from_secs(30 * 60);
 /// A record the person released, kept in memory for [`SHOP_VISIT`] and only
 /// for the site they approved. A restart forgets it.
 pub(super) struct Kept {
-    record_id: String,
-    origin: String,
-    /// The documents the approval named as receiving the values.
-    frames: Vec<String>,
-    values: BTreeMap<String, zeroize::Zeroizing<String>>,
-    until: tokio::time::Instant,
+    pub(super) record_id: String,
+    pub(super) origin: String,
+    /// The documents the approval named as receiving the values. Empty means
+    /// any frame on `origin` (authorized by a checkout bundle).
+    pub(super) frames: Vec<String>,
+    pub(super) values: BTreeMap<String, zeroize::Zeroizing<String>>,
+    pub(super) until: tokio::time::Instant,
 }
 
 enum Prepared {
@@ -409,11 +410,12 @@ impl CheckoutService {
             .find(|k| {
                 k.record_id == record_id
                     && k.origin == discovery.scope.origin
-                    && discovery
-                        .scope
-                        .frame_origins
-                        .iter()
-                        .all(|frame| k.frames.contains(frame))
+                    && (k.frames.is_empty()
+                        || discovery
+                            .scope
+                            .frame_origins
+                            .iter()
+                            .all(|frame| k.frames.contains(frame)))
                     && names.iter().all(|field| k.values.contains_key(field))
             })
             .map(|k| k.values.clone())

@@ -174,6 +174,9 @@ async fn request(
             agent_description: "Shipping form".into(),
             take_over: false,
             resolves: None,
+            bundle_records: vec![],
+            max_total_minor: None,
+            currency: None,
         })
         .await
 }
@@ -301,6 +304,9 @@ async fn a_later_form_at_the_same_shop_needs_no_second_approval() {
             agent_description: "Next form".into(),
             take_over: false,
             resolves: None,
+            bundle_records: vec![],
+            max_total_minor: None,
+            currency: None,
         })
         .await
         .unwrap();
@@ -340,6 +346,9 @@ async fn a_later_form_at_the_same_shop_needs_no_second_approval() {
             agent_description: "Address".into(),
             take_over: false,
             resolves: None,
+            bundle_records: vec![],
+            max_total_minor: None,
+            currency: None,
         })
         .await
         .unwrap();

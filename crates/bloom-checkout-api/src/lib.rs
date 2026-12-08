@@ -62,6 +62,15 @@ pub enum Request {
         /// or permits another payment at the shop.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         resolves: Option<String>,
+        /// One-passkey bundle: authorize releasing these saved person/item
+        /// records AND `card_id` for the current shop origin up to
+        /// `max_total_minor` in `currency`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        bundle_records: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_total_minor: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        currency: Option<String>,
     },
     Status {
         operation_id: String,
