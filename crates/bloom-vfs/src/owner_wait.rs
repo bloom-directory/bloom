@@ -891,7 +891,7 @@ async fn await_approval(
                     [_, _, _, chains, chain, ..] if chains == "chains" && chain.starts_with("solana")
                 ) =>
             {
-                return Ok(vfs.write(path, bytes).await?)
+                return Ok(vfs.write(path, bytes).await?);
             }
             "awaiting_ceremony" | "unknown" => retried_active = false,
             state => {
