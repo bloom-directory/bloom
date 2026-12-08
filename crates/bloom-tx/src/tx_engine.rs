@@ -188,6 +188,10 @@ pub enum TxEngineError {
     )]
     SimulationReverted { reason: String },
     #[error(
+        "pre-broadcast simulation failed: the node or its provider answered the eth_call with an error that is not a revert ({reason}) — the call did not run to a result, so the transaction is not sent. An invalid API key (including a 401, 402 or 403 from the provider) or an unsupported method on the chain's RPC endpoint shows up here, as does a call that runs out of gas; fix the endpoint or the request before retrying"
+    )]
+    SimulationFailed { reason: String },
+    #[error(
         "nonce gap: tx for {from} uses nonce {staged} but the account's next on-chain nonce is {chain_next} — the node would queue it behind the missing nonce(s) and it could never mine.{blocking} Broadcast the earlier transaction (if it is already broadcast, wait for it to mine or cancel it), or discard it and restage with the explicit missing `nonce`. Discarding alone does not renumber this transaction."
     )]
     NonceGap {
@@ -1781,19 +1785,26 @@ impl TxEngine {
             }
             Err(e) => {
                 // A lone tx whose estimate failed because it reverts is
-                // refused here, before the owner is asked to approve it.
+                // refused here, before the owner is asked to approve it, as
+                // is one the node would not run at all (an invalid API key),
+                // which the pre-broadcast simulation would refuse anyway.
+                // Only an endpoint that does not answer lets it be staged.
                 // An explicit nonce runs alone when it is the chain's next:
                 // every lower nonce is mined, so nothing staged precedes it.
                 let runs_alone = runs_alone
                     || (intent.nonce.is_some() && chain.nonce(from).await.ok() == Some(nonce));
-                if runs_alone
-                    && !matches!(intent.body, RawIntentBody::Deploy { .. })
-                    && let Ok(Err(returndata)) =
-                        chain.eth_call_capture_revert(req.clone(), None).await
-                {
-                    return Err(TxEngineError::SimulationReverted {
-                        reason: crate::reconcile::decode_revert(&returndata),
-                    });
+                if runs_alone && !matches!(intent.body, RawIntentBody::Deploy { .. }) {
+                    match chain.eth_call_capture_revert(req.clone(), None).await {
+                        Ok(Err(returndata)) => {
+                            return Err(TxEngineError::SimulationReverted {
+                                reason: crate::reconcile::decode_revert(&returndata),
+                            });
+                        }
+                        Err(bloom_evm::ChainError::Rpc(reason)) => {
+                            return Err(TxEngineError::SimulationFailed { reason });
+                        }
+                        Ok(Ok(_)) | Err(_) => {}
+                    }
                 }
                 // Use the hint from the external estimator (e.g. Enso) when
                 // available, applying the same 25% buffer. Fall back to 500k
@@ -4380,8 +4391,11 @@ impl TxEngine {
         }
     }
 
-    /// `eth_call` the staged tx against current state; reject on revert. RPC
-    /// failures simulating are non-fatal (don't block broadcast on infra).
+    /// `eth_call` the staged tx against current state; reject on revert. An
+    /// endpoint that does not answer is non-fatal (don't block broadcast on
+    /// infra). An error reply that is not a revert also rejects, as its own
+    /// error: it covers execution failures such as out of gas, which would
+    /// fail on chain too, so letting it through would sign a doomed tx.
     async fn simulate_or_reject(
         &self,
         staged: &StagedTx,
@@ -4393,6 +4407,9 @@ impl TxEngine {
             Ok(Err(returndata)) => Err(TxEngineError::SimulationReverted {
                 reason: crate::reconcile::decode_revert(&returndata),
             }),
+            Err(bloom_evm::ChainError::Rpc(reason)) => {
+                Err(TxEngineError::SimulationFailed { reason })
+            }
             Err(e) => {
                 debug!(id = %staged.id, error = %e, "tx.simulate_unavailable");
                 Ok(())
@@ -8901,6 +8918,49 @@ mod tests {
         );
     }
 
+    /// A lone tx the node would not simulate at all, here because the
+    /// endpoint's API key is invalid, is refused at staging as that failure,
+    /// not as a revert and not staged on a fallback gas limit.
+    #[tokio::test]
+    async fn a_lone_tx_the_node_will_not_simulate_is_refused_at_staging() {
+        let mut responses = stage_rpc_responses(false);
+        responses.remove("eth_estimateGas");
+        responses.insert(
+            "eth_call".into(),
+            vec![r#"error:{"code":-32000,"message":"invalid project id"}"#.into()],
+        );
+        let chain = stage_chain(&spawn_queued_rpc(responses).await);
+        let directory = tempfile::tempdir().unwrap();
+        let engine = TxEngine::new(
+            Outbox::new(directory.path().join("outbox")).unwrap(),
+            60_000,
+        );
+        let body = r#"{"kind":"raw","to":"0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45","data":"0x1234","value":"0"}"#;
+        let error = engine
+            .stage(
+                &permit_for(&directory),
+                "alice",
+                TEST_SIGNER_ADDRESS.parse().unwrap(),
+                crate::intent_parser::parse(body).unwrap(),
+                &chain,
+                &Policy::default(),
+                None,
+            )
+            .await
+            .expect_err("a tx the node will not simulate is not staged");
+        assert!(
+            matches!(&error, TxEngineError::SimulationFailed { reason } if reason.contains("invalid project id")),
+            "{error}"
+        );
+        assert!(
+            engine
+                .outbox
+                .list("alice", "anvil", OutboxState::Pending)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
     #[tokio::test]
     async fn stage_does_not_value_generic_calldata() {
         let url = spawn_stage_rpc(false).await;
@@ -9178,6 +9238,59 @@ mod tests {
         assert!(!entry.dir.join("replacement_intent.json").exists());
     }
 
+    /// A node error that is not a revert, such as an invalid API key, still
+    /// stops the repair before any ceremony, but as its own error rather
+    /// than as a revert the contract never made.
+    #[tokio::test]
+    async fn fee_repair_refuses_a_simulation_the_node_did_not_run() {
+        let url = spawn_queued_rpc(HashMap::from([(
+            "eth_call".into(),
+            vec![r#"error:{"code":-32000,"message":"invalid project id"}"#.into()],
+        )]))
+        .await;
+        let f = fee_repair_fixture(&url, |_| {});
+        f.fixture.active.store(true, Ordering::SeqCst);
+        let result = f.repair(repair_fees("500", "250")).await;
+        assert!(
+            matches!(
+                &result,
+                Err(TxEngineError::SimulationFailed { reason }) if reason.contains("invalid project id")
+            ),
+            "{:?}",
+            result.err()
+        );
+        assert!(f.fixture.requests.lock().is_empty());
+        let entry = f.outbox.read("alice", "anvil", "fee-repair").unwrap();
+        assert_eq!(entry.state, OutboxState::Pending);
+        assert!(!entry.dir.join("replacement_intent.json").exists());
+    }
+
+    /// A revert reason the contract chose, here one mentioning "capacity",
+    /// is not a rate limit. Were it retried, the exhausted retries would come
+    /// back as a transport error, which the simulation reads as
+    /// "unavailable", and the repair would go on to signing a transaction
+    /// the node said reverts.
+    #[tokio::test]
+    async fn fee_repair_refuses_a_revert_whose_reason_reads_like_a_rate_limit() {
+        let revert = r#"error:{"code":3,"message":"execution reverted: Vault capacity exceeded","data":"0x08c379a0000000000000000000000000000000000000000000000000000000000000002000000000000000000000000000000000000000000000000000000000000000175661756c74206361706163697479206578636565646564000000000000000000"}"#;
+        let url = spawn_queued_rpc(HashMap::from([(
+            "eth_call".into(),
+            vec![revert.to_string(); 4],
+        )]))
+        .await;
+        let f = fee_repair_fixture(&url, |_| {});
+        f.fixture.active.store(true, Ordering::SeqCst);
+        let result = f.repair(repair_fees("500", "250")).await;
+        assert!(
+            matches!(&result, Err(TxEngineError::SimulationReverted { .. })),
+            "{:?}",
+            result.err()
+        );
+        assert!(f.fixture.requests.lock().is_empty());
+        let entry = f.outbox.read("alice", "anvil", "fee-repair").unwrap();
+        assert_eq!(entry.state, OutboxState::Pending);
+    }
+
     /// The node accepts a repair but its response is lost; the retry answers
     /// "already known". The retry, and one interrupted before the move to
     /// sent, must settle the recorded replacement without signing again.
@@ -9342,6 +9455,68 @@ mod tests {
         assert_eq!(settled.max_priority_fee_per_gas.as_deref(), Some("450"));
         let sent = f.outbox.read("alice", "anvil", "fee-repair").unwrap();
         assert_eq!(sent.state, OutboxState::Sent);
+    }
+
+    /// With one of two endpoints down, the other node's refusal of a repair
+    /// is still a refusal: the bytes never reached the endpoint that could
+    /// not be connected to. The refused attempt is set aside, not replayed
+    /// on every later repair until that endpoint comes back.
+    #[tokio::test]
+    async fn fee_repair_sets_aside_a_refusal_while_the_other_endpoint_is_down() {
+        let responses = HashMap::from([
+            (
+                "eth_chainId".to_string(),
+                vec!["\"0x7a69\"".to_string(); 40],
+            ),
+            ("eth_call".into(), vec!["\"0x\"".into(); 40]),
+            ("eth_getTransactionCount".into(), vec!["\"0x0\"".into(); 40]),
+            ("eth_getTransactionByHash".into(), vec!["null".into(); 40]),
+            ("eth_getTransactionReceipt".into(), vec!["null".into(); 40]),
+            (
+                "eth_sendRawTransaction".into(),
+                vec![
+                    r#"error:{"code":-32000,"message":"replacement transaction underpriced"}"#
+                        .to_string(),
+                ],
+            ),
+        ]);
+        let url = spawn_queued_rpc(responses).await;
+        let mut f = fee_repair_fixture(&url, |_| {});
+        // Nothing listens on port 1, so connecting fails before a byte is
+        // sent. It is configured first, so it is always in the broadcast's
+        // window of two.
+        let mut spec = f.chain.spec().clone();
+        spec.rpc_urls = vec!["http://127.0.0.1:1".into(), url];
+        f.chain = ChainClient::new(spec).unwrap();
+
+        assert!(matches!(
+            f.repair(repair_fees("500", "250")).await,
+            Err(TxEngineError::ApprovalRequired(_))
+        ));
+        f.fixture.active.store(true, Ordering::SeqCst);
+        let refused = f.repair(repair_fees("500", "250")).await;
+        assert!(
+            matches!(&refused, Err(TxEngineError::Chain(error)) if error.to_string().contains("underpriced")),
+            "the refusal must reach the caller: {refused:?}"
+        );
+        let pending = f.outbox.read("alice", "anvil", "fee-repair").unwrap();
+        assert!(
+            f.outbox
+                .read_broadcast_attempt(&pending, BroadcastAttemptKind::Replacement)
+                .unwrap()
+                .is_none(),
+            "a refused attempt must not be replayed"
+        );
+        let set_aside = std::fs::read_dir(&pending.dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("replacement_broadcast_attempted.json.rejected-")
+            })
+            .count();
+        assert_eq!(set_aside, 1, "the refused attempt stays as evidence");
     }
 
     /// Retiring a refused repair hides its signing record, renames its
