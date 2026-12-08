@@ -448,8 +448,8 @@ fn refresh_developer_provenance_catalog(
         // leave the operator stuck at the one moment this message is their
         // only output.
         //
-        // It does not say the launcher will not do this, because for the only
-        // Petal in the table it does: triad-dev-launch.sh re-enrols the
+        // It does not say the launcher will not do this, because for Hyperliquid
+        // it does: triad-dev-launch.sh re-enrols the
         // Hyperliquid package on every launch when
         // BLOOM_TRIAD_DEV_HYPERLIQUID_PACKAGE is set, a few lines after the
         // refresh that produced this warning. That enrolment re-derives from
@@ -775,8 +775,9 @@ const FEE_BEARING_OPERATION_CLASSES: &[CataloguedFeeAsset] = &[
         asset: "usdc",
     },
     // Pump.fun Solana trades and launches declare their Solana network fee on
-    // every claim, and Broker independently decodes the signed Solana message
-    // for all four classes (`bloom_broker_api::pumpfun_review_required`).
+    // every claim. Broker independently decodes the signed Solana message for
+    // all four classes (`bloom_broker_api::pumpfun_review_required`) and
+    // refuses a claim declaring less than its base + priority fee bound.
     CataloguedFeeAsset {
         operation_class: "pumpfun.buy",
         chain: "solana",
@@ -821,9 +822,9 @@ struct CataloguedFeeAsset {
 /// leverage updates, and plain orders under `hyperliquid.agent_action`
 /// (sessions) and `hyperliquid.order` (owner) with `{"kind":"none"}`, and
 /// Polymarket signs plain CLOB orders under `polymarket.order.poly1271` the
-/// same way, so those stay fee-free. A builder-bearing order is the one claim
-/// that declares a fee, and it signs under its own class through a dedicated
-/// route, which is what makes the fee asset safe to assert.
+/// same way, so those stay fee-free. A fee-bearing operation (such as a
+/// Hyperliquid builder order or a Pump.fun Solana write) signs under its own
+/// class, which is what makes the fee asset safe to assert.
 ///
 /// Every Petal class absent from `FEE_BEARING_OPERATION_CLASSES` stays `None`,
 /// so enrollment cannot outrun what the Petals actually declare. This governs
@@ -1836,7 +1837,7 @@ mod tests {
     }
 
     #[test]
-    fn only_builder_order_petal_classes_are_catalogued_with_a_fee_asset() {
+    fn only_catalogued_fee_bearing_petal_classes_have_a_fee_asset() {
         // Every Hyperliquid class Broker registers for message review, plus
         // the session class and Polymarket's. Listing them individually is
         // not enough on its own — a row added for a class absent from this
