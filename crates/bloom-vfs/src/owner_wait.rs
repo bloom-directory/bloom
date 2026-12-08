@@ -285,7 +285,7 @@ async fn write_with_grace(
                             path,
                             &entries,
                             chain,
-                            before.unwrap_or_default(),
+                            before.unwrap_or_else(HoldingsSnapshot::unavailable),
                             report_by,
                         )
                         .await;
@@ -422,7 +422,7 @@ async fn write_with_grace(
         path,
         &sending,
         chain,
-        before.unwrap_or_default(),
+        before.unwrap_or_else(HoldingsSnapshot::unavailable),
         report_by,
     )
     .await
@@ -751,10 +751,19 @@ async fn staged_plans(vfs: &Vfs, path: &VfsPath, entries: &[String]) -> String {
 
 /// A single chain's holdings snapshot and whether any token reads failed or
 /// timed out (`errors` non-empty).
-#[derive(Default)]
 struct HoldingsSnapshot {
     items: Vec<Value>,
     incomplete: bool,
+}
+
+impl HoldingsSnapshot {
+    /// Used when the pre-broadcast snapshot timed out or failed to read.
+    fn unavailable() -> Self {
+        Self {
+            items: Vec::new(),
+            incomplete: true,
+        }
+    }
 }
 
 /// One line per `chain:id` entry: its receipt, or where it is when it has
@@ -811,6 +820,12 @@ async fn sent_report(
         };
         let note = if after.incomplete {
             " (some tokens could not be read)"
+        } else if before.incomplete {
+            if before.items.is_empty() {
+                " (pre-send balances unavailable)"
+            } else {
+                " (some pre-send balances could not be read)"
+            }
         } else {
             ""
         };
@@ -1238,6 +1253,18 @@ pub async fn await_receipt(
     Err(absent)
 }
 
+fn policy_declined_error(doc: &Value, status_file: &str) -> WriteError {
+    let state = doc["ceremony_state"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .or_else(|| doc["status"].as_str().map(str::to_owned))
+        .unwrap_or_else(|| "in an unknown state".to_owned());
+    WriteError::Approval(format!(
+        "permission denied: policy not changed: the update is {state} (declined, expired, or the policy changed meanwhile); see {status_file}"
+    ))
+}
+
 /// A policy change needs the owner's approval, and the write alone reports
 /// that as a bare "permission denied". The first write answers with the
 /// ceremony link; a repeat of it waits for the owner, as a repeated confirm
@@ -1255,8 +1282,15 @@ async fn write_policy(
     let status_file = format!("wallets/{wallet}/policy-updates/latest/status.json");
     let status_path = VfsPath::parse(&format!("/{status_file}"))
         .map_err(|e| HandlerError::invalid(e.to_string()))?;
+    let read_status = |file: String| async move {
+        let p = VfsPath::parse(&format!("/{file}")).ok()?;
+        serde_json::from_slice::<Value>(&vfs.read(&p).await.ok()?).ok()
+    };
     let update =
         || async { serde_json::from_slice::<Value>(&vfs.read(&status_path).await.ok()?).ok() };
+    let failed_file = |id: &str| format!("wallets/{wallet}/policy-updates/failed/{id}/status.json");
+    let confirmed_file =
+        |id: &str| format!("wallets/{wallet}/policy-updates/confirmed/{id}/status.json");
     let waiting_before = update()
         .await
         .filter(|update| update["status"] == WAITING)
@@ -1282,10 +1316,20 @@ async fn write_policy(
         (grace_limit.min(wait), GRACE_APPROVAL_POLL)
     };
     if !effective_wait.is_zero() {
+        let asked_id = asked["action_id"].as_str();
         let deadline = tokio::time::Instant::now() + effective_wait;
         while tokio::time::Instant::now() < deadline && !cancelled() {
             tokio::time::sleep(poll).await;
             let Some(now) = update().await else {
+                if let Some(id) = asked_id {
+                    let file = failed_file(id);
+                    if let Some(failed) = read_status(file.clone()).await {
+                        return Err(policy_declined_error(&failed, &file));
+                    }
+                    if read_status(confirmed_file(id)).await.is_some() {
+                        return Ok(());
+                    }
+                }
                 continue;
             };
             if now["action_id"] != asked["action_id"] {
@@ -1299,10 +1343,12 @@ async fn write_policy(
                 Some("confirmed") => Ok(()),
                 // Approved: the same bytes written again install the policy.
                 Some("ready_to_commit") => Ok(vfs.write(path, bytes).await?),
-                status => Err(WriteError::Approval(format!(
-                    "permission denied: policy not changed: the update is {} (declined, expired, or the policy changed meanwhile); see {status_file}",
-                    status.unwrap_or("in an unknown state")
-                ))),
+                _ => {
+                    let file = asked_id
+                        .map(failed_file)
+                        .unwrap_or_else(|| status_file.clone());
+                    Err(policy_declined_error(&now, &file))
+                }
             };
         }
     }
@@ -1326,6 +1372,7 @@ mod tests {
     struct PolicyUpdate {
         writes: AtomicUsize,
         approved: std::sync::atomic::AtomicBool,
+        declined: std::sync::atomic::AtomicBool,
         installed: AtomicUsize,
     }
 
@@ -1337,6 +1384,19 @@ mod tests {
         async fn read(&self, p: &VfsPath) -> Result<Vec<u8>, HandlerError> {
             if self.writes.load(Ordering::SeqCst) == 0 {
                 return Err(HandlerError::not_found(p.to_string_path()));
+            }
+            let path = p.to_string_path();
+            if self.declined.load(Ordering::SeqCst) {
+                if path.ends_with("/policy-updates/failed/a1/status.json") {
+                    return Ok(
+                        br#"{"status":"failed","state":"failed","action_id":"a1","ceremony_state":"CANCELLED","ceremony_url":null}"#
+                            .to_vec(),
+                    );
+                }
+                return Err(HandlerError::not_found(path));
+            }
+            if !path.ends_with("/policy-updates/latest/status.json") {
+                return Err(HandlerError::not_found(path));
             }
             let status = if self.approved.load(Ordering::SeqCst) {
                 "ready_to_commit"
@@ -1490,7 +1550,7 @@ mod tests {
             &path,
             &entries,
             "base",
-            HoldingsSnapshot::default(),
+            HoldingsSnapshot::unavailable(),
             deadline,
         )
         .await
@@ -1541,7 +1601,7 @@ mod tests {
             &path,
             &entries,
             "solana",
-            HoldingsSnapshot::default(),
+            HoldingsSnapshot::unavailable(),
             deadline,
         )
         .await
@@ -2037,6 +2097,73 @@ mod tests {
             .is_ok()
         );
         assert_eq!(fast_wallet.installed.load(Ordering::SeqCst), 1);
+
+        // Declining while waiting (grace wait or second write) moves the update
+        // out of `latest/` into `failed/<id>/status.json`; both loops report it
+        // immediately instead of looping until deadline.
+        let grace_declined = Arc::new(PolicyUpdate::default());
+        let grace_vfs = Vfs::builder()
+            .mount("wallets", grace_declined.clone())
+            .build();
+        let decliner = grace_declined.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(GRACE_APPROVAL_POLL).await;
+            decliner.declined.store(true, Ordering::SeqCst);
+        });
+        let started = tokio::time::Instant::now();
+        let Err(WriteError::Approval(grace_err)) = write_with_grace(
+            &grace_vfs,
+            &path,
+            b"{}",
+            wait,
+            Duration::from_secs(5),
+            &|| false,
+            true,
+        )
+        .await
+        else {
+            panic!("grace-wait decline should return approval error");
+        };
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(grace_err.contains("cancelled"), "{grace_err}");
+        assert!(
+            grace_err.contains("wallets/alice/policy-updates/failed/a1/status.json"),
+            "{grace_err}"
+        );
+
+        let repeat_declined = Arc::new(PolicyUpdate::default());
+        let repeat_vfs = Vfs::builder()
+            .mount("wallets", repeat_declined.clone())
+            .build();
+        assert!(
+            write(&repeat_vfs, &path, b"{}", wait, &|| false, true)
+                .await
+                .is_err()
+        );
+        let decliner = repeat_declined.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(APPROVAL_POLL).await;
+            decliner.declined.store(true, Ordering::SeqCst);
+        });
+        let started = tokio::time::Instant::now();
+        let Err(WriteError::Approval(repeat_err)) = write(
+            &repeat_vfs,
+            &path,
+            b"{}",
+            Duration::from_secs(5),
+            &|| false,
+            true,
+        )
+        .await
+        else {
+            panic!("second-write decline should return approval error");
+        };
+        assert!(started.elapsed() < Duration::from_secs(4));
+        assert!(repeat_err.contains("cancelled"), "{repeat_err}");
+        assert!(
+            repeat_err.contains("wallets/alice/policy-updates/failed/a1/status.json"),
+            "{repeat_err}"
+        );
     }
 
     /// Within the opt-in `send.tx` grace wait, a post-approval broadcast error
@@ -2207,6 +2334,61 @@ mod tests {
         assert!(
             report.contains("(some tokens could not be read)"),
             "{report}"
+        );
+
+        // When the pre-send holdings snapshot times out / is unavailable, the
+        // report flags that pre-send balances were unavailable instead of
+        // silently omitting deltas.
+        struct SlowBeforeOutbox {
+            reads: AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl Handler for SlowBeforeOutbox {
+            async fn lookup(&self, p: &VfsPath) -> Result<Entry, HandlerError> {
+                Ok(Entry::file(p.segments().last().unwrap()))
+            }
+            async fn read(&self, p: &VfsPath) -> Result<Vec<u8>, HandlerError> {
+                match p.to_string_path().as_str() {
+                    "/w/0/chains/base/outbox/pending/tx-8/approval_challenge.json" => Ok(
+                        br#"{"approval_id":"ap-8","state":"unknown","ceremony_url":"http://localhost/c/8"}"#
+                            .to_vec(),
+                    ),
+                    "/w/0/chains/base/outbox/sent/tx-8/receipt.json" => {
+                        Ok(br#"{"status":"0x1"}"#.to_vec())
+                    }
+                    "/w/0/chains/base/holdings.json" => {
+                        let n = self.reads.fetch_add(1, Ordering::SeqCst);
+                        if n == 0 {
+                            Err(HandlerError::Backend("rpc timeout".into()))
+                        } else {
+                            Ok(br#"{"holdings":[{"chain":"base","asset":"erc20","address":"0xA","symbol":"USDC","decimals":6,"raw":"1000000","display":"1 USDC"}],"errors":{}}"#.to_vec())
+                        }
+                    }
+                    other => Err(HandlerError::not_found(other)),
+                }
+            }
+            async fn write(&self, _p: &VfsPath, _data: &[u8]) -> Result<(), HandlerError> {
+                Ok(())
+            }
+        }
+        let path8 = VfsPath::parse("/wallets/w/0/chains/base/outbox/pending/tx-8/confirm").unwrap();
+        let vfs8 = Vfs::builder()
+            .mount(
+                "wallets",
+                Arc::new(SlowBeforeOutbox {
+                    reads: AtomicUsize::new(0),
+                }),
+            )
+            .build();
+        let Ok(Written::Sent(report8)) =
+            write(&vfs8, &path8, b"y", Duration::from_secs(5), &|| false, true).await
+        else {
+            panic!("expected sent report");
+        };
+        assert!(report8.contains("1 USDC"), "{report8}");
+        assert!(
+            report8.contains("(pre-send balances unavailable)"),
+            "{report8}"
         );
     }
 }
