@@ -872,8 +872,10 @@ impl CheckoutService {
                                 approved: false,
                                 manual_submission: false,
                                 submitted: false,
-                                // Only the person keeps a session, by ticking the box.
-                                stay_signed_in: false,
+                                // Take-overs keep the session/page by default when no private
+                                // traveler data was filled, so CAPTCHA/early-Buy handoffs resume smoothly.
+                                stay_signed_in: mode == Mode::TakeOver
+                                    && !self.browser.has_private_traveler_data(),
                             });
                             if let Some(prior) = resolves.clone() {
                                 *self.resolving.lock() = Some((operation_id.clone(), prior));
@@ -1509,7 +1511,40 @@ impl CheckoutService {
         verdict: Option<HumanVerdict>,
         order_id: Option<String>,
     ) -> Result<()> {
-        self.return_with_consent(stay_signed_in).await?;
+        let keep_live_page = if stay_signed_in
+            && mode == Mode::TakeOver
+            && !self.browser.has_private_traveler_data()
+        {
+            let secret_seen = {
+                let sign_in = self.sign_in.lock();
+                sign_in.operation == operation_id && sign_in.secret_seen
+            };
+            if secret_seen {
+                false
+            } else {
+                let tab_info = {
+                    let private = self.private.lock().await;
+                    private
+                        .as_ref()
+                        .filter(|c| c.operation_id == operation_id)
+                        .map(|c| (c.tab.clone(), c.view_target.clone()))
+                };
+                match tab_info {
+                    Some((tab, target)) => {
+                        let (_, has_card) = Self::detect_private_fields(&tab, &target).await;
+                        !has_card
+                    }
+                    None => false,
+                }
+            }
+        } else {
+            false
+        };
+        if keep_live_page {
+            self.browser.resume().await;
+        } else {
+            self.return_with_consent(stay_signed_in).await?;
+        }
         let prior = {
             let mut resolving = self.resolving.lock();
             if resolving

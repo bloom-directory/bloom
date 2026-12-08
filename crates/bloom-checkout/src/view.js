@@ -194,7 +194,13 @@ async function refresh() {
     const stayNote = document.getElementById('stay-note');
     stayNote.hidden = !canStay;
     if (canStay) {
-      stayNote.textContent = 'Keep cookies for this site after closing. Only enable if no payment method is saved in this site account.';
+      const keepPage = state.human_control && !state.signing_in && !state.has_card_fields;
+      stayCheckbox.nextSibling.textContent = keepPage
+        ? ' Let the agent continue on this page'
+        : ' Keep me signed in after closing';
+      stayNote.textContent = keepPage
+        ? 'When you click Done, the agent continues right from this page.'
+        : 'Keeps cookies for this site after closing. Only enable if no payment method is saved in this account.';
     }
     document.getElementById('task').hidden = !state.agent_description;
     document.getElementById('task-text').textContent = state.agent_description || '';
