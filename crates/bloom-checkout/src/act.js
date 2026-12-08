@@ -47,19 +47,32 @@
       if (labels.some(ordering)) throw Error('payment requires approval');
     }
   };
+  if (kind === 'guard_click') {
+    guardPayment();
+    return {state: 'ok'};
+  }
   if (kind === 'click') {
     guardPayment();
     // Styled labels can cancel clicks on the label itself. Activate their
     // associated checkbox/radio, as clicking the visible control would.
     const target = e.tagName === 'LABEL' && ['checkbox', 'radio'].includes(e.control?.type) ? e.control : e;
     if (target.disabled) throw Error('stale');
-    // Custom lists often open on mouse-down, which HTMLElement.click omits.
-    // Keep the whole interaction bound to this node, not screen coordinates.
+    target.scrollIntoView({block: 'center', inline: 'center'});
+    const rect = target.getBoundingClientRect();
+    const x = rect.x + rect.width / 2;
+    const y = rect.y + rect.height / 2;
+    // Prefer a real trusted browser mouse click at the element's visible point
+    // when in the top document and unobstructed.
+    if (window === window.top && rect.width > 0 && rect.height > 0 && x >= 0 && y >= 0 && x < window.innerWidth && y < window.innerHeight) {
+      const hit = document.elementFromPoint(x, y);
+      if (hit && (target.contains(hit) || hit.contains(target) || e.contains(hit))) {
+        return {state: 'click_point', x, y};
+      }
+    }
+    // Fallback for subframes or occluded targets.
     if (target === e) {
-      target.scrollIntoView({block: 'nearest', inline: 'nearest'});
-      const rect = target.getBoundingClientRect();
       const mouse = {bubbles: true, composed: true, cancelable: true, view: window, button: 0,
-        clientX: rect.x + rect.width / 2, clientY: rect.y + rect.height / 2};
+        clientX: x, clientY: y};
       if (target.dispatchEvent(new MouseEvent('mousedown', {...mouse, buttons: 1}))) target.focus?.();
       if (!target.isConnected || target.disabled) throw Error('stale');
       guardPayment();

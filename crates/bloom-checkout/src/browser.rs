@@ -522,6 +522,73 @@ impl Browser {
             }
             bail!("Shopping document changed; request a new snapshot");
         }
+        if response["result"]["value"]["state"] == "click_point"
+            && let (Some(x), Some(y)) = (
+                response["result"]["value"]["x"].as_f64(),
+                response["result"]["value"]["y"].as_f64(),
+            )
+        {
+            self.cdp
+                .call(
+                    Some(&tab.session),
+                    "Input.dispatchMouseEvent",
+                    json!({"type":"mouseMoved","x":x,"y":y}),
+                )
+                .await?;
+            self.cdp
+                .call(
+                    Some(&tab.session),
+                    "Input.dispatchMouseEvent",
+                    json!({"type":"mousePressed","x":x,"y":y,"button":"left","buttons":1,"clickCount":1}),
+                )
+                .await?;
+            // Re-run payment guard after mousePressed in case mousedown mutated
+            // the control into a payment button.
+            let guard_expr = format!(
+                "({})({index},\"guard_click\",\"\")",
+                crate::scripts::prepare(include_str!("act.js")).replace(
+                    "BLOOM_MAY_CHARGE",
+                    if self.may_charge.load(Ordering::SeqCst) {
+                        "true"
+                    } else {
+                        "false"
+                    }
+                )
+            );
+            let guard_resp = self
+                .cdp
+                .call(
+                    Some(&binding.session),
+                    "Runtime.evaluate",
+                    json!({"contextId":world,"expression":guard_expr,"returnByValue":true}),
+                )
+                .await?;
+            if let Some(details) = guard_resp.get("exceptionDetails") {
+                let _ = self
+                    .cdp
+                    .call(
+                        Some(&tab.session),
+                        "Input.dispatchMouseEvent",
+                        json!({"type":"mouseReleased","x":0,"y":0,"button":"left","buttons":0,"clickCount":1}),
+                    )
+                    .await;
+                let reason = details["exception"]["description"]
+                    .as_str()
+                    .or_else(|| details["text"].as_str())
+                    .unwrap_or("");
+                if reason.lines().next().unwrap_or("").contains("payment requires approval") {
+                    bail!("payment requires approval");
+                }
+                bail!("Shopping document changed; request a new snapshot");
+            }
+            self.cdp
+                .call(
+                    Some(&tab.session),
+                    "Input.dispatchMouseEvent",
+                    json!({"type":"mouseReleased","x":x,"y":y,"button":"left","buttons":0,"clickCount":1}),
+                )
+                .await?;
+        }
         // Every action invalidates refs, including same-document replacement.
         tab.generation += 1;
         // The click was dispatched: report it even if a popup cannot be
@@ -747,8 +814,15 @@ impl Browser {
             tab.generation + 1,
         )
         .await?;
-        if !keep_session
-            && let Err(error) = self
+        if !keep_session {
+            if tab.context.is_empty() {
+                if self.has_private_traveler_data() {
+                    let _ = self
+                        .cdp
+                        .call(Some(&fresh.session), "Network.clearBrowserCookies", json!({}))
+                        .await;
+                }
+            } else if let Err(error) = self
                 .cdp
                 .call(
                     None,
@@ -756,18 +830,19 @@ impl Browser {
                     json!({"browserContextId":tab.context}),
                 )
                 .await
-        {
-            // A previous attempt may have disposed it already. Retry only when
-            // the replacement is the sole context left.
-            let contexts = self
-                .cdp
-                .call(None, "Target.getBrowserContexts", json!({}))
-                .await?;
-            if contexts["browserContextIds"]
-                .as_array()
-                .is_none_or(|ids| ids.iter().any(|id| *id != json!(fresh.context)))
             {
-                return Err(error);
+                // A previous attempt may have disposed it already. Retry only when
+                // the replacement is the sole context left.
+                let contexts = self
+                    .cdp
+                    .call(None, "Target.getBrowserContexts", json!({}))
+                    .await?;
+                if contexts["browserContextIds"]
+                    .as_array()
+                    .is_none_or(|ids| ids.iter().any(|id| *id != json!(fresh.context)))
+                {
+                    return Err(error);
+                }
             }
         }
         // The entire browser belongs to checkout, including script-opened popups.
@@ -813,20 +888,22 @@ impl Browser {
 async fn new_tab(cdp: &Cdp, context: Option<String>, generation: u64) -> Result<Tab> {
     let context = match context {
         Some(context) => context,
-        None => cdp
+        None if cfg!(test) => cdp
             .call(None, "Target.createBrowserContext", json!({}))
             .await?["browserContextId"]
             .as_str()
             .context("Missing browser context")?
             .to_owned(),
+        // Use the browser's persistent non-incognito profile so sites that
+        // distrust fresh incognito contexts work normally.
+        None => String::new(),
     };
-    let created = cdp
-        .call(
-            None,
-            "Target.createTarget",
-            json!({"url":"about:blank","browserContextId":context}),
-        )
-        .await?;
+    let params = if context.is_empty() {
+        json!({"url":"about:blank"})
+    } else {
+        json!({"url":"about:blank","browserContextId":context})
+    };
+    let created = cdp.call(None, "Target.createTarget", params).await?;
     let target = created["targetId"]
         .as_str()
         .context("Missing tab")?
