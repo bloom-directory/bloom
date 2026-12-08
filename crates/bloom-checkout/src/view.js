@@ -9,8 +9,9 @@ let savedNotice = '';
 const sessionKey = 'bloom.checkout.session';
 let session = '';
 let frameUrl;
-// Saved-details controls appear only for records the person has.
-let hasSaved = false;
+// Saved-details controls appear only when the page has matching fields.
+let hasRecords = false;
+let hasCards = false;
 document.getElementById('controls').disabled = true;
 function privateFetch(path, options = {}) {
   return fetch(path, {...options, credentials:'omit', headers:{...options.headers,Authorization:`Bearer ${session}`}});
@@ -89,13 +90,14 @@ async function savedOptions() {
   const response = await privateFetch('/saved');
   if (!response.ok) return;
   const records = await response.json();
-  for (const [id, row, list, key] of [
-    ['saved-traveler', 'traveler-row', records.records, 'record_id'],
-    ['saved-card', 'card-row', records.cards, 'card_id'],
+  for (const [id, list, key] of [
+    ['saved-traveler', records.records, 'record_id'],
+    ['saved-card', records.cards, 'card_id'],
   ]) {
-    document.getElementById(row).hidden = !list.length;
-    hasSaved ||= list.length > 0;
+    if (key === 'record_id') hasRecords = list.length > 0;
+    else hasCards = list.length > 0;
     const select = document.getElementById(id);
+    select.replaceChildren();
     for (const item of list) {
       const option = document.createElement('option');
       option.value = item[key];
@@ -157,7 +159,7 @@ document.getElementById('pay-saved').addEventListener('click', () => {
   const card_id = document.getElementById('saved-card').value;
   const unpaid_checked = document.getElementById('unpaid-checked').checked;
   if (card_id && unpaid_checked) void useSaved({action:'pay',card_id,unpaid_checked});
-  else document.getElementById('saved-status').textContent = 'Choose a card and check that this order has not already been paid.';
+  else document.getElementById('saved-status').textContent = 'Check that this order is not paid yet.';
 });
 // What each state means for the person watching, in plain words.
 const describe = state => ({
@@ -179,17 +181,20 @@ async function refresh() {
       return;
     }
     const state=await response.json();status.textContent=describe(state);
-    document.getElementById('saved-tools').hidden = !state.can_use_saved || !hasSaved || Boolean(state.signing_in);
-    const canStay = Boolean(state.can_stay_signed_in);
+    const savedActive = Boolean(state.saved?.busy || state.saved?.status);
+    const showTraveler = hasRecords && (Boolean(state.has_form_fields) || savedActive);
+    const showCard = hasCards && (Boolean(state.has_card_fields) || (savedActive && state.saved?.payment));
+    document.getElementById('traveler-row').hidden = !showTraveler;
+    document.getElementById('card-row').hidden = !showCard;
+    document.getElementById('saved-tools').hidden = !state.can_use_saved || Boolean(state.signing_in) || (!showTraveler && !showCard);
+    const canStay = Boolean(state.can_stay_signed_in) && !['submitted','booked','paid'].includes(state.state);
     staySignedIn = canStay && Boolean(state.stay_signed_in);
     document.getElementById('stay-row').hidden = !canStay;
     stayCheckbox.checked = staySignedIn;
     const stayNote = document.getElementById('stay-note');
     stayNote.hidden = !canStay;
     if (canStay) {
-      stayNote.textContent = state.human_control
-        ? 'When you finish signing in, this view closes by itself. Check this first to stay signed in: the agent can then read and click account pages. Bloom blocks card and password fields and only the order buttons it recognises, so a payment method saved at this shop can still be charged.'
-        : 'Do not save your card in the merchant app. Keeping the session signed in lets the agent act in your account, so only enable this if no payment method is saved there.';
+      stayNote.textContent = 'Keep cookies for this site after closing. Only enable if no payment method is saved in this site account.';
     }
     document.getElementById('task').hidden = !state.agent_description;
     document.getElementById('task-text').textContent = state.agent_description || '';

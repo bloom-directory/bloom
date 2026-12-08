@@ -2054,11 +2054,95 @@ impl CheckoutService {
             .lock()
             .as_ref()
             .is_some_and(|(op, _)| op == &operation_id);
+        let (has_form_fields, has_card_fields) = if can_use_saved {
+            Self::detect_private_fields(&tab, &selected_page).await
+        } else {
+            (false, false)
+        };
         // The agent's words, shown as such: they explain the task, not facts.
         let agent_description = self.store.description(&operation_id)?;
         Ok(
-            json!({"state":status.state,"outcome":status.outcome,"pages":pages,"selected_page":selected_page,"closed":false,"saved":saved,"can_use_saved":can_use_saved,"can_stay_signed_in":can_stay_signed_in,"stay_signed_in":stay_signed_in,"human_control":can_use_saved,"resolving":resolving,"signing_in":signing_in,"agent_description":agent_description}),
+            json!({"state":status.state,"outcome":status.outcome,"pages":pages,"selected_page":selected_page,"closed":false,"saved":saved,"can_use_saved":can_use_saved,"has_form_fields":has_form_fields,"has_card_fields":has_card_fields,"can_stay_signed_in":can_stay_signed_in,"stay_signed_in":stay_signed_in,"human_control":can_use_saved,"resolving":resolving,"signing_in":signing_in,"agent_description":agent_description}),
         )
+    }
+
+    /// Checks whether the active private page currently shows editable
+    /// form fields or card fields, so the private view hides irrelevant
+    /// saved-details and card-payment controls on search/selection pages.
+    async fn detect_private_fields(tab: &PrivateTab, target: &str) -> (bool, bool) {
+        let probe = r#"(() => {
+            const vis = e => e && e.getClientRects().length > 0 && getComputedStyle(e).visibility === 'visible';
+            const cardHint = /card|tarjeta|cvc|cvv|expir|vencimiento|cc-number|cc-exp|cc-csc|titular/i;
+            const formHint = /name|nombre|apellido|email|correo|phone|tel[eé]fono|document|dni|pasaporte|passport|address|direcci|city|ciudad|postal|birth|nacimiento/i;
+            let form = false, card = false;
+            for (const e of document.querySelectorAll('input,select,textarea')) {
+                if (!vis(e) || e.disabled || e.readOnly) continue;
+                const t = (e.type || '').toLowerCase();
+                if (['hidden','submit','button','checkbox','radio','file','image','reset','search'].includes(t)) continue;
+                if (e.getAttribute('role') === 'searchbox') continue;
+                const hint = [e.name, e.id, e.autocomplete, e.placeholder, e.getAttribute('aria-label'), e.labels?.[0]?.innerText].filter(Boolean).join(' ');
+                if (cardHint.test(hint)) card = true;
+                else if (formHint.test(hint) || t === 'email' || t === 'tel' || t === 'date') form = true;
+            }
+            if (!card) {
+                for (const f of document.querySelectorAll('iframe')) {
+                    if (!vis(f)) continue;
+                    const s = (f.src || '') + ' ' + (f.name || '') + ' ' + (f.title || '');
+                    if (/stripe|adyen|braintree|y\.uno|mercadopago|checkout|card|payment|payu|dlocal|decidir|prisma/i.test(s)) {
+                        card = true;
+                        break;
+                    }
+                }
+            }
+            return { form, card };
+        })()"#;
+        let session = if target == tab.target {
+            tab.session.clone()
+        } else {
+            match tokio::time::timeout(
+                Duration::from_millis(500),
+                Self::prepare_private_page(tab, target),
+            )
+            .await
+            {
+                Ok(Ok(s)) => s,
+                _ => return (false, false),
+            }
+        };
+        let Ok(Ok(contexts)) = tokio::time::timeout(
+            Duration::from_millis(500),
+            tab.cdp.contexts(&session, "bloom-outcome"),
+        )
+        .await
+        else {
+            return (false, false);
+        };
+        let mut has_form = false;
+        let mut has_card = false;
+        for ctx in contexts {
+            if let Ok(Ok(res)) = tokio::time::timeout(
+                Duration::from_millis(400),
+                tab.cdp.call(
+                    Some(&ctx.session),
+                    "Runtime.evaluate",
+                    json!({"contextId": ctx.world, "expression": probe, "returnByValue": true}),
+                ),
+            )
+            .await
+            {
+                let v = &res["result"]["value"];
+                if v["form"].as_bool() == Some(true) {
+                    has_form = true;
+                }
+                if v["card"].as_bool() == Some(true) {
+                    has_card = true;
+                }
+            }
+            if has_form && has_card {
+                break;
+            }
+        }
+        (has_form, has_card)
     }
 
     pub async fn private_screenshot(&self, token: &str) -> Result<Vec<u8>> {
