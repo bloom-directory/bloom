@@ -162,6 +162,36 @@ impl PetalSigningRequestsHandler {
         Self::write_projection(path, &projection)?;
         Ok(projection)
     }
+
+    /// The requests that may still await the owner, by file name, for
+    /// `/next.md`. Only a record stored as awaiting with an unexpired
+    /// ceremony is reconciled, so settled records cost no Broker call. The
+    /// caller checks the reconciled status: the owner may have acted since.
+    pub async fn awaiting_owner(
+        &self,
+    ) -> Result<Vec<(String, Result<PetalSigningRequestProjection, HandlerError>)>, HandlerError>
+    {
+        let now = now_ms()?;
+        let mut awaiting = Vec::new();
+        for entry in self.list(&VfsPath::root()).await? {
+            let record = self.root.join(&entry.name);
+            let stored = std::fs::read(&record)
+                .ok()
+                .and_then(|bytes| {
+                    serde_json::from_slice::<PetalSigningRequestProjection>(&bytes).ok()
+                })
+                .is_some_and(|stored| {
+                    stored.status == "awaiting_owner_approval"
+                        && stored
+                            .ceremony_expires_at_ms
+                            .is_some_and(|expires| expires > now)
+                });
+            if stored {
+                awaiting.push((entry.name, self.reconciled(&record).await));
+            }
+        }
+        Ok(awaiting)
+    }
 }
 
 fn now_ms() -> Result<u64, HandlerError> {

@@ -332,10 +332,9 @@ authorized retry. Editing or reformatting the proposal requires fresh review.
 ## Installed Petal workflow
 
 ```sh
-# 1. Discover the actual package and read both instruction files.
+# 1. Discover the actual package and read its README.
 cat "$BLOOM/docs/petals.md"
 cat "$BLOOM/petals/<name>/README.md"
-cat "$BLOOM/petals/<name>/AGENTS.md"
 
 # 2. Follow that package's staging grammar. Correlate any resulting Petal
 #    action with its exact central outbox action before confirmation.
