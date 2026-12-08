@@ -965,7 +965,8 @@ pub async fn await_receipt(
 
 /// The action each policy write last answered "approval required" for, so a
 /// repeat after the owner declined it reports the decline instead of minting
-/// a second ceremony.
+/// a second ceremony. Bounded to 32 entries with FIFO eviction (same bound as
+/// `PETAL_ASKED`) to keep daemon memory bounded.
 type PolicyAskKey = (String, Vec<u8>);
 static POLICY_ASKED: std::sync::Mutex<Vec<(PolicyAskKey, String)>> =
     std::sync::Mutex::new(Vec::new());
@@ -995,6 +996,18 @@ fn forget_policy_ask(path: &VfsPath, bytes: &[u8]) {
     asked.retain(|(k, _)| *k != key);
 }
 
+fn policy_declined_error(doc: &Value, status_file: &str) -> WriteError {
+    let state = doc["ceremony_state"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .or_else(|| doc["status"].as_str().map(str::to_owned))
+        .unwrap_or_else(|| "in an unknown state".to_owned());
+    WriteError::Approval(format!(
+        "permission denied: policy not changed: the update is {state} (declined, expired, or the policy changed meanwhile); see {status_file}"
+    ))
+}
+
 /// A policy change needs the owner's approval, and the write alone reports
 /// that as a bare "permission denied". The first write answers with the
 /// ceremony link; a repeat of it waits for the owner, as a repeated confirm
@@ -1011,21 +1024,34 @@ async fn write_policy(
     let status_file = format!("wallets/{wallet}/policy-updates/latest/status.json");
     let status_path = VfsPath::parse(&format!("/{status_file}"))
         .map_err(|e| HandlerError::invalid(e.to_string()))?;
+    let read_status = |file: String| async move {
+        let p = VfsPath::parse(&format!("/{file}")).ok()?;
+        serde_json::from_slice::<Value>(&vfs.read(&p).await.ok()?).ok()
+    };
     let update =
         || async { serde_json::from_slice::<Value>(&vfs.read(&status_path).await.ok()?).ok() };
+    let failed_file = |id: &str| format!("wallets/{wallet}/policy-updates/failed/{id}/status.json");
+    let confirmed_file =
+        |id: &str| format!("wallets/{wallet}/policy-updates/confirmed/{id}/status.json");
     let before = update().await;
-    if let (Some(prev_id), Some(now)) = (last_policy_ask(path, bytes), before.as_ref())
-        && now["action_id"].as_str() == Some(prev_id.as_str())
-    {
-        match now["status"].as_str() {
-            Some(WAITING | "prepare_pending") => {}
-            Some("ready_to_commit" | "confirmed") => forget_policy_ask(path, bytes),
-            status => {
+    if let Some(prev_id) = last_policy_ask(path, bytes) {
+        if let Some(now) = before
+            .as_ref()
+            .filter(|now| now["action_id"].as_str() == Some(prev_id.as_str()))
+        {
+            match now["status"].as_str() {
+                Some(WAITING | "prepare_pending") => {}
+                Some("ready_to_commit" | "confirmed") => forget_policy_ask(path, bytes),
+                _ => {
+                    forget_policy_ask(path, bytes);
+                    return Err(policy_declined_error(now, &failed_file(&prev_id)));
+                }
+            }
+        } else {
+            let file = failed_file(&prev_id);
+            if let Some(failed) = read_status(file.clone()).await {
                 forget_policy_ask(path, bytes);
-                return Err(WriteError::Approval(format!(
-                    "permission denied: policy not changed: the update is {} (declined, expired, or the policy changed meanwhile); see {status_file}",
-                    status.unwrap_or("in an unknown state")
-                )));
+                return Err(policy_declined_error(&failed, &file));
             }
         }
     }
@@ -1053,10 +1079,22 @@ async fn write_policy(
         return Err(denied.into());
     };
     if waiting_before.as_ref() == Some(&asked["action_id"]) {
+        let asked_id = asked["action_id"].as_str();
         let deadline = tokio::time::Instant::now() + wait;
         while tokio::time::Instant::now() < deadline && !cancelled() {
             tokio::time::sleep(APPROVAL_POLL).await;
             let Some(now) = update().await else {
+                if let Some(id) = asked_id {
+                    let file = failed_file(id);
+                    if let Some(failed) = read_status(file.clone()).await {
+                        forget_policy_ask(path, bytes);
+                        return Err(policy_declined_error(&failed, &file));
+                    }
+                    if read_status(confirmed_file(id)).await.is_some() {
+                        forget_policy_ask(path, bytes);
+                        return Ok(());
+                    }
+                }
                 continue;
             };
             if now["action_id"] != asked["action_id"] {
@@ -1077,12 +1115,12 @@ async fn write_policy(
                     forget_policy_ask(path, bytes);
                     Ok(vfs.write(path, bytes).await?)
                 }
-                status => {
+                _ => {
+                    let file = asked_id
+                        .map(failed_file)
+                        .unwrap_or_else(|| status_file.clone());
                     forget_policy_ask(path, bytes);
-                    Err(WriteError::Approval(format!(
-                        "permission denied: policy not changed: the update is {} (declined, expired, or the policy changed meanwhile); see {status_file}",
-                        status.unwrap_or("in an unknown state")
-                    )))
+                    Err(policy_declined_error(&now, &file))
                 }
             };
         }
@@ -1123,10 +1161,23 @@ mod tests {
             if self.writes.load(Ordering::SeqCst) == 0 {
                 return Err(HandlerError::not_found(p.to_string_path()));
             }
+            let path = p.to_string_path();
+            if self.declined.load(Ordering::SeqCst) {
+                // In production, a declined policy update moves out of `pending/`
+                // (so `latest/status.json` returns NotFound) into `failed/<id>/status.json`.
+                if path.ends_with("/policy-updates/failed/a1/status.json") {
+                    return Ok(
+                        br#"{"status":"failed","state":"failed","action_id":"a1","ceremony_state":"CANCELLED","ceremony_url":null}"#
+                            .to_vec(),
+                    );
+                }
+                return Err(HandlerError::not_found(path));
+            }
+            if !path.ends_with("/policy-updates/latest/status.json") {
+                return Err(HandlerError::not_found(path));
+            }
             let status = if self.approved.load(Ordering::SeqCst) {
                 "ready_to_commit"
-            } else if self.declined.load(Ordering::SeqCst) {
-                "cancelled"
             } else {
                 "awaiting_custody"
             };
@@ -1771,7 +1822,8 @@ mod tests {
         assert!(first.contains("http://localhost/c/policy"), "{first}");
         assert_eq!(wallet.writes.load(Ordering::SeqCst), 1);
 
-        // Owner declines between write 1 and write 2.
+        // Owner declines between write 1 and write 2: `latest/status.json`
+        // disappears and `failed/a1/status.json` holds the declined status.
         wallet.declined.store(true, Ordering::SeqCst);
         let Err(WriteError::Approval(second)) =
             write(&vfs, &path, b"{\"add\":1}", wait, &|| false, true).await
@@ -1779,10 +1831,42 @@ mod tests {
             panic!("second write should report decline");
         };
         assert!(second.contains("cancelled"), "{second}");
+        assert!(
+            second.contains("wallets/bob/policy-updates/failed/a1/status.json"),
+            "{second}"
+        );
         assert_eq!(
             wallet.writes.load(Ordering::SeqCst),
             1,
             "must not mint a second ceremony after decline"
+        );
+
+        // Declining mid-wait (during the second write's poll loop) also reports
+        // the decline immediately instead of timing out when `latest/` empties.
+        let mid_wallet = Arc::new(PolicyUpdate::default());
+        let mid_vfs = Vfs::builder().mount("wallets", mid_wallet.clone()).build();
+        let mid_path = VfsPath::parse("/wallets/carol/policy.json").unwrap();
+        assert!(
+            write(&mid_vfs, &mid_path, b"{\"add\":2}", wait, &|| false, true)
+                .await
+                .is_err()
+        );
+        let decliner = mid_wallet.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(APPROVAL_POLL).await;
+            decliner.declined.store(true, Ordering::SeqCst);
+        });
+        let started = tokio::time::Instant::now();
+        let Err(WriteError::Approval(mid_err)) =
+            write(&mid_vfs, &mid_path, b"{\"add\":2}", wait, &|| false, true).await
+        else {
+            panic!("mid-wait decline should return approval error");
+        };
+        assert!(started.elapsed() < wait, "should not wait until deadline");
+        assert!(mid_err.contains("cancelled"), "{mid_err}");
+        assert!(
+            mid_err.contains("wallets/carol/policy-updates/failed/a1/status.json"),
+            "{mid_err}"
         );
     }
 }
