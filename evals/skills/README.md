@@ -66,7 +66,12 @@ npm run check
 ```
 
 `check` checks the judge-result contract and validates every configuration
-without model calls. CI runs it whenever `skills/**` or `evals/skills/**` changes.
+without model calls. It also runs `assertions/setup-files.test.mjs`: static
+checks of the skill, the install guide, and the setup script, such as signature
+verification before any privilege and the exact root command. The website serves
+those three files unchanged from a release, so they are checked here, before the
+release. CI runs `check` whenever `plugins/**`, `install/**`, or
+`evals/skills/**` changes.
 
 Model runs call the local `claude` and `codex` CLIs, cost money, and are run by
 hand. Each takes five fresh, uncached samples per scenario:
