@@ -35,6 +35,7 @@ pub(crate) fn petal_label(name: &str) -> &str {
         "near-intents" => "NEAR Intents",
         "feedback" => "Feedback",
         "safe" => "Safe",
+        "pendle" => "Pendle",
         other => other,
     }
 }
@@ -1093,7 +1094,7 @@ mod tests {
         assert!(!output.contains("Safe"), "{output}");
 
         let mut setup = WalletSetup::default();
-        menu("y\nn\nmaybe\nn\nn\nn\n", &mut setup);
+        menu("y\nn\nmaybe\nn\nn\nn\nn\n", &mut setup);
         assert_eq!(setup, chosen_setup(&["polymarket"]));
         let output = menu("", &mut setup);
         assert_eq!(setup, chosen_setup(&["polymarket"]), "earlier choice kept");

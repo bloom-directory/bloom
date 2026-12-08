@@ -905,7 +905,8 @@ impl WalletsHandler {
         Ok(read)
     }
 
-    /// Fence batch confirmation to the selected account, as single-item controls do.
+    /// Fence batch confirmation to the selected account, as single-item
+    /// controls do, and refuse an entry its Petal must confirm.
     pub async fn require_outbox_account(
         &self,
         wallet: &str,
@@ -926,7 +927,7 @@ impl WalletsHandler {
                 "account {number}/outbox/{id}"
             )));
         }
-        Ok(())
+        self.require_direct_confirm_allowed(wallet, number, chain, id)
     }
 
     pub(super) async fn lookup_account(
@@ -1216,6 +1217,63 @@ impl WalletsHandler {
         {
             return self.confirm_batch_entries(wallet, number, refs).await;
         }
+        // `cancel` discards the whole batch: an entry left behind would hold
+        // its nonce and block whatever is staged next.
+        if let [state, id, control] = chain_rest
+            && state == "pending"
+            && control == "confirm"
+            && data.trim_ascii().eq_ignore_ascii_case(b"cancel")
+            && let Some((refs, _)) =
+                self.awaited_batch_with(wallet, number, &format!("{chain}:{id}"))
+        {
+            // A batch may span chains: each entry is cancelled at its own
+            // outbox, under that chain's policy.
+            let mut left = Vec::new();
+            for (entry_chain, entry) in refs.iter().filter_map(|r| r.split_once(':')) {
+                let cancel = ["pending".to_owned(), entry.to_owned(), "confirm".to_owned()];
+                let Some(client) = self.chains.get(entry_chain) else {
+                    left.push(format!("{entry_chain}:{entry}"));
+                    continue;
+                };
+                let still_pending = self
+                    .tx_engine
+                    .outbox
+                    .read_in_state(wallet, entry_chain, entry, OutboxState::Pending)
+                    .is_ok();
+                if !still_pending {
+                    continue;
+                }
+                let other;
+                let policy = if entry_chain == chain {
+                    &policy
+                } else {
+                    other = crate::advisory_exact_evm_policy(
+                        &projection,
+                        entry_chain,
+                        client.spec().chain_id,
+                    )
+                    .map_err(err_be)?;
+                    &other
+                };
+                self.write_outbox_from(
+                    wallet,
+                    entry_chain,
+                    from,
+                    policy,
+                    &cancel,
+                    b"cancel",
+                    number,
+                )
+                .await?;
+            }
+            if !left.is_empty() {
+                return Err(HandlerError::invalid(format!(
+                    "the rest of this batch was cancelled; {} are not on an EVM chain here: cancel each at its own outbox",
+                    left.join(", ")
+                )));
+            }
+            return Ok(());
+        }
         if let [control] = chain_rest
             && EVM_PENDING_CONTROLS.contains(&control.as_str())
         {
@@ -1258,16 +1316,29 @@ impl WalletsHandler {
                 bodies.len()
             )));
         }
-        for body in bodies.iter().filter(|_| bodies.len() > 1) {
-            bloom_tx::intent_parser::parse(body)
-                .map_err(|e| HandlerError::invalid(format!("{e}; nothing was staged")))?;
+        for (n, body) in bodies.iter().enumerate().filter(|_| bodies.len() > 1) {
+            bloom_tx::intent_parser::parse(body).map_err(|e| {
+                HandlerError::invalid(format!(
+                    "line {} of {}: {e}; nothing was staged",
+                    n + 1,
+                    bodies.len()
+                ))
+            })?;
         }
-        for body in &bodies {
+        for (n, body) in bodies.iter().enumerate() {
             match self.stage_from(wallet, chain, from, policy, body).await {
                 Ok(id) => staged.push(id),
                 // A body the chain or policy refused: discard the ones
-                // before it, which were only ever meant to go together.
+                // before it, which were only ever meant to go together. The
+                // error names the line, so the fix is made to that one.
                 Err(error) => {
+                    let error = if bodies.len() > 1 {
+                        reworded(error, |m| {
+                            format!("line {} of {}: {m}", n + 1, bodies.len())
+                        })
+                    } else {
+                        error
+                    };
                     return Err(self
                         .discard_staged(wallet, chain, from, policy, &staged, number, error)
                         .await);
@@ -1276,9 +1347,17 @@ impl WalletsHandler {
         }
         if let [id] = staged.as_slice() {
             let confirm = ["pending".to_owned(), id.clone(), "confirm".to_owned()];
-            return self
+            // One that failed (not one waiting for the owner) is discarded,
+            // so a corrected retry is not blocked behind its nonce.
+            return match self
                 .write_outbox_from(wallet, chain, from, policy, &confirm, b"y", number)
-                .await;
+                .await
+            {
+                Err(error @ (HandlerError::Invalid(_) | HandlerError::Backend(_))) => Err(self
+                    .discard_staged(wallet, chain, from, policy, &staged, number, error)
+                    .await),
+                result => result,
+            };
         }
         // Several bodies go under one approval, in the order written. A
         // batch that failed (not one waiting for the owner) is discarded too.
@@ -1306,6 +1385,7 @@ impl WalletsHandler {
         error: HandlerError,
     ) -> HandlerError {
         let mut left = Vec::new();
+        let mut all_discarded = true;
         for id in staged {
             let cancel = ["pending".to_owned(), id.clone(), "confirm".to_owned()];
             let discarded = self
@@ -1316,12 +1396,18 @@ impl WalletsHandler {
                 .outbox
                 .read_in_state(wallet, chain, id, OutboxState::Pending)
                 .is_ok();
+            all_discarded &= discarded.is_ok();
             if discarded.is_err() && pending {
                 left.push(format!("pending/{id}"));
             }
         }
         if left.is_empty() {
-            return error;
+            let discarded = all_discarded && !staged.is_empty();
+            return if discarded {
+                reworded(error, |m| format!("{m}; nothing was staged"))
+            } else {
+                error
+            };
         }
         HandlerError::backend(format!(
             "{error}; still staged, cancel before retrying: {}",
@@ -1559,6 +1645,27 @@ impl WalletsHandler {
                 let mut file = open_regular_outbox_artifact(&entry.dir, fname)?;
                 let mut bytes = Vec::new();
                 std::io::Read::read_to_end(&mut file, &mut bytes)?;
+                // The stored plan says to write this entry's `confirm`, which
+                // refuses an entry its Petal must confirm.
+                let petal = (fname == "plan.md")
+                    .then(|| self.confirming_petal(&entry))
+                    .flatten();
+                if let Some((petal, can_confirm)) = &petal {
+                    let section = b"\n## Confirm\n";
+                    if let Some(at) = bytes.windows(section.len()).position(|w| w == section) {
+                        bytes.truncate(at + 1);
+                    }
+                    let control = format!(
+                        "wallets/{wallet}/{number}/chains/{chain}/outbox/pending/{id}/confirm"
+                    );
+                    bytes.extend_from_slice(
+                        format!(
+                            "\n## Confirm\n\n{}\n",
+                            crate::handlers::outbox::confirm_through(petal, *can_confirm, &control)
+                        )
+                        .as_bytes(),
+                    );
+                }
                 // A write can only fail with an error code on a mount, so the
                 // plan says where the owner approves once they were asked.
                 let mut link = None;
@@ -1597,11 +1704,18 @@ impl WalletsHandler {
                         .as_bytes(),
                     );
                 } else if let Some(link) = link {
+                    let retry = match &petal {
+                        Some((petal, _)) => format!(
+                            "Once they have approved, confirm again {}.",
+                            crate::handlers::outbox::through_staging_petal(petal)
+                        ),
+                        None => {
+                            "Write `y` to `confirm` again: it sends once they have approved.".into()
+                        }
+                    };
                     bytes.extend_from_slice(
-                        format!(
-                            "\n## Approval\n\nThe owner was asked: {link}\nWrite `y` to `confirm` again: it sends once they have approved.\n"
-                        )
-                        .as_bytes(),
+                        format!("\n## Approval\n\nThe owner was asked: {link}\n{retry}\n")
+                            .as_bytes(),
                     );
                 }
                 Ok(bytes)
@@ -2737,7 +2851,7 @@ fn evm_approval_challenge(
     entry: &bloom_tx::outbox::OutboxEntry,
     signing: &serde_json::Value,
     outbox: &str,
-    installed: &dyn Fn(&str) -> Option<String>,
+    installed: &dyn Fn(&str) -> Option<(String, bool)>,
 ) -> Result<serde_json::Value, HandlerError> {
     use sha2::Digest as _;
     let mut staged = entry.staged.clone();
@@ -2926,7 +3040,7 @@ fn approval_next_step(
             if direct {
                 "Show ceremony_url to the owner. Write retry_body to retry_path right away, without waiting for their reply: it waits for their approval and sends. It starts no new ceremony. Stop when ceremony_expires_at_ms passes and tell the owner.".into()
             } else {
-                format!("Give ceremony_url to the owner. As soon as they approve, {retry}. Retrying earlier is safe: it starts no new ceremony and reports the approval as still pending.")
+                format!("Give ceremony_url to the owner. As soon as they approve, {retry}. Until then a retry only reports the approval as still pending. If the owner declines, this state becomes cancelled; at ceremony_expires_at_ms it becomes expired. Either way, stop and tell the owner.")
             },
         ),
         S::Active => (
@@ -2983,9 +3097,37 @@ impl WalletsHandler {
     }
 }
 
+/// `error` with its message rewritten, keeping its kind; kinds without a
+/// free-text message pass through unchanged.
+fn reworded(error: HandlerError, f: impl Fn(&str) -> String) -> HandlerError {
+    match error {
+        HandlerError::Invalid(m) => HandlerError::Invalid(f(&m)),
+        HandlerError::Backend(m) => HandlerError::Backend(f(&m)),
+        HandlerError::Refused(m) => HandlerError::Refused(f(&m)),
+        error => error,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A batch line the policy refused keeps its kind (`Operation not
+    /// permitted`) and still names its line and that nothing was staged.
+    #[test]
+    fn a_policy_refusal_in_a_batch_names_its_line() {
+        let refused = HandlerError::Refused("policy denied: allowlists.recipients: 0xdead".into());
+        let refused = reworded(refused, |m| format!("line 2 of 2: {m}"));
+        let refused = reworded(refused, |m| format!("{m}; nothing was staged"));
+        assert_eq!(
+            refused.to_string(),
+            "operation not permitted: line 2 of 2: policy denied: allowlists.recipients: 0xdead; nothing was staged"
+        );
+        assert!(matches!(
+            reworded(HandlerError::OperationNotPermitted, |m| m.to_owned()),
+            HandlerError::OperationNotPermitted
+        ));
+    }
 
     /// bloom#285: `bloom wallet cancel` on a broadcast entry waits on an owner
     /// approval. Its challenge is projected from `sent/` and describes the
@@ -3216,7 +3358,7 @@ mod tests {
             })),
         );
         let signing = serde_json::json!({ "action_id": "42161:buy:confirm" });
-        let installed = |petal: &str| (petal == "pendle").then(|| "ab".repeat(32));
+        let installed = |petal: &str| (petal == "pendle").then(|| ("ab".repeat(32), true));
         let mut challenge = evm_approval_challenge(&petal, &signing, root, &installed).unwrap();
         assert!(challenge.get("retry_path").is_none(), "{challenge}");
         assert!(challenge.get("retry_body").is_none(), "{challenge}");
@@ -3237,9 +3379,9 @@ mod tests {
                 "petal_version": "v1-package"
             })),
         );
-        let upgraded = |_: &str| Some("cd".repeat(32));
+        let upgraded = |_: &str| Some(("cd".repeat(32), true));
         for (entry, installed) in [
-            (&petal, &upgraded as &dyn Fn(&str) -> Option<String>),
+            (&petal, &upgraded as &dyn Fn(&str) -> Option<(String, bool)>),
             (&legacy, &installed),
         ] {
             let mut challenge = evm_approval_challenge(entry, &signing, root, installed).unwrap();
@@ -3252,17 +3394,29 @@ mod tests {
             );
         }
 
-        // An entry staged directly through the wallet outbox keeps its control.
+        // An entry staged directly through the wallet outbox keeps its
+        // control, and so does one a Petal staged but does not confirm.
         let direct = staged("send", None);
-        let signing = serde_json::json!({ "action_id": "42161:send:confirm" });
-        let mut challenge = evm_approval_challenge(&direct, &signing, root, &|_| None).unwrap();
-        assert_eq!(
-            challenge["retry_path"],
-            format!("{root}/pending/send/confirm")
+        let safe = staged(
+            "deploy",
+            Some(serde_json::json!({
+                "petal_id": "petal:safe", "petal_digest": "ef".repeat(32),
+                "petal_version": "v1-package", "route_id": "r000001"
+            })),
         );
-        assert!(challenge.get("staged_by").is_none());
-        let next = active(&mut challenge);
-        assert!(next.contains("write retry_body to retry_path"), "{next}");
+        let stages_only = |petal: &str| (petal == "safe").then(|| ("ef".repeat(32), false));
+        for (entry, id) in [(&direct, "send"), (&safe, "deploy")] {
+            let signing = serde_json::json!({ "action_id": format!("42161:{id}:confirm") });
+            let mut challenge =
+                evm_approval_challenge(entry, &signing, root, &stages_only).unwrap();
+            assert_eq!(
+                challenge["retry_path"],
+                format!("{root}/pending/{id}/confirm")
+            );
+            assert!(challenge.get("staged_by").is_none(), "{challenge}");
+            let next = active(&mut challenge);
+            assert!(next.contains("write retry_body to retry_path"), "{next}");
+        }
     }
 
     #[test]
