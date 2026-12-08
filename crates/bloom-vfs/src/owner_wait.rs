@@ -23,9 +23,8 @@ pub const APPROVAL_POLL: Duration = Duration::from_millis(500);
 /// Faster poll used only inside an opt-in `BLOOM_HEADLESS_APPROVAL_WAIT_MS` grace window.
 const GRACE_APPROVAL_POLL: Duration = Duration::from_millis(100);
 pub const BATCH_APPROVAL_POLL: Duration = Duration::from_secs(2);
-const PETAL_APPROVAL_POLL: Duration = Duration::from_millis(500);
-/// Cap for a deferred pre-broadcast balance snapshot so a slow RPC never
-/// stalls broadcast after approval arrives.
+/// Cap for a pre-broadcast balance snapshot so a slow RPC never stalls
+/// broadcast.
 const BEFORE_HOLDINGS_TIMEOUT: Duration = Duration::from_millis(500);
 /// A receipt read waits this many polls (5 s) for the transaction to be mined.
 pub const RECEIPT_POLLS: u32 = 10;
@@ -33,15 +32,27 @@ pub const RECEIPT_POLLS: u32 = 10;
 /// wait. With [`APPROVAL_WAIT`] it stays under a 60 s request timeout.
 pub const REPORT_WAIT: Duration = Duration::from_secs(8);
 
-/// Opt-in grace wait on first write for headless/out-of-band approvers
-/// (`BLOOM_HEADLESS_APPROVAL_WAIT_MS`). Defaults to zero so human callers
-/// receive the approval link immediately.
+/// Opt-in daemon-side grace wait on first write for headless/out-of-band
+/// approvers (`BLOOM_HEADLESS_APPROVAL_WAIT_MS`, integer milliseconds).
+/// Defaults to zero so human callers receive the approval link immediately.
 fn headless_approval_wait() -> Duration {
-    std::env::var("BLOOM_HEADLESS_APPROVAL_WAIT_MS")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .map(Duration::from_millis)
-        .unwrap_or(Duration::ZERO)
+    let Ok(raw) = std::env::var("BLOOM_HEADLESS_APPROVAL_WAIT_MS") else {
+        return Duration::ZERO;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Duration::ZERO;
+    }
+    match trimmed.parse::<u64>() {
+        Ok(ms) => Duration::from_millis(ms),
+        Err(_) => {
+            tracing::warn!(
+                value = %raw,
+                "ignoring invalid BLOOM_HEADLESS_APPROVAL_WAIT_MS; expected integer milliseconds"
+            );
+            Duration::ZERO
+        }
+    }
 }
 
 /// Outcome of polling an approval wait.
@@ -109,53 +120,11 @@ async fn write_or_sent(vfs: &Vfs, path: &VfsPath, bytes: &[u8]) -> Result<(), Wr
     }
 }
 
-/// Segments of `.../outbox/latest/confirm` (or `confirm.override`).
-fn latest_confirm_parts(path: &VfsPath) -> Option<(&str, &str, &str, &str)> {
-    match path.segments() {
-        [
-            root,
-            wallet,
-            account,
-            chains,
-            chain,
-            outbox,
-            latest,
-            control,
-        ] if root == "wallets"
-            && chains == "chains"
-            && outbox == "outbox"
-            && latest == "latest"
-            && matches!(control.as_str(), "confirm" | "confirm.override") =>
-        {
-            Some((wallet, account, chain, control))
-        }
-        _ => None,
-    }
-}
-
-/// Resolve `.../outbox/latest/confirm` to its concrete `.../outbox/pending/<id>/confirm`
-/// target so waiting, approval links, batching, and receipt reporting stay pinned to
-/// that entry even if another entry is staged mid-wait.
-async fn resolve_latest_confirm(vfs: &Vfs, path: &VfsPath) -> Option<VfsPath> {
-    let (wallet, account, chain, control) = latest_confirm_parts(path)?;
-    let link_path = VfsPath::parse(&format!(
-        "/wallets/{wallet}/{account}/chains/{chain}/outbox/latest"
-    ))
-    .ok()?;
-    let target = vfs.lookup(&link_path).await.ok()?.link_target?;
-    let id = target.strip_prefix("pending/")?;
-    VfsPath::parse(&format!(
-        "/wallets/{wallet}/{account}/chains/{chain}/outbox/pending/{id}/{control}"
-    ))
-    .ok()
-}
-
 /// Whether a write to `path` is one [`write`] may wait for the owner on.
 pub fn may_wait(path: &VfsPath) -> bool {
     matches!(path.segments(), [root, _, leaf] if root == "wallets" && leaf == "policy.json")
         || matches!(path.segments(), [root, _, _, leaf] if root == "wallets" && leaf == "confirm-batch")
         || confirm_challenge_path(path).is_some()
-        || latest_confirm_parts(path).is_some()
 }
 
 /// What a successful [`write`] reports to a caller that can show text.
@@ -224,8 +193,6 @@ async fn write_with_grace(
         write_batch_confirm(vfs, path, bytes, wait, cancelled).await?;
         return Ok(Written::Done);
     }
-    let resolved_latest = resolve_latest_confirm(vfs, path).await;
-    let path = resolved_latest.as_ref().unwrap_or(path);
     let Some(challenge) = confirm_challenge_path(path) else {
         // `new.tx` only stages: answer with what will be signed and the
         // next step, or the caller searches `latest/` for a link.
@@ -285,24 +252,33 @@ async fn write_with_grace(
                 let grace = grace_limit.min(wait);
                 if report
                     && !grace.is_zero()
-                    && url.is_some()
+                    && !id.is_empty()
                     && let Some(chain) = chain
                 {
-                    let mut before = None;
+                    let before = holdings_before(vfs, path, chain).await;
                     let outcome = await_staged_grace(
                         vfs,
-                        path,
                         &challenge,
                         challenge_doc.as_ref(),
                         &outbox,
                         &id,
                         &entries,
-                        chain,
                         grace,
                         cancelled,
-                        &mut before,
                     )
-                    .await?;
+                    .await
+                    .map_err(|err| {
+                        let suffix = format!(
+                            " (staged {}; path {outbox}/pending/{id}; check {outbox}/sent/ and {outbox}/pending/ before retrying — it may already be signed or sent)",
+                            entries.join(", ")
+                        );
+                        match err {
+                            WriteError::Handler(e) => {
+                                WriteError::Handler(HandlerError::backend(format!("{e}{suffix}")))
+                            }
+                            WriteError::Approval(m) => WriteError::Approval(format!("{m}{suffix}")),
+                        }
+                    })?;
                     if matches!(outcome, AwaitOutcome::Sent) {
                         let report_text = sent_report(
                             vfs,
@@ -381,18 +357,14 @@ async fn write_with_grace(
         Some((_, _, entries)) => entries.clone(),
         None => vec![batch_ref.clone()],
     };
-    let (waiting_for, challenge_awaiting) = approval_state(vfs, &challenge).await;
+    let waiting_for = approval_id(vfs, &challenge).await;
     let reports = report && matches!(bytes.trim_ascii(), b"y" | b"override");
     let chain = batch_ref.split_once(':').map_or("", |(chain, _)| chain);
-    // Only snapshot balances before the first write when the write may
-    // broadcast immediately; while awaiting approval, take the snapshot
-    // right before the post-approval broadcast instead.
-    let mut before =
-        if reports && !chain.is_empty() && (seen_batch.is_some() || !challenge_awaiting) {
-            holdings(vfs, path, chain).await
-        } else {
-            None
-        };
+    let before = if reports && !chain.is_empty() {
+        holdings_before(vfs, path, chain).await
+    } else {
+        None
+    };
     let outcome = match vfs.write(path, bytes).await {
         // An entry asked for as part of a batch waits as its batch does,
         // retrying exactly that batch's entries: a batch another writer
@@ -404,15 +376,14 @@ async fn write_with_grace(
                 Some((_, _, entries)) if entries.contains(&batch_ref) => {
                     let seen = seen_batch.map(|(action, ..)| action);
                     let named = entries.join(" ");
-                    let snap = (reports && !chain.is_empty()).then_some((path, chain, &mut before));
                     await_batch(
                         vfs,
                         &batch_path,
                         named.as_bytes(),
                         seen,
                         wait,
+                        BATCH_APPROVAL_POLL,
                         cancelled,
-                        snap,
                     )
                     .await?
                 }
@@ -420,7 +391,6 @@ async fn write_with_grace(
             }
         }
         Err(denied @ (HandlerError::PermissionDenied | HandlerError::ApprovalPending(_))) => {
-            let snap = (reports && !chain.is_empty()).then_some((chain, &mut before));
             await_approval(
                 vfs,
                 path,
@@ -431,7 +401,6 @@ async fn write_with_grace(
                 wait,
                 APPROVAL_POLL,
                 cancelled,
-                snap,
             )
             .await?
         }
@@ -440,12 +409,7 @@ async fn write_with_grace(
             AwaitOutcome::Sent
         }
     };
-    if let AwaitOutcome::StillPending(mut message) = outcome {
-        if resolved_latest.is_some()
-            && let Some((_, id)) = batch_ref.split_once(':')
-        {
-            message = format!("Entry {id}: {message}");
-        }
+    if let AwaitOutcome::StillPending(message) = outcome {
         return Err(WriteError::Approval(message));
     }
     if !reports {
@@ -628,7 +592,7 @@ async fn petal_write_refused(
         }
         (grace, GRACE_APPROVAL_POLL)
     } else {
-        (deadline, PETAL_APPROVAL_POLL)
+        (deadline, BATCH_APPROVAL_POLL)
     };
     // A read that fails mid-wait (Broker busy, say) keeps waiting.
     while !approval.as_ref().is_some_and(PetalApproval::approved) {
@@ -845,8 +809,17 @@ async fn sent_report(
         } else {
             ""
         };
+        let note = if after.incomplete {
+            " (some tokens could not be read)"
+        } else {
+            ""
+        };
         if !changed.is_empty() {
-            lines.push(format!("{chain} balances now{label}: {changed}"));
+            lines.push(format!("{chain} balances now{label}: {changed}{note}"));
+        } else if after.incomplete {
+            lines.push(format!(
+                "{chain} balances now: some tokens could not be read"
+            ));
         }
     }
     Some(lines.join("\n"))
@@ -966,7 +939,17 @@ async fn write_batch_confirm(
         result => return Ok(result?),
     }
     let waiting_for = awaited.map(|(action, ..)| action);
-    match await_batch(vfs, path, &named, waiting_for, wait, cancelled, None).await? {
+    match await_batch(
+        vfs,
+        path,
+        &named,
+        waiting_for,
+        wait,
+        BATCH_APPROVAL_POLL,
+        cancelled,
+    )
+    .await?
+    {
         AwaitOutcome::Sent => Ok(()),
         AwaitOutcome::StillPending(message) => Err(WriteError::Approval(message)),
     }
@@ -987,16 +970,13 @@ async fn holdings_before(vfs: &Vfs, path: &VfsPath, chain: &str) -> Option<Holdi
 #[allow(clippy::too_many_arguments)]
 async fn await_staged_grace(
     vfs: &Vfs,
-    path: &VfsPath,
     challenge: &str,
     challenge_doc: Option<&Value>,
     outbox: &str,
     id: &str,
     entries: &[String],
-    chain: &str,
     grace: Duration,
     cancelled: Cancelled<'_>,
-    before: &mut Option<HoldingsSnapshot>,
 ) -> Result<AwaitOutcome, WriteError> {
     if challenge.ends_with("/confirm-batch")
         && let Ok(batch_path) = VfsPath::parse(&format!("/{challenge}"))
@@ -1011,8 +991,8 @@ async fn await_staged_grace(
             named.as_bytes(),
             action,
             grace,
+            GRACE_APPROVAL_POLL,
             cancelled,
-            Some((path, chain, before)),
         )
         .await;
     }
@@ -1032,7 +1012,6 @@ async fn await_staged_grace(
             grace,
             GRACE_APPROVAL_POLL,
             cancelled,
-            Some((chain, before)),
         )
         .await;
     }
@@ -1042,35 +1021,28 @@ async fn await_staged_grace(
 /// After a batch write was denied for approval: when the caller already
 /// saw that approval (`waiting_for`), repeat `bytes` until the owner
 /// approves; otherwise return `StillPending`.
-#[allow(clippy::too_many_arguments)]
 async fn await_batch(
     vfs: &Vfs,
     path: &VfsPath,
     bytes: &[u8],
     waiting_for: Option<String>,
     wait: Duration,
+    poll: Duration,
     cancelled: Cancelled<'_>,
-    mut before: Option<(&VfsPath, &str, &mut Option<HoldingsSnapshot>)>,
 ) -> Result<AwaitOutcome, WriteError> {
     let deadline = tokio::time::Instant::now() + wait;
     loop {
+        let now = tokio::time::Instant::now();
         let (action, url, _) = awaited_batch(vfs, path).await.unwrap_or_default();
-        if waiting_for.as_deref() != Some(action.as_str())
-            || cancelled()
-            || tokio::time::Instant::now() >= deadline
-        {
+        if waiting_for.as_deref() != Some(action.as_str()) || cancelled() || now >= deadline {
             return Ok(AwaitOutcome::StillPending(format!(
                 "permission denied: owner approval required: {url} . Write y to confirm-batch: it waits for their approval, then sends."
             )));
         }
-        if let Some((report_path, chain, slot)) = before.as_mut()
-            && slot.is_none()
-        {
-            **slot = holdings_before(vfs, report_path, chain).await;
-        }
-        // Each attempt is an audited request, so poll less often than a
-        // single confirm does.
-        tokio::time::sleep(BATCH_APPROVAL_POLL).await;
+        // Each attempt is an audited request, so normal waits poll less often
+        // than a single confirm does; grace waits stay within `deadline`.
+        let step = poll.min(deadline.saturating_duration_since(now));
+        tokio::time::sleep(step).await;
         match vfs.write(path, bytes).await {
             Err(HandlerError::ApprovalPending(_)) => {}
             result => {
@@ -1081,18 +1053,11 @@ async fn await_batch(
     }
 }
 
-/// The current challenge's `approval_id` and whether its state is explicitly
-/// awaiting the owner (not yet active).
-async fn approval_state(vfs: &Vfs, challenge_path: &VfsPath) -> (Option<String>, bool) {
-    let Ok(raw) = vfs.read(challenge_path).await else {
-        return (None, false);
-    };
-    let Ok(challenge) = serde_json::from_slice::<Value>(&raw) else {
-        return (None, false);
-    };
-    let id = challenge["approval_id"].as_str().map(str::to_owned);
-    let awaiting = challenge["state"].as_str() == Some("awaiting_ceremony");
-    (id, awaiting)
+/// The current challenge's `approval_id`, if readable.
+async fn approval_id(vfs: &Vfs, challenge_path: &VfsPath) -> Option<String> {
+    let raw = vfs.read(challenge_path).await.ok()?;
+    let challenge = serde_json::from_slice::<Value>(&raw).ok()?;
+    challenge["approval_id"].as_str().map(str::to_owned)
 }
 
 /// A confirm denied for owner approval returns `StillPending` with the
@@ -1114,7 +1079,6 @@ async fn await_approval(
     wait: Duration,
     poll: Duration,
     cancelled: Cancelled<'_>,
-    mut before: Option<(&str, &mut Option<HoldingsSnapshot>)>,
 ) -> Result<AwaitOutcome, WriteError> {
     let deadline = tokio::time::Instant::now() + wait;
     let challenge_file = challenge_path.to_string_path();
@@ -1159,12 +1123,6 @@ async fn await_approval(
             }
             "active" => {
                 retried_active = true;
-                // Snapshot balances with a short cap if not already captured during the wait.
-                if let Some((chain, slot)) = before.as_mut()
-                    && slot.is_none()
-                {
-                    **slot = holdings_before(vfs, path, chain).await;
-                }
                 match vfs.write(path, bytes).await {
                     Err(HandlerError::PermissionDenied | HandlerError::ApprovalPending(_)) => {
                         continue;
@@ -1215,13 +1173,6 @@ async fn await_approval(
             return Ok(AwaitOutcome::StillPending(format!(
                 "permission denied: owner approval required: {link} . Write confirm again: it waits for their approval, then sends."
             )));
-        }
-        // Take the pre-broadcast snapshot while waiting for the owner, so
-        // broadcast runs immediately once approval arrives.
-        if let Some((chain, slot)) = before.as_mut()
-            && slot.is_none()
-        {
-            **slot = holdings_before(vfs, path, chain).await;
         }
         first = false;
         tokio::time::sleep(poll).await;
@@ -1742,7 +1693,7 @@ mod tests {
                 else {
                     panic!("an unapproved Petal write must return an approval error");
                 };
-                assert!(started.elapsed() < PETAL_APPROVAL_POLL, "{message}");
+                assert!(started.elapsed() < BATCH_APPROVAL_POLL, "{message}");
                 assert!(message.contains(says), "{message}");
                 message
             }
@@ -2152,11 +2103,18 @@ mod tests {
         )
         .await;
         assert!(
-            matches!(err, Err(WriteError::Handler(HandlerError::Backend(ref m))) if m == "broadcast failed"),
-            "expected broadcast failure, got {err:?}"
+            matches!(
+                err,
+                Err(WriteError::Handler(HandlerError::Backend(ref m)))
+                    if m.contains("broadcast failed")
+                        && m.contains("base:tx-1")
+                        && m.contains("outbox/pending/tx-1")
+                        && m.contains("may already be signed")
+            ),
+            "expected broadcast failure naming staged entry, got {err:?}"
         );
 
-        // Declined within grace: must return Approval error naming declined, not ApprovalPending.
+        // Declined within grace: must return Approval error naming declined and staged entry.
         let vfs = Vfs::builder()
             .mount(
                 "wallets",
@@ -2177,87 +2135,64 @@ mod tests {
         )
         .await;
         assert!(
-            matches!(err, Err(WriteError::Approval(ref m)) if m.contains("declined")),
-            "expected declined error, got {err:?}"
+            matches!(
+                err,
+                Err(WriteError::Approval(ref m))
+                    if m.contains("declined")
+                        && m.contains("base:tx-1")
+                        && m.contains("outbox/pending/tx-1")
+                        && m.contains("may already be signed")
+            ),
+            "expected declined error naming staged entry, got {err:?}"
         );
     }
 
-    /// A `latest/confirm` denial names the resolved pending entry id so the
-    /// caller knows which entry was targeted, and an `unknown` challenge state
-    /// still snapshots balances before broadcast.
+    /// `latest/confirm` is not resolved inside `owner_wait` (IPC follows the
+    /// link once so a mid-wait failure never redirects to another entry), and
+    /// an incomplete post-send holdings snapshot notes unread tokens.
     #[tokio::test]
-    async fn latest_confirm_names_resolved_entry_and_unknown_state_keeps_deltas() {
-        struct LatestOutbox {
-            state: &'static str,
-            confirm_ok: bool,
+    async fn latest_confirm_not_resolved_in_owner_wait_and_incomplete_balances_noted() {
+        let latest = VfsPath::parse("/wallets/w/0/chains/base/outbox/latest/confirm").unwrap();
+        assert!(!may_wait(&latest));
+
+        struct PartialHoldingsOutbox {
             reads: AtomicUsize,
         }
         #[async_trait::async_trait]
-        impl Handler for LatestOutbox {
+        impl Handler for PartialHoldingsOutbox {
             async fn lookup(&self, p: &VfsPath) -> Result<Entry, HandlerError> {
-                match p.to_string_path().as_str() {
-                    "/w/0/chains/base/outbox/latest" => {
-                        Ok(Entry::symlink("latest", "pending/tx-7"))
-                    }
-                    _ => Ok(Entry::file(p.segments().last().unwrap())),
-                }
+                Ok(Entry::file(p.segments().last().unwrap()))
             }
             async fn read(&self, p: &VfsPath) -> Result<Vec<u8>, HandlerError> {
                 match p.to_string_path().as_str() {
-                    "/w/0/chains/base/outbox/pending/tx-7/approval_challenge.json" => Ok(format!(
-                        r#"{{"approval_id":"ap-7","state":"{}","ceremony_url":"http://localhost/c/7"}}"#,
-                        self.state
-                    )
-                    .into_bytes()),
+                    "/w/0/chains/base/outbox/pending/tx-7/approval_challenge.json" => Ok(
+                        br#"{"approval_id":"ap-7","state":"unknown","ceremony_url":"http://localhost/c/7"}"#
+                            .to_vec(),
+                    ),
                     "/w/0/chains/base/outbox/sent/tx-7/receipt.json" => {
                         Ok(br#"{"status":"0x1"}"#.to_vec())
                     }
                     "/w/0/chains/base/holdings.json" => {
                         let n = self.reads.fetch_add(1, Ordering::SeqCst);
-                        let raw = if n == 0 { "2000000" } else { "1000000" };
-                        let disp = if n == 0 { "2 USDC" } else { "1 USDC" };
-                        Ok(format!(
-                            r#"{{"holdings":[{{"chain":"base","asset":"erc20","address":"0xA","symbol":"USDC","decimals":6,"raw":"{raw}","display":"{disp}"}}],"errors":{{}}}}"#
-                        )
-                        .into_bytes())
+                        if n == 0 {
+                            Ok(br#"{"holdings":[{"chain":"base","asset":"erc20","address":"0xA","symbol":"USDC","decimals":6,"raw":"2000000","display":"2 USDC"}],"errors":{}}"#.to_vec())
+                        } else {
+                            Ok(br#"{"holdings":[{"chain":"base","asset":"erc20","address":"0xA","symbol":"USDC","decimals":6,"raw":"1000000","display":"1 USDC"}],"errors":{"WETH":"timeout"}}"#.to_vec())
+                        }
                     }
                     other => Err(HandlerError::not_found(other)),
                 }
             }
             async fn write(&self, _p: &VfsPath, _data: &[u8]) -> Result<(), HandlerError> {
-                if self.confirm_ok {
-                    Ok(())
-                } else {
-                    Err(HandlerError::PermissionDenied)
-                }
+                Ok(())
             }
         }
 
-        let path = VfsPath::parse("/wallets/w/0/chains/base/outbox/latest/confirm").unwrap();
+        let path = VfsPath::parse("/wallets/w/0/chains/base/outbox/pending/tx-7/confirm").unwrap();
         let vfs = Vfs::builder()
             .mount(
                 "wallets",
-                Arc::new(LatestOutbox {
-                    state: "awaiting_ceremony",
-                    confirm_ok: false,
-                    reads: AtomicUsize::new(0),
-                }),
-            )
-            .build();
-        let Err(WriteError::Approval(msg)) =
-            write(&vfs, &path, b"y", Duration::ZERO, &|| false, true).await
-        else {
-            panic!("expected approval pending error");
-        };
-        assert!(msg.starts_with("Entry tx-7: "), "{msg}");
-
-        // Unknown challenge state: first write succeeds and still reports balance delta.
-        let vfs = Vfs::builder()
-            .mount(
-                "wallets",
-                Arc::new(LatestOutbox {
-                    state: "unknown",
-                    confirm_ok: true,
+                Arc::new(PartialHoldingsOutbox {
                     reads: AtomicUsize::new(0),
                 }),
             )
@@ -2269,5 +2204,9 @@ mod tests {
         };
         assert!(report.contains("tx-7:"), "{report}");
         assert!(report.contains("1 USDC (-1)"), "{report}");
+        assert!(
+            report.contains("(some tokens could not be read)"),
+            "{report}"
+        );
     }
 }

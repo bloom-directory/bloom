@@ -6175,10 +6175,7 @@ async fn render_installed_petals(petal_router: &dyn Handler) -> String {
         return String::new();
     }
     let formatted: Vec<String> = names.into_iter().map(|n| format!("`{n}`")).collect();
-    format!(
-        "\n## Petals\n\n- Installed: {} (read `petals/<name>/README.md`)\n",
-        formatted.join(", ")
-    )
+    format!("\n## Petals\n\n- Installed: {}\n", formatted.join(", "))
 }
 
 /// Child directories of `wallets/<path>`. A missing path has none; any other
