@@ -48,6 +48,8 @@ pub struct Browser {
     revoked: AtomicBool,
     unusable: AtomicBool,
     private_traveler_used: AtomicBool,
+    /// True once a signed-in session or cookies from a private take-over were kept.
+    may_charge: AtomicBool,
     /// Document numbers Bloom typed on the agent's page. Every reply to the
     /// agent has them replaced, until Checkout stops.
     hidden: std::sync::Mutex<Vec<zeroize::Zeroizing<String>>>,
@@ -211,6 +213,7 @@ impl Browser {
             revoked: AtomicBool::new(false),
             unusable: AtomicBool::new(false),
             private_traveler_used: AtomicBool::new(false),
+            may_charge: AtomicBool::new(false),
             hidden: Default::default(),
         }))
     }
@@ -474,7 +477,14 @@ impl Browser {
         let world = binding.world;
         let expression = format!(
             "({})({index},{},{})",
-            crate::scripts::prepare(include_str!("act.js")),
+            crate::scripts::prepare(include_str!("act.js")).replace(
+                "BLOOM_MAY_CHARGE",
+                if self.may_charge.load(Ordering::SeqCst) {
+                    "true"
+                } else {
+                    "false"
+                }
+            ),
             serde_json::to_string(kind)?,
             serde_json::to_string(value)?
         );
@@ -718,12 +728,16 @@ impl Browser {
         if self.has_private_traveler_data() {
             bail!("Saved traveler details were used here; this session cannot be kept");
         }
+        self.may_charge.store(true, Ordering::SeqCst);
         self.reset_shopping(true).await.inspect_err(|_| {
             self.unusable.store(true, Ordering::SeqCst);
         })
     }
 
     async fn reset_shopping(&self, keep_session: bool) -> Result<()> {
+        if !keep_session {
+            self.may_charge.store(false, Ordering::SeqCst);
+        }
         let mut tab = self.tab.lock().await;
         // A headed browser quits when its last window closes, so open the
         // replacement page before closing the private ones.

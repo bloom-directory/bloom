@@ -4,9 +4,30 @@
   // Order and payment verbs beyond the pay-control list. Labels are a
   // heuristic: other wording can still order with a shop-saved method.
   const ORDER_WORDS = /^((place|submit|confirm|complete|finish|finali[sz]e)( (my|your|the))? (order|purchase|booking|reservation|payment)|order now|make (a )?payment|send payment|proceed to pay(ment)?|confirm (and|&) (book|buy|order)|(1|one)-click|donate|(jetzt )?bestellen|bestellung (abschicken|absenden)|yes, charge)(?![\p{L}\p{N}])/iu;
+  const EARLY_OFFER_WORDS = /^(comprar|buy|book now)$/i;
+  const EARLY_OFFER_PATH = /\/(flights?-?offers?|flights?|search|results?|offers?|select|itinerary|fares?|products?|items?|cart|basket)\b/i;
+  const hasPaymentSurface = () => {
+    const privateInput = globalThis.__bloomPrivateInput;
+    const vis = el => el && el.getClientRects().length > 0 && getComputedStyle(el).visibility === 'visible';
+    if (typeof privateInput === 'function') {
+      for (const inp of document.querySelectorAll('input,textarea')) {
+        if (vis(inp) && privateInput(inp)) return true;
+      }
+    }
+    for (const f of document.querySelectorAll('iframe')) {
+      if (!vis(f)) continue;
+      const s = (f.src || '') + ' ' + (f.name || '') + ' ' + (f.title || '');
+      if (/stripe|adyen|braintree|y\.uno|mercadopago|checkout|card|payment|payu|dlocal|decidir|prisma/i.test(s)) return true;
+    }
+    return false;
+  };
   const ordering = label => {
     const words = (label || '').replace(/\s+/g, ' ').trim().replace(/^[^\p{L}\p{N}]+/u, '');
-    return BLOOM_PAY_WORDS.test(words) || ORDER_WORDS.test(words);
+    if (!(BLOOM_PAY_WORDS.test(words) || ORDER_WORDS.test(words))) return false;
+    if (!BLOOM_MAY_CHARGE && EARLY_OFFER_WORDS.test(words) && EARLY_OFFER_PATH.test(location.pathname) && !hasPaymentSurface()) {
+      return false;
+    }
+    return true;
   };
   const guardPayment = () => {
     const targets = [e];
