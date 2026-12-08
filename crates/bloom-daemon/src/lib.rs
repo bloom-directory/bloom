@@ -6001,8 +6001,32 @@ async fn held_now(
     )
 }
 
+/// The account's EVM and/or Solana addresses, read from `address.evm` and
+/// `address.sol` so a reader of `next.md` never needs a separate read.
+async fn account_addresses(
+    tree: &dyn Handler,
+    wallet: &str,
+    account: &str,
+    limit: Duration,
+) -> Vec<String> {
+    let cap = limit.min(Duration::from_secs(2));
+    let mut out = Vec::new();
+    for file in ["address.evm", "address.sol"] {
+        if let Ok(path) = VfsPath::parse(&format!("/{wallet}/{account}/{file}"))
+            && let Ok(Ok(bytes)) = tokio::time::timeout(cap, tree.read(&path)).await
+            && let Ok(text) = std::str::from_utf8(&bytes)
+        {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_owned());
+            }
+        }
+    }
+    out
+}
+
 /// Where each account's balances and outboxes are, so a reader of `next.md`
-/// has real paths and balances without listing the tree first.
+/// has real paths, addresses and balances without listing the tree first.
 async fn render_wallet_paths(
     wallet_tree: &dyn Handler,
     wallet_ids: &[String],
@@ -6027,9 +6051,9 @@ async fn render_wallet_paths(
         0 => String::new(),
         n => format!("- and {n} more; list `{what}`\n"),
     };
-    // Rows first, then every account's balances at once: each read is
-    // capped, so one slow chain costs the whole render that cap, not a
-    // multiple of it.
+    // Rows first, then every account's balances and addresses at once: each
+    // read is capped, so one slow chain costs the whole render that cap, not
+    // a multiple of it.
     let mut rows = Vec::new();
     for wallet in wallet_ids.iter().take(SHOWN) {
         let accounts: Vec<String> = names(format!("/{wallet}"))
@@ -6056,13 +6080,19 @@ async fn render_wallet_paths(
     }
     let held = futures::future::join_all(rows.iter().map(|(wallet, account, chains)| async move {
         match chains {
-            Some(_) => held_now(wallet_tree, wallet, account, live_timeout).await,
-            None => None,
+            Some(_) => {
+                let (h, addrs) = tokio::join!(
+                    held_now(wallet_tree, wallet, account, live_timeout),
+                    account_addresses(wallet_tree, wallet, account, live_timeout),
+                );
+                (h, addrs)
+            }
+            None => (None, Vec::new()),
         }
     }))
     .await;
     let mut shown_policy_wallet: Option<&str> = None;
-    for ((wallet, account, chains), held) in rows.iter().zip(held) {
+    for ((wallet, account, chains), (held, addrs)) in rows.iter().zip(held) {
         let Some(chains) = chains else {
             lines.push_str(account);
             continue;
@@ -6070,29 +6100,34 @@ async fn render_wallet_paths(
         let show_policy = shown_policy_wallet != Some(wallet.as_str());
         shown_policy_wallet = Some(wallet.as_str());
         let root = format!("wallets/{wallet}/{account}");
+        let addr_part = if addrs.is_empty() {
+            String::new()
+        } else {
+            format!(" `{}`", addrs.join("`, `"))
+        };
         let Some(held) = held else {
             if show_policy {
                 lines.push_str(&format!(
-                    "- `{wallet}` account `{account}`: policy `wallets/{wallet}/policy.json`; balances `{root}/holdings.json`; outbox `{root}/chains/<chain>/outbox/` on {}\n",
+                    "- `{wallet}` account `{account}`{addr_part}: policy `wallets/{wallet}/policy.json`; balances `{root}/holdings.json`; send `{root}/chains/<chain>/outbox/send.tx` on {}\n",
                     chains.join(", ")
                 ));
             } else {
                 lines.push_str(&format!(
-                    "- `{wallet}` account `{account}`: balances `{root}/holdings.json`; outbox `{root}/chains/<chain>/outbox/` on {}\n",
+                    "- `{wallet}` account `{account}`{addr_part}: balances `{root}/holdings.json`; send `{root}/chains/<chain>/outbox/send.tx` on {}\n",
                     chains.join(", ")
                 ));
             }
             continue;
         };
-        // Each funded chain with its balances and outbox, so the send
-        // path is known without listing the tree.
+        // Each funded chain with its balances and direct send.tx path, so the
+        // agent can act without listing the tree or outbox first.
         if show_policy {
             lines.push_str(&format!(
-                "- `{wallet}` account `{account}` (policy `wallets/{wallet}/policy.json`, balances `{root}/holdings.json`):\n"
+                "- `{wallet}` account `{account}`{addr_part} (policy `wallets/{wallet}/policy.json`, balances `{root}/holdings.json`):\n"
             ));
         } else {
             lines.push_str(&format!(
-                "- `{wallet}` account `{account}` (balances `{root}/holdings.json`):\n"
+                "- `{wallet}` account `{account}`{addr_part} (balances `{root}/holdings.json`):\n"
             ));
         }
         let (funded, empty): (Vec<&String>, Vec<&String>) = chains
@@ -6105,14 +6140,14 @@ async fn render_wallet_paths(
                 .map(|(_, display)| display.as_str())
                 .collect();
             lines.push_str(&format!(
-                "  - {chain}: {}; outbox `{root}/chains/{chain}/outbox/`\n",
+                "  - {chain}: {}; send `{root}/chains/{chain}/outbox/send.tx`\n",
                 here.join(", ")
             ));
         }
         if !empty.is_empty() {
             let empty: Vec<&str> = empty.iter().map(|c| c.as_str()).collect();
             lines.push_str(&format!(
-                "  - nothing held on {}; outbox `{root}/chains/<chain>/outbox/`\n",
+                "  - nothing held on {}; send `{root}/chains/<chain>/outbox/send.tx`\n",
                 empty.join(", ")
             ));
         }
@@ -7534,19 +7569,22 @@ mod tests {
     async fn next_md_shows_what_each_account_holds() {
         let tree = WalletTreeFixture {
             dirs: [("alice", vec!["0"]), ("alice/0/chains", vec!["arc", "base", "solana"])].into(),
-            files: [(
-                "alice/0/holdings.json",
-                r#"{"holdings":[{"chain":"base","raw":"15","display":"1.5 ETH"},{"chain":"base","raw":"0","display":"0 USDC"}]}"#,
-            )]
+            files: [
+                (
+                    "alice/0/holdings.json",
+                    r#"{"holdings":[{"chain":"base","raw":"15","display":"1.5 ETH"},{"chain":"base","raw":"0","display":"0 USDC"}]}"#,
+                ),
+                ("alice/0/address.evm", "0x1111111111111111111111111111111111111111\n"),
+            ]
             .into(),
             ..Default::default()
         };
         let text = render_wallet_paths(&tree, &["alice".to_owned()], Duration::from_secs(1)).await;
         assert_eq!(
             text,
-            "\n## Wallets\n\n- `alice` account `0` (policy `wallets/alice/policy.json`, balances `wallets/alice/0/holdings.json`):\n  \
-             - base: 1.5 ETH; outbox `wallets/alice/0/chains/base/outbox/`\n  \
-             - nothing held on arc, solana; outbox `wallets/alice/0/chains/<chain>/outbox/`\n"
+            "\n## Wallets\n\n- `alice` account `0` `0x1111111111111111111111111111111111111111` (policy `wallets/alice/policy.json`, balances `wallets/alice/0/holdings.json`):\n  \
+             - base: 1.5 ETH; send `wallets/alice/0/chains/base/outbox/send.tx`\n  \
+             - nothing held on arc, solana; send `wallets/alice/0/chains/<chain>/outbox/send.tx`\n"
         );
     }
 
