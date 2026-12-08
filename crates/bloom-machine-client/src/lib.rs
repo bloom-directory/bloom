@@ -1166,6 +1166,7 @@ impl MachineBrokerClient {
             .activation_mode
             .clone()
             .unwrap_or_else(|| default_activation_mode(&key_ref));
+        let system_use_claim_digest = Some(jcs_digest(&request.system_use_claim)?);
         let claim_assurance_digest = Some(jcs_digest(&request.system_use_claim.claim_assurance)?);
 
         if let Some(approval_id) = request.approval_id {
@@ -1176,7 +1177,7 @@ impl MachineBrokerClient {
                 crypto_suite: request.crypto_suite,
                 ordered_payload_digests: ordered_payload_digests.clone(),
                 ordered_hashes: ordered_hashes.clone(),
-                petal_use_claim_digest: None,
+                petal_use_claim_digest: system_use_claim_digest,
                 claim_assurance_digest,
                 policy_version: wallet.policy_version,
                 policy_digest: wallet.policy_digest,

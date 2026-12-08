@@ -265,5 +265,21 @@ fn deterministic_nonce(
     h.update([0u8]);
     h.update(evidence_bytes);
     h.update(attempt_bytes);
-    RequestNonce::new(hex::encode(h.finalize())).expect("64-hex sha256 is a valid RequestNonce")
+    let digest = hex::encode(h.finalize());
+    RequestNonce::new(&digest[..32]).expect("32-hex sha256 prefix is a valid RequestNonce")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deterministic_ids_and_nonces_are_valid_wire_types() {
+        let op = deterministic_op_id(b"op:", b"btc-1", b"ev", &0u64.to_be_bytes());
+        assert_eq!(op.as_str().len(), 64);
+        let nonce = deterministic_nonce(b"nonce:", b"btc-1", b"ev", &0u64.to_be_bytes());
+        assert_eq!(nonce.as_str().len(), 32);
+        let nonce2 = deterministic_nonce(b"nonce:", b"btc-2", b"ev", &0u64.to_be_bytes());
+        assert_ne!(nonce.as_str(), nonce2.as_str());
+    }
 }
