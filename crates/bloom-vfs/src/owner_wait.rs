@@ -178,12 +178,23 @@ async fn sent_elsewhere(vfs: &Vfs, confirm: &VfsPath) -> bool {
     }
 }
 
+/// Whether a confirm write error means the entry had already moved out of
+/// `pending/` to `sent/` (as opposed to a signing, simulation, or broadcast
+/// failure after moving to `sent/`).
+fn is_already_sent_error(error: &HandlerError) -> bool {
+    match error {
+        HandlerError::NotFound(_) => true,
+        HandlerError::Backend(msg) => msg.contains("is in 'sent', not 'pending'"),
+        _ => false,
+    }
+}
+
 /// Repeat the confirm; an entry that moved to `sent/` meanwhile (no longer in
 /// `pending/`) is the send. Other errors (such as a failed simulation after
 /// Solana moved the entry to `sent/`) must be returned to the caller.
 async fn write_or_sent(vfs: &Vfs, path: &VfsPath, bytes: &[u8]) -> Result<(), HandlerError> {
     match vfs.write(path, bytes).await {
-        Err(HandlerError::NotFound(_)) if sent_elsewhere(vfs, path).await => Ok(()),
+        Err(ref error) if is_already_sent_error(error) && sent_elsewhere(vfs, path).await => Ok(()),
         result => result,
     }
 }
@@ -1055,10 +1066,7 @@ async fn await_approval(
             )));
         }
         let mut new_approval = challenge["approval_id"].as_str() != waiting_for.as_deref();
-        if new_approval
-            && !browser_opened
-            && !url.is_empty()
-            && try_open_browser(opener, url).await
+        if new_approval && !browser_opened && !url.is_empty() && try_open_browser(opener, url).await
         {
             browser_opened = true;
             waiting_for = challenge["approval_id"].as_str().map(str::to_owned);
@@ -1081,7 +1089,9 @@ async fn await_approval(
                     // confirm signed, then found the entry no longer pending
                     // and already in sent/. Do not swallow other errors (such
                     // as a Solana simulation failure after moving to sent/).
-                    Err(HandlerError::NotFound(_)) if sent_elsewhere(vfs, path).await => {
+                    Err(ref error)
+                        if is_already_sent_error(error) && sent_elsewhere(vfs, path).await =>
+                    {
                         return Ok(());
                     }
                     result => return Ok(result?),
@@ -1092,7 +1102,11 @@ async fn await_approval(
             // then reports where the entry went.
             "exhausted" => {
                 return match vfs.write(path, bytes).await {
-                    Err(HandlerError::NotFound(_)) if sent_elsewhere(vfs, path).await => Ok(()),
+                    Err(ref error)
+                        if is_already_sent_error(error) && sent_elsewhere(vfs, path).await =>
+                    {
+                        Ok(())
+                    }
                     Err(HandlerError::PermissionDenied | HandlerError::ApprovalPending(_)) => {
                         let next = challenge["next"].as_str().unwrap_or_default();
                         Err(AwaitApprovalError::Terminal(format!(
@@ -2198,7 +2212,9 @@ mod tests {
                     "/w/0/chains/solana/outbox/pending/tx-1/confirm" => {
                         // Solana moves the entry to sent/ before simulating.
                         self.moved_to_sent.store(true, Ordering::SeqCst);
-                        Err(HandlerError::invalid("simulation failed: insufficient funds"))
+                        Err(HandlerError::invalid(
+                            "simulation failed: insufficient funds",
+                        ))
                     }
                     other => Err(HandlerError::not_found(other)),
                 }
