@@ -1,8 +1,12 @@
+use std::future::Future;
+use std::pin::Pin;
+
 use bloom_broker_api::{
-    AssetId, BITCOIN_SYSTEM_TRANSFER_VERIFIER_DIGEST_BYTES, BITCOIN_SYSTEM_TRANSFER_VERIFIER_ID,
-    ClaimAssurance, CryptoSuite, DecimalU64, DecimalU256, DeclaredDebit, DeclaredDestination,
-    DeclaredFee, Digest32, KeyRef, OperationId, ProvenanceCatalog, ProvenanceSubject, RequestNonce,
-    SystemChainContext, SystemUseClaim, Token, ValueLimit,
+    ApprovalLifecycleState, AssetId, BITCOIN_SYSTEM_TRANSFER_VERIFIER_DIGEST_BYTES,
+    BITCOIN_SYSTEM_TRANSFER_VERIFIER_ID, ClaimAssurance, CryptoSuite, DecimalU64, DecimalU256,
+    DeclaredDebit, DeclaredDestination, DeclaredFee, Digest32, KeyRef, OperationId,
+    ProvenanceCatalog, ProvenanceSubject, RequestNonce, SystemChainContext, SystemUseClaim, Token,
+    ValueLimit,
 };
 use bloom_machine_client::{
     ExactPayloadSignOutcome, ExactSystemBatchSignRequest, MachineBrokerClient,
@@ -49,6 +53,28 @@ pub struct SignBitcoinTransferRequest<'a> {
     pub issued_at_ms: u64,
     pub expires_at_ms: u64,
     pub canonical_plan_facts_digest: Digest32,
+}
+
+#[derive(Debug, Clone)]
+pub enum BitcoinApprovalStatus {
+    Pending {
+        ceremony_url: Option<String>,
+        ceremony_expires_at_ms: Option<u64>,
+    },
+    Active,
+    Terminal,
+}
+
+pub trait BitcoinSigningBackend: Send + Sync {
+    fn sign_transfer<'a>(
+        &'a self,
+        request: SignBitcoinTransferRequest<'a>,
+    ) -> Pin<Box<dyn Future<Output = Result<BitcoinSignOutcome, String>> + Send + 'a>>;
+
+    fn approval_status<'a>(
+        &'a self,
+        approval_id: Digest32,
+    ) -> Pin<Box<dyn Future<Output = Result<BitcoinApprovalStatus, String>> + Send + 'a>>;
 }
 
 pub struct BitcoinTransferSigner {
@@ -235,6 +261,46 @@ impl BitcoinTransferSigner {
                 })
             }
         }
+    }
+
+    pub async fn approval_status(
+        &self,
+        approval_id: Digest32,
+    ) -> Result<BitcoinApprovalStatus, String> {
+        match self.broker.approval_status(approval_id).await {
+            Ok(status) => match status.state {
+                ApprovalLifecycleState::Prepared | ApprovalLifecycleState::AwaitingCeremony => {
+                    Ok(BitcoinApprovalStatus::Pending {
+                        ceremony_url: status.ceremony_url,
+                        ceremony_expires_at_ms: status.ceremony_expires_at_ms.map(|v| v.get()),
+                    })
+                }
+                ApprovalLifecycleState::Active => Ok(BitcoinApprovalStatus::Active),
+                ApprovalLifecycleState::Orphaned
+                | ApprovalLifecycleState::Exhausted
+                | ApprovalLifecycleState::Expired
+                | ApprovalLifecycleState::Revoked
+                | ApprovalLifecycleState::Cancelled
+                | ApprovalLifecycleState::Failed => Ok(BitcoinApprovalStatus::Terminal),
+            },
+            Err(err) => Err(format!("Broker approval_status failed: {err}")),
+        }
+    }
+}
+
+impl BitcoinSigningBackend for BitcoinTransferSigner {
+    fn sign_transfer<'a>(
+        &'a self,
+        request: SignBitcoinTransferRequest<'a>,
+    ) -> Pin<Box<dyn Future<Output = Result<BitcoinSignOutcome, String>> + Send + 'a>> {
+        Box::pin(BitcoinTransferSigner::sign_transfer(self, request))
+    }
+
+    fn approval_status<'a>(
+        &'a self,
+        approval_id: Digest32,
+    ) -> Pin<Box<dyn Future<Output = Result<BitcoinApprovalStatus, String>> + Send + 'a>> {
+        Box::pin(BitcoinTransferSigner::approval_status(self, approval_id))
     }
 }
 

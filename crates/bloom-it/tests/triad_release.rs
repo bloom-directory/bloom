@@ -1575,8 +1575,8 @@ fn triad_bundle_is_reproducible_signed_and_self_verifying() {
     let tampered = directory.path().join("tampered.tar.gz");
     let tampered_build = build_with_record(&staging, &tampered, &key, |record| {
         let tampered = record.replacen(
-            "[state.broker]\ncurrent = 3\ndowngrade_floor = 3",
-            "[state.broker]\ncurrent = 3\ndowngrade_floor = 2",
+            "[state.broker]\ncurrent = 4\ndowngrade_floor = 4",
+            "[state.broker]\ncurrent = 4\ndowngrade_floor = 3",
             1,
         );
         assert_ne!(
@@ -4114,10 +4114,10 @@ fn set_linux_candidate_broker_state(root: &Path, state: &str) {
     fs::write(root.join("var/lib/bloom/candidate-broker-state"), state).unwrap();
 }
 
-/// Makes the harness candidate write Broker state 4 that the installed
-/// state-3 readers cannot open.
+/// Makes the harness candidate write Broker state 5 that the installed
+/// state-4 readers cannot open.
 fn raise_linux_candidate_broker_state(root: &Path) {
-    set_linux_candidate_broker_state(root, "4 4 1");
+    set_linux_candidate_broker_state(root, "5 5 1");
 }
 
 /// The candidate's declared state decides, before anything changes, whether
@@ -4127,19 +4127,19 @@ fn linux_candidate_state_record_gates_the_upgrade() {
     let harness_directory = tempfile::tempdir().unwrap();
     let harness = write_linux_upgrade_harness(harness_directory.path());
     let installer = release_script("install-linux.sh");
-    // The installed release declares compatibility-v1.toml's Broker state 3.
+    // The installed release declares compatibility-v1.toml's Broker state 4.
     // (candidate state, refusal, forward-only)
     let cases = [
-        ("3 3 1", None, false),
-        ("4 3 1", None, false),
-        ("4 4 1", None, true),
+        ("4 4 1", None, false),
+        ("5 4 1", None, false),
+        ("5 5 1", None, true),
         (
-            "2 2 1",
+            "3 3 1",
             Some("broker state-schema downgrade rejected"),
             false,
         ),
-        ("5 5 4", Some("below the candidate migration floor"), false),
-        ("4 1 2", Some("malformed broker state"), false),
+        ("6 6 5", Some("below the candidate migration floor"), false),
+        ("5 1 2", Some("malformed broker state"), false),
     ];
     for (state, refusal, forward_only) in cases {
         let directory = tempfile::tempdir().unwrap();

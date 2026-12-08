@@ -1,15 +1,15 @@
 schema = "bloom.triad-compatibility/1"
 
 [revisions]
-broker_commit = "6dafe17a87f3a59cafa535c491a530b77d5083d6"
-signer_commit = "dacf42ef7df069b2b30751159f084c146058aa86"
+broker_commit = "f7612bfe14fcb5f4c3cadd0234894a952a935fa8"
+signer_commit = "dd0f2f40bf204762fdd52fa894c6a37f34f6220d"
 service_runtime_commit = "49fbea461b9a58889b8b08be0c0c851f31fdafd2"
 petal_contract_commit = "7dd2722db5de305dd63ca4ed03591f3ab82fa40b"
 
 # Persisted credential surfaces and registration selections are unreadable by
 # the released Machine reader; see docs/reviews/2026-09-23-schema-migration.md.
-# Machine state 3 adds `review_payload_digest` to pending exact-signing state,
-# which Machine 0.4.x rejects as an unknown field.
+# Machine/Broker state 4 and Signer state 3 add native Bitcoin BIP-84 accounts
+# and proof-verified Bitcoin signing claims, which older readers cannot decode.
 [state.machine]
 current = 4
 downgrade_floor = 4

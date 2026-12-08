@@ -463,7 +463,30 @@ impl WalletsHandler {
             .filter(|entry| entry.account_key_ref == family.key_ref)
             .map(|entry| (u128::from(entry.created_at_ms), entry.id))
             .collect();
-        Ok(newest_pending_target(pending))
+        let mut done: Option<(u128, String)> = None;
+        for state in [
+            bloom_bitcoin_tx::BitcoinOutboxState::Sent,
+            bloom_bitcoin_tx::BitcoinOutboxState::Failed,
+        ] {
+            let state_entries = engine
+                .outbox()
+                .list_entries(wallet, chain, state)
+                .map_err(|e| HandlerError::backend(e.to_string()))?;
+            for entry in state_entries {
+                if entry.account_key_ref != family.key_ref {
+                    continue;
+                }
+                let staged_ms = u128::from(entry.created_at_ms);
+                if done.as_ref().is_none_or(|(ms, _)| staged_ms > *ms) {
+                    done = Some((staged_ms, format!("{}/{}", state.dir_name(), entry.id)));
+                }
+            }
+        }
+        let newest_pending = pending.iter().map(|(ms, _)| *ms).max();
+        Ok(match done {
+            Some((ms, target)) if newest_pending.is_none_or(|pending| ms > pending) => Some(target),
+            _ => newest_pending_target(pending),
+        })
     }
 
     async fn lookup_account_bitcoin_chain(
@@ -707,9 +730,69 @@ impl WalletsHandler {
                     return Err(HandlerError::not_found(id.clone()));
                 }
                 let path = engine.outbox().entry_dir(wallet, chain, st, id).join(leaf);
-                std::fs::read(&path).map_err(|_| HandlerError::not_found(leaf.clone()))
+                let bytes =
+                    std::fs::read(&path).map_err(|_| HandlerError::not_found(leaf.clone()))?;
+                if leaf == bloom_bitcoin_tx::APPROVAL_CHALLENGE_FILE {
+                    let challenge: serde_json::Value =
+                        serde_json::from_slice(&bytes).map_err(err_be)?;
+                    return self.live_approval_challenge(wallet, challenge).await;
+                }
+                Ok(bytes)
             }
             _ => Err(HandlerError::NotAFile(rest.join("/"))),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn confirm_bitcoin_entry(
+        &self,
+        wallet: &str,
+        account: u32,
+        chain: &str,
+        id: &str,
+        entry: &bloom_bitcoin_tx::StagedBitcoinTransfer,
+        engine: &Arc<bloom_bitcoin_tx::BitcoinTransferEngine>,
+    ) -> Result<(), HandlerError> {
+        match engine
+            .confirm(wallet, chain, id)
+            .await
+            .map_err(HandlerError::backend)?
+        {
+            bloom_bitcoin_tx::BitcoinSignOutcome::ApprovalRequired {
+                approval_id,
+                ceremony_url,
+                ceremony_expires_at_ms,
+            } => {
+                let outbox_path = format!("wallets/{wallet}/{account}/chains/{chain}/outbox");
+                let challenge_path = engine
+                    .outbox()
+                    .entry_dir(
+                        wallet,
+                        chain,
+                        bloom_bitcoin_tx::BitcoinOutboxState::Pending,
+                        id,
+                    )
+                    .join(bloom_bitcoin_tx::APPROVAL_CHALLENGE_FILE);
+                let payload = serde_json::json!({
+                    "schema": "bloom.bitcoin-approval-challenge/1",
+                    "action_id": id,
+                    "tx_id": id,
+                    "wallet": wallet,
+                    "chain": chain,
+                    "approval_id": approval_id.as_str(),
+                    "ceremony_url": ceremony_url,
+                    "expiry_ms": ceremony_expires_at_ms,
+                    "destination": entry.to,
+                    "amount_sats": entry.amount_sats,
+                    "fee_sats": entry.fee_sats,
+                    "plan_path": format!("{outbox_path}/pending/{id}/plan.md"),
+                    "retry_path": format!("{outbox_path}/pending/{id}/confirm"),
+                });
+                let bytes = serde_json::to_vec_pretty(&payload).map_err(err_be)?;
+                std::fs::write(&challenge_path, bytes).map_err(err_be)?;
+                Err(approval_pending(&outbox_path, id))
+            }
+            bloom_bitcoin_tx::BitcoinSignOutcome::Signed { .. } => Ok(()),
         }
     }
 
@@ -740,10 +823,15 @@ impl WalletsHandler {
                     compressed_pubkey,
                     key_ref: family.key_ref.clone(),
                 };
-                engine
+                let (staged, _plan_md) = engine
                     .stage(&pin, &intent)
                     .await
                     .map_err(HandlerError::invalid)?;
+                if leaf == SEND_TX {
+                    return self
+                        .confirm_bitcoin_entry(wallet, account, chain, &staged.id, &staged, engine)
+                        .await;
+                }
                 Ok(())
             }
             [state, id, leaf] if state == "pending" && (leaf == "confirm" || leaf == "cancel") => {
@@ -787,48 +875,8 @@ impl WalletsHandler {
                         "write 'y' or 'confirm' to confirm, or 'cancel' to discard",
                     ));
                 }
-                match engine
-                    .confirm(wallet, chain, id)
+                self.confirm_bitcoin_entry(wallet, account, chain, id, &entry, engine)
                     .await
-                    .map_err(HandlerError::backend)?
-                {
-                    bloom_bitcoin_tx::BitcoinSignOutcome::ApprovalRequired {
-                        approval_id,
-                        ceremony_url,
-                        ceremony_expires_at_ms,
-                    } => {
-                        let outbox_path =
-                            format!("wallets/{wallet}/{account}/chains/{chain}/outbox");
-                        let challenge_path = engine
-                            .outbox()
-                            .entry_dir(
-                                wallet,
-                                chain,
-                                bloom_bitcoin_tx::BitcoinOutboxState::Pending,
-                                id,
-                            )
-                            .join(bloom_bitcoin_tx::APPROVAL_CHALLENGE_FILE);
-                        let payload = serde_json::json!({
-                            "schema": "bloom.bitcoin-approval-challenge/1",
-                            "action_id": id,
-                            "tx_id": id,
-                            "wallet": wallet,
-                            "chain": chain,
-                            "approval_id": approval_id.as_str(),
-                            "ceremony_url": ceremony_url,
-                            "expiry_ms": ceremony_expires_at_ms,
-                            "destination": entry.to,
-                            "amount_sats": entry.amount_sats,
-                            "fee_sats": entry.fee_sats,
-                            "plan_path": format!("{outbox_path}/pending/{id}/plan.md"),
-                            "retry_path": format!("{outbox_path}/pending/{id}/confirm"),
-                        });
-                        let bytes = serde_json::to_vec_pretty(&payload).map_err(err_be)?;
-                        std::fs::write(&challenge_path, bytes).map_err(err_be)?;
-                        Err(approval_pending(&outbox_path, id))
-                    }
-                    bloom_bitcoin_tx::BitcoinSignOutcome::Signed { .. } => Ok(()),
-                }
             }
             _ => Err(HandlerError::PermissionDenied),
         }
@@ -2938,6 +2986,8 @@ pub(super) struct AccountCreationRecord {
     /// Set only from the authenticated custody receipt's derivation paths,
     /// never guessed before Signer numbers the account.
     number: Option<u32>,
+    #[serde(default)]
+    bitcoin_only: bool,
     created_at_ms: u64,
 }
 
@@ -3031,17 +3081,23 @@ impl WalletsHandler {
         #[serde(deny_unknown_fields)]
         struct AccountCreationRequest {
             request_id: String,
+            #[serde(default)]
+            bitcoin_only: bool,
         }
 
         let request: AccountCreationRequest = serde_json::from_slice(data)
             .map_err(|error| HandlerError::invalid(format!("bad creation request: {error}")))?;
         let request_id = request.request_id.as_str();
         validate_request_id(request_id)?;
-        let requests = vec![
-            family_request("evm")?,
-            family_request("solana")?,
-            family_request("bitcoin")?,
-        ];
+        let requests = if request.bitcoin_only {
+            vec![family_request("bitcoin")?]
+        } else {
+            vec![
+                family_request("evm")?,
+                family_request("solana")?,
+                family_request("bitcoin")?,
+            ]
+        };
 
         let path = self.account_creation_path(wallet, request_id);
         if path.exists() {
@@ -3129,6 +3185,7 @@ impl WalletsHandler {
             ceremony_expires_at_ms: prepared.ceremony_expires_at_ms,
             state: AccountCreationState::Pending,
             number: None,
+            bitcoin_only: request.bitcoin_only,
             created_at_ms: now_ms_u64(),
         };
         std::fs::create_dir_all(self.account_creation_root(wallet))?;
@@ -3172,11 +3229,16 @@ impl WalletsHandler {
             })
             .await
             .map_err(|error| HandlerError::backend(error.to_string()))?;
+        let expected_len = if record.bitcoin_only {
+            receipt.public_key_refs.len() == 1
+        } else {
+            matches!(receipt.public_key_refs.len(), 2 | 3)
+        };
         if receipt
             .wallet_id
             .as_ref()
             .is_none_or(|wallet| wallet.as_str() != record.wallet_id)
-            || !matches!(receipt.public_key_refs.len(), 2 | 3)
+            || !expected_len
         {
             return Err(HandlerError::backend(
                 "account-creation receipt contradicts the stored request",
@@ -3197,6 +3259,8 @@ impl WalletsHandler {
             };
             if wallet_seed_ref.as_str() != record.wallet_id
                 || !seen.insert(profile)
+                || (record.bitcoin_only
+                    && profile != bloom_broker_api::DerivationProfile::Bip84BitcoinSecp256k1V1)
                 || !matches!(
                     profile,
                     bloom_broker_api::DerivationProfile::Bip44EvmSecp256k1V1

@@ -594,10 +594,188 @@ async fn replacing_a_replacement_refuses_if_ancestor_confirmed_and_sweep_expires
     let swept = outbox
         .sweep_expired(stale.created_at_ms + 3_600_000, 1_800_000)
         .unwrap();
-    assert_eq!(swept, 1);
+    assert_eq!(swept.len(), 1);
     assert!(
         outbox
             .load("main", "bitcoin", BitcoinOutboxState::Pending, &stale.id)
             .is_err()
+    );
+    let failed_entry = outbox
+        .load("main", "bitcoin", BitcoinOutboxState::Failed, &stale.id)
+        .unwrap();
+    assert_eq!(failed_entry.status, BitcoinTxStatus::Expired);
+}
+
+struct FakeBitcoinBackend {
+    signing_key: k256::ecdsa::SigningKey,
+    status: parking_lot::Mutex<bloom_bitcoin_tx::BitcoinApprovalStatus>,
+    approval_id: bloom_broker_api::Digest32,
+}
+
+impl bloom_bitcoin_tx::BitcoinSigningBackend for FakeBitcoinBackend {
+    fn sign_transfer<'a>(
+        &'a self,
+        request: bloom_bitcoin_tx::SignBitcoinTransferRequest<'a>,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<bloom_bitcoin_tx::BitcoinSignOutcome, String>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            if request.approval_id.is_none() {
+                return Ok(bloom_bitcoin_tx::BitcoinSignOutcome::ApprovalRequired {
+                    approval_id: self.approval_id.clone(),
+                    ceremony_url: "http://127.0.0.1:28735/ceremony/test".into(),
+                    ceremony_expires_at_ms: request.expires_at_ms,
+                });
+            }
+            let mut sigs = Vec::with_capacity(request.preimage_sha256s.len());
+            for preimage in request.preimage_sha256s {
+                use sha2::Digest as _;
+                let sighash: [u8; 32] = sha2::Sha256::digest(preimage).into();
+                let (sig, rec) = self.signing_key.sign_prehash_recoverable(&sighash);
+                let mut raw = [0u8; 65];
+                raw[..64].copy_from_slice(&sig.to_bytes());
+                raw[64] = rec.to_byte();
+                sigs.push(raw);
+            }
+            Ok(bloom_bitcoin_tx::BitcoinSignOutcome::Signed { signatures: sigs })
+        })
+    }
+
+    fn approval_status<'a>(
+        &'a self,
+        _approval_id: bloom_broker_api::Digest32,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<bloom_bitcoin_tx::BitcoinApprovalStatus, String>,
+                > + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move { Ok(self.status.lock().clone()) })
+    }
+}
+
+#[tokio::test]
+async fn confirm_with_fake_broker_handles_pending_active_and_broadcast_failure() {
+    let signing_key = SigningKey::from_slice(&[0x42u8; 32]).unwrap();
+    let compressed_pubkey: [u8; 33] = signing_key
+        .verifying_key()
+        .to_sec1_point(true)
+        .as_bytes()
+        .try_into()
+        .unwrap();
+    let sender_addr = derive_p2wpkh_address(&compressed_pubkey).unwrap();
+    let sender_pk = CompressedPublicKey::from_slice(&compressed_pubkey).unwrap();
+    let sender_script = ScriptBuf::new_p2wpkh(&sender_pk.wpubkey_hash());
+    let prev_tx = Transaction {
+        version: Version::TWO,
+        lock_time: LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: OutPoint::null(),
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::MAX,
+            witness: Witness::new(),
+        }],
+        output: vec![TxOut {
+            value: Amount::from_sat(100_000),
+            script_pubkey: sender_script,
+        }],
+    };
+    let prev_txid = prev_tx.compute_txid().to_string();
+
+    let state = Arc::new(RwLock::new(MockEsploraState::default()));
+    {
+        let mut g = state.write();
+        g.raw_txs.insert(prev_txid.clone(), serialize_hex(&prev_tx));
+        g.utxos_json = serde_json::json!([{
+            "txid": prev_txid,
+            "vout": 0,
+            "status": {"confirmed": true, "block_height": 890_000},
+            "value": 100_000
+        }])
+        .to_string();
+    }
+    let url = spawn_esplora(state.clone()).await;
+    let client = Arc::new(
+        BitcoinClient::new(BitcoinSpec {
+            name: "bitcoin".into(),
+            endpoints: vec![EndpointSpec {
+                url,
+                weight: 100,
+                cu_per_sec: None,
+                max_rps: None,
+                http_only: true,
+            }],
+            expected_genesis_hex: Some(BITCOIN_MAINNET_GENESIS_HASH.into()),
+        })
+        .unwrap(),
+    );
+    let temp = tempfile::tempdir().unwrap();
+    let outbox = BitcoinOutbox::new(temp.path().join("btc-outbox")).unwrap();
+
+    let approval_id = bloom_broker_api::Digest32::from_bytes([0xab; 32]);
+    let backend = Arc::new(FakeBitcoinBackend {
+        signing_key,
+        status: parking_lot::Mutex::new(bloom_bitcoin_tx::BitcoinApprovalStatus::Pending {
+            ceremony_url: Some("http://127.0.0.1:28735/ceremony/test".into()),
+            ceremony_expires_at_ms: Some(9_999_999_999_999),
+        }),
+        approval_id,
+    });
+    let engine = BitcoinTransferEngine::with_backend(client, outbox.clone(), Some(backend.clone()));
+    let pin = BitcoinAccountPin {
+        wallet: "main".into(),
+        chain: "bitcoin".into(),
+        compressed_pubkey,
+        key_ref: dummy_key_ref(),
+    };
+
+    let (staged, _) = engine
+        .stage(
+            &pin,
+            &BitcoinTransferIntent {
+                to: sender_addr.clone(),
+                amount: "20000 sats".into(),
+                fee_rate: Some("5".into()),
+                replaces_unresolved_id: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    // 1. First confirm prepares approval.
+    let outcome = engine.confirm("main", "bitcoin", &staged.id).await.unwrap();
+    assert!(matches!(
+        outcome,
+        bloom_bitcoin_tx::BitcoinSignOutcome::ApprovalRequired { .. }
+    ));
+
+    // 2. Retry while Pending returns ApprovalRequired cleanly (I1).
+    let outcome2 = engine.confirm("main", "bitcoin", &staged.id).await.unwrap();
+    assert!(matches!(
+        outcome2,
+        bloom_bitcoin_tx::BitcoinSignOutcome::ApprovalRequired { .. }
+    ));
+
+    // 3. Once Active, confirm signs and broadcasts; broadcast failure keeps
+    //    tx_hash out of intent.json (I5).
+    state.write().reject_broadcast = true;
+    *backend.status.lock() = bloom_bitcoin_tx::BitcoinApprovalStatus::Active;
+    let err = engine
+        .confirm("main", "bitcoin", &staged.id)
+        .await
+        .unwrap_err();
+    assert!(err.contains("broadcast failed"), "unexpected error: {err}");
+    let sent_dir = outbox.entry_dir("main", "bitcoin", BitcoinOutboxState::Sent, &staged.id);
+    let intent_val: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(sent_dir.join("intent.json")).unwrap()).unwrap();
+    assert!(
+        intent_val.get("tx_hash").is_none(),
+        "tx_hash must not be in intent.json after failed broadcast"
     );
 }

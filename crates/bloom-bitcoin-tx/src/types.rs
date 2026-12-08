@@ -54,6 +54,7 @@ pub enum BitcoinTxStatus {
     Unresolved,
     Superseded,
     Cancelled,
+    Expired,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -108,6 +109,10 @@ pub struct StagedBitcoinTransfer {
     pub txid: Option<String>,
     pub signed_tx_hex: Option<String>,
     pub approval_id: Option<Digest32>,
+    #[serde(default)]
+    pub approval_ceremony_url: Option<String>,
+    #[serde(default)]
+    pub approval_issued_at_ms: Option<u64>,
     #[serde(default)]
     pub approval_expires_at_ms: Option<u64>,
     #[serde(default)]

@@ -105,6 +105,7 @@ pub struct ViewsHandler {
     /// the transfer engines is readable but cannot stage, and the pages only
     /// read. Absent it, Solana rows simply do not appear.
     solana: Option<bloom_solana::SolanaChainRegistry>,
+    bitcoin: Option<bloom_bitcoin::BitcoinChainRegistry>,
     /// Recent successful native-balance reads, shared by cloned handlers.
     /// Values are re-priced on each render; only the observed quantity is
     /// retained, and every fallback is disclosed in the page's coverage data.
@@ -125,6 +126,7 @@ impl ViewsHandler {
             outbox,
             address_book: Arc::new(AddressBook::default()),
             solana: None,
+            bitcoin: None,
             balance_cache: Arc::new(parking_lot::RwLock::new(BTreeMap::new())),
         }
     }
@@ -134,6 +136,13 @@ impl ViewsHandler {
     /// engines: chain listing and balance reads resolve here.
     pub fn with_solana_reads(mut self, chains: bloom_solana::SolanaChainRegistry) -> Self {
         self.solana = Some(chains);
+        self
+    }
+
+    /// Attach the read-only Bitcoin Esplora registry so the portfolio page
+    /// includes native BTC balances alongside EVM and Solana.
+    pub fn with_bitcoin_reads(mut self, chains: bloom_bitcoin::BitcoinChainRegistry) -> Self {
+        self.bitcoin = Some(chains);
         self
     }
 
@@ -318,6 +327,13 @@ impl ViewsHandler {
                     address,
                 });
             }
+            for (account, address) in inventory.bitcoin {
+                jobs.push(BalanceJob::Bitcoin {
+                    wallet: wallet.clone(),
+                    account,
+                    address,
+                });
+            }
         }
         self.read_all_balances(&mut portfolio, jobs, &evm_chains, &solana_chains)
             .await;
@@ -406,6 +422,33 @@ impl ViewsHandler {
                             label: solana_network_label(chain),
                             symbol: "SOL".to_owned(),
                             kind: NetworkReadKind::Solana {
+                                client,
+                                address: address.clone(),
+                            },
+                        });
+                    }
+                }
+                BalanceJob::Bitcoin {
+                    wallet,
+                    account,
+                    address,
+                } => {
+                    let Some(registry) = &self.bitcoin else {
+                        continue;
+                    };
+                    for chain in self.bitcoin_chain_names() {
+                        let Some(client) = registry.get(&chain) else {
+                            continue;
+                        };
+                        reads.push(NetworkRead {
+                            job_index,
+                            wallet: wallet.clone(),
+                            account: account.clone(),
+                            address_text: address.clone(),
+                            chain: chain.clone(),
+                            label: "Bitcoin".to_owned(),
+                            symbol: "BTC".to_owned(),
+                            kind: NetworkReadKind::Bitcoin {
                                 client,
                                 address: address.clone(),
                             },
@@ -552,6 +595,16 @@ impl ViewsHandler {
             .solana
             .as_ref()
             .map(|registry| registry.list_names())
+            .unwrap_or_default();
+        chains.sort();
+        chains
+    }
+
+    fn bitcoin_chain_names(&self) -> Vec<String> {
+        let mut chains = self
+            .bitcoin
+            .as_ref()
+            .map(|registry| registry.names())
             .unwrap_or_default();
         chains.sort();
         chains
@@ -1491,6 +1544,11 @@ enum BalanceJob {
         account: String,
         address: String,
     },
+    Bitcoin {
+        wallet: String,
+        account: String,
+        address: String,
+    },
 }
 
 struct NetworkRead {
@@ -1511,6 +1569,10 @@ enum NetworkReadKind {
     },
     Solana {
         client: bloom_solana::SolanaClient,
+        address: String,
+    },
+    Bitcoin {
+        client: Arc<bloom_bitcoin::BitcoinClient>,
         address: String,
     },
 }
@@ -1573,6 +1635,29 @@ impl NetworkRead {
                     wallet: self.wallet.clone(),
                     chain: self.chain.clone(),
                     price_key: is_mainnet_sol.then_some("coingecko:solana"),
+                    account: self.account.clone(),
+                    symbol: self.symbol.clone(),
+                    quantity,
+                    amount,
+                    value: None,
+                })
+            }
+            NetworkReadKind::Bitcoin { client, address } => {
+                let utxos = match client.address_utxos(address).await {
+                    Ok(utxos) => utxos,
+                    Err(error) => {
+                        tracing::debug!(chain = %self.chain, error = %error, "views.bitcoin_balance_unavailable");
+                        return None;
+                    }
+                };
+                let sats: u64 = utxos.iter().map(|u| u.value).sum();
+                let quantity = bloom_bitcoin_tx::format_btc(sats);
+                let amount = quantity.parse::<f64>().unwrap_or(0.0);
+                Some(Holding {
+                    label: self.label.clone(),
+                    wallet: self.wallet.clone(),
+                    chain: self.chain.clone(),
+                    price_key: Some("coingecko:bitcoin"),
                     account: self.account.clone(),
                     symbol: self.symbol.clone(),
                     quantity,

@@ -8,13 +8,17 @@ use rand::Rng as _;
 use sha2::{Digest as _, Sha256};
 
 use crate::outbox::{BitcoinOutbox, BitcoinOutboxState, validate_entry_id};
-use crate::signing::{BitcoinSignOutcome, BitcoinTransferSigner, SignBitcoinTransferRequest};
+use crate::signing::{
+    BitcoinApprovalStatus, BitcoinSignOutcome, BitcoinSigningBackend, BitcoinTransferSigner,
+    SignBitcoinTransferRequest,
+};
 use crate::tx::{
     UtxoSpendability, assemble_signed_p2wpkh_tx, classify_utxo, derive_p2wpkh_address, format_btc,
     parse_amount, parse_fee_rate, resolve_fee_rate_sat_vb, select_and_build_unsigned_tx,
 };
 use crate::types::{
-    BitcoinBalanceBreakdown, BitcoinTransferIntent, BitcoinTxStatus, StagedBitcoinTransfer,
+    BitcoinAmount, BitcoinBalanceBreakdown, BitcoinTransferIntent, BitcoinTxStatus,
+    StagedBitcoinTransfer,
 };
 
 pub struct BitcoinAccountPin {
@@ -27,9 +31,10 @@ pub struct BitcoinAccountPin {
 pub struct BitcoinTransferEngine {
     client: Arc<BitcoinClient>,
     outbox: BitcoinOutbox,
-    signer: Option<Arc<BitcoinTransferSigner>>,
-    /// Serializes `stage`, `confirm`, and `cancel` so two stages cannot
-    /// double-select the same UTXOs and `cancel` cannot race `confirm`.
+    signer: Option<Arc<dyn BitcoinSigningBackend>>,
+    /// Serializes `stage`, `confirm`, `cancel`, and `sweep_expired` so two
+    /// stages cannot double-select the same UTXOs and `cancel`/`sweep` cannot
+    /// race `confirm`.
     lock: tokio::sync::Mutex<()>,
 }
 
@@ -38,6 +43,18 @@ impl BitcoinTransferEngine {
         client: Arc<BitcoinClient>,
         outbox: BitcoinOutbox,
         signer: Option<Arc<BitcoinTransferSigner>>,
+    ) -> Self {
+        Self::with_backend(
+            client,
+            outbox,
+            signer.map(|s| s as Arc<dyn BitcoinSigningBackend>),
+        )
+    }
+
+    pub fn with_backend(
+        client: Arc<BitcoinClient>,
+        outbox: BitcoinOutbox,
+        signer: Option<Arc<dyn BitcoinSigningBackend>>,
     ) -> Self {
         Self {
             client,
@@ -228,7 +245,7 @@ impl BitcoinTransferEngine {
             .own_unconfirmed_change_outpoints(&pin.wallet, &pin.chain)
             .map_err(|e| e.to_string())?;
 
-        let built = select_and_build_unsigned_tx(
+        let mut built = select_and_build_unsigned_tx(
             &pin.compressed_pubkey,
             &intent.to,
             amount,
@@ -243,18 +260,67 @@ impl BitcoinTransferEngine {
         // stripping SegWit witness bytes (txid is invariant) and enforcing
         // Broker's 256 KiB RPC base64url string limit at stage time.
         const MAX_EVIDENCE_RAW_JSON_BYTES: usize = 196_608;
-        let mut seen_prev = HashSet::new();
+        let mut prev_tx_by_txid: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
         let mut prev_txs_hex = Vec::new();
+        let mut fitting_input_count = 0usize;
+        let mut cumulative_prev_bytes = 0usize;
         for inp in &built.inputs {
-            if seen_prev.insert(inp.txid.clone()) {
+            let added_bytes = if prev_tx_by_txid.contains_key(&inp.txid) {
+                0
+            } else {
                 let raw = self
                     .client
                     .raw_tx_hex(&inp.txid)
                     .await
                     .map_err(|e| format!("failed to fetch prev_tx {}: {e}", inp.txid))?;
                 let stripped = crate::tx::strip_tx_witness_hex(&raw)?;
+                let len = stripped.len() + 3; // JSON quotes + comma
+                prev_tx_by_txid.insert(inp.txid.clone(), stripped.clone());
                 prev_txs_hex.push(stripped);
+                len
+            };
+            let est_len = built.unsigned_tx_hex.len() + cumulative_prev_bytes + added_bytes + 64;
+            if est_len <= MAX_EVIDENCE_RAW_JSON_BYTES {
+                cumulative_prev_bytes += added_bytes;
+                fitting_input_count += 1;
+            } else if amount == BitcoinAmount::All && fitting_input_count > 0 {
+                break;
             }
+        }
+        if amount == BitcoinAmount::All
+            && fitting_input_count > 0
+            && fitting_input_count < built.inputs.len()
+        {
+            let dropped = built.inputs.len() - fitting_input_count;
+            let keep_keys: HashSet<(String, u32)> = built.inputs[..fitting_input_count]
+                .iter()
+                .map(|i| (i.txid.clone(), i.vout))
+                .collect();
+            let subset_utxos: Vec<_> = esplora_utxos
+                .iter()
+                .filter(|u| keep_keys.contains(&(u.txid.clone(), u.vout)))
+                .cloned()
+                .collect();
+            let prev_remaining = built.remaining_utxos;
+            built = select_and_build_unsigned_tx(
+                &pin.compressed_pubkey,
+                &intent.to,
+                amount,
+                fee_rate_sat_vb,
+                &subset_utxos,
+                &locked,
+                &own_change,
+                &required_conflict_groups,
+            )?;
+            built.remaining_utxos = prev_remaining + dropped;
+            let mut seen_kept = HashSet::new();
+            prev_txs_hex = built
+                .inputs
+                .iter()
+                .filter(|i| seen_kept.insert(i.txid.clone()))
+                .filter_map(|i| prev_tx_by_txid.get(&i.txid).cloned())
+                .collect();
         }
         let evidence_json_len = serde_json::to_vec(&serde_json::json!({
             "unsigned_tx_hex": &built.unsigned_tx_hex,
@@ -264,7 +330,7 @@ impl BitcoinTransferEngine {
         .len();
         if evidence_json_len > MAX_EVIDENCE_RAW_JSON_BYTES {
             return Err(format!(
-                "previous-transaction evidence ({evidence_json_len} bytes) exceeds Broker wire limit ({MAX_EVIDENCE_RAW_JSON_BYTES} bytes); send a smaller amount or fewer inputs"
+                "previous-transaction evidence ({evidence_json_len} bytes) exceeds Broker wire limit ({MAX_EVIDENCE_RAW_JSON_BYTES} bytes); split this into smaller sends (at most {fitting_input_count} inputs fit)"
             ));
         }
 
@@ -302,6 +368,8 @@ impl BitcoinTransferEngine {
             txid: None,
             signed_tx_hex: None,
             approval_id: None,
+            approval_ceremony_url: None,
+            approval_issued_at_ms: None,
             approval_expires_at_ms: None,
             approval_attempt: 0,
             created_at_ms: now_ms,
@@ -337,6 +405,36 @@ impl BitcoinTransferEngine {
             .load(wallet, chain, BitcoinOutboxState::Pending, id)
             .map_err(|e| e.to_string())?;
 
+        // Refuse to sign a replacement or transfer whose ancestor or inputs
+        // are already spent by a Confirmed transfer in `sent/`.
+        let sent_entries = self
+            .outbox
+            .list_entries(wallet, chain, BitcoinOutboxState::Sent)
+            .map_err(|e| e.to_string())?;
+        if let Some(ref orig_id) = staged.replaces_unresolved_id
+            && sent_entries
+                .iter()
+                .any(|e| &e.id == orig_id && e.status == BitcoinTxStatus::Confirmed)
+        {
+            return Err(format!(
+                "cannot confirm replacement '{id}': original transfer '{orig_id}' is already confirmed"
+            ));
+        }
+        let confirmed_inputs: HashSet<(String, u32)> = sent_entries
+            .iter()
+            .filter(|e| e.status == BitcoinTxStatus::Confirmed)
+            .flat_map(|e| e.inputs.iter().map(|i| (i.txid.clone(), i.vout)))
+            .collect();
+        if staged
+            .inputs
+            .iter()
+            .any(|i| confirmed_inputs.contains(&(i.txid.clone(), i.vout)))
+        {
+            return Err(format!(
+                "cannot confirm transfer '{id}': one or more inputs were already spent by a confirmed transfer"
+            ));
+        }
+
         let preimage_sha256s: Vec<[u8; 32]> = staged
             .preimage_sha256s_hex
             .iter()
@@ -359,21 +457,58 @@ impl BitcoinTransferEngine {
             .unwrap_or_default()
             .as_millis() as u64;
 
-        // If a previous approval ceremony has already expired, clear it and
-        // bump the attempt counter so Broker issues a fresh ceremony instead
-        // of rejecting the reused operation id.
-        if staged.approval_id.is_some()
-            && staged
-                .approval_expires_at_ms
-                .is_some_and(|exp| now_ms >= exp)
-        {
-            staged.approval_id = None;
-            staged.approval_expires_at_ms = None;
-            staged.approval_attempt = staged.approval_attempt.saturating_add(1);
-            self.outbox
-                .save(BitcoinOutboxState::Pending, &staged, None)
-                .map_err(|e| e.to_string())?;
+        // Ask Broker for the live approval status instead of guessing from
+        // local timestamps or Broker error text.
+        if let Some(ref existing_id) = staged.approval_id {
+            match signer.approval_status(existing_id.clone()).await? {
+                BitcoinApprovalStatus::Pending {
+                    ceremony_url,
+                    ceremony_expires_at_ms,
+                } => {
+                    let url = ceremony_url
+                        .or_else(|| staged.approval_ceremony_url.clone())
+                        .unwrap_or_default();
+                    let exp = ceremony_expires_at_ms
+                        .or(staged.approval_expires_at_ms)
+                        .unwrap_or(now_ms + 300_000);
+                    return Ok(BitcoinSignOutcome::ApprovalRequired {
+                        approval_id: existing_id.clone(),
+                        ceremony_url: url,
+                        ceremony_expires_at_ms: exp,
+                    });
+                }
+                BitcoinApprovalStatus::Active => {
+                    // Owner approved; proceed to sign with existing approval_id.
+                }
+                BitcoinApprovalStatus::Terminal => {
+                    staged.approval_id = None;
+                    staged.approval_ceremony_url = None;
+                    staged.approval_issued_at_ms = None;
+                    staged.approval_expires_at_ms = None;
+                    staged.approval_attempt = staged.approval_attempt.saturating_add(1);
+                    self.outbox
+                        .save(BitcoinOutboxState::Pending, &staged, None)
+                        .map_err(|e| e.to_string())?;
+                }
+            }
         }
+
+        // Persist approval timestamps before calling prepare so retries after a
+        // dropped prepare response send identical terms under the same op id.
+        let (issued_at_ms, expires_at_ms) =
+            match (staged.approval_issued_at_ms, staged.approval_expires_at_ms) {
+                (Some(i), Some(e)) => (i, e),
+                _ => {
+                    let i = now_ms;
+                    let e = now_ms + 600_000;
+                    staged.approval_issued_at_ms = Some(i);
+                    staged.approval_expires_at_ms = Some(e);
+                    self.outbox
+                        .save(BitcoinOutboxState::Pending, &staged, None)
+                        .map_err(|e| e.to_string())?;
+                    (i, e)
+                }
+            };
 
         let outcome = match signer
             .sign_transfer(SignBitcoinTransferRequest {
@@ -389,26 +524,21 @@ impl BitcoinTransferEngine {
                 genesis_hash: &staged.genesis_hash,
                 approval_id: staged.approval_id.clone(),
                 approval_attempt: staged.approval_attempt,
-                issued_at_ms: now_ms,
-                expires_at_ms: now_ms + 600_000,
+                issued_at_ms,
+                expires_at_ms,
                 canonical_plan_facts_digest: plan_digest,
             })
             .await
         {
             Ok(outcome) => outcome,
             Err(err) => {
-                if staged.approval_id.is_some() {
-                    let lower = err.to_ascii_lowercase();
-                    if lower.contains("expir")
-                        || lower.contains("denied")
-                        || lower.contains("revok")
-                        || lower.contains("conflict")
-                    {
-                        staged.approval_id = None;
-                        staged.approval_expires_at_ms = None;
-                        staged.approval_attempt = staged.approval_attempt.saturating_add(1);
-                        let _ = self.outbox.save(BitcoinOutboxState::Pending, &staged, None);
-                    }
+                if err.contains("OPERATION_ID_CONFLICT") {
+                    staged.approval_id = None;
+                    staged.approval_ceremony_url = None;
+                    staged.approval_issued_at_ms = None;
+                    staged.approval_expires_at_ms = None;
+                    staged.approval_attempt = staged.approval_attempt.saturating_add(1);
+                    let _ = self.outbox.save(BitcoinOutboxState::Pending, &staged, None);
                 }
                 return Err(err);
             }
@@ -417,10 +547,11 @@ impl BitcoinTransferEngine {
         match outcome {
             BitcoinSignOutcome::ApprovalRequired {
                 ref approval_id,
+                ref ceremony_url,
                 ceremony_expires_at_ms,
-                ..
             } => {
                 staged.approval_id = Some(approval_id.clone());
+                staged.approval_ceremony_url = Some(ceremony_url.clone());
                 staged.approval_expires_at_ms = Some(ceremony_expires_at_ms);
                 self.outbox
                     .save(BitcoinOutboxState::Pending, &staged, None)
@@ -435,12 +566,13 @@ impl BitcoinTransferEngine {
                 )?;
                 // Persist signed bytes + txid in `sent/` BEFORE broadcasting so
                 // a network timeout after Esplora accepted the tx can never be
-                // cancelled or double-paid.
+                // cancelled or double-paid. Keep `error` set until Esplora
+                // accepts the broadcast so `tx_hash` is not emitted prematurely.
                 staged.status = BitcoinTxStatus::Sent;
                 staged.txid = Some(txid.clone());
                 staged.signed_tx_hex = Some(signed_hex.clone());
                 staged.broadcast_at_ms = Some(now_ms);
-                staged.error = None;
+                staged.error = Some("broadcast in progress".to_owned());
                 self.outbox
                     .transition(
                         wallet,
@@ -459,6 +591,10 @@ impl BitcoinTransferEngine {
                                 "Esplora returned different txid string than computed"
                             );
                         }
+                        staged.error = None;
+                        self.outbox
+                            .save(BitcoinOutboxState::Sent, &staged, None)
+                            .map_err(|e| e.to_string())?;
                         self.client.invalidate_address_cache(&staged.sender_address);
                         Ok(outcome)
                     }
@@ -500,6 +636,18 @@ impl BitcoinTransferEngine {
             )
             .map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    /// Expire stale unapproved pending entries under the engine lock.
+    pub async fn sweep_expired(
+        &self,
+        now_ms: u64,
+        ttl_ms: u64,
+    ) -> Result<Vec<StagedBitcoinTransfer>, String> {
+        let _guard = self.lock.lock().await;
+        self.outbox
+            .sweep_expired(now_ms, ttl_ms)
+            .map_err(|e| e.to_string())
     }
 }
 

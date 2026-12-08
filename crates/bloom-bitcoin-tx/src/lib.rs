@@ -13,8 +13,8 @@ pub use engine::{BitcoinAccountPin, BitcoinTransferEngine, render_plan_md};
 pub use outbox::{BitcoinOutbox, BitcoinOutboxState, OutboxError};
 pub use reconcile::BitcoinReconciler;
 pub use signing::{
-    BITCOIN_CONFIRM_ACTION_CLASS, BitcoinSignOutcome, BitcoinTransferSigner,
-    SignBitcoinTransferRequest,
+    BITCOIN_CONFIRM_ACTION_CLASS, BitcoinApprovalStatus, BitcoinSignOutcome, BitcoinSigningBackend,
+    BitcoinTransferSigner, SignBitcoinTransferRequest,
 };
 pub use tx::{
     MAX_ANCESTOR_DEPTH, MAX_FEE_RATE_SAT_VB, MAX_FEE_SATS, MAX_INPUTS, MIN_FEE_RATE_SAT_VB,

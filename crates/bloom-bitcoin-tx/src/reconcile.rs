@@ -55,7 +55,51 @@ impl BitcoinReconciler {
         let mut newly_unresolved_txids: HashSet<String> = HashSet::new();
         let mut updated = 0usize;
 
-        for mut entry in entries.clone() {
+        // Pass 0: supersede any unsettled sent entry that shares an input with
+        // an already-Confirmed entry so losing replacements never stay locked.
+        let mut confirmed_inputs: HashSet<(String, u32)> = HashSet::new();
+        for entry in &entries {
+            if entry.status == BitcoinTxStatus::Confirmed {
+                for inp in &entry.inputs {
+                    confirmed_inputs.insert((inp.txid.clone(), inp.vout));
+                }
+            }
+        }
+        if !confirmed_inputs.is_empty() {
+            for mut other in entries.clone() {
+                if matches!(
+                    other.status,
+                    BitcoinTxStatus::Confirmed | BitcoinTxStatus::Superseded
+                ) {
+                    continue;
+                }
+                if other
+                    .inputs
+                    .iter()
+                    .any(|inp| confirmed_inputs.contains(&(inp.txid.clone(), inp.vout)))
+                {
+                    other.status = BitcoinTxStatus::Superseded;
+                    other.error = Some(
+                        "Superseded by another confirmed transfer spending the same input"
+                            .to_owned(),
+                    );
+                    let _ = self.outbox.remove_unresolved(wallet, chain, &other.id);
+                    let _ = self.outbox.save(BitcoinOutboxState::Sent, &other, None);
+                    updated += 1;
+                }
+            }
+        }
+
+        let entry_ids: Vec<String> = entries.into_iter().map(|e| e.id).collect();
+        for id in entry_ids {
+            // Reload fresh from disk on every iteration so an entry superseded
+            // by an earlier confirmed sibling in this pass is never overwritten.
+            let Ok(mut entry) = self
+                .outbox
+                .load(wallet, chain, BitcoinOutboxState::Sent, &id)
+            else {
+                continue;
+            };
             if matches!(
                 entry.status,
                 BitcoinTxStatus::Confirmed | BitcoinTxStatus::Superseded

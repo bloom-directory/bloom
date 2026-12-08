@@ -15,6 +15,7 @@ send 0.25 ETH to 0x...
 {"kind":"approve","token":"0x...","spender":"0x...","amount":"1000000"}  raw units; "0" revokes
 {"kind":"call","contract":"0x...","method":"supply(address,uint256,address,uint16)","args":["0x...","1000000","0x...",0]}
 {"kind":"raw","to":"0x...","data":"0x...","value":"0"}                  calldata you built
+{"to":"bc1q...","amount":"0.001 BTC","fee_rate":"fast"}                 Bitcoin L1 send
 ```
 
 `call` encodes the arguments (a struct is a JSON array); `value` is in wei.
@@ -46,7 +47,8 @@ refused: read `latest/plan.md`, write `y` to `latest/confirm`, then read
   If it refused a contract you chose, such as a router, use one for the same
   action that `wallets/<wallet>/policy.json` allows; never change a payee.
   Propose a policy change only when the owner asks; to add a payee, write
-  `{"add_destinations":[{"chain":"<chain>","destination":"0x..."}]}` to
+  `{"add_destinations":[{"chain":"<chain>","destination":"<address>"}]}` (for
+  example `0x...` on EVM or `bc1q...` on `bitcoin`) to
   `wallets/<wallet>/policy.json`.
 - An error does not show whether the operation happened. Read the result
   before retrying, and never stage a payment again while one is pending or

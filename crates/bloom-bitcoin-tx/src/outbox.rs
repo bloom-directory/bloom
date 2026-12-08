@@ -151,7 +151,9 @@ impl BitcoinOutbox {
             "fee_rate_sat_vb": staged.fee_rate_sat_vb,
             "replaces_unresolved_id": staged.replaces_unresolved_id,
         });
-        if let Some(ref txid) = staged.txid {
+        if let Some(ref txid) = staged.txid
+            && staged.error.is_none()
+        {
             intent_json["tx_hash"] = serde_json::Value::String(txid.clone());
             Self::write_atomic(&dir.join(TX_HASH_FILE), format!("{txid}\n").as_bytes())?;
         }
@@ -196,6 +198,9 @@ impl BitcoinOutbox {
         // Persist updated status/tx_hash in `src` BEFORE renaming so a crash
         // mid-transition never leaves `sent/<id>` with status `pending`.
         self.save(from, staged, None)?;
+        if from == BitcoinOutboxState::Pending && to != BitcoinOutboxState::Pending {
+            let _ = fs::remove_file(src.join(crate::types::APPROVAL_CHALLENGE_FILE));
+        }
         if let Some(parent) = dst.parent() {
             fs::create_dir_all(parent).map_err(|source| OutboxError::Io {
                 path: parent.to_path_buf(),
@@ -212,17 +217,36 @@ impl BitcoinOutbox {
         Ok(dst)
     }
 
-    /// Expire unapproved `pending/` entries older than `ttl_ms`, releasing
-    /// their locked UTXOs.
-    pub fn sweep_expired(&self, now_ms: u64, ttl_ms: u64) -> Result<usize, OutboxError> {
-        let mut swept = 0usize;
+    /// Expire unapproved `pending/` entries older than `ttl_ms`, moving them
+    /// to `failed/` (preserving audit trail and `outbox/latest`) and releasing
+    /// their locked UTXOs. Entries with a live approval ceremony are skipped.
+    pub fn sweep_expired(
+        &self,
+        now_ms: u64,
+        ttl_ms: u64,
+    ) -> Result<Vec<StagedBitcoinTransfer>, OutboxError> {
+        let mut swept = Vec::new();
         for (wallet, chain) in self.list_wallets_and_chains()? {
-            for entry in self.list_entries(&wallet, &chain, BitcoinOutboxState::Pending)? {
+            for mut entry in self.list_entries(&wallet, &chain, BitcoinOutboxState::Pending)? {
+                let has_live_approval = entry.approval_id.is_some()
+                    && entry.approval_expires_at_ms.is_some_and(|exp| now_ms < exp);
+                if has_live_approval {
+                    continue;
+                }
                 if now_ms.saturating_sub(entry.created_at_ms) >= ttl_ms {
-                    let dir =
-                        self.entry_dir(&wallet, &chain, BitcoinOutboxState::Pending, &entry.id);
-                    if dir.exists() && fs::remove_dir_all(&dir).is_ok() {
-                        swept += 1;
+                    entry.status = crate::types::BitcoinTxStatus::Expired;
+                    entry.error = Some("expired before confirmation".to_owned());
+                    if self
+                        .transition(
+                            &wallet,
+                            &chain,
+                            BitcoinOutboxState::Pending,
+                            BitcoinOutboxState::Failed,
+                            &entry,
+                        )
+                        .is_ok()
+                    {
+                        swept.push(entry);
                     }
                 }
             }
