@@ -3044,7 +3044,7 @@ fn approval_next_step(
         S::Prepared | S::AwaitingCeremony => (
             "awaiting_ceremony",
             if sends_on_approval {
-                "Show ceremony_url to the owner. Bloom signs and sends this transfer itself the moment they approve, so nothing more has to be written: the entry's intent.json status turns `sent` and its receipt.json follows. To block until then, write retry_body to retry_path (on a mount that write is denied until they approve). Neither starts a new ceremony. Stop when ceremony_expires_at_ms passes and tell the owner.".into()
+                "Show ceremony_url to the owner. Bloom signs and sends this transfer itself the moment they approve, so nothing more has to be written. The entry then moves to sent/: submitted.json there means the transaction was submitted, and receipt.json follows once it is finalized; broadcast_error.json there instead says why it stopped and whether it may have been submitted. To block until then, write retry_body to retry_path (on a mount that write is denied until they approve). Neither starts a new ceremony. Stop when ceremony_expires_at_ms passes and tell the owner.".into()
             } else if direct {
                 "Show ceremony_url to the owner. Write retry_body to retry_path right away, without waiting for their reply: it waits for their approval and sends. It starts no new ceremony. Stop when ceremony_expires_at_ms passes and tell the owner.".into()
             } else {
@@ -3054,7 +3054,7 @@ fn approval_next_step(
         S::Active => (
             "active",
             if sends_on_approval {
-                format!("The owner approved and Bloom is signing and sending it now. Read the entry's intent.json: once its status is `sent`, read its receipt.json. If it stays pending, last_error.json beside it says why; then {retry}.")
+                format!("The owner approved and Bloom is signing and sending it now. Once the entry is in sent/, its submitted.json means it was submitted and receipt.json follows; broadcast_error.json there instead says why it stopped. If it stays pending, last_error.json beside it says why; then {retry}.")
             } else {
                 format!("The owner approved. Now {retry} to sign and broadcast.")
             },

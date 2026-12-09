@@ -5298,31 +5298,41 @@ impl WalletsHandler {
             .await?;
         // Durable approval state: a prior `ApprovalRequired` stored the
         // approval id in the public challenge; a retry reuses it.
-        let approval_id = std::fs::read(
+        let challenge = std::fs::read(
             entry
                 .dir
                 .join(bloom_solana_tx::outbox::APPROVAL_CHALLENGE_FILE),
         )
         .ok()
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-        .and_then(|v| {
-            v.get("approval_id")
-                .and_then(|id| id.as_str())
-                .and_then(|s| bloom_broker_api::Digest32::new(s.to_owned()).ok())
-        })
-        // Compatibility for pending entries produced by earlier unshipped
-        // Solana heads. New entries use the public challenge as their
-        // canonical resume projection.
-        .or_else(|| {
-            std::fs::read(entry.dir.join("approval.json"))
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-                .and_then(|v| {
-                    v.get("approval_id")
-                        .and_then(|id| id.as_str())
-                        .and_then(|s| bloom_broker_api::Digest32::new(s.to_owned()).ok())
-                })
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+        // The ceremony the challenge names, to watch again: its approval id
+        // and when it closes.
+        let watched_ceremony = challenge.as_ref().and_then(|v| {
+            Some((
+                v.get("approval_id")?.as_str()?.to_owned(),
+                v.get("expiry_ms")?.as_u64()?,
+            ))
         });
+        let approval_id = challenge
+            .as_ref()
+            .and_then(|v| {
+                v.get("approval_id")
+                    .and_then(|id| id.as_str())
+                    .and_then(|s| bloom_broker_api::Digest32::new(s.to_owned()).ok())
+            })
+            // Compatibility for pending entries produced by earlier unshipped
+            // Solana heads. New entries use the public challenge as their
+            // canonical resume projection.
+            .or_else(|| {
+                std::fs::read(entry.dir.join("approval.json"))
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                    .and_then(|v| {
+                        v.get("approval_id")
+                            .and_then(|id| id.as_str())
+                            .and_then(|s| bloom_broker_api::Digest32::new(s.to_owned()).ok())
+                    })
+            });
         // About to ask the owner: the policy may have changed since staging,
         // and an approval the Broker will refuse costs them a wasted ceremony.
         // An approval already in hand is Broker's judgement; it is not
@@ -5421,6 +5431,23 @@ impl WalletsHandler {
                             | bloom_broker_api::ApprovalLifecycleState::AwaitingCeremony
                     )
                 {
+                    // The challenge promises that Bloom sends on approval.
+                    // A Machine restart ended the watch that keeps that
+                    // promise; this confirm starts it again. One already
+                    // running for this approval makes this a no-op.
+                    if let Some((watched, expiry)) = &watched_ceremony
+                        && watched == approval.as_str()
+                    {
+                        self.spawn_solana_approval_completer(
+                            engine,
+                            wallet,
+                            chain,
+                            account,
+                            &entry.staged,
+                            approval.as_str(),
+                            *expiry,
+                        );
+                    }
                     return Ok(SolanaConfirm::AwaitingApproval);
                 }
                 return Err(HandlerError::backend(error.to_string()));
@@ -5512,8 +5539,9 @@ impl WalletsHandler {
     /// The completer stops when the ceremony ends, when the approval reaches
     /// a terminal state, when the entry leaves `pending/`, or when a later
     /// confirm replaced the ceremony it watches. It is in-memory state: a
-    /// Machine restart ends every watch, and the entry's `pending/<id>/confirm`
-    /// is then the way to finish or re-ask it, as before the completer.
+    /// Machine restart ends every watch. A confirm of the entry while its
+    /// approval still awaits the owner starts the watch again; one written
+    /// after the owner approved signs and sends directly.
     #[allow(clippy::too_many_arguments)]
     fn spawn_solana_approval_completer(
         &self,
@@ -10475,6 +10503,51 @@ value = "0""#,
                 .unwrap()
                 .contains("wallets/alice/policy.json")
         );
+    }
+
+    /// A Machine restart ends the watch, but the challenge still says Bloom
+    /// sends on approval. A confirm while the approval awaits the owner
+    /// starts the watch again, and the owner's approval is then sent without
+    /// another write.
+    #[tokio::test]
+    async fn a_confirm_awaiting_approval_restarts_the_watch_a_restart_ended() {
+        let SolanaCompleterFixture {
+            handler,
+            broker,
+            outbox,
+            id,
+            _tmp,
+            _solana_tmp,
+            _vfs,
+            ..
+        } = solana_completer_fixture(false).await;
+        let outbox_path = "/alice/0/chains/solana-devnet/outbox";
+        let confirm = VfsPath::parse(&format!("{outbox_path}/pending/{id}/confirm")).unwrap();
+        let error = handler.write(&confirm, b"y").await.unwrap_err();
+        assert!(
+            matches!(error, HandlerError::ApprovalPending(_)),
+            "{error:?}"
+        );
+        assert_eq!(handler.solana_completers.lock().len(), 1);
+
+        // What a restart leaves: no watch is registered for the approval.
+        handler.solana_completers.lock().clear();
+        let error = handler.write(&confirm, b"y").await.unwrap_err();
+        assert!(
+            matches!(error, HandlerError::ApprovalPending(_)),
+            "{error:?}"
+        );
+        assert_eq!(
+            handler.solana_completers.lock().len(),
+            1,
+            "the repeated confirm watches the approval again"
+        );
+
+        broker
+            .active
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        await_solana_sent(&outbox, &id, bloom_solana_tx::outbox::SUBMISSION_FILE).await;
+        assert_eq!(broker.signs.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
