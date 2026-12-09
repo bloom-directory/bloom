@@ -1842,7 +1842,7 @@ impl CheckoutService {
                 .context("Document text unavailable")
         };
         // An unreadable page leaves no success copy that can count.
-        let text = tokio::time::timeout(Duration::from_secs(2), read)
+        let text = tokio::time::timeout(Duration::from_secs(8), read)
             .await
             .ok()
             .and_then(Result::ok)
@@ -2097,14 +2097,22 @@ impl CheckoutService {
             {
                 let mut observed = Vec::new();
                 let mut top_page = None;
-                let contexts = tokio::time::timeout(
-                    Duration::from_secs(2),
+                let contexts = match tokio::time::timeout(
+                    Duration::from_secs(8),
                     tab.cdp.contexts(&tab.session, "bloom-outcome"),
                 )
                 .await
-                .ok()
-                .and_then(Result::ok)
-                .unwrap_or_default();
+                {
+                    Ok(Ok(contexts)) => contexts,
+                    Ok(Err(error)) => {
+                        eprintln!("checkout {} watch_outcome contexts error: {error:#}", &id[..8.min(id.len())]);
+                        Vec::new()
+                    }
+                    Err(_) => {
+                        eprintln!("checkout {} watch_outcome contexts timeout", &id[..8.min(id.len())]);
+                        Vec::new()
+                    }
+                };
                 for context in contexts {
                     let expression = concat!(
                         include_str!("form-attention.js"),
@@ -2162,18 +2170,37 @@ impl CheckoutService {
                 if matches!(mode, Mode::Card | Mode::Site)
                     && bloom_paid
                     && let Some((text, url)) = top_page
-                    && let Ok(Some(shop)) = self.store.shop(&id)
-                    && url::Url::parse(&url)
-                        .is_ok_and(|url| url.origin().ascii_serialization() == shop)
-                    && let Some(before) = before_text.as_deref()
-                    && !before.contains(&text.to_lowercase())
                 {
-                    let words = post_submit_shop_text(before, &text, &url);
-                    let words = self.browser.hide_text(hide_long_numbers(&words));
-                    let words: String = words.chars().take(1000).collect();
-                    if status.shop_text.as_deref() != Some(&words) {
-                        status.shop_text = Some(words);
-                        let _ = self.store.update(&status);
+                    let same_shop = self
+                        .store
+                        .shop(&id)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|shop| {
+                            url::Url::parse(&url)
+                                .is_ok_and(|u| u.origin().ascii_serialization() == shop)
+                        });
+                    let words = if !same_shop {
+                        let origin_path = url::Url::parse(&url)
+                            .map(|u| format!("{}{}", u.origin().ascii_serialization(), u.path()))
+                            .unwrap_or_else(|_| url.clone());
+                        format!("Redirected: {origin_path}")
+                    } else if let Some(before) = before_text.as_deref() {
+                        if before.contains(&text.to_lowercase()) {
+                            String::new()
+                        } else {
+                            post_submit_shop_text(before, &text, &url)
+                        }
+                    } else {
+                        post_submit_shop_text("", &text, &url)
+                    };
+                    if !words.is_empty() {
+                        let words = self.browser.hide_text(hide_long_numbers(&words));
+                        let words: String = words.chars().take(1000).collect();
+                        if status.shop_text.as_deref() != Some(&words) {
+                            status.shop_text = Some(words);
+                            let _ = self.store.update(&status);
+                        }
                     }
                 }
                 let attempt = matches!(status.state.as_str(), "submitted" | "needs_input");
