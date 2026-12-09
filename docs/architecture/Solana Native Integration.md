@@ -116,17 +116,33 @@ it watches. The moment the Broker reports the approval active it runs the
 same sign-and-broadcast path a repeated `confirm` would, so no signing or
 broadcast rule is bypassed; it only removes the agent's round trip. On a
 refusal it records `last_error.json` beside the entry, because it has no
-caller to report to.
+caller to report to. It writes that `confirm` through the router (`Vfs`),
+which hands every mounted handler a non-owning `WeakVfs` when it is built, so
+Bloom's own confirm is journalled as a Machine effect and refused while the
+journal is unavailable, exactly like an agent's.
 
 Two properties make the repeated `confirm` harmless while a completer runs:
 `SolanaTransferEngine::sign` holds the entry's operation lock, and it returns
 an already recorded signature instead of asking the Broker to sign a second
 time (which the Broker would refuse as a replay of a used approval). A
 confirm that arrives after the entry has been sent asked for what already
-happened, so it is answered as the send (an IPC confirm reports the
-signature); `cancel` of a sent entry is refused with where the entry now is.
-An IPC confirm that was waiting on the approval returns success when the
-entry reaches `sent/` meanwhile.
+happened, so it gets that send's answer; `cancel` of a sent entry is refused
+with where the entry now is.
+
+`sent/` alone does not mean sent: `broadcast` moves the entry there before
+simulating it, so a failed simulation or a failed `sendTransaction` leaves it
+there too. The engine therefore records how each broadcast ended beside the
+entry: `submitted.json` once the RPC accepted the transaction, or
+`broadcast_error.json` with `submitted: false` (stopped before
+`sendTransaction`) or `submitted: "unknown"` (the request was made; only
+reconciliation by signature can settle it). A late confirm waits on the
+entry's operation lock for any broadcast still running, then succeeds only on
+`submitted.json` or a receipt, and otherwise fails with the recorded reason.
+An IPC confirm that was waiting on the approval applies the same test before
+reporting success. A repeated confirm while the owner has not yet approved
+is answered as still awaiting approval: Broker refuses to sign under an
+inactive approval, and the handler checks the approval's status before
+treating that refusal as a failure.
 
 The completer is in-memory state. A Machine restart ends every watch, and no
 watcher is started for entries already in `pending/`: an entry whose ceremony

@@ -551,6 +551,10 @@ pub struct WalletsHandler {
     /// Solana approvals this handler is watching, keyed by entry and approval
     /// id, so one ceremony gets one completer however often it is confirmed.
     solana_completers: Arc<parking_lot::Mutex<std::collections::HashSet<String>>>,
+    /// The router this handler is mounted in, and its mount prefix. Bloom's
+    /// own confirm of an approved Solana entry is written through it, so it
+    /// is journalled and gated like any caller's write.
+    router: Arc<parking_lot::RwLock<Option<(String, crate::router::WeakVfs)>>>,
 }
 
 impl WalletsHandler {
@@ -581,6 +585,7 @@ impl WalletsHandler {
             batch_confirm: Arc::new(parking_lot::RwLock::new(None)),
             batch_results: Arc::new(parking_lot::Mutex::new(Default::default())),
             solana_completers: Arc::new(parking_lot::Mutex::new(Default::default())),
+            router: Arc::new(parking_lot::RwLock::new(None)),
         }
     }
 
@@ -3659,6 +3664,8 @@ const PUBLIC_SOLANA_OUTBOX_ARTIFACTS: &[&str] = &[
     "simulation.json",
     "receipt.json",
     "broadcast_attempted.json",
+    bloom_solana_tx::outbox::SUBMISSION_FILE,
+    bloom_solana_tx::outbox::BROADCAST_ERROR_FILE,
     "approval_challenge.json",
     "restage_advice.json",
     "restage.md",
@@ -3879,7 +3886,9 @@ enum SolanaConfirm {
     /// active. `id` is the replacement's when the confirmed entry had expired
     /// unsigned and was staged again.
     ApprovalRequired { id: String },
-    /// Signed and broadcast; the entry is in `sent/`.
+    /// The ceremony prepared earlier is still waiting for the owner.
+    AwaitingApproval,
+    /// Signed and submitted; the entry is in `sent/`.
     Sent,
 }
 
@@ -3950,6 +3959,10 @@ fn first_confirm_line(confirm_text: &str) -> &str {
 
 #[async_trait]
 impl Handler for WalletsHandler {
+    fn attach_router(&self, prefix: &str, router: crate::router::WeakVfs) {
+        *self.router.write() = Some((prefix.to_owned(), router));
+    }
+
     async fn lookup(&self, path: &VfsPath) -> Result<Entry, HandlerError> {
         let r = self.lookup_inner(path).await;
         if let Err(e) = &r {
@@ -4996,17 +5009,20 @@ impl WalletsHandler {
                 }
                 let entry = match self.solana_pending_entry(engine, wallet, chain, id, &pinned) {
                     Ok(entry) => entry,
-                    // Bloom sent the entry already, on the owner's approval
-                    // or through a confirm that got there first. This confirm
-                    // asked for exactly that, so it is answered as the send,
-                    // as a confirm that waited for the approval is; an IPC
-                    // confirm then reports the signature. `cancel` of a sent
-                    // entry stays refused, with where the entry went.
+                    // Bloom moved the entry to `sent/` already, on the owner's
+                    // approval or through a confirm that got there first.
+                    // This confirm asked for exactly that send, so it gets
+                    // that send's answer: success only once the transaction
+                    // was submitted. `cancel` of a sent entry stays refused,
+                    // with where the entry went.
                     Err(error) => {
                         if !confirm_text.eq_ignore_ascii_case("cancel")
-                            && self.solana_entry_was_sent(engine, wallet, chain, id, &pinned)
+                            && self.solana_sent_entry_belongs(engine, wallet, chain, id, &pinned)
                         {
-                            return Ok(());
+                            return self
+                                .solana_sent_answer(engine, wallet, id)
+                                .await
+                                .map(|_| ());
                         }
                         return Err(error);
                     }
@@ -5026,6 +5042,10 @@ impl WalletsHandler {
                     SolanaConfirm::ApprovalRequired { id } => Err(approval_pending(
                         &format!("wallets/{wallet}/{account}/chains/{chain}/outbox"),
                         &id,
+                    )),
+                    SolanaConfirm::AwaitingApproval => Err(approval_pending(
+                        &format!("wallets/{wallet}/{account}/chains/{chain}/outbox"),
+                        id,
                     )),
                     SolanaConfirm::Sent => Ok(()),
                 }
@@ -5140,7 +5160,7 @@ impl WalletsHandler {
     }
 
     /// Whether `id` is in `sent/` and was staged by `pinned`.
-    fn solana_entry_was_sent(
+    fn solana_sent_entry_belongs(
         &self,
         engine: &bloom_solana_tx::engine::SolanaTransferEngine,
         wallet: &str,
@@ -5157,6 +5177,56 @@ impl WalletsHandler {
                 bloom_solana_tx::outbox::SolanaOutboxState::Sent,
             )
             .is_ok_and(|entry| solana_entry_belongs(&entry.staged, pinned))
+    }
+
+    /// The answer to a confirm of an entry another confirm moved to `sent/`.
+    ///
+    /// An entry moves to `sent/` before its transaction is simulated and
+    /// submitted, so being there is not success. This waits for a broadcast
+    /// still running, then succeeds only if the transaction was submitted.
+    async fn solana_sent_answer(
+        &self,
+        engine: &bloom_solana_tx::engine::SolanaTransferEngine,
+        wallet: &str,
+        id: &str,
+    ) -> Result<SolanaConfirm, HandlerError> {
+        use bloom_solana_tx::engine::SolanaSentOutcome as Outcome;
+        let broadcast_error = bloom_solana_tx::outbox::BROADCAST_ERROR_FILE;
+        match engine
+            .sent_outcome(wallet, id)
+            .await
+            .map_err(|error| HandlerError::backend(error.to_string()))?
+        {
+            Outcome::Submitted => Ok(SolanaConfirm::Sent),
+            Outcome::NotSubmitted { error } => Err(HandlerError::backend(format!(
+                "sent/{id}: Bloom did not submit this transfer: {error}. Nothing was sent; see `sent/{id}/{broadcast_error}`."
+            ))),
+            Outcome::Unknown { error } => {
+                let cause = error.map(|error| format!(" ({error})")).unwrap_or_default();
+                Err(HandlerError::backend(format!(
+                    "sent/{id}: this transfer may have been submitted{cause}. Do not stage it again: Bloom looks it up by signature and records the result in `sent/{id}/`."
+                )))
+            }
+        }
+    }
+
+    /// The answer to a confirm whose entry left `pending/` while it ran.
+    async fn solana_moved_answer(
+        &self,
+        engine: &bloom_solana_tx::engine::SolanaTransferEngine,
+        wallet: &str,
+        id: &str,
+        actual: &str,
+    ) -> Result<SolanaConfirm, HandlerError> {
+        if actual == bloom_solana_tx::outbox::SolanaOutboxState::Sent.dirname() {
+            tracing::info!(wallet, id, "solana_outbox.sent_by_other_confirm");
+            return self.solana_sent_answer(engine, wallet, id).await;
+        }
+        // Cancelled or swept meanwhile: say where the entry went, as a late
+        // confirm is told.
+        Err(HandlerError::not_found(format!(
+            "pending/{id}: it is no longer pending; its result is in `{actual}/{id}/`"
+        )))
     }
 
     /// Sign a pending Solana entry through the Broker and broadcast it, or
@@ -5251,6 +5321,7 @@ impl WalletsHandler {
                 .await?;
         }
         let never_asked = approval_id.is_none();
+        let resumed = approval_id.clone();
         let signed = engine
             .sign(
                 wallet,
@@ -5262,6 +5333,7 @@ impl WalletsHandler {
             )
             .await;
         let outcome = match signed {
+            Ok(signed) => signed,
             // The blockhash expired before anyone was asked: no approval, no
             // signature, no broadcast. The same transfer is staged again with
             // a fresh blockhash and the owner is asked for that one, instead
@@ -5316,7 +5388,32 @@ impl WalletsHandler {
                 ))
                 .await;
             }
-            other => other.map_err(|e| HandlerError::backend(e.to_string()))?,
+            // Another confirm (Bloom's own, on the owner's approval) sent or
+            // moved the entry while this one waited for its lock.
+            Err(bloom_solana_tx::engine::EngineError::Outbox(
+                bloom_solana_tx::outbox::OutboxError::StateMismatch { actual, .. },
+            )) => return self.solana_moved_answer(engine, wallet, id, actual).await,
+            Err(error) => {
+                // A repeated confirm while the owner has not yet approved:
+                // Broker refuses to sign under an approval that is not
+                // active. That is a wait, not a failure. Only Broker's
+                // refusal is: an expired blockhash fails however the
+                // approval stands.
+                if let Some(approval) = &resumed
+                    && matches!(error, bloom_solana_tx::engine::EngineError::Signer(_))
+                    && let Ok(status) = self
+                        .approval_status_for_wallet(wallet, approval.as_str())
+                        .await
+                    && matches!(
+                        status.state,
+                        bloom_broker_api::ApprovalLifecycleState::Prepared
+                            | bloom_broker_api::ApprovalLifecycleState::AwaitingCeremony
+                    )
+                {
+                    return Ok(SolanaConfirm::AwaitingApproval);
+                }
+                return Err(HandlerError::backend(error.to_string()));
+            }
         };
         match outcome {
             bloom_solana_tx::signing::SolanaSignOutcome::ApprovalRequired {
@@ -5369,30 +5466,19 @@ impl WalletsHandler {
                 match engine.broadcast(wallet, id, now).await {
                     Ok(_) => {
                         tracing::info!(wallet, chain, id, "solana_outbox.broadcast");
+                        Ok(SolanaConfirm::Sent)
                     }
                     // Another confirm of the same entry (Bloom's own, on the
-                    // owner's approval, or a second agent) won the broadcast
-                    // between this one's sign and broadcast. The transfer
-                    // this confirm asked for was sent, so that is its answer.
-                    Err(bloom_solana_tx::engine::EngineError::Outbox(
-                        bloom_solana_tx::outbox::OutboxError::StateMismatch {
-                            actual: "sent", ..
-                        },
-                    )) => {
-                        tracing::info!(wallet, chain, id, "solana_outbox.sent_by_other_confirm");
-                    }
-                    // Cancelled or swept between sign and broadcast: say
-                    // where the entry went, as a late confirm is told.
+                    // owner's approval, or a second agent) took the
+                    // broadcast between this one's sign and broadcast, or
+                    // the entry was cancelled or swept meanwhile.
                     Err(bloom_solana_tx::engine::EngineError::Outbox(
                         bloom_solana_tx::outbox::OutboxError::StateMismatch { actual, .. },
-                    )) => {
-                        return Err(HandlerError::not_found(format!(
-                            "pending/{id}: it is no longer pending; its result is in `{actual}/{id}/`"
-                        )));
-                    }
-                    Err(error) => return Err(HandlerError::backend(error.to_string())),
+                    )) => self.solana_moved_answer(engine, wallet, id, actual).await,
+                    // A failure after the entry moved to `sent/` is recorded
+                    // there by the engine, in `broadcast_error.json`.
+                    Err(error) => Err(HandlerError::backend(error.to_string())),
                 }
-                Ok(SolanaConfirm::Sent)
             }
         }
     }
@@ -5534,26 +5620,34 @@ impl WalletsHandler {
             match status.state {
                 S::Prepared | S::AwaitingCeremony => continue,
                 S::Active => {
-                    if let Err(error) = self.write_permit() {
+                    // The confirm an agent would write, written through the
+                    // router so it is journalled as a Machine effect and
+                    // refused while the journal is unavailable, like theirs.
+                    let router = self.router.read().clone();
+                    let Some((prefix, router)) =
+                        router.and_then(|(prefix, router)| Some((prefix, router.upgrade()?)))
+                    else {
                         tracing::warn!(
                             wallet,
                             chain,
                             id,
-                            error = %error,
-                            "solana_outbox.send_on_approval_failed"
+                            "solana_outbox.send_on_approval_unrouted"
                         );
                         return;
-                    }
-                    // A watched entry has a ceremony, so an expired blockhash
-                    // is reported, never restaged behind the owner's back.
-                    match self
-                        .confirm_solana_entry(wallet, chain, account, engine, entry, false)
-                        .await
-                    {
-                        Ok(SolanaConfirm::Sent) => {
+                    };
+                    // A watched entry has a ceremony, so this confirm never
+                    // restages an expired blockhash behind the owner's back:
+                    // only an entry nobody was asked about is staged again.
+                    let Ok(confirm) = VfsPath::parse(&format!(
+                        "/{prefix}/{wallet}/{account}/chains/{chain}/outbox/pending/{id}/confirm"
+                    )) else {
+                        return;
+                    };
+                    match router.write(&confirm, b"y").await {
+                        Ok(()) => {
                             tracing::info!(wallet, chain, id, "solana_outbox.sent_on_approval");
                         }
-                        Ok(SolanaConfirm::ApprovalRequired { .. }) => {
+                        Err(HandlerError::ApprovalPending(_)) => {
                             tracing::warn!(
                                 wallet,
                                 chain,
@@ -9114,6 +9208,12 @@ value = "0""#,
     /// A stub Solana node answering getLatestBlockhash, so `stage` can fetch a
     /// recent blockhash without a real cluster.
     async fn spawn_solana_node() -> String {
+        spawn_solana_node_with(false).await
+    }
+
+    /// A stub node; with `simulation_fails`, every simulation reports an
+    /// instruction error.
+    async fn spawn_solana_node_with(simulation_fails: bool) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -9141,6 +9241,10 @@ value = "0""#,
                         "getBlockHeight" => "1".to_string(),
                         "getBalance" => r#"{"context":{"slot":1},"value":1500000000}"#.to_string(),
                         "getFeeForMessage" => r#"{"context":{"slot":1},"value":5000}"#.to_string(),
+                        "simulateTransaction" if simulation_fails => {
+                            r#"{"context":{"slot":1},"value":{"err":{"InstructionError":[0,"InsufficientFunds"]},"logs":[],"unitsConsumed":150}}"#
+                                .to_string()
+                        }
                         "simulateTransaction" => {
                             r#"{"context":{"slot":1},"value":{"err":null,"logs":[],"unitsConsumed":150}}"#
                                 .to_string()
@@ -9565,16 +9669,36 @@ value = "0""#,
     /// approval active, the entry is signed and broadcast without a second
     /// write, the owner's approval is used exactly once, and a confirm that
     /// arrives afterwards is told where the entry went.
-    #[tokio::test]
-    async fn solana_confirm_is_completed_by_bloom_once_the_owner_approves() {
-        let f = make_handler_with_chain(true);
-        let node = spawn_solana_node().await;
+    /// A wallet handler with a Solana engine, mounted at `wallets` in a router
+    /// with an audit journal, and one staged transfer.
+    struct SolanaCompleterFixture {
+        _tmp: tempfile::TempDir,
+        _solana_tmp: tempfile::TempDir,
+        handler: WalletsHandler,
+        broker: std::sync::Arc<SolanaApprovingBroker>,
+        outbox: bloom_solana_tx::outbox::SolanaOutbox,
+        // Kept alive: the handler holds the router only weakly.
+        _vfs: crate::router::Vfs,
+        audit: std::sync::Arc<bloom_proto::audit::AuditLog>,
+        id: String,
+    }
+
+    async fn solana_completer_fixture(simulation_fails: bool) -> SolanaCompleterFixture {
+        let Fixture {
+            _tmp,
+            handler,
+            wallet_addr,
+            ..
+        } = make_handler_with_chain(true);
+        let f = (handler, wallet_addr);
+        let node = spawn_solana_node_with(simulation_fails).await;
         let broker = std::sync::Arc::new(SolanaApprovingBroker::new());
         let child_pubkey = broker.pubkey();
 
-        let tmp = tempfile::tempdir().unwrap();
+        let solana_tmp = tempfile::tempdir().unwrap();
         let outbox =
-            bloom_solana_tx::outbox::SolanaOutbox::new(tmp.path().join("solana-outbox")).unwrap();
+            bloom_solana_tx::outbox::SolanaOutbox::new(solana_tmp.path().join("solana-outbox"))
+                .unwrap();
         let client = bloom_solana::SolanaClient::build(&bloom_solana::SolanaSpec {
             name: "solana-devnet".into(),
             endpoints: vec![bloom_solana::EndpointSpec {
@@ -9600,18 +9724,24 @@ value = "0""#,
         );
         // A confirm selects its account from the fresh authority projection,
         // so the fixture reader serves the wallet in full.
-        let (projection, _, _) =
-            bip39_projection_with_solana_account0(f.wallet_addr, &child_pubkey);
-        let handler = f
-            .handler
-            .with_projection_reader(projection)
-            .with_broker(Some(bloom_machine_client::MachineBrokerClient::new(
-                broker.clone(),
-            )))
-            .with_solana(std::collections::BTreeMap::from([(
-                "solana-devnet".to_string(),
-                std::sync::Arc::new(engine),
-            )]));
+        let (projection, _, _) = bip39_projection_with_solana_account0(f.1, &child_pubkey);
+        let handler =
+            f.0.with_projection_reader(projection)
+                .with_broker(Some(bloom_machine_client::MachineBrokerClient::new(
+                    broker.clone(),
+                )))
+                .with_solana(std::collections::BTreeMap::from([(
+                    "solana-devnet".to_string(),
+                    std::sync::Arc::new(engine),
+                )]));
+
+        let audit = std::sync::Arc::new(
+            bloom_proto::audit::AuditLog::open(solana_tmp.path().join("audit.jsonl")).unwrap(),
+        );
+        let vfs = crate::router::Vfs::builder()
+            .mount("wallets", std::sync::Arc::new(handler.clone()))
+            .with_audit(audit.clone())
+            .build();
 
         let outbox_path = "/alice/0/chains/solana-devnet/outbox";
         let destination = bs58::encode([0xbbu8; 32]).into_string();
@@ -9632,6 +9762,56 @@ value = "0""#,
             .unwrap()
             .remove(0)
             .name;
+        SolanaCompleterFixture {
+            _tmp,
+            _solana_tmp: solana_tmp,
+            handler,
+            broker,
+            outbox,
+            _vfs: vfs,
+            audit,
+            id,
+        }
+    }
+
+    /// Wait for Bloom's own confirm to move `id` to `sent/` and finish.
+    async fn await_solana_sent(
+        outbox: &bloom_solana_tx::outbox::SolanaOutbox,
+        id: &str,
+        finished: &str,
+    ) -> bloom_solana_tx::outbox::SolanaOutboxEntry {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if let Ok(sent) = outbox.read_in_state(
+                "alice",
+                "solana-devnet",
+                id,
+                bloom_solana_tx::outbox::SolanaOutboxState::Sent,
+            ) && sent.dir.join(finished).exists()
+            {
+                return sent;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "Bloom must send the approved transfer without a second confirm"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn solana_confirm_is_completed_by_bloom_once_the_owner_approves() {
+        let SolanaCompleterFixture {
+            handler,
+            broker,
+            outbox,
+            audit,
+            id,
+            _tmp,
+            _solana_tmp,
+            _vfs,
+        } = solana_completer_fixture(false).await;
+        let outbox_path = "/alice/0/chains/solana-devnet/outbox";
         let confirm = VfsPath::parse(&format!("{outbox_path}/pending/{id}/confirm")).unwrap();
 
         // The first confirm prepares the ceremony and returns its challenge,
@@ -9665,26 +9845,21 @@ value = "0""#,
         );
         assert_eq!(broker.signs.load(std::sync::atomic::Ordering::SeqCst), 0);
 
+        // Confirming again before the owner approves is a wait, not a
+        // failure: Broker refuses to sign under the inactive approval, and
+        // the confirm says the approval is still pending.
+        let error = handler.write(&confirm, b"y").await.unwrap_err();
+        assert!(
+            matches!(error, HandlerError::ApprovalPending(_)),
+            "{error:?}"
+        );
+        assert_eq!(broker.signs.load(std::sync::atomic::Ordering::SeqCst), 0);
+
         // The owner approves. Nothing more is written: Bloom signs and sends.
         broker
             .active
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-        let sent = loop {
-            if let Ok(sent) = outbox.read_in_state(
-                "alice",
-                "solana-devnet",
-                &id,
-                bloom_solana_tx::outbox::SolanaOutboxState::Sent,
-            ) {
-                break sent;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "Bloom must send the approved transfer without a second confirm"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        };
+        let sent = await_solana_sent(&outbox, &id, bloom_solana_tx::outbox::SUBMISSION_FILE).await;
         assert_eq!(
             broker.signs.load(std::sync::atomic::Ordering::SeqCst),
             1,
@@ -9707,6 +9882,26 @@ value = "0""#,
             .await
             .unwrap();
         assert!(listed.iter().any(|entry| entry.name == id), "{listed:?}");
+
+        // Bloom's confirm went through the router, so it is journalled as a
+        // Machine effect like an agent's write.
+        let journalled = format!("/wallets{outbox_path}/pending/{id}/confirm");
+        let records = audit.tail(100).unwrap();
+        let intent = records
+            .iter()
+            .find(|record| {
+                record.kind == "machine.effect.intent" && record.data["path"] == journalled
+            })
+            .unwrap_or_else(|| panic!("no journalled confirm in {records:?}"));
+        let result = records
+            .iter()
+            .find(|record| {
+                record.kind == "machine.effect.result"
+                    && record.data["details"]["correlation_id"]
+                        == intent.data["details"]["correlation_id"]
+            })
+            .expect("the confirm's result is journalled");
+        assert_eq!(result.data["details"]["outcome"], "ok");
 
         // A confirm written after that asked for what already happened: it
         // is answered as the send, and signs nothing more. A mount sees a
@@ -10212,6 +10407,67 @@ value = "0""#,
                 .unwrap()
                 .contains("wallets/alice/policy.json")
         );
+    }
+
+    #[tokio::test]
+    async fn solana_confirm_after_a_failed_simulation_is_not_reported_as_sent() {
+        let SolanaCompleterFixture {
+            handler,
+            broker,
+            outbox,
+            id,
+            audit: _audit,
+            _tmp,
+            _solana_tmp,
+            _vfs,
+        } = solana_completer_fixture(true).await;
+        let outbox_path = "/alice/0/chains/solana-devnet/outbox";
+        let confirm = VfsPath::parse(&format!("{outbox_path}/pending/{id}/confirm")).unwrap();
+        let error = handler.write(&confirm, b"y").await.unwrap_err();
+        assert!(
+            matches!(error, HandlerError::ApprovalPending(_)),
+            "{error:?}"
+        );
+
+        // The owner approves; Bloom signs, then its simulation fails. The
+        // entry is in `sent/`, but nothing was submitted.
+        broker
+            .active
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let sent =
+            await_solana_sent(&outbox, &id, bloom_solana_tx::outbox::BROADCAST_ERROR_FILE).await;
+        assert!(
+            !sent
+                .dir
+                .join(bloom_solana_tx::outbox::SUBMISSION_FILE)
+                .exists()
+        );
+        let recorded: serde_json::Value = serde_json::from_slice(
+            &handler
+                .read(
+                    &VfsPath::parse(&format!(
+                        "{outbox_path}/sent/{id}/{}",
+                        bloom_solana_tx::outbox::BROADCAST_ERROR_FILE
+                    ))
+                    .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(recorded["submitted"], false);
+
+        // A confirm written now must not report a send that never happened.
+        let error = handler.write(&confirm, b"y").await.unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                HandlerError::Backend(message)
+                    if message.contains("did not submit") && message.contains("simulation failed")
+            ),
+            "{error:?}"
+        );
+        assert_eq!(broker.signs.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

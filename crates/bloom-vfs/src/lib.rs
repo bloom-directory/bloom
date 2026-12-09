@@ -46,4 +46,4 @@ pub use planning::{
     SolanaDestinationPreflight, SolanaDestinationVerdict, advisory_evm_policy,
     advisory_exact_evm_policy, advisory_paid_http_policy, advisory_solana_destinations,
 };
-pub use router::Vfs;
+pub use router::{Vfs, WeakVfs};
