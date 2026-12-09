@@ -799,6 +799,17 @@ impl CheckoutService {
                     Mode::Site => "site",
                     Mode::TakeOver => "take_over",
                 };
+                if mode == Mode::TakeOver && resolves.is_none() {
+                    let origin = self
+                        .browser
+                        .shopping_scope()
+                        .await
+                        .map(|(_, origin)| origin)
+                        .unwrap_or_default();
+                    if origin.is_empty() || origin == "null" {
+                        bail!("No site is open; open the site before requesting a take-over");
+                    }
+                }
                 if matches!(mode, Mode::Card | Mode::Site)
                     && let Ok((_, origin)) = self.browser.shopping_scope().await
                     && let Some(operation_id) = self.store.unresolved(&origin)?

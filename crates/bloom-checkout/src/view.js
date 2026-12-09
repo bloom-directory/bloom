@@ -235,14 +235,25 @@ async function refresh() {
     }
     // An opaque origin ("null") is a blank or error tab, not a site.
     pages.replaceChildren(...state.pages.map(page=>{const option=document.createElement('option');option.value=page.target;option.textContent=page.origin==='null'?'Blank page':page.origin;option.selected=page.target===state.selected_page;return option;}));
-    if (state.pages.find(page=>page.target===state.selected_page)?.origin==='null') status.textContent='This tab has no site open. Click Done and ask the agent to open the site, then start again.';
-    const frame = await privateFetch('/frame');
-    if (!frame.ok) throw Error('Browser image unavailable');
-    if (frame.ok && !closed) {
-      const previous = frameUrl;
-      frameUrl = URL.createObjectURL(await frame.blob());
-      screen.src = frameUrl;
-      if (previous) URL.revokeObjectURL(previous);
+    const blankPage = state.pages.find(page=>page.target===state.selected_page)?.origin==='null';
+    const win = document.querySelector('.window');
+    if (blankPage) {
+      // Never show an empty black about:blank frame. When resolving a prior
+      // payment after a restart, show the verdict controls directly.
+      win.hidden = true;
+      screen.hidden = true;
+      document.getElementById('controls').disabled = approvalBusy;
+      if (!state.resolving) status.textContent='This tab has no site open. Click Done and ask the agent to open the site, then start again.';
+    } else {
+      win.hidden = false;
+      const frame = await privateFetch('/frame');
+      if (!frame.ok) throw Error('Browser image unavailable');
+      if (frame.ok && !closed) {
+        const previous = frameUrl;
+        frameUrl = URL.createObjectURL(await frame.blob());
+        screen.src = frameUrl;
+        if (previous) URL.revokeObjectURL(previous);
+      }
     }
   } catch (_) {
     screen.hidden = true;
