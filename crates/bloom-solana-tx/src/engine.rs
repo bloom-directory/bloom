@@ -598,9 +598,83 @@ impl SolanaTransferEngine {
         };
         self.outbox.rewrite_intent(&sent_entry)?;
 
+        // Every way out from here leaves a marker beside the `sent/` entry,
+        // so a later confirm can tell a submitted transfer from one Bloom
+        // stopped before submitting, and a background broadcast's failure is
+        // readable where the entry now is.
+        match self
+            .simulate_and_submit(&sent_entry, &tx_b64, &signature_b58, block_height)
+            .await
+        {
+            Ok(submitted) => {
+                let marker = serde_json::json!({
+                    "schema": SUBMISSION_SCHEMA,
+                    "signature": submitted,
+                    "submitted_at_ms": now_ms_u64(),
+                });
+                // The transfer is submitted whether or not this lands; the
+                // reconciler's receipt says so too, so a failure here only
+                // costs a later confirm its early answer.
+                if let Err(error) = serde_json::to_vec_pretty(&marker)
+                    .map_err(OutboxError::from)
+                    .and_then(|bytes| self.outbox.write_submission(&sent_entry, &bytes))
+                {
+                    tracing::warn!(wallet, id, %error, "solana_outbox.submission_unrecorded");
+                }
+                Ok(submitted)
+            }
+            Err((submission, error)) => {
+                let (submitted, next) = match submission {
+                    Submission::NotAttempted => (
+                        serde_json::json!(false),
+                        "Bloom did not submit this transaction. Stage the transfer again if it is still wanted.",
+                    ),
+                    Submission::Unknown => (
+                        serde_json::json!("unknown"),
+                        "The transaction may have been submitted. Do not stage it again: Bloom looks it up by signature and records receipt.json or unresolved.md here.",
+                    ),
+                };
+                let record = serde_json::json!({
+                    "schema": BROADCAST_ERROR_SCHEMA,
+                    "signature": signature_b58,
+                    "at_ms": now_ms_u64(),
+                    "submitted": submitted,
+                    "error": error.to_string(),
+                    "next": next,
+                });
+                if let Err(write_error) = serde_json::to_vec_pretty(&record)
+                    .map_err(OutboxError::from)
+                    .and_then(|bytes| self.outbox.write_broadcast_error(&sent_entry, &bytes))
+                {
+                    tracing::warn!(
+                        wallet,
+                        id,
+                        error = %write_error,
+                        "solana_outbox.broadcast_error_unrecorded"
+                    );
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Simulate the signed bytes, then submit them. A failure says whether
+    /// `sendTransaction` was reached: before it, nothing was submitted.
+    async fn simulate_and_submit(
+        &self,
+        sent_entry: &SolanaOutboxEntry,
+        tx_b64: &str,
+        signature_b58: &str,
+        block_height: u64,
+    ) -> Result<String, (Submission, EngineError)> {
+        let not_attempted = |error: EngineError| (Submission::NotAttempted, error);
         // Run an explicit signature-verifying preflight over the exact bytes
         // that will be submitted and persist only its public diagnostics.
-        let simulation = self.client.simulate_transaction(&tx_b64).await?;
+        let simulation = self
+            .client
+            .simulate_transaction(tx_b64)
+            .await
+            .map_err(|error| not_attempted(error.into()))?;
         let artifact = SimulationArtifact {
             schema: SIMULATION_SCHEMA,
             block_height,
@@ -610,23 +684,99 @@ impl SolanaTransferEngine {
             units_consumed: simulation.units_consumed,
             logs: &simulation.logs,
         };
-        let artifact_bytes = serde_json::to_vec_pretty(&artifact)
-            .map_err(|error| EngineError::Invalid(format!("simulation artifact: {error}")))?;
-        self.outbox.write_simulation(&sent_entry, &artifact_bytes)?;
+        let artifact_bytes = serde_json::to_vec_pretty(&artifact).map_err(|error| {
+            not_attempted(EngineError::Invalid(format!(
+                "simulation artifact: {error}"
+            )))
+        })?;
+        self.outbox
+            .write_simulation(sent_entry, &artifact_bytes)
+            .map_err(|error| not_attempted(error.into()))?;
         if let Some(error) = simulation.err {
-            return Err(EngineError::Invalid(format!(
+            return Err(not_attempted(EngineError::Invalid(format!(
                 "signed transaction simulation failed: {error}"
-            )));
+            ))));
         }
 
-        let submitted = self.client.send_transaction(&tx_b64).await?;
+        // A failed or lost response does not prove the transaction was not
+        // forwarded, so from here an error leaves the submission unknown.
+        let submitted = self
+            .client
+            .send_transaction(tx_b64)
+            .await
+            .map_err(|error| (Submission::Unknown, error.into()))?;
         if submitted != signature_b58 {
-            return Err(EngineError::Invalid(format!(
-                "RPC returned transaction signature {submitted}, but Bloom submitted {signature_b58}"
-            )));
+            return Err((
+                Submission::Unknown,
+                EngineError::Invalid(format!(
+                    "RPC returned transaction signature {submitted}, but Bloom submitted {signature_b58}"
+                )),
+            ));
         }
         Ok(submitted)
     }
+
+    /// What became of an entry in `sent/`, once any broadcast of it still
+    /// running has finished: this waits on the entry's operation lock.
+    pub async fn sent_outcome(
+        &self,
+        wallet: &str,
+        id: &str,
+    ) -> Result<SolanaSentOutcome, EngineError> {
+        let operation_lock = self.operation_lock(wallet, id);
+        let _operation_guard = operation_lock.lock().await;
+        let entry = self
+            .outbox
+            .read_in_state(wallet, &self.chain, id, SolanaOutboxState::Sent)?;
+        if entry.dir.join(crate::outbox::SUBMISSION_FILE).is_file()
+            || self.outbox.read_receipt(wallet, &self.chain, id)?.is_some()
+        {
+            return Ok(SolanaSentOutcome::Submitted);
+        }
+        let Ok(bytes) = std::fs::read(entry.dir.join(crate::outbox::BROADCAST_ERROR_FILE)) else {
+            // In `sent/` with no outcome recorded: Bloom stopped
+            // mid-broadcast, or an earlier build sent it.
+            return Ok(SolanaSentOutcome::Unknown { error: None });
+        };
+        let record: serde_json::Value =
+            serde_json::from_slice(&bytes).map_err(OutboxError::from)?;
+        let error = record["error"].as_str().unwrap_or_default().to_owned();
+        Ok(if record["submitted"] == false {
+            SolanaSentOutcome::NotSubmitted { error }
+        } else {
+            SolanaSentOutcome::Unknown { error: Some(error) }
+        })
+    }
+}
+
+/// Whether a broadcast that failed after its entry moved to `sent/` reached
+/// `sendTransaction`.
+enum Submission {
+    NotAttempted,
+    Unknown,
+}
+
+/// What became of an entry in `sent/`; see
+/// [`SolanaTransferEngine::sent_outcome`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SolanaSentOutcome {
+    /// The RPC accepted the transaction, or Bloom found it on chain.
+    Submitted,
+    /// Bloom stopped before submitting it, for `error`.
+    NotSubmitted { error: String },
+    /// It may have been submitted; reconciliation settles it by signature.
+    Unknown { error: Option<String> },
+}
+
+const SUBMISSION_SCHEMA: &str = "bloom.solana-submission/1";
+const BROADCAST_ERROR_SCHEMA: &str = "bloom.solana-broadcast-error/1";
+
+fn now_ms_u64() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            elapsed.as_millis().min(u128::from(u64::MAX)) as u64
+        })
 }
 
 /// The signing key must be the exact derived child the transfer was staged

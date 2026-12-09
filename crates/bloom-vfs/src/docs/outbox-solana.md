@@ -14,6 +14,11 @@ the owner should approve promptly; a `confirm` written after Bloom has sent
 the entry succeeds and sends nothing more. If Bloom restarts while the owner
 is approving, write `confirm` again.
 
+An entry moves to `sent/` just before its transaction is submitted.
+`sent/<id>/submitted.json` means the network accepted it. If sending stopped
+there, `sent/<id>/broadcast_error.json` says why and whether anything was
+submitted, and a later `confirm` fails with that reason.
+
 `new.tx` takes the same body and only stages it. `latest/` is the entry
 staged last, and `plan.md` in it is what will be signed.
 
