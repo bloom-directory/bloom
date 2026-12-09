@@ -303,6 +303,14 @@ pub trait Handler: Send + Sync {
         let _ = path;
         false
     }
+
+    /// Called once the router this handler is mounted in at `prefix` is
+    /// built. A handler that starts writes of its own, away from any
+    /// caller's request, keeps `router` to run them through the router's
+    /// effect journal and gates. Default: ignored.
+    fn attach_router(&self, prefix: &str, router: crate::router::WeakVfs) {
+        let _ = (prefix, router);
+    }
 }
 
 #[cfg(test)]

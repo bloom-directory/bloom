@@ -64,13 +64,32 @@ fn sent_entry_path(confirm: &VfsPath) -> Option<VfsPath> {
     VfsPath::parse(&format!("/{}", segments.join("/"))).ok()
 }
 
-/// Whether another confirm already signed this entry and moved it to
-/// `sent/`.
+/// Whether another confirm already sent this entry.
+///
+/// An EVM entry reaches `sent/` once broadcast. A Solana entry (one with a
+/// `broadcast_attempted.json`) moves there before its transaction is
+/// simulated and submitted, so for it only the submission marker or a
+/// receipt says it was sent.
 async fn sent_elsewhere(vfs: &Vfs, confirm: &VfsPath) -> bool {
-    match sent_entry_path(confirm) {
-        Some(sent) => vfs.lookup(&sent).await.is_ok(),
-        None => false,
+    let Some(sent) = sent_entry_path(confirm) else {
+        return false;
+    };
+    if vfs.lookup(&sent).await.is_err() {
+        return false;
     }
+    let has = |leaf: &str| {
+        let path = VfsPath::parse(&format!("{}/{leaf}", sent.to_string_path()));
+        async move {
+            match path {
+                Ok(path) => vfs.lookup(&path).await.is_ok(),
+                Err(_) => false,
+            }
+        }
+    };
+    if !has("broadcast_attempted.json").await {
+        return true;
+    }
+    has(bloom_solana_tx::outbox::SUBMISSION_FILE).await || has("receipt.json").await
 }
 
 /// Repeat the confirm; an entry that reached `sent/` meanwhile is the send.

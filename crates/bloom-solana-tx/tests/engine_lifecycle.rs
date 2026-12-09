@@ -13,7 +13,7 @@ use bloom_broker_api::{
 };
 use bloom_machine_client::MachineBrokerClient;
 use bloom_solana::{EndpointSpec, SolanaClient, SolanaSpec};
-use bloom_solana_tx::engine::SolanaTransferEngine;
+use bloom_solana_tx::engine::{SolanaSentOutcome, SolanaTransferEngine};
 use bloom_solana_tx::outbox::{SolanaOutbox, SolanaOutboxState};
 use bloom_solana_tx::signing::SolanaTransferSigner;
 use bloom_solana_tx::types::SolanaTxStatus;
@@ -514,6 +514,22 @@ async fn full_transfer_lifecycle_stage_sign_broadcast() {
     assert_eq!(
         bloom_solana_tx::outbox::SolanaOutboxState::from_status(&sent.staged.status),
         SolanaOutboxState::Sent
+    );
+    // Only an accepted submission is recorded as one.
+    let submission: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(sent.dir.join(bloom_solana_tx::outbox::SUBMISSION_FILE)).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(submission["signature"], expected_signature);
+    assert!(
+        !sent
+            .dir
+            .join(bloom_solana_tx::outbox::BROADCAST_ERROR_FILE)
+            .exists()
+    );
+    assert_eq!(
+        engine.sent_outcome("wallet", &staged.id).await.unwrap(),
+        SolanaSentOutcome::Submitted
     );
 }
 
@@ -1027,6 +1043,31 @@ async fn ambiguous_broadcast_failure_is_durable_and_not_retried() {
         expected_signature
     );
 
+    // The failure is recorded beside the `sent/` entry: the request was
+    // made, so whether it was submitted is unknown, and the entry is not
+    // reported as submitted.
+    assert!(
+        !entry
+            .dir
+            .join(bloom_solana_tx::outbox::SUBMISSION_FILE)
+            .exists()
+    );
+    let recorded: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(
+            entry
+                .dir
+                .join(bloom_solana_tx::outbox::BROADCAST_ERROR_FILE),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(recorded["submitted"], "unknown");
+    assert_eq!(recorded["signature"], expected_signature);
+    assert!(matches!(
+        engine.sent_outcome("wallet", &staged.id).await.unwrap(),
+        SolanaSentOutcome::Unknown { error: Some(_) }
+    ));
+
     // Neither retry nor cancellation may create a second economic effect.
     assert!(engine.broadcast("wallet", &staged.id, 1_400).await.is_err());
     assert!(engine.cancel("wallet", &staged.id).await.is_err());
@@ -1275,6 +1316,30 @@ async fn failed_signature_verifying_simulation_is_persisted_and_blocks_broadcast
     assert_eq!(artifact["success"], false);
     assert_eq!(artifact["units_consumed"], 321);
     assert!(artifact.get("signature").is_none());
+    // In `sent/`, but recorded as never submitted: a later confirm must not
+    // report it as sent.
+    assert!(
+        !sent
+            .dir
+            .join(bloom_solana_tx::outbox::SUBMISSION_FILE)
+            .exists()
+    );
+    let recorded: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(sent.dir.join(bloom_solana_tx::outbox::BROADCAST_ERROR_FILE)).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(recorded["submitted"], false);
+    assert!(
+        recorded["error"]
+            .as_str()
+            .unwrap()
+            .contains("simulation failed"),
+        "{recorded}"
+    );
+    assert!(matches!(
+        engine.sent_outcome("wallet", &staged.id).await.unwrap(),
+        SolanaSentOutcome::NotSubmitted { error } if error.contains("simulation failed")
+    ));
 
     let requests = requests.lock().unwrap();
     let simulation = requests
