@@ -248,10 +248,15 @@
     if (!found) return {refusal:totalRefusal};
     ({total,currency} = found);
   }
-  const selectors = [...document.querySelectorAll('select')].filter(e => visible(e) && /installment|cuotas|parcelas/i.test([e.name,e.id,e.labels?.[0]?.innerText].join(' ')));
+  const selectors = [...document.querySelectorAll('select')].filter(e => visible(e) && /installment|cuotas?|parcelas?/i.test([e.name,e.id,e.labels?.[0]?.innerText].join(' ')));
+  const installmentInputs = [...document.querySelectorAll('input')].filter(e => visible(e) && e.type !== 'hidden'
+    && /installment|cuotas?|parcelas?/i.test([e.name,e.id,e.placeholder,e.getAttribute('aria-label'),e.labels?.[0]?.innerText].join(' '))
+    && /^\d+\s*(?:x\b|installments?\b|cuotas?\b|parcelas?\b|$)/i.test((e.value || '').trim()));
   const selectedInstallments = [...text.matchAll(/\b(?:you selected|selected|seleccionaste|seleccionado|seleccionada|escolheu)\s+(\d+)\s*(?:x|installments?|cuotas?|parcelas?)\b/giu)]
     .map(match => Number(match[1]));
   const selectedCounts = new Set(selectedInstallments);
+  const singleOneInstallment = /\b1\s*(?:x\s*[\$A-Z]|cuota\b|installment\b|parcela\b)/i.test(text)
+    && !/\b(?:[2-9]|[1-9]\d)\s*(?:x\b|cuotas?\b|installments?\b|parcelas?\b)/i.test(text);
   const shopifyCard = /^\/checkouts\/cn\/[A-Za-z0-9]+\//.test(location.pathname)
     && [...document.querySelectorAll('iframe')].some(e => {
       try {return new URL(e.src).origin === 'https://checkout.pci.shopifyinc.com';} catch {return false;}
@@ -259,14 +264,18 @@
     && document.querySelector('input#basic-creditCards[name=basic]')?.checked === true
     && [...document.querySelectorAll('input[name=basic]:checked')].length === 1;
   let installments = 1;
-  if (selectors.length > 1 || selectedCounts.size > 1) return {refusal:'installment_choice'};
+  if (selectors.length > 1 || installmentInputs.length > 1 || selectedCounts.size > 1) return {refusal:'installment_choice'};
   if (selectors.length === 1) {
-    const match = selectors[0].selectedOptions[0]?.text.match(/^(\d+)\s*(?:x|installments?|cuotas|parcelas)\b/i);
+    const match = selectors[0].selectedOptions[0]?.text.match(/^(\d+)\s*(?:x|installments?|cuotas?|parcelas?)\b/i);
     if (!match) return {refusal:'installment_choice'};
     installments = Number(match[1]);
+  } else if (installmentInputs.length === 1) {
+    installments = Number(installmentInputs[0].value.trim().match(/^(\d+)/)[1]);
   } else if (selectedCounts.size === 1) {
     installments = [...selectedCounts][0];
-  } else if (/installments?|cuotas|parcelas/i.test(text) && !shopifyCard) return {refusal:'installment_choice'};
+  } else if (singleOneInstallment) {
+    installments = 1;
+  } else if (/installments?|cuotas?|parcelas?/i.test(text) && !shopifyCard) return {refusal:'installment_choice'};
   // The words a checkout uses to say it recurs, in the languages the rest of
   // this reader already covers. A German page saying "Abonnement" is as plain
   // as an English one saying "subscription".

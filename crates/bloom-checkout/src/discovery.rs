@@ -634,19 +634,21 @@ impl Discovery {
         if url::Url::parse(&url)?.origin().ascii_serialization() != self.facts.origin {
             bail!("Payment tab origin changed");
         }
-        let mut current: CheckoutFacts = serde_json::from_value(
-            run(
-                tab,
-                &self.facts_session,
-                self.main_world,
-                Script::Facts {
-                    fixture: fixture_totals(tab),
-                    words: &self.words,
-                },
-            )
-            .await?,
+        let raw = run(
+            tab,
+            &self.facts_session,
+            self.main_world,
+            Script::Facts {
+                fixture: fixture_totals(tab),
+                words: &self.words,
+            },
         )
-        .context("Payment facts changed")?;
+        .await?;
+        if let Some(reason) = raw.get("refusal").and_then(Value::as_str) {
+            bail!("Payment facts refused: {reason}");
+        }
+        let mut current: CheckoutFacts =
+            serde_json::from_value(raw).context("Payment facts changed")?;
         current.origin = self.facts.origin.clone();
         current.payment_frame_origins = self.frames.iter().map(|f| f.origin.clone()).collect();
         current.payment_frame_origins.sort();
