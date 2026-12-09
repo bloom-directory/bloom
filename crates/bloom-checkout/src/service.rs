@@ -1847,10 +1847,25 @@ impl CheckoutService {
                 .context("Document unavailable")?;
             let result = tab.cdp.call(Some(&top.session), "Runtime.evaluate", json!({"contextId":top.world,"returnByValue":true,
                 "expression":"(location.origin+location.pathname+'\\n'+document.body.innerText).toLowerCase()"})).await?;
-            result["result"]["value"]
+            let mut text = result["result"]["value"]
                 .as_str()
                 .map(str::to_owned)
-                .context("Document text unavailable")
+                .context("Document text unavailable")?;
+            // Include child payment-iframe text so post-submit validation errors
+            // rendered inside processor frames (Pago Nube, Yuno, etc.) diff cleanly.
+            for child in contexts.iter().filter(|c| c.parent_id.is_some()) {
+                if let Ok(Ok(res)) = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    tab.cdp.call(Some(&child.session), "Runtime.evaluate", json!({"contextId":child.world,"returnByValue":true,"expression":"(document.body?.innerText||'').toLowerCase()"})),
+                ).await
+                    && let Some(frame_text) = res["result"]["value"].as_str()
+                    && !frame_text.trim().is_empty()
+                {
+                    text.push('\n');
+                    text.push_str(frame_text);
+                }
+            }
+            Ok::<_, anyhow::Error>(text)
         };
         // An unreadable page leaves no success copy that can count.
         let text = tokio::time::timeout(Duration::from_secs(8), read)
@@ -2108,6 +2123,7 @@ impl CheckoutService {
             {
                 let mut observed = Vec::new();
                 let mut top_page = None;
+                let mut child_texts = Vec::new();
                 let contexts = match tokio::time::timeout(
                     Duration::from_secs(8),
                     tab.cdp.contexts(&tab.session, "bloom-outcome"),
@@ -2167,11 +2183,22 @@ impl CheckoutService {
                         top_page = text
                             .and_then(|t| t["result"]["value"].as_str().map(str::to_owned))
                             .map(|text| (text, context.url.clone()));
+                    } else {
+                        let text = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            tab.cdp.call(Some(&context.session),"Runtime.evaluate",json!({"contextId":context.world,"expression":"document.body?.innerText||''","returnByValue":true})),
+                        ).await.ok().and_then(Result::ok);
+                        if let Some(t) = text
+                            .and_then(|t| t["result"]["value"].as_str().map(str::to_owned))
+                            .filter(|t| !t.trim().is_empty())
+                        {
+                            child_texts.push(t);
+                        }
                     }
                     observed.push((is_top, outcome));
                 }
                 // The agent reads any language: give it what changed on the
-                // shop's page after Bloom's pay click. Never evidence of payment.
+                // shop's page or payment iframes after Bloom's pay click. Never evidence of payment.
                 let before_text = self
                     .before_submit
                     .lock()
@@ -2182,6 +2209,11 @@ impl CheckoutService {
                     && bloom_paid
                     && let Some((text, url)) = top_page
                 {
+                    let combined = if child_texts.is_empty() {
+                        text
+                    } else {
+                        format!("{text}\n{}", child_texts.join("\n"))
+                    };
                     let same_shop = self
                         .store
                         .shop(&id)
@@ -2197,13 +2229,13 @@ impl CheckoutService {
                             .unwrap_or_else(|_| url.clone());
                         format!("Redirected: {origin_path}")
                     } else if let Some(before) = before_text.as_deref() {
-                        if before.contains(&text.to_lowercase()) {
+                        if before.contains(&combined.to_lowercase()) {
                             String::new()
                         } else {
-                            post_submit_shop_text(before, &text, &url)
+                            post_submit_shop_text(before, &combined, &url)
                         }
                     } else {
-                        post_submit_shop_text("", &text, &url)
+                        post_submit_shop_text("", &combined, &url)
                     };
                     if !words.is_empty() {
                         let words = self.browser.hide_text(hide_long_numbers(&words));
