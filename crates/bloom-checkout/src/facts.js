@@ -54,6 +54,10 @@
     // needs the region written out; "en" alone does not say which dollar.
     let region = (document.documentElement.lang || '').split('-')[1]?.toUpperCase();
     try { if (sign !== '$') region ||= new Intl.Locale(document.documentElement.lang).maximize().region; } catch {}
+    if (!region) {
+      const tld = location.hostname.match(/\.([a-z]{2})$/i)?.[1]?.toUpperCase();
+      if (tld) region = tld;
+    }
     return [...shared.get(sign)].find(code => code.slice(0, 2) === region) || null;
   };
   const minorUnits = (number, code) => {
