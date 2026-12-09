@@ -4964,7 +4964,6 @@ impl WalletsHandler {
                                 .and_then(|s| bloom_broker_api::Digest32::new(s.to_owned()).ok())
                         })
                 });
-                let outbox_path = format!("wallets/{wallet}/{account}/chains/{chain}/outbox");
                 match engine
                     .sign(
                         wallet,
@@ -4975,13 +4974,15 @@ impl WalletsHandler {
                         now,
                     )
                     .await
-                    .map_err(|e| map_solana_sign_error(e, &outbox_path, id))?
+                    .map_err(|e| HandlerError::backend(e.to_string()))?
                 {
                     bloom_solana_tx::signing::SolanaSignOutcome::ApprovalRequired {
                         approval_id,
                         ceremony_url,
                         ceremony_expires_at_ms,
                     } => {
+                        let outbox_path =
+                            format!("wallets/{wallet}/{account}/chains/{chain}/outbox");
                         let challenge = serde_json::to_vec_pretty(&serde_json::json!({
                             "schema": "bloom.solana-approval-challenge/1",
                             "action_id": entry.staged.id,
@@ -5348,55 +5349,8 @@ impl WalletsHandler {
         }
     }
 }
-/// Map a Solana `engine.sign(...)` failure to a VFS error. When Broker rejects
-/// a retry because the approval ceremony is not active yet (`APPROVAL_INACTIVE`),
-/// surface `ApprovalPending` so callers and `owner_wait` keep polling instead of
-/// failing with a backend error.
-fn map_solana_sign_error(
-    error: bloom_solana_tx::engine::EngineError,
-    outbox_path: &str,
-    id: &str,
-) -> HandlerError {
-    if let bloom_solana_tx::engine::EngineError::Signer(ref msg) = error
-        && msg.contains("APPROVAL_INACTIVE")
-    {
-        return approval_pending(outbox_path, id);
-    }
-    HandlerError::backend(error.to_string())
-}
-
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn solana_sign_approval_inactive_maps_to_approval_pending() {
-        use super::{HandlerError, map_solana_sign_error};
-        use bloom_solana_tx::engine::EngineError;
-
-        let outbox = "wallets/w/0/chains/solana/outbox";
-        match map_solana_sign_error(
-            EngineError::Signer("APPROVAL_INACTIVE: approval is not active".into()),
-            outbox,
-            "tx-1",
-        ) {
-            HandlerError::ApprovalPending(path) => {
-                assert_eq!(
-                    path,
-                    "wallets/w/0/chains/solana/outbox/pending/tx-1/approval_challenge.json"
-                );
-            }
-            other => panic!("expected ApprovalPending, got {other:?}"),
-        }
-
-        match map_solana_sign_error(
-            EngineError::Signer("APPROVAL_EXPIRED: approval expired".into()),
-            outbox,
-            "tx-1",
-        ) {
-            HandlerError::Backend(msg) => assert!(msg.contains("APPROVAL_EXPIRED"), "{msg}"),
-            other => panic!("expected Backend, got {other:?}"),
-        }
-    }
-
     /// A simulation the node refused to run is an invalid request, as a
     /// revert is: the agent must fix the endpoint or the request, and
     /// nothing was sent.

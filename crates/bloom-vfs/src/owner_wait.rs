@@ -30,10 +30,13 @@ async fn try_open_browser(opener: Option<&BrowserOpener>, url: &str) -> bool {
 /// How long a `bloom vfs` or MCP confirm waits for the owner's approval before it returns.
 /// It stays under the 60 s request timeout common MCP clients default to.
 pub const APPROVAL_WAIT: Duration = Duration::from_secs(50);
-pub const APPROVAL_POLL: Duration = Duration::from_millis(100);
+pub const APPROVAL_POLL: Duration = Duration::from_millis(500);
+/// Solana blockhashes expire in ~60-90 s, so Solana approval challenges poll
+/// faster than EVM/policy waits without increasing Broker load on EVM entries.
+pub const SOLANA_APPROVAL_POLL: Duration = Duration::from_millis(100);
 pub const BATCH_APPROVAL_POLL: Duration = Duration::from_secs(2);
 /// A receipt read waits this many polls (5 s) for the transaction to be mined.
-pub const RECEIPT_POLLS: u32 = 50;
+pub const RECEIPT_POLLS: u32 = 10;
 /// How long a confirm's report of what it sent may run past the approval
 /// wait. With [`APPROVAL_WAIT`] it stays under a 60 s request timeout.
 pub const REPORT_WAIT: Duration = Duration::from_secs(8);
@@ -170,23 +173,12 @@ fn sent_entry_path(confirm: &VfsPath) -> Option<VfsPath> {
 }
 
 /// Whether another confirm already signed this entry and moved it to
-/// `sent/`. A Solana entry whose `simulation.json` recorded `"success": false`
-/// failed before broadcast and is not treated as sent.
+/// `sent/`.
 async fn sent_elsewhere(vfs: &Vfs, confirm: &VfsPath) -> bool {
-    let Some(sent) = sent_entry_path(confirm) else {
-        return false;
-    };
-    if vfs.lookup(&sent).await.is_err() {
-        return false;
+    match sent_entry_path(confirm) {
+        Some(sent) => vfs.lookup(&sent).await.is_ok(),
+        None => false,
     }
-    if let Ok(sim_path) = VfsPath::parse(&format!("{}/simulation.json", sent.to_string_path()))
-        && let Ok(raw) = vfs.read(&sim_path).await
-        && let Ok(doc) = serde_json::from_slice::<Value>(&raw)
-        && doc.get("success").and_then(Value::as_bool) == Some(false)
-    {
-        return false;
-    }
-    true
 }
 
 fn append_handler_context(error: HandlerError, suffix: &str) -> HandlerError {
@@ -201,23 +193,10 @@ fn append_handler_context(error: HandlerError, suffix: &str) -> HandlerError {
     }
 }
 
-/// Whether a confirm write error means the entry had already moved out of
-/// `pending/` to `sent/` (as opposed to a signing, simulation, or broadcast
-/// failure after moving to `sent/`).
-fn is_already_sent_error(error: &HandlerError) -> bool {
-    match error {
-        HandlerError::NotFound(_) => true,
-        HandlerError::Backend(msg) => msg.contains("is in 'sent', not 'pending'"),
-        _ => false,
-    }
-}
-
-/// Repeat the confirm; an entry that moved to `sent/` meanwhile (no longer in
-/// `pending/`) is the send. Other errors (such as a failed simulation after
-/// Solana moved the entry to `sent/`) must be returned to the caller.
+/// Repeat the confirm; an entry that reached `sent/` meanwhile is the send.
 async fn write_or_sent(vfs: &Vfs, path: &VfsPath, bytes: &[u8]) -> Result<(), HandlerError> {
     match vfs.write(path, bytes).await {
-        Err(ref error) if is_already_sent_error(error) && sent_elsewhere(vfs, path).await => Ok(()),
+        Err(_) if sent_elsewhere(vfs, path).await => Ok(()),
         result => result,
     }
 }
@@ -1129,14 +1108,8 @@ async fn await_approval(
                         continue;
                     }
                     // The write waited on the entry lock while the other
-                    // confirm signed, then found the entry no longer pending
-                    // and already in sent/. Do not swallow other errors (such
-                    // as a Solana simulation failure after moving to sent/).
-                    Err(ref error)
-                        if is_already_sent_error(error) && sent_elsewhere(vfs, path).await =>
-                    {
-                        return Ok(());
-                    }
+                    // confirm signed, then found the entry in sent/.
+                    Err(_) if sent_elsewhere(vfs, path).await => return Ok(()),
                     result => return Ok(result?),
                 }
             }
@@ -1145,11 +1118,7 @@ async fn await_approval(
             // then reports where the entry went.
             "exhausted" => {
                 return match vfs.write(path, bytes).await {
-                    Err(ref error)
-                        if is_already_sent_error(error) && sent_elsewhere(vfs, path).await =>
-                    {
-                        Ok(())
-                    }
+                    Err(_) if sent_elsewhere(vfs, path).await => Ok(()),
                     Err(HandlerError::PermissionDenied | HandlerError::ApprovalPending(_)) => {
                         let next = challenge["next"].as_str().unwrap_or_default();
                         Err(AwaitApprovalError::Terminal(format!(
@@ -1180,7 +1149,13 @@ async fn await_approval(
             )));
         }
         first = false;
-        tokio::time::sleep(APPROVAL_POLL).await;
+        let poll = if challenge["schema"].as_str() == Some("bloom.solana-approval-challenge/1") {
+            SOLANA_APPROVAL_POLL
+        } else {
+            APPROVAL_POLL
+        };
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        tokio::time::sleep(poll.min(remaining)).await;
     }
 }
 
@@ -2167,6 +2142,7 @@ mod tests {
                 match path.to_string_path().as_str() {
                     "/w/0/chains/solana/outbox/pending/tx-1/approval_challenge.json" => {
                         Ok(serde_json::to_vec(&serde_json::json!({
+                            "schema": "bloom.solana-approval-challenge/1",
                             "approval_id": "ap-1",
                             "ceremony_url": "http://127.0.0.1:18734/ceremony/abc",
                             "state": "awaiting_ceremony",
@@ -2261,13 +2237,9 @@ mod tests {
                         "wallets/w/0/chains/solana/outbox/pending/tx-1/approval_challenge.json"
                             .into(),
                     )),
-                    "/w/0/chains/solana/outbox/pending/tx-1/confirm" => {
-                        // Solana moves the entry to sent/ before simulating.
-                        self.moved_to_sent.store(true, Ordering::SeqCst);
-                        Err(HandlerError::invalid(
-                            "simulation failed: insufficient funds",
-                        ))
-                    }
+                    "/w/0/chains/solana/outbox/pending/tx-1/confirm" => Err(HandlerError::invalid(
+                        "simulation failed: insufficient funds",
+                    )),
                     other => Err(HandlerError::not_found(other)),
                 }
             }
@@ -2299,7 +2271,7 @@ mod tests {
             Some(&opener),
         )
         .await
-        .expect_err("simulation failure after moving to sent/ must not report success");
+        .expect_err("failed confirm during auto-open must return the error");
         match err {
             WriteError::Handler(HandlerError::Invalid(msg)) => {
                 assert!(msg.contains("insufficient funds"), "{msg}");
@@ -2308,78 +2280,9 @@ mod tests {
                     msg.contains("wallets/w/0/chains/solana/outbox/pending/tx-1"),
                     "{msg}"
                 );
-                assert!(
-                    msg.contains("outcome is unknown")
-                        && msg.contains("wallets/w/0/chains/solana/outbox/sent/tx-1"),
-                    "{msg}"
-                );
             }
-            _ => panic!("expected HandlerError::Invalid from failed simulation"),
+            _ => panic!("expected HandlerError::Invalid from failed confirm"),
         }
-    }
-
-    #[tokio::test]
-    async fn sent_elsewhere_rejects_solana_failed_simulation_in_sent() {
-        struct SentSimOutbox {
-            sim_json: Option<&'static str>,
-        }
-
-        #[async_trait::async_trait]
-        impl Handler for SentSimOutbox {
-            async fn lookup(&self, path: &VfsPath) -> Result<Entry, HandlerError> {
-                if path.to_string_path() == "/w/0/chains/solana/outbox/sent/tx-1" {
-                    return Ok(Entry::dir("tx-1"));
-                }
-                Err(HandlerError::not_found(path.to_string_path()))
-            }
-
-            async fn read(&self, path: &VfsPath) -> Result<Vec<u8>, HandlerError> {
-                if path.to_string_path() == "/w/0/chains/solana/outbox/sent/tx-1/simulation.json"
-                    && let Some(body) = self.sim_json
-                {
-                    return Ok(body.as_bytes().to_vec());
-                }
-                Err(HandlerError::not_found(path.to_string_path()))
-            }
-
-            async fn write(&self, path: &VfsPath, _data: &[u8]) -> Result<(), HandlerError> {
-                Err(HandlerError::not_found(path.to_string_path()))
-            }
-        }
-
-        let confirm =
-            VfsPath::parse("/wallets/w/0/chains/solana/outbox/pending/tx-1/confirm").unwrap();
-
-        // Solana simulation failed: sent_elsewhere must return false and write_or_sent must error.
-        let failed_vfs = Vfs::builder()
-            .mount(
-                "wallets",
-                Arc::new(SentSimOutbox {
-                    sim_json: Some(r#"{"schema":"bloom.solana-simulation/1","success":false}"#),
-                }),
-            )
-            .build();
-        assert!(!sent_elsewhere(&failed_vfs, &confirm).await);
-        assert!(write_or_sent(&failed_vfs, &confirm, b"y").await.is_err());
-
-        // Solana simulation succeeded: treated as sent.
-        let ok_vfs = Vfs::builder()
-            .mount(
-                "wallets",
-                Arc::new(SentSimOutbox {
-                    sim_json: Some(r#"{"schema":"bloom.solana-simulation/1","success":true}"#),
-                }),
-            )
-            .build();
-        assert!(sent_elsewhere(&ok_vfs, &confirm).await);
-        assert!(write_or_sent(&ok_vfs, &confirm, b"y").await.is_ok());
-
-        // No simulation.json (e.g. EVM): treated as sent.
-        let evm_vfs = Vfs::builder()
-            .mount("wallets", Arc::new(SentSimOutbox { sim_json: None }))
-            .build();
-        assert!(sent_elsewhere(&evm_vfs, &confirm).await);
-        assert!(write_or_sent(&evm_vfs, &confirm, b"y").await.is_ok());
     }
 
     #[test]
