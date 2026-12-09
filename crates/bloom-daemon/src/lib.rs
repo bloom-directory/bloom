@@ -5965,30 +5965,43 @@ async fn render_next_actions_with_timeout(
     md.into_bytes()
 }
 
-/// The account's nonzero balances as `(chain, display)`, or `None` when
-/// `holdings.json` cannot be read in time.
+struct HeldNow {
+    balances: Vec<(String, String)>,
+    errors: std::collections::BTreeMap<String, String>,
+}
+
+/// The account's nonzero balances and per-chain read errors from
+/// `holdings.json`, or `None` when `holdings.json` cannot be read in time.
 async fn held_now(
     tree: &dyn Handler,
     wallet: &str,
     account: &str,
     limit: Duration,
-) -> Option<Vec<(String, String)>> {
+) -> Option<HeldNow> {
     let path = VfsPath::parse(&format!("/{wallet}/{account}/holdings.json")).ok()?;
     let read = tokio::time::timeout(limit.min(Duration::from_secs(3)), tree.read(&path)).await;
     let holdings: serde_json::Value = serde_json::from_slice(&read.ok()?.ok()?).ok()?;
-    Some(
-        holdings["holdings"]
-            .as_array()?
-            .iter()
-            .filter(|h| h["raw"].as_str() != Some("0"))
-            .filter_map(|h| {
-                Some((
-                    h["chain"].as_str()?.to_owned(),
-                    h["display"].as_str()?.to_owned(),
-                ))
-            })
-            .collect(),
-    )
+    let balances = holdings["holdings"]
+        .as_array()?
+        .iter()
+        .filter(|h| h["raw"].as_str() != Some("0"))
+        .filter_map(|h| {
+            Some((
+                h["chain"].as_str()?.to_owned(),
+                h["display"].as_str()?.to_owned(),
+            ))
+        })
+        .collect();
+    let errors = holdings
+        .get("errors")
+        .and_then(serde_json::Value::as_object)
+        .map(|map| {
+            map.iter()
+                .filter_map(|(chain, reason)| Some((chain.clone(), reason.as_str()?.to_owned())))
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(HeldNow { balances, errors })
 }
 
 /// The account's EVM and/or Solana addresses, read from `address.evm` and
@@ -6120,22 +6133,40 @@ async fn render_wallet_paths(
                 "- `{wallet}` account `{account}`{addr_part} (balances `{root}/holdings.json`):\n"
             ));
         }
-        let (funded, empty): (Vec<&String>, Vec<&String>) = chains
-            .iter()
-            .partition(|chain| held.iter().any(|(on, _)| on == *chain));
+        let mut funded = Vec::new();
+        let mut failed = Vec::new();
+        let mut empty = Vec::new();
+        for chain in chains {
+            if held.balances.iter().any(|(on, _)| on == chain) {
+                funded.push(chain);
+            } else if held.errors.contains_key(chain) {
+                failed.push(chain.as_str());
+            } else {
+                empty.push(chain.as_str());
+            }
+        }
         for chain in funded {
-            let here: Vec<&str> = held
+            let mut here: Vec<&str> = held
+                .balances
                 .iter()
                 .filter(|(on, _)| on == chain)
                 .map(|(_, display)| display.as_str())
                 .collect();
+            if let Some(reason) = held.errors.get(chain) {
+                here.push(reason.as_str());
+            }
             lines.push_str(&format!(
                 "  - {chain}: {}; send `{root}/chains/{chain}/outbox/send.tx`\n",
                 here.join(", ")
             ));
         }
+        if !failed.is_empty() {
+            lines.push_str(&format!(
+                "  - could not read {}; send `{root}/chains/<chain>/outbox/send.tx`\n",
+                failed.join(", ")
+            ));
+        }
         if !empty.is_empty() {
-            let empty: Vec<&str> = empty.iter().map(|c| c.as_str()).collect();
             lines.push_str(&format!(
                 "  - nothing held on {}; send `{root}/chains/<chain>/outbox/send.tx`\n",
                 empty.join(", ")
@@ -7575,6 +7606,29 @@ mod tests {
             "\n## Wallets\n\n- `alice` account `0` `0x1111111111111111111111111111111111111111` (policy `wallets/alice/policy.json`, balances `wallets/alice/0/holdings.json`):\n  \
              - base: 1.5 ETH; send `wallets/alice/0/chains/base/outbox/send.tx`\n  \
              - nothing held on arc, solana; send `wallets/alice/0/chains/<chain>/outbox/send.tx`\n"
+        );
+    }
+
+    /// Chains that failed to read in `holdings.json` are reported as unread,
+    /// never as empty.
+    #[tokio::test]
+    async fn next_md_reports_failed_chains_instead_of_nothing_held() {
+        let tree = WalletTreeFixture {
+            dirs: [("alice", vec!["0"]), ("alice/0/chains", vec!["arc", "base", "solana"])].into(),
+            files: [(
+                "alice/0/holdings.json",
+                r#"{"holdings":[{"chain":"base","raw":"15","display":"1.5 ETH"}],"errors":{"arc":"could not read ETH","base":"could not read DAI"}}"#,
+            )]
+            .into(),
+            ..Default::default()
+        };
+        let text = render_wallet_paths(&tree, &["alice".to_owned()], Duration::from_secs(1)).await;
+        assert_eq!(
+            text,
+            "\n## Wallets\n\n- `alice` account `0` (policy `wallets/alice/policy.json`, balances `wallets/alice/0/holdings.json`):\n  \
+             - base: 1.5 ETH, could not read DAI; send `wallets/alice/0/chains/base/outbox/send.tx`\n  \
+             - could not read arc; send `wallets/alice/0/chains/<chain>/outbox/send.tx`\n  \
+             - nothing held on solana; send `wallets/alice/0/chains/<chain>/outbox/send.tx`\n"
         );
     }
 
