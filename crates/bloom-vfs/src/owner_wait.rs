@@ -170,11 +170,34 @@ fn sent_entry_path(confirm: &VfsPath) -> Option<VfsPath> {
 }
 
 /// Whether another confirm already signed this entry and moved it to
-/// `sent/`.
+/// `sent/`. A Solana entry whose `simulation.json` recorded `"success": false`
+/// failed before broadcast and is not treated as sent.
 async fn sent_elsewhere(vfs: &Vfs, confirm: &VfsPath) -> bool {
-    match sent_entry_path(confirm) {
-        Some(sent) => vfs.lookup(&sent).await.is_ok(),
-        None => false,
+    let Some(sent) = sent_entry_path(confirm) else {
+        return false;
+    };
+    if vfs.lookup(&sent).await.is_err() {
+        return false;
+    }
+    if let Ok(sim_path) = VfsPath::parse(&format!("{}/simulation.json", sent.to_string_path()))
+        && let Ok(raw) = vfs.read(&sim_path).await
+        && let Ok(doc) = serde_json::from_slice::<Value>(&raw)
+        && doc.get("success").and_then(Value::as_bool) == Some(false)
+    {
+        return false;
+    }
+    true
+}
+
+fn append_handler_context(error: HandlerError, suffix: &str) -> HandlerError {
+    match error {
+        HandlerError::Invalid(msg) => HandlerError::Invalid(format!("{msg}{suffix}")),
+        HandlerError::Backend(msg) => HandlerError::Backend(format!("{msg}{suffix}")),
+        HandlerError::Denied(msg) => HandlerError::Denied(format!("{msg}{suffix}")),
+        HandlerError::Refused(msg) => HandlerError::Refused(format!("{msg}{suffix}")),
+        HandlerError::NotFound(msg) => HandlerError::NotFound(format!("{msg}{suffix}")),
+        HandlerError::Unsupported(msg) => HandlerError::Unsupported(format!("{msg}{suffix}")),
+        other => HandlerError::Backend(format!("{other}{suffix}")),
     }
 }
 
@@ -319,15 +342,16 @@ pub async fn write_with_opener(
                     .as_ref()
                     .and_then(|doc| doc["approval_id"].as_str())
                     .map(str::to_owned);
+                let outbox = outbox_dir(path);
                 let url = doc.and_then(|doc| doc["ceremony_url"].as_str().map(str::to_owned));
                 if let Some(open_url) = url.as_deref()
                     && entries.len() == 1
                     && opener.is_some()
                 {
-                    if let [root, wallet, number, chains, chain, outbox, _] = path.segments() {
+                    if let [root, wallet, number, chains, chain, outbox_seg, _] = path.segments() {
                         if let (Ok(confirm_path), Ok(challenge_path)) = (
                             VfsPath::parse(&format!(
-                                "/{root}/{wallet}/{number}/{chains}/{chain}/{outbox}/pending/{id}/confirm"
+                                "/{root}/{wallet}/{number}/{chains}/{chain}/{outbox_seg}/pending/{id}/confirm"
                             )),
                             VfsPath::parse(&format!("/{challenge}")),
                         ) && try_open_browser(opener, open_url).await
@@ -366,10 +390,30 @@ pub async fn write_with_opener(
                                     .await);
                                 }
                                 Err(AwaitApprovalError::Handler(error)) => {
-                                    return Err(WriteError::Handler(error));
+                                    let sent_exists = match sent_entry_path(&confirm_path) {
+                                        Some(sent) => vfs.lookup(&sent).await.is_ok(),
+                                        None => false,
+                                    };
+                                    let suffix = if sent_exists {
+                                        format!(
+                                            " (staged {}; path {outbox}/pending/{id}; outcome is unknown — check {outbox}/sent/{id} before retrying)",
+                                            entries.join(", ")
+                                        )
+                                    } else {
+                                        format!(
+                                            " (staged {}; path {outbox}/pending/{id})",
+                                            entries.join(", ")
+                                        )
+                                    };
+                                    return Err(WriteError::Handler(append_handler_context(
+                                        error, &suffix,
+                                    )));
                                 }
                                 Err(AwaitApprovalError::Terminal(message)) => {
-                                    return Err(WriteError::Approval(message));
+                                    return Err(WriteError::Approval(format!(
+                                        "{message} (staged {}; path {outbox}/pending/{id})",
+                                        entries.join(", ")
+                                    )));
                                 }
                                 Err(AwaitApprovalError::Pending(_)) => {}
                             }
@@ -381,7 +425,6 @@ pub async fn write_with_opener(
                         );
                     }
                 }
-                let outbox = outbox_dir(path);
                 // Staging is not a failure: answer with what will be signed,
                 // so the caller need not read each plan before confirming.
                 // Nothing is sent, so it is never reported as `Sent`.
@@ -2100,6 +2143,15 @@ mod tests {
             panic!("a cancelled approval must return an error, not ApprovalPending");
         };
         assert!(message.contains("owner approval cancelled"), "{message}");
+        assert!(message.contains("solana:tx-1"), "{message}");
+        assert!(
+            message.contains("wallets/w/0/chains/solana/outbox/pending/tx-1"),
+            "{message}"
+        );
+        assert!(
+            !message.contains("may already be signed"),
+            "terminal decline must not claim unknown/sent outcome: {message}"
+        );
     }
 
     #[tokio::test]
@@ -2251,9 +2303,83 @@ mod tests {
         match err {
             WriteError::Handler(HandlerError::Invalid(msg)) => {
                 assert!(msg.contains("insufficient funds"), "{msg}");
+                assert!(msg.contains("solana:tx-1"), "{msg}");
+                assert!(
+                    msg.contains("wallets/w/0/chains/solana/outbox/pending/tx-1"),
+                    "{msg}"
+                );
+                assert!(
+                    msg.contains("outcome is unknown")
+                        && msg.contains("wallets/w/0/chains/solana/outbox/sent/tx-1"),
+                    "{msg}"
+                );
             }
             _ => panic!("expected HandlerError::Invalid from failed simulation"),
         }
+    }
+
+    #[tokio::test]
+    async fn sent_elsewhere_rejects_solana_failed_simulation_in_sent() {
+        struct SentSimOutbox {
+            sim_json: Option<&'static str>,
+        }
+
+        #[async_trait::async_trait]
+        impl Handler for SentSimOutbox {
+            async fn lookup(&self, path: &VfsPath) -> Result<Entry, HandlerError> {
+                if path.to_string_path() == "/w/0/chains/solana/outbox/sent/tx-1" {
+                    return Ok(Entry::dir("tx-1"));
+                }
+                Err(HandlerError::not_found(path.to_string_path()))
+            }
+
+            async fn read(&self, path: &VfsPath) -> Result<Vec<u8>, HandlerError> {
+                if path.to_string_path() == "/w/0/chains/solana/outbox/sent/tx-1/simulation.json"
+                    && let Some(body) = self.sim_json
+                {
+                    return Ok(body.as_bytes().to_vec());
+                }
+                Err(HandlerError::not_found(path.to_string_path()))
+            }
+
+            async fn write(&self, path: &VfsPath, _data: &[u8]) -> Result<(), HandlerError> {
+                Err(HandlerError::not_found(path.to_string_path()))
+            }
+        }
+
+        let confirm =
+            VfsPath::parse("/wallets/w/0/chains/solana/outbox/pending/tx-1/confirm").unwrap();
+
+        // Solana simulation failed: sent_elsewhere must return false and write_or_sent must error.
+        let failed_vfs = Vfs::builder()
+            .mount(
+                "wallets",
+                Arc::new(SentSimOutbox {
+                    sim_json: Some(r#"{"schema":"bloom.solana-simulation/1","success":false}"#),
+                }),
+            )
+            .build();
+        assert!(!sent_elsewhere(&failed_vfs, &confirm).await);
+        assert!(write_or_sent(&failed_vfs, &confirm, b"y").await.is_err());
+
+        // Solana simulation succeeded: treated as sent.
+        let ok_vfs = Vfs::builder()
+            .mount(
+                "wallets",
+                Arc::new(SentSimOutbox {
+                    sim_json: Some(r#"{"schema":"bloom.solana-simulation/1","success":true}"#),
+                }),
+            )
+            .build();
+        assert!(sent_elsewhere(&ok_vfs, &confirm).await);
+        assert!(write_or_sent(&ok_vfs, &confirm, b"y").await.is_ok());
+
+        // No simulation.json (e.g. EVM): treated as sent.
+        let evm_vfs = Vfs::builder()
+            .mount("wallets", Arc::new(SentSimOutbox { sim_json: None }))
+            .build();
+        assert!(sent_elsewhere(&evm_vfs, &confirm).await);
+        assert!(write_or_sent(&evm_vfs, &confirm, b"y").await.is_ok());
     }
 
     #[test]
