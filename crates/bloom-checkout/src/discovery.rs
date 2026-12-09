@@ -248,20 +248,22 @@ pub(crate) async fn hosted_stripe_facts(
 /// JPEG of the merchant's checkout page for the approval page, captured before
 /// any card field is filled. None when it cannot fit in 1 MiB.
 pub(crate) async fn order_preview(tab: &PrivateTab) -> Option<String> {
+    order_preview_session(&tab.cdp, &tab.session).await
+}
+
+pub(crate) async fn order_preview_session(cdp: &crate::cdp::Cdp, session: &str) -> Option<String> {
     use base64::Engine;
-    let metrics = tab
-        .cdp
-        .call(Some(&tab.session), "Page.getLayoutMetrics", json!({}))
+    let metrics = cdp
+        .call(Some(session), "Page.getLayoutMetrics", json!({}))
         .await
         .ok()?;
     let width = metrics["cssContentSize"]["width"].as_f64()?.min(1280.0);
     let height = metrics["cssContentSize"]["height"].as_f64()?;
     // Show the human what was entered: the part of the page holding the
     // filled fields (names, contact, card holder), not the page top.
-    let filled = tab
-        .cdp
+    let filled = cdp
         .call(
-            Some(&tab.session),
+            Some(session),
             "Runtime.evaluate",
             json!({"expression":include_str!("filled-region.js"),"returnByValue":true}),
         )
@@ -279,10 +281,9 @@ pub(crate) async fn order_preview(tab: &PrivateTab) -> Option<String> {
         None => (0.0, height.min(3000.0)),
     };
     for (quality, scale) in [(70, 1.0), (45, 0.6)] {
-        let shot = tab
-            .cdp
+        let shot = cdp
             .call(
-                Some(&tab.session),
+                Some(session),
                 "Page.captureScreenshot",
                 json!({
             "format":"jpeg","quality":quality,"captureBeyondViewport":true,
@@ -303,10 +304,13 @@ pub(crate) async fn order_preview(tab: &PrivateTab) -> Option<String> {
 /// Labels and values of every filled field on the merchant page, except
 /// card and password fields, for the human's review page only.
 pub(crate) async fn order_fields(tab: &PrivateTab) -> Value {
-    let fields = tab
-        .cdp
+    order_fields_session(&tab.cdp, &tab.session).await
+}
+
+pub(crate) async fn order_fields_session(cdp: &crate::cdp::Cdp, session: &str) -> Value {
+    let fields = cdp
         .call(
-            Some(&tab.session),
+            Some(session),
             "Runtime.evaluate",
             json!({"expression":crate::scripts::prepare(include_str!("order-fields.js")),"returnByValue":true}),
         )

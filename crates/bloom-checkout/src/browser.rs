@@ -448,6 +448,17 @@ impl Browser {
         Ok((journey_context(&tab), self.origin(&tab).await?))
     }
 
+    pub(crate) async fn shopping_order_details(&self) -> (Option<String>, Value) {
+        if self.has_private_traveler_data() {
+            return (None, json!([]));
+        }
+        let tab = self.tab.lock().await;
+        (
+            crate::discovery::order_preview_session(&self.cdp, &tab.session).await,
+            crate::discovery::order_fields_session(&self.cdp, &tab.session).await,
+        )
+    }
+
     async fn origin(&self, tab: &Tab) -> Result<String> {
         let info = self
             .cdp

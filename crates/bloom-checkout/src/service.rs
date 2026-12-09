@@ -1447,6 +1447,7 @@ impl CheckoutService {
         let recipient = Recipient::generate();
         let capability = new_view_token();
         let challenge_url = challenge_url(self.view_port, &capability);
+        let (order_preview, order_fields) = self.browser.shopping_order_details().await;
         let req = json!({
             "method": "bundle",
             "operation_id": operation_id,
@@ -1458,6 +1459,8 @@ impl CheckoutService {
             "recipient_key": recipient.public,
             "agent_description": agent_description,
             "challenge_url": challenge_url,
+            "order_preview": order_preview,
+            "order_fields": order_fields,
         });
         match self.intake(req).await {
             Ok(IntakeResponse::Prepared { ceremony_url }) => {
