@@ -106,6 +106,7 @@
     const chargeLabel = /^el precio se cobrar[aá] en(?![\p{L}\p{N}])/iu;
     const amountLabel = lines.some(line => chargeLabel.test(line)) ? chargeLabel : label;
     const amounts = [];
+    let sawTotalWithoutAmount = false;
     for (let i = 0; i < lines.length; i++) {
       const match = lines[i].match(amountLabel) || (amountLabel === label && quoted && lines[i].match(quoted));
       if (!match) continue;
@@ -124,12 +125,12 @@
         segment.push(lines[j]);
         if (priced) break;
       }
-      if (/\d/.test(segment.join(' ')) === false) { totalRefusal = 'total_without_amount'; return null; }
+      if (/\d/.test(segment.join(' ')) === false) { sawTotalWithoutAmount = true; continue; }
       const amount = parseAmount(segment.join(' '));
       if (!amount) return null;
       amounts.push(amount);
     }
-    if (!amounts.length) { totalRefusal = 'total_not_found'; return null; }
+    if (!amounts.length) { totalRefusal = sawTotalWithoutAmount ? 'total_without_amount' : 'total_not_found'; return null; }
     if (amounts.some(a => a.total !== amounts[0].total || a.currency !== amounts[0].currency)) { totalRefusal = 'conflicting_totals'; return null; }
     return amounts[0];
   };
