@@ -42,6 +42,40 @@ pub const RECEIPT_POLLS: u32 = 10;
 pub const REPORT_WAIT: Duration = Duration::from_secs(8);
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+static BROWSER_REAPER: std::sync::Mutex<(Vec<std::process::Child>, bool)> =
+    std::sync::Mutex::new((Vec::new(), false));
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn reap_in_background(child: std::process::Child) {
+    let mut guard = BROWSER_REAPER.lock().unwrap_or_else(|e| e.into_inner());
+    guard.0.push(child);
+    if guard.1 {
+        return;
+    }
+    guard.1 = true;
+    drop(guard);
+    if std::thread::Builder::new()
+        .name("bloom-browser-reaper".into())
+        .spawn(|| {
+            loop {
+                std::thread::sleep(Duration::from_millis(250));
+                let mut guard = BROWSER_REAPER.lock().unwrap_or_else(|e| e.into_inner());
+                guard
+                    .0
+                    .retain_mut(|c| !matches!(c.try_wait(), Ok(Some(_)) | Err(_)));
+                if guard.0.is_empty() {
+                    guard.1 = false;
+                    break;
+                }
+            }
+        })
+        .is_err()
+    {
+        BROWSER_REAPER.lock().unwrap_or_else(|e| e.into_inner()).1 = false;
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn spawn_browser_opener(cmd: &str, url: &str) -> bool {
     let Ok(mut child) = std::process::Command::new(cmd)
         .arg(url)
@@ -63,12 +97,8 @@ fn spawn_browser_opener(cmd: &str, url: &str) -> bool {
             Err(_) => return false,
         }
     }
-    // Still running (e.g. cold-starting a browser): reap in the background.
-    let _ = std::thread::Builder::new()
-        .name("bloom-browser-reaper".into())
-        .spawn(move || {
-            let _ = child.wait();
-        });
+    // Still running (e.g. cold-starting a browser): reap on one shared thread.
+    reap_in_background(child);
     true
 }
 
@@ -100,6 +130,11 @@ pub fn open_in_default_browser(url: &str) -> bool {
     }
     #[cfg(target_os = "macos")]
     {
+        let is_ssh = std::env::var_os("SSH_CONNECTION").is_some_and(|v| !v.is_empty())
+            || std::env::var_os("SSH_TTY").is_some_and(|v| !v.is_empty());
+        if is_ssh {
+            return false;
+        }
         spawn_browser_opener("open", url)
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -1087,14 +1122,19 @@ async fn await_approval(
                 "permission denied: owner approval required.{link} {next} Details: {challenge_file}"
             )));
         }
+        let state = challenge["state"].as_str().unwrap_or("unknown");
         let mut new_approval = challenge["approval_id"].as_str() != waiting_for.as_deref();
-        if new_approval && !browser_opened && !url.is_empty() && try_open_browser(opener, url).await
+        if new_approval
+            && matches!(state, "awaiting_ceremony" | "unknown")
+            && !browser_opened
+            && !url.is_empty()
+            && try_open_browser(opener, url).await
         {
             browser_opened = true;
             waiting_for = challenge["approval_id"].as_str().map(str::to_owned);
             new_approval = false;
         }
-        match challenge["state"].as_str().unwrap_or("unknown") {
+        match state {
             "active" if retried_active => {
                 if sent_elsewhere(vfs, path).await {
                     return Ok(());
@@ -1971,6 +2011,7 @@ mod tests {
                             "awaiting_ceremony"
                         };
                         Ok(serde_json::to_vec(&serde_json::json!({
+                            "schema": "bloom.solana-approval-challenge/1",
                             "approval_id": "ap-1",
                             "ceremony_url": "http://127.0.0.1:18734/ceremony/abc",
                             "state": state,
@@ -2069,6 +2110,7 @@ mod tests {
                             "awaiting_ceremony"
                         };
                         Ok(serde_json::to_vec(&serde_json::json!({
+                            "schema": "bloom.solana-approval-challenge/1",
                             "approval_id": "ap-1",
                             "ceremony_url": "http://127.0.0.1:18734/ceremony/abc",
                             "state": state,

@@ -221,25 +221,31 @@ impl SolanaRpcClient {
     /// endpoint B would leave B's cluster identity unproved. Any unreachable,
     /// malformed, or mismatched endpoint therefore fails the whole check.
     pub async fn verify_all_genesis(&self, expected: &str) -> Result<String, SolanaRpcError> {
-        let probes = self
-            .probe_all_endpoints("getGenesisHash", &serde_json::json!([]))
-            .await;
-        for probe in probes {
-            let observed = probe.outcome?;
-            let observed = observed.as_str().ok_or_else(|| {
-                SolanaRpcError::Decode(format!(
-                    "getGenesisHash from {} returned {observed}",
-                    probe.endpoint_label
-                ))
-            })?;
-            if observed != expected {
-                return Err(SolanaRpcError::GenesisMismatch {
-                    chain: self.chain_name.clone(),
-                    expected: expected.to_string(),
-                    observed: observed.to_string(),
-                });
+        let params = serde_json::json!([]);
+        futures::future::try_join_all(self.endpoints.iter().map(|endpoint| {
+            let params = &params;
+            async move {
+                let label = endpoint_label(&endpoint.url);
+                let observed = self
+                    .post(endpoint, "getGenesisHash", params)
+                    .await
+                    .map_err(|failure| failure.error)?;
+                let observed = observed.as_str().ok_or_else(|| {
+                    SolanaRpcError::Decode(format!(
+                        "getGenesisHash from {label} returned {observed}"
+                    ))
+                })?;
+                if observed != expected {
+                    return Err(SolanaRpcError::GenesisMismatch {
+                        chain: self.chain_name.clone(),
+                        expected: expected.to_string(),
+                        observed: observed.to_string(),
+                    });
+                }
+                Ok(())
             }
-        }
+        }))
+        .await?;
         Ok(expected.to_string())
     }
 
