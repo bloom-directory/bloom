@@ -331,10 +331,12 @@ pub fn parse(input: &str) -> Result<RawIntent, ParseError> {
     }
     // A header or comment line beside `send` or JSON bodies, before or after
     // them: name it, rather than fail inside one form's parser. One
-    // pretty-printed object spans lines and is not checked.
+    // pretty-printed object spans lines and is not checked, even when it has a
+    // JSON syntax error that should be reported by serde_json below.
     let non_empty: Vec<&str> = s.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
     let opens = |line: &&str| line.starts_with("send ") || line.starts_with('{');
-    let one_object = serde_json::from_str::<serde::de::IgnoredAny>(s).is_ok();
+    let one_object = (s.starts_with('{') && s.ends_with('}'))
+        || serde_json::from_str::<serde::de::IgnoredAny>(s).is_ok();
     if !one_object
         && non_empty.len() > 1
         && non_empty.iter().any(opens)
@@ -954,6 +956,13 @@ usd_value_hint = "42.5""#,
         }
         // One pretty-printed object is a single body.
         assert!(parse("{\n  \"kind\": \"send\",\n  \"to\": \"0x1111111111111111111111111111111111111111\",\n  \"token\": \"USDC\",\n  \"amount\": \"1\"\n}").is_ok());
+    }
+
+    #[test]
+    fn multiline_json_syntax_error_reports_json_not_header_line() {
+        let broken = "{\n  \"kind\": \"send\",\n  \"to\": \"0x1111111111111111111111111111111111111111\",\n}";
+        let err = parse(broken).unwrap_err();
+        assert!(matches!(err, ParseError::Json(_)), "{err}");
     }
 
     #[test]

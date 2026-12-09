@@ -886,10 +886,7 @@ async fn await_approval(
             // one. Solana does not discard on confirm, so fall through to the
             // state arm below.
             "cancelled"
-                if !matches!(
-                    path.segments(),
-                    [_, _, _, chains, chain, ..] if chains == "chains" && chain.starts_with("solana")
-                ) =>
+                if challenge["schema"].as_str() != Some("bloom.solana-approval-challenge/1") =>
             {
                 return Ok(vfs.write(path, bytes).await?);
             }
@@ -1700,5 +1697,47 @@ mod tests {
         );
         assert!(started.elapsed() >= APPROVAL_POLL);
         assert_eq!(wallet.installed.load(Ordering::SeqCst), 1);
+    }
+
+    /// A cancelled Solana challenge is identified by its schema, not by the
+    /// chain name starting with `solana`: a custom chain name carrying
+    /// `bloom.solana-approval-challenge/1` must report the decline without
+    /// rewriting `confirm`.
+    #[tokio::test]
+    async fn cancelled_solana_challenge_checks_schema_not_chain_name() {
+        #[derive(Default)]
+        struct SolanaCancelled {
+            writes: AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl Handler for SolanaCancelled {
+            async fn lookup(&self, p: &VfsPath) -> Result<Entry, HandlerError> {
+                Ok(Entry::file(p.segments().last().unwrap()))
+            }
+            async fn read(&self, p: &VfsPath) -> Result<Vec<u8>, HandlerError> {
+                match p.to_string_path().as_str() {
+                    "/w/0/chains/svm-custom/outbox/pending/tx-1/approval_challenge.json" => Ok(
+                        br#"{"schema":"bloom.solana-approval-challenge/1","state":"cancelled","next":"Restage if you still want to send."}"#
+                            .to_vec(),
+                    ),
+                    other => Err(HandlerError::not_found(other)),
+                }
+            }
+            async fn write(&self, _p: &VfsPath, _data: &[u8]) -> Result<(), HandlerError> {
+                self.writes.fetch_add(1, Ordering::SeqCst);
+                Err(HandlerError::PermissionDenied)
+            }
+        }
+        let wallet = Arc::new(SolanaCancelled::default());
+        let vfs = Vfs::builder().mount("wallets", wallet.clone()).build();
+        let path =
+            VfsPath::parse("/wallets/w/0/chains/svm-custom/outbox/pending/tx-1/confirm").unwrap();
+        let Err(WriteError::Approval(msg)) =
+            write(&vfs, &path, b"y", Duration::from_secs(5), &|| false, true).await
+        else {
+            panic!("cancelled Solana challenge must return WriteError::Approval");
+        };
+        assert!(msg.contains("owner approval cancelled"), "{msg}");
+        assert_eq!(wallet.writes.load(Ordering::SeqCst), 1);
     }
 }

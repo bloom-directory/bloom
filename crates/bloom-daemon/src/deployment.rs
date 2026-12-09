@@ -238,6 +238,9 @@ impl Daemon {
                             error = Value::Null;
                             approval = json!({"ceremony_url":a.ceremony_url,"expires_ms":a.expires_ms,"reason":a.reason})
                         }
+                        Err(e @ TxEngineError::ApprovalDenied(_)) => {
+                            error = json!(e.to_string());
+                        }
                         Err(_) => {
                             error =
                                 json!("deployment continuation failed; inspect Machine diagnostics")
