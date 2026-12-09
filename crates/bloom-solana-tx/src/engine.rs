@@ -225,13 +225,17 @@ impl SolanaTransferEngine {
             now_ms,
         } = request;
         // Fetch cluster genesis, latest blockhash, and current block height in
-        // parallel. Every configured endpoint must still identify as the
-        // configured cluster before any transfer is staged.
-        let (genesis_hash, blockhash, current_height) = tokio::try_join!(
+        // parallel, then check genesis first so a wrong-cluster error is never
+        // masked by a blockhash or height error. Every configured endpoint must
+        // still identify as the configured cluster before any transfer is staged.
+        let (genesis_res, blockhash_res, height_res) = tokio::join!(
             self.client.verify_genesis(),
             self.client.get_latest_blockhash(),
             self.client.get_block_height(),
-        )?;
+        );
+        let genesis_hash = genesis_res?;
+        let blockhash = blockhash_res?;
+        let current_height = height_res?;
         if current_height > blockhash.last_valid_block_height {
             return Err(EngineError::Invalid(format!(
                 "staged blockhash expired at block height {}; current block height is {current_height}; restage the transfer",
@@ -492,6 +496,13 @@ impl SolanaTransferEngine {
         let entry =
             self.outbox
                 .read_in_state(wallet, &self.chain, id, SolanaOutboxState::Pending)?;
+        let observed_genesis = self.client.verify_genesis().await?;
+        if observed_genesis != entry.staged.genesis_hash {
+            return Err(EngineError::Invalid(format!(
+                "live cluster genesis {} differs from staged genesis {}",
+                observed_genesis, entry.staged.genesis_hash
+            )));
+        }
         let signature_b58 = self
             .outbox
             .recorded_signature(&entry)?
@@ -515,21 +526,9 @@ impl SolanaTransferEngine {
                 "recorded signature does not verify over the staged message".into(),
             ));
         }
-        let (observed_genesis, block_height) = tokio::try_join!(
-            async {
-                self.client
-                    .verify_genesis()
-                    .await
-                    .map_err(EngineError::from)
-            },
-            self.require_fresh_blockhash(entry.staged.last_valid_block_height),
-        )?;
-        if observed_genesis != entry.staged.genesis_hash {
-            return Err(EngineError::Invalid(format!(
-                "live cluster genesis {} differs from staged genesis {}",
-                observed_genesis, entry.staged.genesis_hash
-            )));
-        }
+        let block_height = self
+            .require_fresh_blockhash(entry.staged.last_valid_block_height)
+            .await?;
         let tx_bytes = assemble_transaction(&message, &signature)
             .map_err(|e| EngineError::Invalid(e.to_string()))?;
         let tx_b64 = base64::engine::general_purpose::STANDARD.encode(&tx_bytes);

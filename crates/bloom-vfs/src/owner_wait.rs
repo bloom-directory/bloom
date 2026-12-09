@@ -32,15 +32,18 @@ async fn try_open_browser(opener: Option<&BrowserOpener>, url: &str) -> bool {
 /// How long a `bloom vfs` or MCP confirm waits for the owner's approval before it returns.
 /// It stays under the 60 s request timeout common MCP clients default to.
 pub const APPROVAL_WAIT: Duration = Duration::from_secs(50);
-pub const APPROVAL_POLL: Duration = Duration::from_millis(100);
+pub const APPROVAL_POLL: Duration = Duration::from_millis(500);
 /// Faster poll used inside an opt-in `BLOOM_HEADLESS_APPROVAL_WAIT_MS` grace window.
 const GRACE_APPROVAL_POLL: Duration = Duration::from_millis(100);
+/// Solana blockhashes expire in ~60-90 s, so Solana approval challenges poll
+/// faster than EVM/policy waits without increasing Broker load on EVM entries.
+pub const SOLANA_APPROVAL_POLL: Duration = Duration::from_millis(100);
 pub const BATCH_APPROVAL_POLL: Duration = Duration::from_secs(2);
 /// Cap for a pre-broadcast balance snapshot so a slow RPC never stalls
 /// broadcast.
 const BEFORE_HOLDINGS_TIMEOUT: Duration = Duration::from_millis(500);
 /// A receipt read waits this many polls (5 s) for the transaction to be mined.
-pub const RECEIPT_POLLS: u32 = 50;
+pub const RECEIPT_POLLS: u32 = 10;
 /// How long a confirm's report of what it sent may run past the approval
 /// wait. With [`APPROVAL_WAIT`] it stays under a 60 s request timeout.
 pub const REPORT_WAIT: Duration = Duration::from_secs(8);
@@ -235,9 +238,19 @@ fn is_already_sent_error(err: &HandlerError) -> bool {
         || matches!(err, HandlerError::Backend(msg) if msg.contains("is in 'sent', not 'pending'"))
 }
 
-/// Repeat the confirm; an entry that moved to `sent/` meanwhile (no longer in
-/// `pending/`) is the send. Other errors (such as a failed simulation after
-/// Solana moved the entry to `sent/`) must be returned to the caller.
+fn append_handler_context(error: HandlerError, suffix: &str) -> HandlerError {
+    match error {
+        HandlerError::Invalid(msg) => HandlerError::Invalid(format!("{msg}{suffix}")),
+        HandlerError::Backend(msg) => HandlerError::Backend(format!("{msg}{suffix}")),
+        HandlerError::Denied(msg) => HandlerError::Denied(format!("{msg}{suffix}")),
+        HandlerError::Refused(msg) => HandlerError::Refused(format!("{msg}{suffix}")),
+        HandlerError::NotFound(msg) => HandlerError::NotFound(format!("{msg}{suffix}")),
+        HandlerError::Unsupported(msg) => HandlerError::Unsupported(format!("{msg}{suffix}")),
+        other => HandlerError::Backend(format!("{other}{suffix}")),
+    }
+}
+
+/// Repeat the confirm; an entry that reached `sent/` meanwhile is the send.
 async fn write_or_sent(vfs: &Vfs, path: &VfsPath, bytes: &[u8]) -> Result<(), HandlerError> {
     match vfs.write(path, bytes).await {
         Err(ref err) if is_already_sent_error(err) && sent_elsewhere(vfs, path).await => Ok(()),
@@ -418,6 +431,7 @@ async fn write_with_opener_and_grace(
                     .as_ref()
                     .and_then(|doc| doc["approval_id"].as_str())
                     .map(str::to_owned);
+                let outbox = outbox_dir(path);
                 let url = challenge_doc
                     .as_ref()
                     .and_then(|doc| doc["ceremony_url"].as_str().map(str::to_owned));
@@ -425,10 +439,10 @@ async fn write_with_opener_and_grace(
                     && entries.len() == 1
                     && opener.is_some()
                 {
-                    if let [root, wallet, number, chains, chain, outbox, _] = path.segments() {
+                    if let [root, wallet, number, chains, chain, outbox_seg, _] = path.segments() {
                         if let (Ok(confirm_path), Ok(challenge_path)) = (
                             VfsPath::parse(&format!(
-                                "/{root}/{wallet}/{number}/{chains}/{chain}/{outbox}/pending/{id}/confirm"
+                                "/{root}/{wallet}/{number}/{chains}/{chain}/{outbox_seg}/pending/{id}/confirm"
                             )),
                             VfsPath::parse(&format!("/{challenge}")),
                         ) && try_open_browser(opener, open_url).await
@@ -463,10 +477,30 @@ async fn write_with_opener_and_grace(
                                     .await);
                                 }
                                 Err(AwaitApprovalError::Handler(error)) => {
-                                    return Err(WriteError::Handler(error));
+                                    let sent_exists = match sent_entry_path(&confirm_path) {
+                                        Some(sent) => vfs.lookup(&sent).await.is_ok(),
+                                        None => false,
+                                    };
+                                    let suffix = if sent_exists {
+                                        format!(
+                                            " (staged {}; path {outbox}/pending/{id}; outcome is unknown — check {outbox}/sent/{id} before retrying)",
+                                            entries.join(", ")
+                                        )
+                                    } else {
+                                        format!(
+                                            " (staged {}; path {outbox}/pending/{id})",
+                                            entries.join(", ")
+                                        )
+                                    };
+                                    return Err(WriteError::Handler(append_handler_context(
+                                        error, &suffix,
+                                    )));
                                 }
                                 Err(AwaitApprovalError::Terminal(message)) => {
-                                    return Err(WriteError::Approval(message));
+                                    return Err(WriteError::Approval(format!(
+                                        "{message} (staged {}; path {outbox}/pending/{id})",
+                                        entries.join(", ")
+                                    )));
                                 }
                                 Err(AwaitApprovalError::Pending(_)) => {}
                             }
@@ -478,7 +512,6 @@ async fn write_with_opener_and_grace(
                         );
                     }
                 }
-                let outbox = outbox_dir(path);
                 let grace = grace_limit.min(wait);
                 if report
                     && !grace.is_zero()
@@ -1433,10 +1466,7 @@ async fn await_approval(
             )));
         }
         let mut new_approval = challenge["approval_id"].as_str() != waiting_for.as_deref();
-        if new_approval
-            && !browser_opened
-            && !url.is_empty()
-            && try_open_browser(opener, url).await
+        if new_approval && !browser_opened && !url.is_empty() && try_open_browser(opener, url).await
         {
             browser_opened = true;
             waiting_for = challenge["approval_id"].as_str().map(str::to_owned);
@@ -1516,7 +1546,13 @@ async fn await_approval(
             )));
         }
         first = false;
-        tokio::time::sleep(poll).await;
+        let step = if challenge["schema"].as_str() == Some("bloom.solana-approval-challenge/1") {
+            SOLANA_APPROVAL_POLL.min(poll)
+        } else {
+            poll
+        };
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        tokio::time::sleep(step.min(remaining)).await;
     }
 }
 
@@ -3107,6 +3143,15 @@ mod tests {
             panic!("a cancelled approval must return an error, not ApprovalPending");
         };
         assert!(message.contains("owner approval cancelled"), "{message}");
+        assert!(message.contains("solana:tx-1"), "{message}");
+        assert!(
+            message.contains("wallets/w/0/chains/solana/outbox/pending/tx-1"),
+            "{message}"
+        );
+        assert!(
+            !message.contains("may already be signed"),
+            "terminal decline must not claim unknown/sent outcome: {message}"
+        );
     }
 
     #[tokio::test]
@@ -3122,6 +3167,7 @@ mod tests {
                 match path.to_string_path().as_str() {
                     "/w/0/chains/solana/outbox/pending/tx-1/approval_challenge.json" => {
                         Ok(serde_json::to_vec(&serde_json::json!({
+                            "schema": "bloom.solana-approval-challenge/1",
                             "approval_id": "ap-1",
                             "ceremony_url": "http://127.0.0.1:18734/ceremony/abc",
                             "state": "awaiting_ceremony",
@@ -3216,11 +3262,9 @@ mod tests {
                         "wallets/w/0/chains/solana/outbox/pending/tx-1/approval_challenge.json"
                             .into(),
                     )),
-                    "/w/0/chains/solana/outbox/pending/tx-1/confirm" => {
-                        // Solana moves the entry to sent/ before simulating.
-                        self.moved_to_sent.store(true, Ordering::SeqCst);
-                        Err(HandlerError::invalid("simulation failed: insufficient funds"))
-                    }
+                    "/w/0/chains/solana/outbox/pending/tx-1/confirm" => Err(HandlerError::invalid(
+                        "simulation failed: insufficient funds",
+                    )),
                     other => Err(HandlerError::not_found(other)),
                 }
             }
@@ -3252,12 +3296,17 @@ mod tests {
             Some(&opener),
         )
         .await
-        .expect_err("simulation failure after moving to sent/ must not report success");
+        .expect_err("failed confirm during auto-open must return the error");
         match err {
             WriteError::Handler(HandlerError::Invalid(msg)) => {
                 assert!(msg.contains("insufficient funds"), "{msg}");
+                assert!(msg.contains("solana:tx-1"), "{msg}");
+                assert!(
+                    msg.contains("wallets/w/0/chains/solana/outbox/pending/tx-1"),
+                    "{msg}"
+                );
             }
-            _ => panic!("expected HandlerError::Invalid from failed simulation"),
+            _ => panic!("expected HandlerError::Invalid from failed confirm"),
         }
     }
 
