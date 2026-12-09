@@ -447,8 +447,11 @@ async fn write_with_opener_and_grace(
                             VfsPath::parse(&format!("/{challenge}")),
                         ) && try_open_browser(opener, open_url).await
                         {
-                            let mut before = None;
-                            let snap = report.then_some((chain.as_str(), &mut before));
+                            let before = if report {
+                                holdings_before(vfs, path, chain).await
+                            } else {
+                                None
+                            };
                             match await_approval(
                                 vfs,
                                 &confirm_path,
@@ -459,7 +462,6 @@ async fn write_with_opener_and_grace(
                                 deadline,
                                 APPROVAL_POLL,
                                 cancelled,
-                                snap,
                                 None,
                             )
                             .await
@@ -2996,6 +2998,7 @@ mod tests {
                             "awaiting_ceremony"
                         };
                         Ok(serde_json::to_vec(&serde_json::json!({
+                            "schema": "bloom.solana-approval-challenge/1",
                             "approval_id": "ap-1",
                             "ceremony_url": "http://127.0.0.1:18734/ceremony/abc",
                             "state": state,
@@ -3094,6 +3097,7 @@ mod tests {
                             "awaiting_ceremony"
                         };
                         Ok(serde_json::to_vec(&serde_json::json!({
+                            "schema": "bloom.solana-approval-challenge/1",
                             "approval_id": "ap-1",
                             "ceremony_url": "http://127.0.0.1:18734/ceremony/abc",
                             "state": state,
@@ -3244,6 +3248,7 @@ mod tests {
                             "awaiting_ceremony"
                         };
                         Ok(serde_json::to_vec(&serde_json::json!({
+                            "schema": "bloom.solana-approval-challenge/1",
                             "approval_id": "ap-1",
                             "ceremony_url": "http://127.0.0.1:18734/ceremony/abc",
                             "state": state,
