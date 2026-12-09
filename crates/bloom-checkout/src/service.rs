@@ -810,12 +810,6 @@ impl CheckoutService {
                         bail!("No site is open; open the site before requesting a take-over");
                     }
                 }
-                if matches!(mode, Mode::Card | Mode::Site)
-                    && let Ok((_, origin)) = self.browser.shopping_scope().await
-                    && let Some(operation_id) = self.store.unresolved(&origin)?
-                {
-                    return Err(Refusal::Blocked { operation_id }.into());
-                }
                 if self.store.get(&operation_id).is_ok() {
                     return Err(Refusal::IdUsed.into());
                 }
@@ -851,12 +845,15 @@ impl CheckoutService {
                             })
                             .map(|url| url.origin().ascii_serialization()),
                     };
+                    let mut agent_description = agent_description;
                     if matches!(mode, Mode::Card | Mode::Site) {
                         let origin = shop
                             .as_deref()
                             .context("Cannot determine checkout origin")?;
-                        if let Some(operation_id) = self.store.unresolved(origin)? {
-                            return Err(Refusal::Blocked { operation_id }.into());
+                        if self.store.unresolved(origin)?.is_some() {
+                            agent_description = format!(
+                                "Note: an earlier payment at {origin} had an unknown result. Check your bank before approving. {agent_description}"
+                            );
                         }
                     }
                     self.store.insert(&status, kind, &agent_description)?;
@@ -1397,11 +1394,11 @@ impl CheckoutService {
         if !shop_origin.starts_with("https://") {
             bail!("Checkout bundle requires an https:// shop page");
         }
-        if let Some(prior) = self.store.unresolved(&shop_origin)? {
-            return Err(Refusal::Blocked {
-                operation_id: prior,
-            }
-            .into());
+        let mut agent_description = agent_description;
+        if self.store.unresolved(&shop_origin)?.is_some() {
+            agent_description = format!(
+                "Note: an earlier payment at {shop_origin} had an unknown result. Check your bank before approving. {agent_description}"
+            );
         }
         let mut status = Status {
             operation_id: operation_id.clone(),
