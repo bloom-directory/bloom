@@ -16,5 +16,6 @@
     secret,
     challenge,
     ready: document.readyState === 'complete',
+    interactive: document.readyState !== 'loading',
   };
 })()

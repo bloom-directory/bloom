@@ -2021,7 +2021,10 @@ impl CheckoutService {
         if page["challenge"] == true {
             sign_in.challenge_seen = true;
             sign_in.challenge_quiet = 0;
-        } else if sign_in.challenge_seen && !sign_in.secret_seen && page["ready"] == true {
+        } else if sign_in.challenge_seen
+            && !sign_in.secret_seen
+            && (page["ready"] == true || page["interactive"] == true)
+        {
             sign_in.challenge_quiet += 1;
         }
         sign_in.quiet >= 6 || sign_in.challenge_quiet >= 1
@@ -2662,6 +2665,15 @@ impl CheckoutService {
                         self.store.update(&status)?;
                     }
                 }
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    tab.cdp.call(
+                        Some(&session),
+                        "Input.dispatchMouseEvent",
+                        json!({"type":"mouseMoved","x":x,"y":y}),
+                    ),
+                )
+                .await;
                 for kind in ["mousePressed", "mouseReleased"] {
                     tokio::time::timeout(
                         Duration::from_secs(2),

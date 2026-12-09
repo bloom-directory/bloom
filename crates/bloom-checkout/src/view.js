@@ -231,6 +231,7 @@ async function refresh() {
     }
     if(state.closed) {
       closeView(describe(state) + ' You can close this tab and return to Bloom.');
+      try { window.close(); } catch (_) {}
       return;
     }
     // An opaque origin ("null") is a blank or error tab, not a site.
@@ -259,7 +260,7 @@ async function refresh() {
     screen.hidden = true;
     document.getElementById('controls').disabled = true;
     status.textContent='Connection lost. Reconnecting; do not repeat a payment.';
-  } finally { if (!closed) setTimeout(refresh,800); }
+  } finally { if (!closed) setTimeout(refresh,300); }
 }
 async function openView() {
   try {
