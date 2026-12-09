@@ -712,6 +712,32 @@ impl Discovery {
         // and frame owners before clicking Pay.
         self.recheck_facts(tab).await.context(BeforeSubmit)?;
         let response = run(tab, &self.facts_session, self.main_world, Script::Submit).await?;
+        if response["click_point"] == true
+            && let (Some(x), Some(y)) = (response["x"].as_f64(), response["y"].as_f64())
+        {
+            tab.cdp
+                .call(
+                    Some(&self.facts_session),
+                    "Input.dispatchMouseEvent",
+                    json!({"type":"mouseMoved","x":x,"y":y}),
+                )
+                .await?;
+            tab.cdp
+                .call(
+                    Some(&self.facts_session),
+                    "Input.dispatchMouseEvent",
+                    json!({"type":"mousePressed","x":x,"y":y,"button":"left","buttons":1,"clickCount":1}),
+                )
+                .await?;
+            tab.cdp
+                .call(
+                    Some(&self.facts_session),
+                    "Input.dispatchMouseEvent",
+                    json!({"type":"mouseReleased","x":x,"y":y,"button":"left","buttons":0,"clickCount":1}),
+                )
+                .await?;
+            return Ok(true);
+        }
         response
             .as_bool()
             .context("Payment submission result unavailable")
@@ -3459,6 +3485,36 @@ pub(crate) mod tests {
         let mut filled = Vec::new();
         assert!(discovery.fill(&tab, &card(), &mut filled).await.is_err());
         assert!(filled.len() <= 1);
+        browser.return_control().await.unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn submit_dispatches_trusted_click() {
+        let browser = browser().await;
+        let (url, server) = fixture(
+            "<!doctype html><html lang='en-US'><body>\
+             <div style='height:1400px'>Spacer</div>\
+             <div data-bloom-total-minor='1234' data-bloom-currency='USD'>Total $12.34</div>\
+             <button id='pay' type='button'>Pay now</button>\
+             <script>\
+               window.__trusted = null;\
+               document.getElementById('pay').addEventListener('click', e => { window.__trusted = e.isTrusted; });\
+             </script></body></html>"
+                .into(),
+        )
+        .await;
+        let tab = open(&browser, url).await;
+        let discovery = Discovery::read_with(&tab, true, &Default::default())
+            .await
+            .unwrap();
+        assert!(discovery.submit(&tab).await.unwrap());
+        let trusted = tab
+            .cdp
+            .evaluate(&tab.session, "window.__trusted".into())
+            .await
+            .unwrap();
+        assert_eq!(trusted, json!(true));
         browser.return_control().await.unwrap();
         server.abort();
     }

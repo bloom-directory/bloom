@@ -125,7 +125,11 @@
         segment.push(lines[j]);
         if (priced) break;
       }
-      if (/\d/.test(segment.join(' ')) === false) { sawTotalWithoutAmount = true; continue; }
+      if (/\d/.test(segment.join(' ')) === false) {
+        if (rest) { totalRefusal = 'total_without_amount'; return null; }
+        sawTotalWithoutAmount = true;
+        continue;
+      }
       const amount = parseAmount(segment.join(' '));
       if (!amount) return null;
       amounts.push(amount);

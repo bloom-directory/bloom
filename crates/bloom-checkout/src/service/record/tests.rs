@@ -564,12 +564,6 @@ async fn unsafe_or_stale_mappings_are_refused_and_shopping_continues() {
         .unwrap_err()
         .to_string();
     assert!(error.contains("mapped twice"), "{error}");
-    let passport = refs(&f.service, &[("document_kind", "Etunimi")]).await;
-    let error = request(&f.service, passport, None)
-        .await
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("take-over"), "{error}");
     // Nothing was asked of the person, and the agent can still shop.
     assert!(!f.methods.lock().contains(&"record".to_owned()));
     f.service

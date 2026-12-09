@@ -414,6 +414,8 @@ pub struct CheckoutService {
     kept: Mutex<Vec<record::Kept>>,
     /// Single-use card released by a Checkout Bundle for one shop purchase.
     kept_card: Mutex<Option<KeptCard>>,
+    /// View capability and claimed session for an active Checkout Bundle.
+    bundle_view: Mutex<Option<(String, Option<String>)>>,
     broker_socket: PathBuf,
     broker_uid: u32,
     pub view_port: u16,
@@ -533,6 +535,7 @@ impl CheckoutService {
             completed: Mutex::new(None),
             kept: Mutex::new(Vec::new()),
             kept_card: Mutex::new(None),
+            bundle_view: Mutex::new(None),
             broker_socket,
             broker_uid,
             view_port,
@@ -878,7 +881,11 @@ impl CheckoutService {
                             &disc.facts.currency,
                         )?
                     {
-                        let capability = new_view_token();
+                        let (capability, session) = self
+                            .bundle_view
+                            .lock()
+                            .take()
+                            .unwrap_or_else(|| (new_view_token(), None));
                         let mut checkout = PrivateCheckout {
                             operation_id: operation_id.clone(),
                             mode,
@@ -889,7 +896,7 @@ impl CheckoutService {
                             discovery,
                             recipient: None,
                             capability,
-                            session: None,
+                            session,
                             approved: true,
                             manual_submission: false,
                             submitted: false,
@@ -1454,6 +1461,7 @@ impl CheckoutService {
         });
         match self.intake(req).await {
             Ok(IntakeResponse::Prepared { ceremony_url }) => {
+                *self.bundle_view.lock() = Some((capability, None));
                 status.state = "awaiting_approval".into();
                 status.ceremony_url = Some(ceremony_url);
                 self.store.update(&status)?;
@@ -2367,6 +2375,11 @@ impl CheckoutService {
             {
                 let mut private = self.private.lock().await;
                 let Some(checkout) = private.as_mut() else {
+                    if let Some((cap, session)) = self.bundle_view.lock().as_mut()
+                        && same_token(cap, token)
+                    {
+                        return claim_view_session(cap, session, token, previous);
+                    }
                     let mut completed = self.completed.lock();
                     let completed = completed.as_mut().context("No private checkout")?;
                     return claim_view_session(
@@ -2394,6 +2407,13 @@ impl CheckoutService {
     }
 
     fn completed_private_state(&self, token: &str) -> Result<Value> {
+        if self.bundle_view.lock().as_ref().is_some_and(|(_, session)| {
+            session
+                .as_ref()
+                .is_some_and(|session| same_token(session, token))
+        }) {
+            return Ok(json!({"state":"bundle_ready","outcome":null,"closed":false,"pages":[]}));
+        }
         let completed = self.completed.lock();
         let completed = completed
             .as_ref()
@@ -4874,8 +4894,9 @@ mod tests {
             .await
             .unwrap();
         let result: Value = serde_json::from_str(&response).unwrap();
-        assert_eq!(result["error_code"], "blocked");
-        assert_eq!(result["operation_id"], prior);
+        assert_eq!(result["state"], "failed_before_release");
+        let desc = service.store.description(&"b".repeat(64)).unwrap();
+        assert!(desc.contains("unknown result") && desc.contains(&origin), "{desc}");
         api.abort();
         server.abort();
     }
@@ -4959,7 +4980,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_unresolved_shop_blocks_the_next_checkout_until_the_person_checks_it() {
+    async fn an_unresolved_shop_warns_instead_of_blocking_the_next_checkout() {
         let (shop_url, server) = crate::discovery::tests::fixture("<h1>Shop</h1>".into()).await;
         let root = tempfile::tempdir().unwrap().keep();
         let browser = Browser::launch(
@@ -5008,9 +5029,10 @@ mod tests {
             .store
             .record_order(&prior, Some(&origin), None, None)
             .unwrap();
-        let blocked = service
+        let next_id = "b".repeat(64);
+        let next = service
             .request(Request::Checkout {
-                operation_id: "b".repeat(64),
+                operation_id: next_id.clone(),
                 card_id: None,
                 record_id: None,
                 fields: Default::default(),
@@ -5024,13 +5046,15 @@ mod tests {
                 currency: None,
             })
             .await
-            .unwrap_err()
-            .to_string();
+            .unwrap();
+        // No Broker is listening on unused.sock, so preparation fails after
+        // recording the warning in the description rather than blocking the shop.
+        assert_eq!(next["state"], "failed_before_release");
+        let desc = service.store.description(&next_id).unwrap();
         assert!(
-            blocked.contains(&prior) && blocked.contains("\"resolves\""),
-            "{blocked}"
+            desc.contains("unknown result") && desc.contains(&origin),
+            "{desc}"
         );
-        assert!(service.store.get(&"b".repeat(64)).is_err());
         // The agent alone cannot clear it: outside a take-over the request is
         // refused, and a take-over Broker never approved changes nothing.
         let refused = service
@@ -5126,9 +5150,10 @@ mod tests {
             .browse(BrowseRequest::Open { url: shop_url })
             .await
             .unwrap();
+        let again_id = "c".repeat(64);
         let again = service
             .request(Request::Checkout {
-                operation_id: "c".repeat(64),
+                operation_id: again_id.clone(),
                 card_id: None,
                 record_id: None,
                 fields: Default::default(),
@@ -5142,9 +5167,10 @@ mod tests {
                 currency: None,
             })
             .await
-            .unwrap_err();
-        assert!(again.to_string().contains(&prior));
-        assert!(service.store.get(&"c".repeat(64)).is_err());
+            .unwrap();
+        assert_eq!(again["state"], "failed_before_release");
+        let desc = service.store.description(&again_id).unwrap();
+        assert!(desc.contains("unknown result") && desc.contains(&origin), "{desc}");
         let pending = "d".repeat(64);
         service
             .store
@@ -5870,5 +5896,20 @@ mod tests {
         assert_eq!(sanitize_order_id(Some("  AB12CD  ".into())).as_deref(), Some("AB12CD"));
         assert_eq!(sanitize_order_id(Some("4242-4242-4242-4242".into())), None);
         assert_eq!(sanitize_order_id(Some("   ".into())), None);
+    }
+
+    #[tokio::test]
+    async fn bundle_view_claim_survives_into_bundled_checkout() {
+        let (service, _browser, _url, server) = shopping_service("<h1>Bundle</h1>").await;
+        let cap = new_view_token();
+        *service.bundle_view.lock() = Some((cap.clone(), None));
+        let session = service.private_claim(&cap, None).await.unwrap();
+        let state = service.private_state(&session).await.unwrap();
+        assert_eq!(state["state"], "bundle_ready");
+        assert_eq!(state["closed"], false);
+        let (taken_cap, taken_session) = service.bundle_view.lock().take().unwrap();
+        assert_eq!(taken_cap, cap);
+        assert_eq!(taken_session.as_deref(), Some(session.as_str()));
+        server.abort();
     }
 }
