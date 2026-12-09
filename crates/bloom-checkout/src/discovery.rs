@@ -96,6 +96,8 @@ const PROVIDER_FIELD_ORIGINS: &[&str] = &[
     "https://frontend-payments.payment-prod.etraveligroup.net",
     // Jetabroad number/CVC frames, observed 2026-10-24; Spreedly's documented iframe SDK origin.
     "https://core.spreedly.com",
+    // Tiendanube / Pago Nube secure card fields, observed on docogrow.com.ar 2026-12-09.
+    "https://checkout-security.ms.tiendanube.com",
 ];
 
 /// Provider-hosted checkout pages whose own document holds the card fields.
