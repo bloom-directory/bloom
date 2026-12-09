@@ -104,12 +104,23 @@ fn sent_entry_path(confirm: &VfsPath) -> Option<VfsPath> {
 }
 
 /// Whether another confirm already signed this entry and moved it to
-/// `sent/`.
+/// `sent/`. A Solana entry whose `simulation.json` recorded `"success": false`
+/// failed before broadcast and is not treated as sent.
 async fn sent_elsewhere(vfs: &Vfs, confirm: &VfsPath) -> bool {
-    match sent_entry_path(confirm) {
-        Some(sent) => vfs.lookup(&sent).await.is_ok(),
-        None => false,
+    let Some(sent) = sent_entry_path(confirm) else {
+        return false;
+    };
+    if vfs.lookup(&sent).await.is_err() {
+        return false;
     }
+    if let Ok(sim_path) = VfsPath::parse(&format!("{}/simulation.json", sent.to_string_path()))
+        && let Ok(raw) = vfs.read(&sim_path).await
+        && let Ok(doc) = serde_json::from_slice::<Value>(&raw)
+        && doc.get("success").and_then(Value::as_bool) == Some(false)
+    {
+        return false;
+    }
+    true
 }
 
 /// Repeat the confirm; an entry that reached `sent/` meanwhile is the send.
@@ -268,15 +279,29 @@ async fn write_with_grace(
                     )
                     .await
                     .map_err(|err| {
-                        let suffix = format!(
+                        let staged_ref = format!(
+                            " (staged {}; path {outbox}/pending/{id})",
+                            entries.join(", ")
+                        );
+                        let unknown_suffix = format!(
                             " (staged {}; path {outbox}/pending/{id}; check {outbox}/sent/ and {outbox}/pending/ before retrying — it may already be signed or sent)",
                             entries.join(", ")
                         );
                         match err {
-                            WriteError::Handler(e) => {
-                                WriteError::Handler(HandlerError::backend(format!("{e}{suffix}")))
+                            WriteError::Approval(m) => {
+                                WriteError::Approval(format!("{m}{staged_ref}"))
                             }
-                            WriteError::Approval(m) => WriteError::Approval(format!("{m}{suffix}")),
+                            WriteError::Handler(HandlerError::PermissionDenied) => {
+                                WriteError::Handler(HandlerError::PermissionDenied)
+                            }
+                            WriteError::Handler(HandlerError::Denied(m)) => {
+                                WriteError::Handler(HandlerError::Denied(format!(
+                                    "{m}{staged_ref}"
+                                )))
+                            }
+                            WriteError::Handler(e) => WriteError::Handler(HandlerError::backend(
+                                format!("{e}{unknown_suffix}"),
+                            )),
                         }
                     })?;
                     if matches!(outcome, AwaitOutcome::Sent) {
@@ -2241,7 +2266,8 @@ mod tests {
             "expected broadcast failure naming staged entry, got {err:?}"
         );
 
-        // Declined within grace: must return Approval error naming declined and staged entry.
+        // Declined within grace: must return Approval error naming declined and
+        // staged entry, without claiming it may already be signed or sent.
         let vfs = Vfs::builder()
             .mount(
                 "wallets",
@@ -2268,10 +2294,125 @@ mod tests {
                     if m.contains("declined")
                         && m.contains("base:tx-1")
                         && m.contains("outbox/pending/tx-1")
-                        && m.contains("may already be signed")
+                        && !m.contains("may already be signed")
             ),
-            "expected declined error naming staged entry, got {err:?}"
+            "expected declined error naming staged entry without unknown-outcome warning, got {err:?}"
         );
+
+        // HandlerError::Denied during grace wait must stay Denied and not say
+        // "may already be signed or sent".
+        struct DeniedConfirmOutbox;
+        #[async_trait::async_trait]
+        impl Handler for DeniedConfirmOutbox {
+            async fn lookup(&self, p: &VfsPath) -> Result<Entry, HandlerError> {
+                if p.to_string_path().contains("/sent/") {
+                    return Err(HandlerError::not_found(p.to_string_path()));
+                }
+                Ok(Entry::file(p.segments().last().unwrap()))
+            }
+            async fn read(&self, p: &VfsPath) -> Result<Vec<u8>, HandlerError> {
+                match p.to_string_path().as_str() {
+                    "/w/0/chains/base/outbox/pending/tx-1/approval_challenge.json" => Ok(
+                        br#"{"approval_id":"ap-1","state":"active","ceremony_url":"http://localhost/c/1","next":"retry"}"#
+                            .to_vec(),
+                    ),
+                    other => Err(HandlerError::not_found(other)),
+                }
+            }
+            async fn write(&self, p: &VfsPath, _data: &[u8]) -> Result<(), HandlerError> {
+                if p.segments().last().is_some_and(|leaf| leaf == "send.tx") {
+                    return Err(HandlerError::ApprovalPending(
+                        "wallets/w/0/chains/base/outbox/pending/tx-1/approval_challenge.json"
+                            .into(),
+                    ));
+                }
+                Err(HandlerError::Denied("policy forbids destination".into()))
+            }
+        }
+        let denied_vfs = Vfs::builder()
+            .mount("wallets", Arc::new(DeniedConfirmOutbox))
+            .build();
+        let err = write_with_grace(
+            &denied_vfs,
+            &path,
+            b"send 1 ETH to 0xabc",
+            wait,
+            Duration::from_secs(3),
+            &|| false,
+            true,
+        )
+        .await;
+        assert!(
+            matches!(
+                err,
+                Err(WriteError::Handler(HandlerError::Denied(ref m)))
+                    if m.contains("policy forbids destination")
+                        && m.contains("outbox/pending/tx-1")
+                        && !m.contains("may already be signed")
+            ),
+            "expected HandlerError::Denied without Backend conversion or unknown-outcome warning, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn sent_elsewhere_rejects_solana_failed_simulation_in_sent() {
+        struct SentSimOutbox {
+            sim_json: Option<&'static str>,
+        }
+
+        #[async_trait::async_trait]
+        impl Handler for SentSimOutbox {
+            async fn lookup(&self, path: &VfsPath) -> Result<Entry, HandlerError> {
+                if path.to_string_path() == "/w/0/chains/solana/outbox/sent/tx-1" {
+                    return Ok(Entry::dir("tx-1"));
+                }
+                Err(HandlerError::not_found(path.to_string_path()))
+            }
+
+            async fn read(&self, path: &VfsPath) -> Result<Vec<u8>, HandlerError> {
+                if path.to_string_path() == "/w/0/chains/solana/outbox/sent/tx-1/simulation.json"
+                    && let Some(body) = self.sim_json
+                {
+                    return Ok(body.as_bytes().to_vec());
+                }
+                Err(HandlerError::not_found(path.to_string_path()))
+            }
+
+            async fn write(&self, path: &VfsPath, _data: &[u8]) -> Result<(), HandlerError> {
+                Err(HandlerError::not_found(path.to_string_path()))
+            }
+        }
+
+        let confirm =
+            VfsPath::parse("/wallets/w/0/chains/solana/outbox/pending/tx-1/confirm").unwrap();
+
+        let failed_vfs = Vfs::builder()
+            .mount(
+                "wallets",
+                Arc::new(SentSimOutbox {
+                    sim_json: Some(r#"{"schema":"bloom.solana-simulation/1","success":false}"#),
+                }),
+            )
+            .build();
+        assert!(!sent_elsewhere(&failed_vfs, &confirm).await);
+        assert!(write_or_sent(&failed_vfs, &confirm, b"y").await.is_err());
+
+        let ok_vfs = Vfs::builder()
+            .mount(
+                "wallets",
+                Arc::new(SentSimOutbox {
+                    sim_json: Some(r#"{"schema":"bloom.solana-simulation/1","success":true}"#),
+                }),
+            )
+            .build();
+        assert!(sent_elsewhere(&ok_vfs, &confirm).await);
+        assert!(write_or_sent(&ok_vfs, &confirm, b"y").await.is_ok());
+
+        let evm_vfs = Vfs::builder()
+            .mount("wallets", Arc::new(SentSimOutbox { sim_json: None }))
+            .build();
+        assert!(sent_elsewhere(&evm_vfs, &confirm).await);
+        assert!(write_or_sent(&evm_vfs, &confirm, b"y").await.is_ok());
     }
 
     /// `latest/confirm` is not resolved inside `owner_wait` (IPC follows the
