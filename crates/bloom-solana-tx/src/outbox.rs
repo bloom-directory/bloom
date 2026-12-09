@@ -127,7 +127,9 @@ pub const BROADCAST_ERROR_FILE: &str = "broadcast_error.json";
 const PRIVATE_SIGNATURE_FILE: &str = ".signature";
 const PRIVATE_APPROVAL_FILE: &str = "approval.json";
 const RESTAGE_RESERVATION_FILE: &str = ".restage_replacement";
-const BROADCAST_SCHEMA: &str = "bloom.solana-broadcast-attempt/1";
+/// The schema of a Solana `broadcast_attempted.json`, which tells it apart
+/// from the EVM file of the same name.
+pub const SOLANA_BROADCAST_SCHEMA: &str = "bloom.solana-broadcast-attempt/1";
 
 #[derive(Clone)]
 pub struct SolanaOutbox {
@@ -261,7 +263,7 @@ impl SolanaOutbox {
     ) -> Result<(), OutboxError> {
         let raw_blake3 = blake3_hash(raw_tx);
         let attempt = SolanaBroadcastAttempt {
-            schema: BROADCAST_SCHEMA.to_string(),
+            schema: SOLANA_BROADCAST_SCHEMA.to_string(),
             signature: signature.to_string(),
             raw_tx_blake3: raw_blake3,
             raw_tx_path: BROADCAST_RAW_TX.to_string(),
