@@ -1240,9 +1240,17 @@ impl CheckoutService {
                     status.state = "failed_before_release".into();
                     self.store.update(&status)?;
                 }
-                Err(_) => {
+                Err(error) => {
+                    eprintln!("checkout {} site submit error: {error:#}", checkout.operation_id);
                     checkout.submitted = true;
                     status.state = "uncertain".into();
+                    status.shop_text = Some(
+                        self.browser
+                            .hide_text(hide_long_numbers(&format!("Submit error: {error:#}")))
+                            .chars()
+                            .take(240)
+                            .collect(),
+                    );
                     self.store.update(&status)?;
                 }
             }
@@ -1334,8 +1342,16 @@ impl CheckoutService {
             Err(error) => {
                 // The card was disclosed, so the result stays uncertain. A
                 // stop before the click is not an attempted payment.
+                eprintln!("checkout {} card submit error: {error:#}", checkout.operation_id);
                 checkout.submitted = error.downcast_ref::<BeforeSubmit>().is_none();
                 status.state = "uncertain".into();
+                status.shop_text = Some(
+                    self.browser
+                        .hide_text(hide_long_numbers(&format!("Submit error: {error:#}")))
+                        .chars()
+                        .take(240)
+                        .collect(),
+                );
                 self.store.update(status)?;
             }
         }
@@ -2142,7 +2158,6 @@ impl CheckoutService {
                     .map(|(_, before)| before.clone());
                 if matches!(mode, Mode::Card | Mode::Site)
                     && bloom_paid
-                    && !self.browser.has_private_traveler_data()
                     && let Some((text, url)) = top_page
                     && let Ok(Some(shop)) = self.store.shop(&id)
                     && url::Url::parse(&url)

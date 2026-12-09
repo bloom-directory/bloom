@@ -620,7 +620,9 @@ impl Discovery {
         })
     }
 
-    pub async fn recheck(&self, tab: &PrivateTab) -> Result<()> {
+    /// Checks that the top-page origin, approved facts (total/currency), and
+    /// payment frame owner chains have not changed.
+    async fn recheck_facts(&self, tab: &PrivateTab) -> Result<()> {
         let target = tab
             .cdp
             .call(None, "Target.getTargetInfo", json!({"targetId":tab.target}))
@@ -654,6 +656,13 @@ impl Discovery {
         }
         for frame in &self.frames {
             check_frame_owners(tab, &frame.owners).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn recheck(&self, tab: &PrivateTab) -> Result<()> {
+        self.recheck_facts(tab).await?;
+        for frame in &self.frames {
             let current = run(tab, &frame.session, frame.world, Script::Valid).await?;
             if current["origin"] != frame.origin || current["valid"] != true {
                 bail!("Payment targets changed");
@@ -696,7 +705,10 @@ impl Discovery {
     /// True only when the pay control was clicked. False is a known local
     /// validation stop, not an ambiguous payment attempt.
     pub async fn submit(&self, tab: &PrivateTab) -> Result<bool> {
-        self.recheck(tab).await.context(BeforeSubmit)?;
+        // After card fill, payment widgets (e.g. Yuno BIN lookup) may mutate
+        // their own already-filled inputs; still verify origin, total/currency,
+        // and frame owners before clicking Pay.
+        self.recheck_facts(tab).await.context(BeforeSubmit)?;
         let response = run(tab, &self.facts_session, self.main_world, Script::Submit).await?;
         response
             .as_bool()
