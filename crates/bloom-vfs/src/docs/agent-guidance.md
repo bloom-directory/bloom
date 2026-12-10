@@ -17,7 +17,6 @@ send 0.25 ETH to 0x...
 {"kind":"raw","to":"0x...","data":"0x...","value":"0"}                  calldata you built
 ```
 
-On Solana, write `{"destination":"<base58>","lamports":250000000}` to `send.tx`.
 `call` encodes the arguments (a struct is a JSON array); `value` is in wei.
 Bodies on separate lines go under one approval, in order (an approve, then the
 call that spends it); where the node can, Bloom simulates them first and names
