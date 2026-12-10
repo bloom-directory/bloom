@@ -3885,6 +3885,19 @@ fn solana_completer_key(wallet: &str, chain: &str, id: &str, approval_id: &str) 
     format!("{wallet}\0{chain}\0{id}\0{approval_id}")
 }
 
+/// A running approval watch's entry in `WalletsHandler::solana_completers`,
+/// removed when the watch's task ends, returns, panics or is dropped.
+struct SolanaWatchRegistration {
+    completers: Arc<parking_lot::Mutex<std::collections::HashSet<String>>>,
+    key: String,
+}
+
+impl Drop for SolanaWatchRegistration {
+    fn drop(&mut self) {
+        self.completers.lock().remove(&self.key);
+    }
+}
+
 /// What one Solana `confirm` achieved.
 enum SolanaConfirm {
     /// The owner's ceremony was prepared and the challenge written beside
@@ -5427,17 +5440,17 @@ impl WalletsHandler {
                 )) => return self.solana_moved_answer(engine, wallet, id, actual).await,
                 Err(error) => error,
             };
-            // Only Broker's refusal can be a wait: an expired blockhash fails
-            // however the approval stands.
+            // Only Broker's refusal of an approval already asked for can be a
+            // wait or a race: an expired blockhash fails however the approval
+            // stands.
+            let broker_refused = resumed.is_some()
+                && matches!(error, bloom_solana_tx::engine::EngineError::Signer(_));
             let status = match &resumed {
-                Some(approval)
-                    if matches!(error, bloom_solana_tx::engine::EngineError::Signer(_)) =>
-                {
-                    self.approval_status_for_wallet(wallet, approval.as_str())
-                        .await
-                        .ok()
-                        .map(|status| (approval, status.state))
-                }
+                Some(approval) if broker_refused => self
+                    .approval_status_for_wallet(wallet, approval.as_str())
+                    .await
+                    .ok()
+                    .map(|status| (approval, status.state)),
                 _ => None,
             };
             use bloom_broker_api::ApprovalLifecycleState as S;
@@ -5465,12 +5478,15 @@ impl WalletsHandler {
                     }
                     return Ok(SolanaConfirm::AwaitingApproval);
                 }
-                // The owner approved between Broker's refusal and the status
-                // read. Reporting the refusal would tell the caller the
-                // transfer failed while Bloom's own confirm sends it, so sign
-                // again under the now active approval. Signing is idempotent
-                // under the entry's lock, and this retries once.
-                Some((_, S::Active)) if !retried_active => {
+                // Anything else may be a race, not a refusal: the owner
+                // approved after Broker refused (`Active`), Bloom's own
+                // confirm then signed under it (`Exhausted`), or the status
+                // could not be read. Reporting the refusal would tell the
+                // caller the transfer failed while it is being sent, so sign
+                // once more. That is safe: a recorded signature is returned
+                // without asking Broker again, an entry that moved on is
+                // answered from its outcome, and a real refusal repeats.
+                _ if broker_refused && !retried_active => {
                     retried_active = true;
                     continue;
                 }
@@ -5627,7 +5643,15 @@ impl WalletsHandler {
         let chain = chain.to_owned();
         let id = staged.id.clone();
         let approval_id = approval_id.to_owned();
+        // The key is released however the task ends, so a watch that
+        // panicked or was dropped with its runtime neither keeps the
+        // challenge promising a send nor blocks a confirm from re-arming it.
+        let registration = SolanaWatchRegistration {
+            completers: self.solana_completers.clone(),
+            key,
+        };
         runtime.spawn(async move {
+            let _registration = registration;
             handler
                 .complete_solana_approval(
                     &engine,
@@ -5639,7 +5663,6 @@ impl WalletsHandler {
                     deadline,
                 )
                 .await;
-            handler.solana_completers.lock().remove(&key);
         });
     }
 
@@ -9598,6 +9621,9 @@ value = "0""#,
         /// The owner approves right after Broker refuses a sign: the race
         /// between a repeated confirm and the ceremony.
         approve_on_refusal: std::sync::atomic::AtomicBool,
+        /// An active approval reads as `Exhausted`, as it does once Bloom's
+        /// own confirm has signed under it.
+        active_reads_exhausted: std::sync::atomic::AtomicBool,
     }
 
     impl SolanaApprovingBroker {
@@ -9607,6 +9633,7 @@ value = "0""#,
                 active: std::sync::atomic::AtomicBool::new(false),
                 signs: std::sync::atomic::AtomicUsize::new(0),
                 approve_on_refusal: std::sync::atomic::AtomicBool::new(false),
+                active_reads_exhausted: std::sync::atomic::AtomicBool::new(false),
             }
         }
         fn pubkey(&self) -> [u8; 32] {
@@ -9669,7 +9696,13 @@ value = "0""#,
                             bloom_broker_api::ApprovalPublicStatus {
                                 approval_id: request.id,
                                 wallet_id: token("alice"),
-                                state: if active {
+                                state: if active
+                                    && self
+                                        .active_reads_exhausted
+                                        .load(std::sync::atomic::Ordering::SeqCst)
+                                {
+                                    bloom_broker_api::ApprovalLifecycleState::Exhausted
+                                } else if active {
                                     bloom_broker_api::ApprovalLifecycleState::Active
                                 } else {
                                     bloom_broker_api::ApprovalLifecycleState::AwaitingCeremony
@@ -10595,8 +10628,12 @@ value = "0""#,
             );
             drop(before_restart);
         }
-        // A restarted Machine starts with no watch registered.
-        handler.solana_completers.lock().clear();
+        // The watch ended with its runtime and released its registration on
+        // its own: nothing keeps the challenge promising a send.
+        assert!(
+            handler.solana_completers.lock().is_empty(),
+            "a dropped watch must not stay registered"
+        );
         main.block_on(async {
             let read_challenge = || async {
                 serde_json::from_slice::<serde_json::Value>(
@@ -10675,6 +10712,43 @@ value = "0""#,
             1,
             "the approval is used exactly once"
         );
+    }
+
+    /// The same race, slower: by the time the repeated confirm reads the
+    /// approval's status after Broker's refusal, Bloom's own confirm has
+    /// already signed under it, so it reads `Exhausted`. That is a send in
+    /// progress, not a refusal, and the confirm answers with its outcome.
+    #[tokio::test]
+    async fn a_confirm_that_reads_its_approval_used_answers_with_the_send() {
+        let SolanaCompleterFixture {
+            handler,
+            broker,
+            outbox,
+            id,
+            _tmp,
+            _solana_tmp,
+            _vfs,
+            ..
+        } = solana_completer_fixture(false).await;
+        let outbox_path = "/alice/0/chains/solana-devnet/outbox";
+        let confirm = VfsPath::parse(&format!("{outbox_path}/pending/{id}/confirm")).unwrap();
+        let error = handler.write(&confirm, b"y").await.unwrap_err();
+        assert!(
+            matches!(error, HandlerError::ApprovalPending(_)),
+            "{error:?}"
+        );
+        broker
+            .active_reads_exhausted
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        broker
+            .approve_on_refusal
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        handler
+            .write(&confirm, b"y")
+            .await
+            .expect("a used approval is a send in progress, not a refusal");
+        await_solana_sent(&outbox, &id, bloom_solana_tx::outbox::SUBMISSION_FILE).await;
+        assert_eq!(broker.signs.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
