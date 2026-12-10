@@ -330,12 +330,26 @@ fn rpc(method: &str, params: serde_json::Value) -> Result<serde_json::Value> {
 
 /// Bloom sends an approved Solana transfer itself the moment the Broker
 /// reports the approval active, so a confirm written just after approval
-/// either sends the entry or is told that it was already sent.
+/// races that send. Either way it answers with the send's outcome; an error
+/// passes only if the entry was in fact submitted, never because it left
+/// `pending/` for `failed/` or was cancelled.
 async fn confirm_or_already_sent(daemon: &Daemon, confirm: &VfsPath) -> Result<()> {
-    match daemon.vfs.write(confirm, b"y\n").await {
-        Ok(()) => Ok(()),
-        Err(error) if error.to_string().contains("no longer pending") => Ok(()),
-        Err(error) => Err(anyhow!("confirm: {error}")),
+    let error = match daemon.vfs.write(confirm, b"y\n").await {
+        Ok(()) => return Ok(()),
+        Err(error) => error,
+    };
+    let segments = confirm.segments();
+    let [.., pending, id, _] = segments else {
+        return Err(anyhow!("confirm: {error}"));
+    };
+    assert_eq!(pending, "pending", "{confirm:?} is not a pending confirm");
+    let outbox = segments[..segments.len() - 3].join("/");
+    let submitted = VfsPath::parse(&format!("/{outbox}/sent/{id}/submitted.json")).unwrap();
+    match daemon.vfs.lookup(&submitted).await {
+        Ok(_) => Ok(()),
+        Err(_) => Err(anyhow!(
+            "confirm: {error} (and the entry was not submitted)"
+        )),
     }
 }
 

@@ -72,6 +72,10 @@ fn sent_entry_path(confirm: &VfsPath) -> Option<VfsPath> {
 /// submitted, so for it only the submission marker or a receipt says it was
 /// sent. EVM entries have a `broadcast_attempted.json` too, so the file alone
 /// does not say which chain family the entry belongs to.
+///
+/// Doubt answers "not sent": an attempt file that is present but cannot be
+/// read or parsed may be a Solana entry that never reached the network, and
+/// reporting that as a send could have an agent drop a payment that failed.
 async fn sent_elsewhere(vfs: &Vfs, confirm: &VfsPath) -> bool {
     let Some(sent) = sent_entry_path(confirm) else {
         return false;
@@ -89,16 +93,24 @@ async fn sent_elsewhere(vfs: &Vfs, confirm: &VfsPath) -> bool {
             }
         }
     };
-    let attempt = match leaf(bloom_solana_tx::outbox::BROADCAST_ATTEMPT_FILE) {
-        Some(path) => vfs.read(&path).await.ok(),
-        None => None,
+    // EVM writes its hash before every move to `sent/`.
+    if has("tx_hash").await {
+        return true;
+    }
+    let Some(attempt_path) = leaf(bloom_solana_tx::outbox::BROADCAST_ATTEMPT_FILE) else {
+        return false;
     };
-    let solana = attempt
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .is_some_and(|attempt| {
-            attempt["schema"] == bloom_solana_tx::outbox::SOLANA_BROADCAST_SCHEMA
-        });
-    if !solana {
+    let attempt = match vfs.read(&attempt_path).await {
+        Ok(bytes) => bytes,
+        // No attempt marker: an entry of a family that moves to `sent/`
+        // only once sent, as before.
+        Err(HandlerError::NotFound(_)) => return true,
+        Err(_) => return false,
+    };
+    let Ok(attempt) = serde_json::from_slice::<Value>(&attempt) else {
+        return false;
+    };
+    if attempt["schema"] != bloom_solana_tx::outbox::SOLANA_BROADCAST_SCHEMA {
         return true;
     }
     has(bloom_solana_tx::outbox::SUBMISSION_FILE).await || has("receipt.json").await
@@ -1438,6 +1450,12 @@ mod tests {
             )
             .await
         );
+        // An attempt file that cannot be parsed is not taken as a send.
+        assert!(
+            !sent_elsewhere_with("solana", vec![("broadcast_attempted.json", b"{not json")]).await
+        );
+        // A sent entry with no attempt marker at all is sent, as before.
+        assert!(sent_elsewhere_with("base", Vec::new()).await);
         let vfs = Vfs::builder()
             .mount(
                 "wallets",
