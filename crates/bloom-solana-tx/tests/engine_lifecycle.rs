@@ -1338,8 +1338,20 @@ async fn failed_signature_verifying_simulation_is_persisted_and_blocks_broadcast
     );
     assert!(matches!(
         engine.sent_outcome("wallet", &staged.id).await.unwrap(),
-        SolanaSentOutcome::NotSubmitted { error } if error.contains("simulation failed")
+        SolanaSentOutcome::NotSubmitted { error, valid_until_block_height }
+            if error.contains("simulation failed")
+                && valid_until_block_height == staged.last_valid_block_height
     ));
+    // The signed bytes reached the RPC for simulation, so the record must
+    // not invite a replacement while the transaction can still land.
+    let next = recorded["next"].as_str().unwrap();
+    assert!(
+        next.contains(&format!(
+            "valid until block height {}",
+            staged.last_valid_block_height
+        )) && next.contains("Do not stage it again"),
+        "{next}"
+    );
 
     let requests = requests.lock().unwrap();
     let simulation = requests
