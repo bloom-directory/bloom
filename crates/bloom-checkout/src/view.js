@@ -163,6 +163,7 @@ document.getElementById('pay-saved').addEventListener('click', () => {
 });
 // What each state means for the person watching, in plain words.
 const describe = state => ({
+  bundle_ready: 'Approved. Bloom is filling your saved details and preparing payment now.',
   submitted: 'Payment sent once. Waiting for the site to confirm it; do not click Pay again. Finish any bank or email check here.',
   needs_input: 'The shop did not accept the form, so Bloom did not finish. The picture below is the live shop page: click and type in it. Correct the fields marked in red, then press the shop\'s pay button once. If the shop refuses the card itself, close this view and tell your agent.',
   booked: 'The site confirmed the booking.' + (state.outcome?.order_id ? ` Booking code: ${state.outcome.order_id}.` : ' The booking code is in the confirmation email.'),
@@ -181,6 +182,20 @@ async function refresh() {
       return;
     }
     const state=await response.json();status.textContent=describe(state);
+    if (state.state === 'bundle_ready') {
+      document.getElementById('heading').textContent = 'Bloom is preparing payment';
+      document.getElementById('purpose').textContent = 'Keep this tab open in case your bank asks for a check. No extra passkey is needed.';
+      document.getElementById('purpose').hidden = false;
+      document.getElementById('task').hidden = true;
+      document.getElementById('controls').hidden = true;
+      document.querySelector('.window').hidden = true;
+      screen.hidden = true;
+      return;
+    }
+    document.getElementById('controls').hidden = false;
+    document.getElementById('heading').textContent = 'Complete your checkout';
+    document.getElementById('purpose').textContent = 'Finish a bank check or complete checkout here. Check the shop and total before paying.';
+    document.getElementById('purpose').hidden = false;
     const savedActive = Boolean(state.saved?.busy || state.saved?.status);
     const showTraveler = hasRecords && (Boolean(state.has_form_fields) || savedActive);
     const showCard = hasCards && (Boolean(state.has_card_fields) || (savedActive && state.saved?.payment));
