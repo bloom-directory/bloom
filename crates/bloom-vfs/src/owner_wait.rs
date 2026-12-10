@@ -1044,7 +1044,8 @@ async fn write_policy(
                 Some("ready_to_commit" | "confirmed") => forget_policy_ask(path, bytes),
                 _ => {
                     forget_policy_ask(path, bytes);
-                    return Err(policy_declined_error(now, &status_file));
+                    let file = failed_file(&prev_id);
+                    return Err(policy_declined_error(now, &file));
                 }
             }
         } else {
