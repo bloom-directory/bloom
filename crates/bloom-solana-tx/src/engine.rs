@@ -624,14 +624,21 @@ impl SolanaTransferEngine {
                 Ok(submitted)
             }
             Err((submission, error)) => {
+                let valid_until = sent_entry.staged.last_valid_block_height;
                 let (submitted, next) = match submission {
+                    // Simulation already handed the signed bytes to an RPC,
+                    // so the transaction can still land until its blockhash
+                    // expires, whoever submits it. A replacement staged
+                    // before then could pay twice.
                     Submission::NotAttempted => (
                         serde_json::json!(false),
-                        "Bloom did not submit this transaction. Stage the transfer again if it is still wanted.",
+                        format!(
+                            "Bloom did not submit this transaction, but it is signed and stays valid until block height {valid_until}. Do not stage it again before then: Bloom looks it up by signature and records receipt.json here if it lands, or unresolved.md once it can no longer land."
+                        ),
                     ),
                     Submission::Unknown => (
                         serde_json::json!("unknown"),
-                        "The transaction may have been submitted. Do not stage it again: Bloom looks it up by signature and records receipt.json or unresolved.md here.",
+                        "The transaction may have been submitted. Do not stage it again: Bloom looks it up by signature and records receipt.json or unresolved.md here.".to_owned(),
                     ),
                 };
                 let record = serde_json::json!({
@@ -742,7 +749,10 @@ impl SolanaTransferEngine {
             serde_json::from_slice(&bytes).map_err(OutboxError::from)?;
         let error = record["error"].as_str().unwrap_or_default().to_owned();
         Ok(if record["submitted"] == false {
-            SolanaSentOutcome::NotSubmitted { error }
+            SolanaSentOutcome::NotSubmitted {
+                error,
+                valid_until_block_height: entry.staged.last_valid_block_height,
+            }
         } else {
             SolanaSentOutcome::Unknown { error: Some(error) }
         })
@@ -762,8 +772,13 @@ enum Submission {
 pub enum SolanaSentOutcome {
     /// The RPC accepted the transaction, or Bloom found it on chain.
     Submitted,
-    /// Bloom stopped before submitting it, for `error`.
-    NotSubmitted { error: String },
+    /// Bloom stopped before submitting it, for `error`. Its signed bytes
+    /// reached an RPC during simulation, so it can still land until
+    /// `valid_until_block_height`.
+    NotSubmitted {
+        error: String,
+        valid_until_block_height: u64,
+    },
     /// It may have been submitted; reconciliation settles it by signature.
     Unknown { error: Option<String> },
 }
