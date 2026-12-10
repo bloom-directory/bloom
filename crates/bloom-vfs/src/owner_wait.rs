@@ -113,7 +113,19 @@ async fn sent_elsewhere(vfs: &Vfs, confirm: &VfsPath) -> bool {
     if attempt["schema"] != bloom_solana_tx::outbox::SOLANA_BROADCAST_SCHEMA {
         return true;
     }
-    has(bloom_solana_tx::outbox::SUBMISSION_FILE).await || has("receipt.json").await
+    // A Solana receipt is final, so it decides: one that failed on chain is
+    // not a send, and the confirm's own error says so.
+    if let Some(receipt) = leaf("receipt.json") {
+        match vfs.read(&receipt).await {
+            Ok(bytes) => {
+                return serde_json::from_slice::<Value>(&bytes)
+                    .is_ok_and(|receipt| receipt["outcome"] == "success");
+            }
+            Err(HandlerError::NotFound(_)) => {}
+            Err(_) => return false,
+        }
+    }
+    has(bloom_solana_tx::outbox::SUBMISSION_FILE).await
 }
 
 /// Repeat the confirm; an entry that reached `sent/` meanwhile is the send.
@@ -941,7 +953,7 @@ async fn await_approval(
             // A native Solana transfer is sent by Bloom itself the moment the
             // owner approves; writing confirm again only waits for that.
             let then = if challenge["sends_on_approval"] == true {
-                "Bloom signs and sends it the moment they approve: its submitted.json in sent/ means it was submitted, or write confirm again to wait for the send's outcome."
+                "Bloom signs and sends it the moment they approve: its submitted.json in sent/ means it was submitted, and last_error.json beside this confirm says why a send has not gone out yet. Write confirm again to wait for the send's outcome."
             } else {
                 "Write confirm again: it waits for their approval, then sends."
             };
@@ -1446,6 +1458,19 @@ mod tests {
                 vec![
                     ("broadcast_attempted.json", SOLANA_ATTEMPT),
                     ("receipt.json", br#"{"outcome":"success"}"#),
+                ]
+            )
+            .await
+        );
+        // A receipt is final: one that failed on chain is not a send, even
+        // though the RPC accepted the transaction.
+        assert!(
+            !sent_elsewhere_with(
+                "solana",
+                vec![
+                    ("broadcast_attempted.json", SOLANA_ATTEMPT),
+                    ("submitted.json", br#"{"signature":"5sig"}"#),
+                    ("receipt.json", br#"{"outcome":"failed"}"#),
                 ]
             )
             .await

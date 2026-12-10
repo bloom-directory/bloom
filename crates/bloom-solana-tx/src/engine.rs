@@ -746,9 +746,20 @@ impl SolanaTransferEngine {
         let entry = self
             .outbox
             .read_in_state(wallet, &self.chain, id, SolanaOutboxState::Sent)?;
-        if entry.dir.join(crate::outbox::SUBMISSION_FILE).is_file()
-            || self.outbox.read_receipt(wallet, &self.chain, id)?.is_some()
-        {
+        // A receipt is final, so it decides: one that failed on chain is
+        // not a send, though the RPC accepted it.
+        if let Some(receipt) = self.outbox.read_receipt(wallet, &self.chain, id)? {
+            return Ok(if receipt.is_success() {
+                SolanaSentOutcome::Submitted
+            } else {
+                SolanaSentOutcome::FailedOnChain {
+                    error: receipt
+                        .err
+                        .map_or_else(|| "no error given".to_owned(), |err| err.to_string()),
+                }
+            });
+        }
+        if entry.dir.join(crate::outbox::SUBMISSION_FILE).is_file() {
             return Ok(SolanaSentOutcome::Submitted);
         }
         let Ok(bytes) = std::fs::read(entry.dir.join(crate::outbox::BROADCAST_ERROR_FILE)) else {
@@ -781,8 +792,12 @@ enum Submission {
 /// [`SolanaTransferEngine::sent_outcome`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SolanaSentOutcome {
-    /// The RPC accepted the transaction, or Bloom found it on chain.
+    /// The RPC accepted the transaction, or Bloom found it succeeded on
+    /// chain.
     Submitted,
+    /// It landed and was finalized, but failed on chain for `error`: the
+    /// fee was paid and nothing was transferred.
+    FailedOnChain { error: String },
     /// Bloom stopped before submitting it, for `error`. Its signed bytes
     /// reached an RPC during simulation, so it can still land until
     /// `valid_until_block_height`.
