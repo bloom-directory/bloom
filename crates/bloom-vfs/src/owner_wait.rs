@@ -35,12 +35,16 @@ pub const APPROVAL_POLL: Duration = Duration::from_millis(500);
 /// faster than EVM/policy waits without increasing Broker load on EVM entries.
 pub const SOLANA_APPROVAL_POLL: Duration = Duration::from_millis(100);
 pub const BATCH_APPROVAL_POLL: Duration = Duration::from_secs(2);
+/// Cap for a pre-broadcast balance snapshot so a slow RPC never stalls
+/// broadcast.
+const BEFORE_HOLDINGS_TIMEOUT: Duration = Duration::from_millis(500);
 /// A receipt read waits this many polls (5 s) for the transaction to be mined.
 pub const RECEIPT_POLLS: u32 = 10;
 /// How long a confirm's report of what it sent may run past the approval
 /// wait. With [`APPROVAL_WAIT`] it stays under a 60 s request timeout.
 pub const REPORT_WAIT: Duration = Duration::from_secs(8);
 
+<<<<<<< HEAD
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 static BROWSER_REAPER: std::sync::Mutex<(Vec<std::process::Child>, bool)> =
     std::sync::Mutex::new((Vec::new(), false));
@@ -143,6 +147,7 @@ pub fn open_in_default_browser(url: &str) -> bool {
     }
 }
 
+#[derive(Debug)]
 pub enum WriteError {
     Handler(HandlerError),
     /// The owner's approval did not arrive; the message says what to do.
@@ -208,7 +213,8 @@ fn sent_entry_path(confirm: &VfsPath) -> Option<VfsPath> {
 }
 
 /// Whether another confirm already signed this entry and moved it to
-/// `sent/`.
+/// `sent/`. A Solana entry whose `simulation.json` recorded `"success": false`
+/// failed before broadcast and is not treated as sent.
 async fn sent_elsewhere(vfs: &Vfs, confirm: &VfsPath) -> bool {
     let Some(sent) = sent_entry_path(confirm) else {
         return false;
@@ -235,9 +241,15 @@ async fn sent_elsewhere(vfs: &Vfs, confirm: &VfsPath) -> bool {
     };
     let attempt = match vfs.read(&attempt_path).await {
         Ok(bytes) => bytes,
-        // No attempt marker: an entry of a family that moves to `sent/`
-        // only once sent, as before.
-        Err(HandlerError::NotFound(_)) => return true,
+        // No attempt marker: a Solana entry with simulation.json still needs
+        // submission or receipt proof; other families move to `sent/` only once sent.
+        Err(HandlerError::NotFound(_)) => {
+            if has("simulation.json").await {
+                return has(bloom_solana_tx::outbox::SUBMISSION_FILE).await
+                    || has("receipt.json").await;
+            }
+            return true;
+        }
         Err(_) => return false,
     };
     let Ok(attempt) = serde_json::from_slice::<Value>(&attempt) else {
@@ -382,8 +394,12 @@ pub async fn write_with_opener(
                     .flatten()
                     .filter_map(|entry| entry.as_str().map(str::to_owned))
                     .collect();
+                let chain = match path.segments() {
+                    [.., chain, _, _] => Some(chain.as_str()),
+                    _ => None,
+                };
                 // One entry's challenge lists no entries: it is this one.
-                if let ([.., chain, _, _], true) = (path.segments(), entries.is_empty()) {
+                if let (Some(chain), true) = (chain, entries.is_empty()) {
                     entries.push(format!("{chain}:{id}"));
                 }
                 let approved_id = doc
@@ -476,14 +492,14 @@ pub async fn write_with_opener(
                 // Staging is not a failure: answer with what will be signed,
                 // so the caller need not read each plan before confirming.
                 // Nothing is sent, so it is never reported as `Sent`.
-                if report && let Some(url) = &url {
+                if report && let Some(url) = url {
                     let plans = staged_plans(vfs, path, &entries).await;
                     return Ok(Written::ApprovalPending {
                         text: format!(
                             "{plans}Staged; owner approval{staged}: {url} . Write y to {outbox}/pending/{id}/confirm: it waits for their approval, then sends."
                         ),
                         id,
-                        ceremony_url: url.clone(),
+                        ceremony_url: url,
                     });
                 }
                 Err(match url {
@@ -530,9 +546,11 @@ pub async fn write_with_opener(
     };
     let waiting_for = approval_id(vfs, &challenge).await;
     let reports = report && matches!(bytes.trim_ascii(), b"y" | b"override");
-    let before = match (reports, batch_ref.split_once(':')) {
-        (true, Some((chain, _))) => holdings(vfs, path, chain).await,
-        _ => None,
+    let chain = batch_ref.split_once(':').map_or("", |(chain, _)| chain);
+    let before = if reports && !chain.is_empty() {
+        holdings_before(vfs, path, chain).await
+    } else {
+        None
     };
     let written: Result<(), WriteError> = match vfs.write(path, bytes).await {
         // An entry asked for as part of a batch waits as its batch does,
@@ -579,7 +597,7 @@ async fn finish_sent(
     path: &VfsPath,
     entries: &[String],
     chain: &str,
-    before: Option<Vec<Value>>,
+    before: Option<HoldingsSnapshot>,
     report: bool,
     report_by: tokio::time::Instant,
 ) -> Written {
@@ -591,7 +609,7 @@ async fn finish_sent(
         path,
         entries,
         chain,
-        before.unwrap_or_default(),
+        before.unwrap_or_else(HoldingsSnapshot::unavailable),
         report_by,
     )
     .await
@@ -628,6 +646,7 @@ fn petal_pending_action(error: &HandlerError) -> Option<String> {
     [
         "\"action_id\":\"",
         "\"operation_id\":\"",
+        "action_id=\"",
         "action_id=",
         "for action ",
     ]
@@ -789,7 +808,7 @@ async fn petal_write_refused(
     let again = match again {
         Ok(()) => {
             forget_petal_ask(path, bytes);
-            return Ok(Written::Done);
+            return Ok(Written::Sent("Approved by owner; write succeeded.".into()));
         }
         Err(again) => again,
     };
@@ -904,6 +923,23 @@ async fn staged_plans(vfs: &Vfs, path: &VfsPath, entries: &[String]) -> String {
     plans
 }
 
+/// A single chain's holdings snapshot and whether any token reads failed or
+/// timed out (`errors` non-empty).
+struct HoldingsSnapshot {
+    items: Vec<Value>,
+    incomplete: bool,
+}
+
+impl HoldingsSnapshot {
+    /// Used when the pre-broadcast snapshot timed out or failed to read.
+    fn unavailable() -> Self {
+        Self {
+            items: Vec::new(),
+            incomplete: true,
+        }
+    }
+}
+
 /// One line per `chain:id` entry: its receipt, or where it is when it has
 /// none. The receipt is shown whole, since its fields differ by chain.
 /// Waits end at `deadline`, so the answer arrives before the caller's
@@ -913,7 +949,7 @@ async fn sent_report(
     path: &VfsPath,
     entries: &[String],
     chain: &str,
-    before: Vec<Value>,
+    before: HoldingsSnapshot,
     deadline: tokio::time::Instant,
 ) -> Option<String> {
     let [root, wallet, number, ..] = path.segments() else {
@@ -956,33 +992,57 @@ async fn sent_report(
         } else {
             ""
         };
+        let note = if after.incomplete {
+            " (some tokens could not be read)"
+        } else if before.incomplete {
+            if before.items.is_empty() {
+                " (pre-send balances unavailable)"
+            } else {
+                " (some pre-send balances could not be read)"
+            }
+        } else {
+            ""
+        };
         if !changed.is_empty() {
-            lines.push(format!("{chain} balances now{label}: {changed}"));
+            lines.push(format!("{chain} balances now{label}: {changed}{note}"));
+        } else if after.incomplete {
+            lines.push(format!(
+                "{chain} balances now: some tokens could not be read"
+            ));
         }
     }
     Some(lines.join("\n"))
 }
 
-/// The account's holdings on `chain`, from its `holdings.json`.
-async fn holdings(vfs: &Vfs, path: &VfsPath, chain: &str) -> Option<Vec<Value>> {
+/// The account's holdings on `chain` from the single-chain
+/// `chains/<chain>/holdings.json` leaf.
+async fn holdings(vfs: &Vfs, path: &VfsPath, chain: &str) -> Option<HoldingsSnapshot> {
     let [root, wallet, number, ..] = path.segments() else {
         return None;
     };
-    let path = VfsPath::parse(&format!("/{root}/{wallet}/{number}/holdings.json")).ok()?;
-    let holdings: Value = serde_json::from_slice(&vfs.read(&path).await.ok()?).ok()?;
-    Some(
-        holdings["holdings"]
-            .as_array()?
-            .iter()
-            .filter(|holding| holding["chain"] == chain)
-            .cloned()
-            .collect(),
-    )
+    let chain_path = VfsPath::parse(&format!(
+        "/{root}/{wallet}/{number}/chains/{chain}/holdings.json"
+    ))
+    .ok()?;
+    let raw = vfs.read(&chain_path).await.ok()?;
+    let doc: Value = serde_json::from_slice(&raw).ok()?;
+    let items = doc["holdings"]
+        .as_array()?
+        .iter()
+        .filter(|holding| holding["chain"] == chain)
+        .cloned()
+        .collect();
+    let incomplete = doc["errors"]
+        .as_object()
+        .is_some_and(|errors| !errors.is_empty());
+    Some(HoldingsSnapshot { items, incomplete })
 }
 
 /// Each holding as `display (+change)`, and a holding that is gone as
 /// `0 SYMBOL (-change)`. A holding without a change shows only its display.
-fn changes(before: &[Value], after: &[Value]) -> String {
+/// When either snapshot had unread tokens (`incomplete`), missing tokens are
+/// not treated as zero, so timeouts never fabricate gains or losses.
+fn changes(before: &HoldingsSnapshot, after: &HoldingsSnapshot) -> String {
     use alloy::primitives::{I256, U256};
     let raw = |h: &Value| h["raw"].as_str().and_then(|raw| raw.parse::<U256>().ok());
     // A token is its contract: two ERC-20s may share a symbol. The native
@@ -1001,27 +1061,31 @@ fn changes(before: &[Value], after: &[Value]) -> String {
     };
     let decimals = |h: &Value| h["decimals"].as_u64().unwrap_or(0) as u8;
     let mut shown: Vec<String> = after
+        .items
         .iter()
         .filter_map(|now| {
             let display = now["display"].as_str()?;
-            let was = before.iter().find(|was| same(was, now));
+            let was = before.items.iter().find(|was| same(was, now));
             let change = match was {
                 Some(was) => delta(raw(was), raw(now), decimals(now)),
-                None if before.is_empty() => None,
+                None if before.items.is_empty() || before.incomplete => None,
                 None => delta(None, raw(now), decimals(now)),
             };
             Some(format!("{display}{}", change.unwrap_or_default()))
         })
         .collect();
-    shown.extend(
-        before
-            .iter()
-            .filter(|was| !after.iter().any(|now| same(was, now)))
-            .filter_map(|was| {
-                let change = delta(raw(was), None, decimals(was))?;
-                Some(format!("0 {}{change}", was["symbol"].as_str()?))
-            }),
-    );
+    if !after.incomplete {
+        shown.extend(
+            before
+                .items
+                .iter()
+                .filter(|was| !after.items.iter().any(|now| same(was, now)))
+                .filter_map(|was| {
+                    let change = delta(raw(was), None, decimals(was))?;
+                    Some(format!("0 {}{change}", was["symbol"].as_str()?))
+                }),
+        );
+    }
     shown.join(", ")
 }
 
@@ -1067,6 +1131,15 @@ async fn write_batch_confirm(
     await_batch(vfs, path, &named, waiting_for, wait, cancelled).await
 }
 
+/// Bounded pre-broadcast balance snapshot so a slow RPC never delays
+/// broadcast after approval arrives.
+async fn holdings_before(vfs: &Vfs, path: &VfsPath, chain: &str) -> Option<HoldingsSnapshot> {
+    tokio::time::timeout(BEFORE_HOLDINGS_TIMEOUT, holdings(vfs, path, chain))
+        .await
+        .ok()
+        .flatten()
+}
+
 /// After a batch write was denied for approval: when the caller already
 /// saw that approval (`waiting_for`), repeat `bytes` until the owner
 /// approves; otherwise return the link.
@@ -1099,9 +1172,10 @@ async fn await_batch(
     }
 }
 
+/// The current challenge's `approval_id`, if readable.
 async fn approval_id(vfs: &Vfs, challenge_path: &VfsPath) -> Option<String> {
     let raw = vfs.read(challenge_path).await.ok()?;
-    let challenge: Value = serde_json::from_slice(&raw).ok()?;
+    let challenge = serde_json::from_slice::<Value>(&raw).ok()?;
     challenge["approval_id"].as_str().map(str::to_owned)
 }
 
@@ -1573,7 +1647,7 @@ mod tests {
                     br#"{"outcome":"success","tx_hash":"0xaa","block_number":7,"revert_reason":null}"#.to_vec()
                 }
                 "/w/0/chains/base/outbox/sent/tx-2/tx_hash" => b"0xbb\n".to_vec(),
-                "/w/0/holdings.json" => br#"{"holdings":[{"chain":"base","display":"1.5 ETH"},{"chain":"arc","display":"9 USDC"},{"chain":"base","display":"20 USDC"}]}"#.to_vec(),
+                "/w/0/chains/base/holdings.json" => br#"{"holdings":[{"chain":"base","display":"1.5 ETH"},{"chain":"arc","display":"9 USDC"},{"chain":"base","display":"20 USDC"}]}"#.to_vec(),
                 other => return Err(HandlerError::not_found(other)),
             })
         }
@@ -1621,13 +1695,27 @@ mod tests {
             h("WETH", 18, "1", "0.000000000000000001 WETH"),
             h("DAI", 18, "1000000000000000000", "1 DAI"),
         ];
+        let snap = |items: &[Value], incomplete| HoldingsSnapshot {
+            items: items.to_vec(),
+            incomplete,
+        };
         assert_eq!(
-            changes(&before, &after),
+            changes(&snap(&before, false), &snap(&after, false)),
             "1.5 ETH (-0.5), 51144.0333 USDC (+1144.0333), 0.000000000000000001 WETH, 1 DAI (+1)"
         );
         assert_eq!(
-            changes(&after[..2], &after[..1]),
+            changes(&snap(&after[..2], false), &snap(&after[..1], false)),
             "1.5 ETH, 0 USDC (-51144.0333)"
+        );
+        // An incomplete post-send snapshot (timeout/error) must not report unread tokens as losses.
+        assert_eq!(
+            changes(&snap(&after[..2], false), &snap(&after[..1], true)),
+            "1.5 ETH"
+        );
+        // An incomplete pre-send snapshot must not report unread tokens as gains.
+        assert_eq!(
+            changes(&snap(&after[..1], true), &snap(&after[..2], false)),
+            "1.5 ETH, 51144.0333 USDC"
         );
     }
 
@@ -1661,9 +1749,16 @@ mod tests {
         let entries = ["base:tx-1".to_owned(), "base:tx-2".to_owned()];
         let started = tokio::time::Instant::now();
         let deadline = started + APPROVAL_POLL * 2;
-        let report = sent_report(&vfs, &path, &entries, "base", Vec::new(), deadline)
-            .await
-            .unwrap();
+        let report = sent_report(
+            &vfs,
+            &path,
+            &entries,
+            "base",
+            HoldingsSnapshot::unavailable(),
+            deadline,
+        )
+        .await
+        .unwrap();
         assert!(
             started.elapsed() < APPROVAL_POLL * 4,
             "{:?}",
@@ -1705,9 +1800,16 @@ mod tests {
             VfsPath::parse("/wallets/w/0/chains/solana/outbox/pending/tx-1/confirm").unwrap();
         let entries = ["solana:tx-1".to_owned()];
         let deadline = tokio::time::Instant::now() + APPROVAL_POLL * 2;
-        let report = sent_report(&vfs, &path, &entries, "solana", Vec::new(), deadline)
-            .await
-            .unwrap();
+        let report = sent_report(
+            &vfs,
+            &path,
+            &entries,
+            "solana",
+            HoldingsSnapshot::unavailable(),
+            deadline,
+        )
+        .await
+        .unwrap();
         assert!(
             report.starts_with("tx-1: broadcast tx 5sig; receipt not recorded yet"),
             "{report}"
@@ -1847,11 +1949,13 @@ mod tests {
             async move { write(&vfs, &path, body, wait, &|| false, true).await }
         };
         let asks_at_once = |vfs: &Vfs, body: &'static [u8], says: &'static str| {
-            let asked = ask(vfs, body);
+            let (vfs, path) = (vfs.clone(), path.clone());
             async move {
                 let started = tokio::time::Instant::now();
-                let Err(WriteError::Approval(message)) = asked.await else {
-                    panic!("an unapproved Petal write must ask the owner");
+                let Err(WriteError::Approval(message)) =
+                    write(&vfs, &path, body, wait, &|| false, true).await
+                else {
+                    panic!("an unapproved Petal write must return an approval error");
                 };
                 assert!(started.elapsed() < BATCH_APPROVAL_POLL, "{message}");
                 assert!(message.contains(says), "{message}");
@@ -1869,7 +1973,7 @@ mod tests {
             )],
         );
         asks_at_once(&vfs, b"1", "Owner approval link: http://localhost/c/a1").await;
-        assert_eq!(ask(&vfs, b"1").await.ok(), Some(Written::Done));
+        assert!(matches!(ask(&vfs, b"1").await, Ok(Written::Sent(_))));
         assert_eq!(petal.writes.load(std::sync::atomic::Ordering::SeqCst), 3);
 
         // A decline is reported, and the next write asks again at once.
@@ -1960,6 +2064,13 @@ mod tests {
                 "APPROVAL_PENDING action_id=act_1 ceremony_url=http://localhost/c/1".into()
             )),
             Some("act_1".into())
+        );
+        assert_eq!(
+            action(HandlerError::Backend(
+                "APPROVAL_PENDING action_id=\"act_quoted\" ceremony_url=http://localhost/c/1"
+                    .into()
+            )),
+            Some("act_quoted".into())
         );
         assert_eq!(
             action(HandlerError::Denied(
@@ -2122,8 +2233,18 @@ mod tests {
         let h = |address: &str, raw: &str, display: &str| serde_json::json!({"asset": "erc20", "address": address, "symbol": "USDC", "decimals": 6, "raw": raw, "display": display});
         let before = [h("0xA", "1000000", "1 USDC"), h("0xB", "5000000", "5 USDC")];
         let after = [h("0xA", "3000000", "3 USDC"), h("0xB", "5000000", "5 USDC")];
-        assert_eq!(changes(&before, &after), "3 USDC (+2), 5 USDC");
-        assert_eq!(changes(&before, &after[..1]), "3 USDC (+2), 0 USDC (-5)");
+        let snap = |items: &[Value]| HoldingsSnapshot {
+            items: items.to_vec(),
+            incomplete: false,
+        };
+        assert_eq!(
+            changes(&snap(&before), &snap(&after)),
+            "3 USDC (+2), 5 USDC"
+        );
+        assert_eq!(
+            changes(&snap(&before), &snap(&after[..1])),
+            "3 USDC (+2), 0 USDC (-5)"
+        );
     }
 
     /// The first policy write answers with the link at once; the repeat
@@ -2686,5 +2807,189 @@ mod tests {
     fn open_in_default_browser_rejects_non_http_schemes() {
         assert!(!open_in_default_browser("javascript:alert(1)"));
         assert!(!open_in_default_browser("file:///etc/passwd"));
+    }
+
+    #[tokio::test]
+    async fn sent_elsewhere_rejects_solana_failed_simulation_in_sent() {
+        struct SentSimOutbox {
+            files: &'static [&'static str],
+        }
+
+        #[async_trait::async_trait]
+        impl Handler for SentSimOutbox {
+            async fn lookup(&self, path: &VfsPath) -> Result<Entry, HandlerError> {
+                let p = path.to_string_path();
+                if p == "/w/0/chains/solana/outbox/sent/tx-1" {
+                    return Ok(Entry::dir("tx-1"));
+                }
+                if let Some(leaf) = p.strip_prefix("/w/0/chains/solana/outbox/sent/tx-1/")
+                    && self.files.contains(&leaf)
+                {
+                    return Ok(Entry::file(leaf));
+                }
+                Err(HandlerError::not_found(p))
+            }
+
+            async fn read(&self, path: &VfsPath) -> Result<Vec<u8>, HandlerError> {
+                Err(HandlerError::not_found(path.to_string_path()))
+            }
+
+            async fn write(&self, path: &VfsPath, _data: &[u8]) -> Result<(), HandlerError> {
+                Err(HandlerError::not_found(path.to_string_path()))
+            }
+        }
+
+        let confirm =
+            VfsPath::parse("/wallets/w/0/chains/solana/outbox/pending/tx-1/confirm").unwrap();
+
+        let failed_sim_vfs = Vfs::builder()
+            .mount(
+                "wallets",
+                Arc::new(SentSimOutbox {
+                    files: &["broadcast_attempted.json", "simulation.json"],
+                }),
+            )
+            .build();
+        assert!(!sent_elsewhere(&failed_sim_vfs, &confirm).await);
+        assert!(
+            write_or_sent(&failed_sim_vfs, &confirm, b"y")
+                .await
+                .is_err()
+        );
+
+        let submitted_vfs = Vfs::builder()
+            .mount(
+                "wallets",
+                Arc::new(SentSimOutbox {
+                    files: &["broadcast_attempted.json", "submitted.json"],
+                }),
+            )
+            .build();
+        assert!(sent_elsewhere(&submitted_vfs, &confirm).await);
+        assert!(write_or_sent(&submitted_vfs, &confirm, b"y").await.is_ok());
+
+        let evm_vfs = Vfs::builder()
+            .mount("wallets", Arc::new(SentSimOutbox { files: &[] }))
+            .build();
+        assert!(sent_elsewhere(&evm_vfs, &confirm).await);
+        assert!(write_or_sent(&evm_vfs, &confirm, b"y").await.is_ok());
+    }
+
+    /// `latest/confirm` is not resolved inside `owner_wait` (IPC follows the
+    /// link once so a mid-wait failure never redirects to another entry), and
+    /// an incomplete post-send holdings snapshot notes unread tokens.
+    #[tokio::test]
+    async fn latest_confirm_not_resolved_in_owner_wait_and_incomplete_balances_noted() {
+        let latest = VfsPath::parse("/wallets/w/0/chains/base/outbox/latest/confirm").unwrap();
+        assert!(!may_wait(&latest));
+
+        struct PartialHoldingsOutbox {
+            reads: AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl Handler for PartialHoldingsOutbox {
+            async fn lookup(&self, p: &VfsPath) -> Result<Entry, HandlerError> {
+                Ok(Entry::file(p.segments().last().unwrap()))
+            }
+            async fn read(&self, p: &VfsPath) -> Result<Vec<u8>, HandlerError> {
+                match p.to_string_path().as_str() {
+                    "/w/0/chains/base/outbox/pending/tx-7/approval_challenge.json" => Ok(
+                        br#"{"approval_id":"ap-7","state":"unknown","ceremony_url":"http://localhost/c/7"}"#
+                            .to_vec(),
+                    ),
+                    "/w/0/chains/base/outbox/sent/tx-7/receipt.json" => {
+                        Ok(br#"{"status":"0x1"}"#.to_vec())
+                    }
+                    "/w/0/chains/base/holdings.json" => {
+                        let n = self.reads.fetch_add(1, Ordering::SeqCst);
+                        if n == 0 {
+                            Ok(br#"{"holdings":[{"chain":"base","asset":"erc20","address":"0xA","symbol":"USDC","decimals":6,"raw":"2000000","display":"2 USDC"}],"errors":{}}"#.to_vec())
+                        } else {
+                            Ok(br#"{"holdings":[{"chain":"base","asset":"erc20","address":"0xA","symbol":"USDC","decimals":6,"raw":"1000000","display":"1 USDC"}],"errors":{"WETH":"timeout"}}"#.to_vec())
+                        }
+                    }
+                    other => Err(HandlerError::not_found(other)),
+                }
+            }
+            async fn write(&self, _p: &VfsPath, _data: &[u8]) -> Result<(), HandlerError> {
+                Ok(())
+            }
+        }
+
+        let path = VfsPath::parse("/wallets/w/0/chains/base/outbox/pending/tx-7/confirm").unwrap();
+        let vfs = Vfs::builder()
+            .mount(
+                "wallets",
+                Arc::new(PartialHoldingsOutbox {
+                    reads: AtomicUsize::new(0),
+                }),
+            )
+            .build();
+        let Ok(Written::Sent(report)) =
+            write(&vfs, &path, b"y", Duration::from_secs(5), &|| false, true).await
+        else {
+            panic!("expected sent report");
+        };
+        assert!(report.contains("tx-7:"), "{report}");
+        assert!(report.contains("1 USDC (-1)"), "{report}");
+        assert!(
+            report.contains("(some tokens could not be read)"),
+            "{report}"
+        );
+
+        // When the pre-send holdings snapshot times out / is unavailable, the
+        // report flags that pre-send balances were unavailable instead of
+        // silently omitting deltas.
+        struct SlowBeforeOutbox {
+            reads: AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl Handler for SlowBeforeOutbox {
+            async fn lookup(&self, p: &VfsPath) -> Result<Entry, HandlerError> {
+                Ok(Entry::file(p.segments().last().unwrap()))
+            }
+            async fn read(&self, p: &VfsPath) -> Result<Vec<u8>, HandlerError> {
+                match p.to_string_path().as_str() {
+                    "/w/0/chains/base/outbox/pending/tx-8/approval_challenge.json" => Ok(
+                        br#"{"approval_id":"ap-8","state":"unknown","ceremony_url":"http://localhost/c/8"}"#
+                            .to_vec(),
+                    ),
+                    "/w/0/chains/base/outbox/sent/tx-8/receipt.json" => {
+                        Ok(br#"{"status":"0x1"}"#.to_vec())
+                    }
+                    "/w/0/chains/base/holdings.json" => {
+                        let n = self.reads.fetch_add(1, Ordering::SeqCst);
+                        if n == 0 {
+                            Err(HandlerError::Backend("rpc timeout".into()))
+                        } else {
+                            Ok(br#"{"holdings":[{"chain":"base","asset":"erc20","address":"0xA","symbol":"USDC","decimals":6,"raw":"1000000","display":"1 USDC"}],"errors":{}}"#.to_vec())
+                        }
+                    }
+                    other => Err(HandlerError::not_found(other)),
+                }
+            }
+            async fn write(&self, _p: &VfsPath, _data: &[u8]) -> Result<(), HandlerError> {
+                Ok(())
+            }
+        }
+        let path8 = VfsPath::parse("/wallets/w/0/chains/base/outbox/pending/tx-8/confirm").unwrap();
+        let vfs8 = Vfs::builder()
+            .mount(
+                "wallets",
+                Arc::new(SlowBeforeOutbox {
+                    reads: AtomicUsize::new(0),
+                }),
+            )
+            .build();
+        let Ok(Written::Sent(report8)) =
+            write(&vfs8, &path8, b"y", Duration::from_secs(5), &|| false, true).await
+        else {
+            panic!("expected sent report");
+        };
+        assert!(report8.contains("1 USDC"), "{report8}");
+        assert!(
+            report8.contains("(pre-send balances unavailable)"),
+            "{report8}"
+        );
     }
 }

@@ -8482,7 +8482,10 @@ mod tests {
             petal_id: id.into(),
             ..ExecutionOrigin::default()
         };
-        let refused = vec![(PolicyOutcome::Deny, format!("{DEPOSIT} not on allowlist"))];
+        let refused = vec![(
+            PolicyOutcome::Deny,
+            format!("{DEPOSIT} not on allowlist (check policy.json)"),
+        )];
 
         // The Petal's own entry passes a recipient the policy never listed.
         assert_eq!(

@@ -5267,7 +5267,7 @@ impl Daemon {
                 "petal-signing-requests",
                 petal_signing_requests.clone() as _,
             )
-            .mount("petals", petal_router as _)
+            .mount("petals", petal_router.clone() as _)
             .mount(
                 "chains",
                 Arc::new(
@@ -5348,20 +5348,28 @@ impl Daemon {
         // what risk data is stale.
         let next_wallet_projections = wallet_projections.clone();
         let next_wallet_tree = wallets_handler.clone();
+        let next_petal_router = petal_router.clone();
         vfs_builder = vfs_builder.with_root_dynamic_async("next.md", move || {
             let projections = next_wallet_projections.clone();
             let wallet_tree = next_wallet_tree.clone();
             let petal_signing = petal_signing_requests.clone();
+            let petal_router = next_petal_router.clone();
             async move {
                 let packages = wallet_tree.clone();
                 let installed = move |petal: &str| packages.installed_petal_package(petal);
-                render_next_actions(
+                let mut md = render_next_actions(
                     projections.as_ref(),
                     wallet_tree.as_ref(),
                     Some(petal_signing.as_ref()),
                     &installed,
                 )
-                .await
+                .await;
+                md.extend_from_slice(
+                    render_installed_petals(petal_router.as_ref())
+                        .await
+                        .as_bytes(),
+                );
+                md
             }
         });
 
@@ -6179,6 +6187,26 @@ async fn render_wallet_paths(
     } else {
         format!("\n## Wallets\n\n{lines}")
     }
+}
+
+/// Lists installed Petal mounts for `next.md`, so agents know which venues have
+/// a Petal on turn 1 without probing `/petals` or guessing non-existent mounts.
+async fn render_installed_petals(petal_router: &dyn Handler) -> String {
+    let Ok(entries) = petal_router.list(&VfsPath::root()).await else {
+        return String::new();
+    };
+    let mut names: Vec<String> = entries
+        .into_iter()
+        .filter(|entry| entry.kind == EntryKind::Dir)
+        .map(|entry| entry.name)
+        .collect();
+    names.sort();
+    names.dedup();
+    if names.is_empty() {
+        return String::new();
+    }
+    let formatted: Vec<String> = names.into_iter().map(|n| format!("`{n}`")).collect();
+    format!("\n## Petals\n\n- Installed: {}\n", formatted.join(", "))
 }
 
 /// Child directories of `wallets/<path>`. A missing path has none; any other
