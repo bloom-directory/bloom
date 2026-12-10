@@ -531,6 +531,22 @@ async fn full_transfer_lifecycle_stage_sign_broadcast() {
         engine.sent_outcome("wallet", &staged.id).await.unwrap(),
         SolanaSentOutcome::Submitted
     );
+    // A finalized receipt decides: a transaction that failed on chain is not
+    // a send, though the RPC accepted it.
+    std::fs::write(
+        sent.dir.join("receipt.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "outcome": "failed",
+            "signature": expected_signature,
+            "err": {"InstructionError": [0, {"Custom": 1}]},
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        engine.sent_outcome("wallet", &staged.id).await.unwrap(),
+        SolanaSentOutcome::FailedOnChain { error } if error.contains("InstructionError")
+    ));
 }
 
 // ------------------------------------------------------------------

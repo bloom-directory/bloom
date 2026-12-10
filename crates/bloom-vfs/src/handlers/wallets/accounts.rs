@@ -2179,6 +2179,23 @@ impl WalletsHandler {
                 let entry = self.solana_outbox_entry(wallet, family, chain, state, id)?;
                 Ok(Entry::dir(id).with_modified_ms(entry.staged.created_ms))
             }
+            // A late confirm. Once Bloom sends the entry, `latest` follows it
+            // into `sent/` and `pending/<id>/` is gone, but a confirm written
+            // to either still has to reach the write, which answers with the
+            // send's outcome. A mount looks the file up before it writes; were
+            // it not found, the write would never arrive.
+            [state, id, fname]
+                if fname == "confirm" && matches!(state.as_str(), "pending" | "sent") =>
+            {
+                let entry = match self.solana_outbox_entry(wallet, family, chain, state, id) {
+                    Ok(entry) => entry,
+                    Err(error) if state == "pending" => self
+                        .solana_outbox_entry(wallet, family, chain, "sent", id)
+                        .map_err(|_| error)?,
+                    Err(error) => return Err(error),
+                };
+                Ok(Entry::writable_file(fname).with_modified_ms(entry.staged.created_ms))
+            }
             [state, id, fname] => {
                 let entry = self.solana_outbox_entry(wallet, family, chain, state, id)?;
                 let pending_control = solana_state(state)

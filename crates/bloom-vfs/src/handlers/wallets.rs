@@ -5068,6 +5068,31 @@ impl WalletsHandler {
                     SolanaConfirm::Sent => Ok(()),
                 }
             }
+            // outbox/sent/<id>/confirm — a late confirm through `latest/`,
+            // which follows the entry into `sent/` once Bloom sends it. It
+            // answers with that send's outcome and sends nothing.
+            [state, id, fname] if state == "sent" && fname == "confirm" => {
+                self.write_permit()?;
+                let confirm_text = std::str::from_utf8(data)
+                    .map_err(|_| HandlerError::invalid("non-utf8 confirm content"))?
+                    .trim();
+                if confirm_text.is_empty() {
+                    return Err(HandlerError::invalid(
+                        "confirm requires non-empty content (e.g. 'y')",
+                    ));
+                }
+                if !self.solana_sent_entry_belongs(engine, wallet, chain, id, &pinned) {
+                    return Err(HandlerError::not_found(format!("outbox/sent/{id}")));
+                }
+                if confirm_text.eq_ignore_ascii_case("cancel") {
+                    return Err(HandlerError::invalid(format!(
+                        "sent/{id}: Bloom already sent this transfer, so it cannot be cancelled"
+                    )));
+                }
+                self.solana_sent_answer(engine, wallet, id)
+                    .await
+                    .map(|_| ())
+            }
             // outbox/pending/<id>/cancel — legal until a durable broadcast
             // attempt exists. The engine serializes it against broadcast so
             // a successful cancel can never race an on-chain submission.
@@ -5216,6 +5241,9 @@ impl WalletsHandler {
             .map_err(|error| HandlerError::backend(error.to_string()))?
         {
             Outcome::Submitted => Ok(SolanaConfirm::Sent),
+            Outcome::FailedOnChain { error } => Err(HandlerError::backend(format!(
+                "sent/{id}: this transfer landed but failed on chain ({error}): the fee was paid and nothing was transferred. It is final, so staging it again sends a new transfer. See `sent/{id}/receipt.json`."
+            ))),
             Outcome::NotSubmitted {
                 error,
                 valid_until_block_height,
@@ -5745,6 +5773,13 @@ impl WalletsHandler {
                                 "solana_outbox.send_on_approval_needs_new_ceremony"
                             );
                         }
+                        // A failure that left the entry in `pending/` (an
+                        // RPC or Broker error before the move to `sent/`)
+                        // is tried again on the next poll. The loop's checks
+                        // bound that: it stops once the entry leaves
+                        // `pending/`, the approval is no longer active, a
+                        // newer ceremony replaced it, or the deadline
+                        // passes, so a broadcast is never repeated.
                         Err(error) => {
                             tracing::warn!(
                                 wallet,
@@ -5753,6 +5788,7 @@ impl WalletsHandler {
                                 error = %error,
                                 "solana_outbox.send_on_approval_failed"
                             );
+                            continue;
                         }
                     }
                     return;
@@ -9613,6 +9649,9 @@ value = "0""#,
         /// An active approval reads as `Exhausted`, as it does once Bloom's
         /// own confirm has signed under it.
         active_reads_exhausted: std::sync::atomic::AtomicBool,
+        /// Signs under an active approval that fail, as an overloaded
+        /// Broker does, before one succeeds.
+        transient_sign_failures: std::sync::atomic::AtomicUsize,
     }
 
     impl SolanaApprovingBroker {
@@ -9623,6 +9662,7 @@ value = "0""#,
                 signs: std::sync::atomic::AtomicUsize::new(0),
                 approve_on_refusal: std::sync::atomic::AtomicBool::new(false),
                 active_reads_exhausted: std::sync::atomic::AtomicBool::new(false),
+                transient_sign_failures: std::sync::atomic::AtomicUsize::new(0),
             }
         }
         fn pubkey(&self) -> [u8; 32] {
@@ -9714,6 +9754,20 @@ value = "0""#,
                             return Err(bloom_broker_api::ProtocolError::new(
                                 bloom_broker_api::ProtocolErrorCode::ApprovalNotFound,
                                 "approval is not active",
+                            ));
+                        }
+                        if self
+                            .transient_sign_failures
+                            .fetch_update(
+                                std::sync::atomic::Ordering::SeqCst,
+                                std::sync::atomic::Ordering::SeqCst,
+                                |left| left.checked_sub(1),
+                            )
+                            .is_ok()
+                        {
+                            return Err(bloom_broker_api::ProtocolError::new(
+                                bloom_broker_api::ProtocolErrorCode::LimitExceededRate,
+                                "try again shortly",
                             ));
                         }
                         self.signs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -10680,6 +10734,148 @@ value = "0""#,
             .await
             .expect("a used approval is a send in progress, not a refusal");
         await_solana_sent(&outbox, &id, bloom_solana_tx::outbox::SUBMISSION_FILE).await;
+        assert_eq!(broker.signs.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// A confirm written after Bloom sent the entry answers with the send
+    /// and sends nothing, whichever path it takes: `pending/<id>/confirm`
+    /// (which a mount must still find), or `latest/confirm`, which follows
+    /// the entry into `sent/<id>/confirm`.
+    #[tokio::test]
+    async fn a_late_confirm_answers_with_the_send_on_every_path() {
+        let SolanaCompleterFixture {
+            handler,
+            broker,
+            outbox,
+            id,
+            _tmp,
+            _solana_tmp,
+            _vfs,
+            ..
+        } = solana_completer_fixture(false).await;
+        let outbox_path = "/alice/0/chains/solana-devnet/outbox";
+        let pending = VfsPath::parse(&format!("{outbox_path}/pending/{id}/confirm")).unwrap();
+        let sent = VfsPath::parse(&format!("{outbox_path}/sent/{id}/confirm")).unwrap();
+        let error = handler.write(&pending, b"y").await.unwrap_err();
+        assert!(
+            matches!(error, HandlerError::ApprovalPending(_)),
+            "{error:?}"
+        );
+        assert!(
+            handler.lookup(&sent).await.is_err(),
+            "nothing is in sent/ before the send"
+        );
+        broker
+            .active
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        await_solana_sent(&outbox, &id, bloom_solana_tx::outbox::SUBMISSION_FILE).await;
+
+        let latest = handler
+            .lookup(&VfsPath::parse(&format!("{outbox_path}/latest")).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            latest.link_target.as_deref(),
+            Some(format!("sent/{id}").as_str())
+        );
+        for path in [&pending, &sent] {
+            let found = handler.lookup(path).await.unwrap();
+            assert_eq!(found.kind, crate::handler::EntryKind::File, "{path}");
+            handler
+                .write(path, b"y")
+                .await
+                .unwrap_or_else(|error| panic!("{path}: {error:?}"));
+        }
+        let error = handler.write(&sent, b"cancel").await.unwrap_err();
+        assert!(error.to_string().contains("cannot be cancelled"), "{error}");
+        assert_eq!(
+            broker.signs.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "a late confirm sends nothing more"
+        );
+        // Another state's confirm is still not a file.
+        assert!(
+            handler
+                .lookup(&VfsPath::parse(&format!("{outbox_path}/failed/{id}/confirm")).unwrap())
+                .await
+                .is_err()
+        );
+    }
+
+    /// A finalized receipt decides a late confirm's answer: a transfer that
+    /// landed but failed on chain is reported as failed, not as sent.
+    #[tokio::test]
+    async fn a_late_confirm_of_a_transfer_that_failed_on_chain_says_so() {
+        let SolanaCompleterFixture {
+            handler,
+            broker,
+            outbox,
+            id,
+            _tmp,
+            _solana_tmp,
+            _vfs,
+            ..
+        } = solana_completer_fixture(false).await;
+        let outbox_path = "/alice/0/chains/solana-devnet/outbox";
+        let pending = VfsPath::parse(&format!("{outbox_path}/pending/{id}/confirm")).unwrap();
+        let _ = handler.write(&pending, b"y").await.unwrap_err();
+        broker
+            .active
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let sent = await_solana_sent(&outbox, &id, bloom_solana_tx::outbox::SUBMISSION_FILE).await;
+        std::fs::write(
+            sent.dir.join("receipt.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "outcome": "failed",
+                "signature": "sig",
+                "err": {"InstructionError": [0, {"Custom": 1}]},
+                "confirmation_status": "finalized",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let error = handler.write(&pending, b"y").await.unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("landed but failed on chain") && message.contains("InstructionError"),
+            "{message}"
+        );
+        assert_eq!(broker.signs.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// Bloom's own confirm tries again when sending failed before the entry
+    /// left `pending/` (here Broker refused to sign for a moment), instead
+    /// of leaving an approved transfer unsent.
+    #[tokio::test]
+    async fn bloom_retries_a_send_on_approval_that_failed_before_the_send() {
+        let SolanaCompleterFixture {
+            handler,
+            broker,
+            outbox,
+            id,
+            _tmp,
+            _solana_tmp,
+            _vfs,
+            ..
+        } = solana_completer_fixture(false).await;
+        let outbox_path = "/alice/0/chains/solana-devnet/outbox";
+        let pending = VfsPath::parse(&format!("{outbox_path}/pending/{id}/confirm")).unwrap();
+        let _ = handler.write(&pending, b"y").await.unwrap_err();
+        // Both signs of Bloom's first confirm fail: the confirm itself
+        // signs again once, so only the watch's next try can succeed.
+        broker
+            .transient_sign_failures
+            .store(2, std::sync::atomic::Ordering::SeqCst);
+        broker
+            .active
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        await_solana_sent(&outbox, &id, bloom_solana_tx::outbox::SUBMISSION_FILE).await;
+        assert_eq!(
+            broker
+                .transient_sign_failures
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
         assert_eq!(broker.signs.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
