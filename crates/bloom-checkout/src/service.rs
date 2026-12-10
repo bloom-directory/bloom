@@ -920,6 +920,38 @@ impl CheckoutService {
                         (mode == Mode::Card && discovery.is_some()).then(Recipient::generate);
                     let capability = new_view_token();
                     let challenge_url = challenge_url(self.view_port, &capability);
+                    // A plain browser take-over (e.g. CAPTCHA or site sign-in) releases
+                    // no card or saved record, so open Bloom's browser directly without
+                    // requiring an extra passkey ceremony.
+                    if mode == Mode::TakeOver && card_id.is_none() && resolves.is_none() {
+                        status.state = "human_control".into();
+                        status.ceremony_url = None;
+                        status.view_url = Some(challenge_url);
+                        self.store.update(&status)?;
+                        let value = serde_json::to_value(&status)?;
+                        *private = Some(PrivateCheckout {
+                            operation_id: operation_id.clone(),
+                            mode,
+                            view_target: tab.target.clone(),
+                            view_session: tab.session.clone(),
+                            seen_pages: std::collections::HashSet::from([tab.target.clone()]),
+                            tab,
+                            discovery: None,
+                            recipient: None,
+                            capability,
+                            session: None,
+                            approved: true,
+                            manual_submission: false,
+                            submitted: false,
+                            stay_signed_in: !self.browser.has_private_traveler_data(),
+                        });
+                        let service = self.clone();
+                        let operation_id = operation_id.clone();
+                        tokio::spawn(async move {
+                            service.watch_outcome(operation_id).await;
+                        });
+                        return Ok((value, true));
+                    }
                     // The approval URL is available to the agent. A page preview
                     // or field value may contain private traveler information.
                     let (order_preview, mut order_fields) = if discovery.is_some() {
@@ -4987,13 +5019,13 @@ mod tests {
         let error = service
             .request(Request::Checkout {
                 operation_id: id.clone(),
-                card_id: None,
+                card_id: Some("1".repeat(64)),
                 record_id: None,
                 fields: Default::default(),
                 username_ref: None,
                 words: Default::default(),
                 agent_description: "Fixture".into(),
-                take_over: true,
+                take_over: false,
                 resolves: None,
                 bundle_records: vec![],
                 max_total_minor: None,
