@@ -210,10 +210,29 @@ fn sent_entry_path(confirm: &VfsPath) -> Option<VfsPath> {
 /// Whether another confirm already signed this entry and moved it to
 /// `sent/`.
 async fn sent_elsewhere(vfs: &Vfs, confirm: &VfsPath) -> bool {
-    match sent_entry_path(confirm) {
-        Some(sent) => vfs.lookup(&sent).await.is_ok(),
-        None => false,
+    let Some(sent) = sent_entry_path(confirm) else {
+        return false;
+    };
+    if vfs.lookup(&sent).await.is_err() {
+        return false;
     }
+    let base = sent.to_string_path();
+    let has = |leaf: &str| {
+        let path = VfsPath::parse(&format!("{base}/{leaf}")).ok();
+        async move {
+            match path {
+                Some(path) => vfs.lookup(&path).await.is_ok(),
+                None => false,
+            }
+        }
+    };
+    // Solana moves entries to `sent/` before simulation and broadcast, writing
+    // `broadcast_attempted.json` (and `simulation.json`). Bare `sent/` does not
+    // prove submission; require `receipt.json` or `submitted.json`.
+    if has("broadcast_attempted.json").await || has("simulation.json").await {
+        return has("receipt.json").await || has("submitted.json").await;
+    }
+    true
 }
 
 fn append_handler_context(error: HandlerError, suffix: &str) -> HandlerError {
@@ -224,6 +243,7 @@ fn append_handler_context(error: HandlerError, suffix: &str) -> HandlerError {
         HandlerError::Refused(msg) => HandlerError::Refused(format!("{msg}{suffix}")),
         HandlerError::NotFound(msg) => HandlerError::NotFound(format!("{msg}{suffix}")),
         HandlerError::Unsupported(msg) => HandlerError::Unsupported(format!("{msg}{suffix}")),
+        HandlerError::PermissionDenied => HandlerError::PermissionDenied,
         other => HandlerError::Backend(format!("{other}{suffix}")),
     }
 }
@@ -370,26 +390,23 @@ pub async fn write_with_opener(
                             VfsPath::parse(&format!("/{challenge}")),
                         ) && try_open_browser(opener, open_url).await
                         {
-                            let (before, awaited) = tokio::join!(
-                                async {
-                                    if report {
-                                        holdings(vfs, &confirm_path, chain).await
-                                    } else {
-                                        None
-                                    }
-                                },
-                                await_approval(
-                                    vfs,
-                                    &confirm_path,
-                                    b"y",
-                                    &challenge_path,
-                                    approved_id,
-                                    HandlerError::ApprovalPending(challenge.clone()),
-                                    deadline,
-                                    cancelled,
-                                    None,
-                                )
-                            );
+                            let before = if report {
+                                holdings(vfs, &confirm_path, chain).await
+                            } else {
+                                None
+                            };
+                            let awaited = await_approval(
+                                vfs,
+                                &confirm_path,
+                                b"y",
+                                &challenge_path,
+                                approved_id,
+                                HandlerError::ApprovalPending(challenge.clone()),
+                                deadline,
+                                cancelled,
+                                None,
+                            )
+                            .await;
                             match awaited {
                                 Ok(()) => {
                                     return Ok(finish_sent(
@@ -404,6 +421,9 @@ pub async fn write_with_opener(
                                     .await);
                                 }
                                 Err(AwaitApprovalError::Handler(error)) => {
+                                    if matches!(error, HandlerError::Refused(_)) {
+                                        return Err(WriteError::Handler(error));
+                                    }
                                     let sent_exists = match sent_entry_path(&confirm_path) {
                                         Some(sent) => vfs.lookup(&sent).await.is_ok(),
                                         None => false,
@@ -2245,10 +2265,14 @@ mod tests {
         #[async_trait::async_trait]
         impl Handler for SimFailSolanaOutbox {
             async fn lookup(&self, path: &VfsPath) -> Result<Entry, HandlerError> {
-                if path.to_string_path() == "/w/0/chains/solana/outbox/sent/tx-1"
-                    && self.moved_to_sent.load(Ordering::SeqCst)
-                {
-                    return Ok(Entry::dir("tx-1"));
+                if self.moved_to_sent.load(Ordering::SeqCst) {
+                    match path.to_string_path().as_str() {
+                        "/w/0/chains/solana/outbox/sent/tx-1" => return Ok(Entry::dir("tx-1")),
+                        "/w/0/chains/solana/outbox/sent/tx-1/broadcast_attempted.json" => {
+                            return Ok(Entry::file("broadcast_attempted.json"));
+                        }
+                        _ => {}
+                    }
                 }
                 Err(HandlerError::not_found(path.to_string_path()))
             }
@@ -2279,9 +2303,12 @@ mod tests {
                         "wallets/w/0/chains/solana/outbox/pending/tx-1/approval_challenge.json"
                             .into(),
                     )),
-                    "/w/0/chains/solana/outbox/pending/tx-1/confirm" => Err(HandlerError::invalid(
-                        "simulation failed: insufficient funds",
-                    )),
+                    "/w/0/chains/solana/outbox/pending/tx-1/confirm" => {
+                        self.moved_to_sent.store(true, Ordering::SeqCst);
+                        Err(HandlerError::invalid(
+                            "simulation failed: insufficient funds",
+                        ))
+                    }
                     other => Err(HandlerError::not_found(other)),
                 }
             }
@@ -2318,8 +2345,9 @@ mod tests {
             WriteError::Handler(HandlerError::Invalid(msg)) => {
                 assert!(msg.contains("insufficient funds"), "{msg}");
                 assert!(msg.contains("solana:tx-1"), "{msg}");
+                assert!(msg.contains("outcome is unknown"), "{msg}");
                 assert!(
-                    msg.contains("wallets/w/0/chains/solana/outbox/pending/tx-1"),
+                    msg.contains("wallets/w/0/chains/solana/outbox/sent/tx-1"),
                     "{msg}"
                 );
             }
