@@ -582,6 +582,22 @@ impl SolanaTransferEngine {
                 "RPC returned transaction signature {submitted}, but Bloom submitted {signature_b58}"
             )));
         }
+        let submitted_at_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| {
+                elapsed.as_millis().min(u128::from(u64::MAX)) as u64
+            });
+        let marker = serde_json::json!({
+            "schema": "bloom.solana-submission/1",
+            "signature": submitted,
+            "submitted_at_ms": submitted_at_ms,
+        });
+        if let Err(error) = serde_json::to_vec_pretty(&marker)
+            .map_err(OutboxError::from)
+            .and_then(|bytes| self.outbox.write_submission(&sent_entry, &bytes))
+        {
+            tracing::warn!(wallet, id, %error, "solana_outbox.submission_unrecorded");
+        }
         Ok(submitted)
     }
 }

@@ -3646,6 +3646,7 @@ const PUBLIC_SOLANA_OUTBOX_ARTIFACTS: &[&str] = &[
     "simulation.json",
     "receipt.json",
     "broadcast_attempted.json",
+    bloom_solana_tx::outbox::SUBMISSION_FILE,
     "approval_challenge.json",
     "restage_advice.json",
     "restage.md",
@@ -4964,7 +4965,9 @@ impl WalletsHandler {
                                 .and_then(|s| bloom_broker_api::Digest32::new(s.to_owned()).ok())
                         })
                 });
-                match engine
+                let outbox_path = format!("wallets/{wallet}/{account}/chains/{chain}/outbox");
+                let resumed = approval_id.clone();
+                let signed = match engine
                     .sign(
                         wallet,
                         id,
@@ -4974,15 +4977,65 @@ impl WalletsHandler {
                         now,
                     )
                     .await
-                    .map_err(|e| HandlerError::backend(e.to_string()))?
                 {
+                    Ok(signed) => signed,
+                    Err(error) => {
+                        // Broker maps APPROVAL_INACTIVE through ClaimInvalid, so
+                        // ask Broker for the approval's lifecycle state directly
+                        // instead of matching error text.
+                        if let Some(approval) = &resumed
+                            && matches!(error, bloom_solana_tx::engine::EngineError::Signer(_))
+                            && let Ok(status) = self
+                                .approval_status_for_wallet(wallet, approval.as_str())
+                                .await
+                        {
+                            use bloom_broker_api::ApprovalLifecycleState as S;
+                            match status.state {
+                                S::Prepared | S::AwaitingCeremony => {
+                                    return Err(approval_pending(&outbox_path, id));
+                                }
+                                S::Cancelled => {
+                                    return Err(HandlerError::Refused(
+                                        "owner approval was cancelled".into(),
+                                    ));
+                                }
+                                S::Expired => {
+                                    return Err(HandlerError::Refused(
+                                        "owner approval expired".into(),
+                                    ));
+                                }
+                                S::Revoked => {
+                                    return Err(HandlerError::Refused(
+                                        "owner approval was revoked".into(),
+                                    ));
+                                }
+                                S::Failed => {
+                                    return Err(HandlerError::Refused(
+                                        "owner approval failed".into(),
+                                    ));
+                                }
+                                S::Orphaned => {
+                                    return Err(HandlerError::Refused(
+                                        "owner approval was orphaned".into(),
+                                    ));
+                                }
+                                S::Exhausted => {
+                                    return Err(HandlerError::Refused(
+                                        "owner approval was already consumed".into(),
+                                    ));
+                                }
+                                S::Active => {}
+                            }
+                        }
+                        return Err(HandlerError::backend(error.to_string()));
+                    }
+                };
+                match signed {
                     bloom_solana_tx::signing::SolanaSignOutcome::ApprovalRequired {
                         approval_id,
                         ceremony_url,
                         ceremony_expires_at_ms,
                     } => {
-                        let outbox_path =
-                            format!("wallets/{wallet}/{account}/chains/{chain}/outbox");
                         let challenge = serde_json::to_vec_pretty(&serde_json::json!({
                             "schema": "bloom.solana-approval-challenge/1",
                             "action_id": entry.staged.id,

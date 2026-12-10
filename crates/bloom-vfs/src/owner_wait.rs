@@ -216,9 +216,9 @@ async fn sent_elsewhere(vfs: &Vfs, confirm: &VfsPath) -> bool {
     if vfs.lookup(&sent).await.is_err() {
         return false;
     }
-    let base = sent.to_string_path();
-    let has = |leaf: &str| {
-        let path = VfsPath::parse(&format!("{base}/{leaf}")).ok();
+    let leaf = |leaf: &str| VfsPath::parse(&format!("{}/{leaf}", sent.to_string_path())).ok();
+    let has = |name: &str| {
+        let path = leaf(name);
         async move {
             match path {
                 Some(path) => vfs.lookup(&path).await.is_ok(),
@@ -226,13 +226,27 @@ async fn sent_elsewhere(vfs: &Vfs, confirm: &VfsPath) -> bool {
             }
         }
     };
-    // Solana moves entries to `sent/` before simulation and broadcast, writing
-    // `broadcast_attempted.json` (and `simulation.json`). Bare `sent/` does not
-    // prove submission; require `receipt.json` or `submitted.json`.
-    if has("broadcast_attempted.json").await || has("simulation.json").await {
-        return has("receipt.json").await || has("submitted.json").await;
+    // EVM writes its hash before every move to `sent/`.
+    if has("tx_hash").await {
+        return true;
     }
-    true
+    let Some(attempt_path) = leaf(bloom_solana_tx::outbox::BROADCAST_ATTEMPT_FILE) else {
+        return false;
+    };
+    let attempt = match vfs.read(&attempt_path).await {
+        Ok(bytes) => bytes,
+        // No attempt marker: an entry of a family that moves to `sent/`
+        // only once sent, as before.
+        Err(HandlerError::NotFound(_)) => return true,
+        Err(_) => return false,
+    };
+    let Ok(attempt) = serde_json::from_slice::<Value>(&attempt) else {
+        return false;
+    };
+    if attempt["schema"] != bloom_solana_tx::outbox::SOLANA_BROADCAST_SCHEMA {
+        return true;
+    }
+    has(bloom_solana_tx::outbox::SUBMISSION_FILE).await || has("receipt.json").await
 }
 
 fn append_handler_context(error: HandlerError, suffix: &str) -> HandlerError {
@@ -2291,9 +2305,10 @@ mod tests {
                         }))
                         .unwrap())
                     }
-                    "/w/0/chains/solana/outbox/sent/tx-1/broadcast_attempted.json" => {
-                        Ok(br#"{"signature":"sig-failed"}"#.to_vec())
-                    }
+                    "/w/0/chains/solana/outbox/sent/tx-1/broadcast_attempted.json" => Ok(
+                        br#"{"schema":"bloom.solana-broadcast-attempt/1","signature":"sig-failed"}"#
+                            .to_vec(),
+                    ),
                     other => Err(HandlerError::not_found(other)),
                 }
             }
@@ -2353,6 +2368,73 @@ mod tests {
             }
             _ => panic!("expected HandlerError::Invalid from failed confirm"),
         }
+    }
+
+    #[tokio::test]
+    async fn sent_elsewhere_distinguishes_evm_and_solana_submission_markers() {
+        struct SentEntry(Vec<(&'static str, &'static [u8])>);
+
+        #[async_trait::async_trait]
+        impl Handler for SentEntry {
+            async fn lookup(&self, path: &VfsPath) -> Result<Entry, HandlerError> {
+                let s = path.to_string_path();
+                if s.ends_with("/outbox/sent/tx-1") {
+                    return Ok(Entry::dir("tx-1"));
+                }
+                if let Some((_, name)) = s.rsplit_once("/outbox/sent/tx-1/")
+                    && self.0.iter().any(|(k, _)| *k == name)
+                {
+                    return Ok(Entry::file(name));
+                }
+                Err(HandlerError::not_found(s))
+            }
+            async fn read(&self, path: &VfsPath) -> Result<Vec<u8>, HandlerError> {
+                let s = path.to_string_path();
+                if let Some((_, name)) = s.rsplit_once("/outbox/sent/tx-1/")
+                    && let Some((_, body)) = self.0.iter().find(|(k, _)| *k == name)
+                {
+                    return Ok((*body).to_vec());
+                }
+                Err(HandlerError::not_found(s))
+            }
+        }
+
+        let check = |chain: &'static str, files: Vec<(&'static str, &'static [u8])>| async move {
+            let vfs = Vfs::builder()
+                .mount("wallets", Arc::new(SentEntry(files)))
+                .build();
+            let path = VfsPath::parse(&format!(
+                "/wallets/w/0/chains/{chain}/outbox/pending/tx-1/confirm"
+            ))
+            .unwrap();
+            sent_elsewhere(&vfs, &path).await
+        };
+
+        let solana_attempt = br#"{"schema":"bloom.solana-broadcast-attempt/1"}"#;
+        let evm_attempt = br#"{"schema":"bloom.evm-broadcast-attempt/1"}"#;
+
+        assert!(
+            check(
+                "base",
+                vec![
+                    ("tx_hash", b"0xabc"),
+                    ("broadcast_attempted.json", evm_attempt),
+                ]
+            )
+            .await
+        );
+        assert!(!check("solana", vec![("broadcast_attempted.json", solana_attempt)]).await);
+        assert!(
+            check(
+                "solana",
+                vec![
+                    ("broadcast_attempted.json", solana_attempt),
+                    ("submitted.json", b"{}"),
+                ]
+            )
+            .await
+        );
+        assert!(!check("solana", vec![("broadcast_attempted.json", b"{not-json")]).await);
     }
 
     #[test]
