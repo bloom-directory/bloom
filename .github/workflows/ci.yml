@@ -273,8 +273,11 @@ jobs:
           cargo nextest run --archive-file target/nextest-archive.tar.zst \
             -E 'package(bloom) and binary(cli)' \
             --no-fail-fast
+          # The rpc_* binaries test endpoint failover, health probes, session
+          # pinning and WebSocket subscriptions against anvil. None is
+          # #[ignore]d, so the ignored-only anvil step below never ran them.
           cargo nextest run --archive-file target/nextest-archive.tar.zst \
-            -E 'package(bloom-it) and (binary(anvil_e2e) or binary(erc20_e2e))' \
+            -E 'package(bloom-it) and (binary(anvil_e2e) or binary(erc20_e2e) or binary(/^rpc_/))' \
             --no-fail-fast
           # Machine-to-Broker exact signing (x402, MPP, policy update). Only the
           # dispatch-only macOS W0 job ran it before, so Linux PRs missed breaks.
@@ -371,7 +374,7 @@ jobs:
       github.ref_name == 'triad-architecture'
     uses: ./.github/workflows/macos-unix-conformance.yml
     with:
-      broker_ref: f7612bfe14fcb5f4c3cadd0234894a952a935fa8
+      broker_ref: d7550dcfb11db8a8fca9395b4516305630b6343e
       signer_ref: dd0f2f40bf204762fdd52fa894c6a37f34f6220d
 
   linux_w0_isolation:

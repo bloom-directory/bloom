@@ -2467,7 +2467,7 @@ dependencies = [
 [[package]]
 name = "bloom-broker-api"
 version = "0.1.0"
-source = "git+https://github.com/bloom-directory/bloom-broker.git?rev=f7612bfe14fcb5f4c3cadd0234894a952a935fa8#f7612bfe14fcb5f4c3cadd0234894a952a935fa8"
+source = "git+https://github.com/bloom-directory/bloom-broker.git?rev=d7550dcfb11db8a8fca9395b4516305630b6343e#d7550dcfb11db8a8fca9395b4516305630b6343e"
 dependencies = [
  "bech32",
  "bloom-rpc-wire",
@@ -2875,6 +2875,7 @@ dependencies = [
  "alloy 2.4.2",
  "bloom-proto",
  "bloom-rpc-common",
+ "futures",
  "parking_lot",
  "serde",
  "serde_json",
@@ -2882,6 +2883,7 @@ dependencies = [
  "tokio",
  "tower",
  "tracing",
+ "tracing-subscriber 0.3.23",
  "url",
 ]
 
