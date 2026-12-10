@@ -145,7 +145,28 @@
     href: e.tagName === 'A' && /^https?:$/.test(e.protocol) ? e.origin + e.pathname : undefined,
     options: e.tagName === 'SELECT' ? [...e.options].map(o => ({value: o.value, label: o.text})) : undefined
   }));
+  // Detect well-known smooth checkout platforms and obvious WAF/CAPTCHA blocks
+  // so agents can proceed smoothly or hand off early without looping.
+  const srcs = [...document.querySelectorAll('script[src],link[href]')].map(n => n.src || n.href || '');
+  const host = location.hostname.toLowerCase();
+  const platform = (globalThis.Shopify || host.endsWith('.myshopify.com') || srcs.some(u => u.includes('cdn.shopify.com')))
+    ? 'shopify'
+    : (host === 'checkout.stripe.com' || srcs.some(u => u.includes('js.stripe.com') || u.includes('checkout.stripe.com')))
+      ? 'stripe'
+      : (srcs.some(u => u.includes('woocommerce')))
+        ? 'woocommerce'
+        : null;
+  const title = (document.title || '').trim();
+  const bodyHead = (document.body?.innerText || '').slice(0, 1200);
+  const blocked_reason = (/just a moment|attention required|verify you are human|checking your browser/i.test(title + ' ' + bodyHead)
+    || Boolean(document.querySelector('iframe[src*="challenges.cloudflare.com"],#cf-wrapper,#challenge-running')))
+    ? 'cloudflare_challenge'
+    : (/client challenge/i.test(title) || document.cookie.includes('_fs_ch_'))
+      ? 'fastly_challenge'
+      : (/access denied|403 forbidden|406 not acceptable|request blocked|pardon our interruption/i.test(title + ' ' + bodyHead.slice(0, 300)))
+        ? 'waf_blocked'
+        : null;
   // Child frames are observed separately; their contents are never merged here.
   return {url: location.href === 'about:blank' ? 'about:blank' : location.origin + location.pathname,
-    elements, large_page: document.body.innerText.length > 30000};
+    elements, large_page: document.body.innerText.length > 30000, platform, blocked_reason};
 })()

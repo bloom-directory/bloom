@@ -301,6 +301,8 @@ impl Browser {
                 let mut elements = Vec::new();
                 let mut text = String::new();
                 let mut url = String::new();
+                let mut checkout_platform: Option<String> = None;
+                let mut blocked_reason: Option<String> = None;
                 for (position, frame) in contexts.into_iter().enumerate() {
                     let parsed = url::Url::parse(&frame.url)?;
                     if !matches!(parsed.scheme(), "http" | "https") && frame.url != "about:blank" {
@@ -323,6 +325,18 @@ impl Browser {
                     let snapshot = &result["result"]["value"];
                     if position == 0 {
                         url = snapshot["url"].as_str().unwrap_or("").into();
+                        checkout_platform = snapshot["platform"].as_str().map(str::to_string);
+                        blocked_reason = snapshot["blocked_reason"].as_str().map(str::to_string);
+                    } else if checkout_platform.is_none() {
+                        if let Some(host) = parsed.host_str() {
+                            if host.ends_with(".stripe.com") || host == "js.stripe.com" {
+                                checkout_platform = Some("stripe".into());
+                            } else if host.ends_with(".shopifycs.com")
+                                || host.ends_with(".shopifyinc.com")
+                            {
+                                checkout_platform = Some("shopify".into());
+                            }
+                        }
                     }
                     let projected = snapshot["elements"]
                         .as_array()
@@ -387,6 +401,12 @@ impl Browser {
                     }
                 }
                 let mut snapshot = json!({"url":url,"text":text.chars().take(30000).collect::<String>(),"elements":elements});
+                if let Some(platform) = checkout_platform {
+                    snapshot["checkout_platform"] = json!(platform);
+                }
+                if let Some(reason) = blocked_reason {
+                    snapshot["blocked_reason"] = json!(reason);
+                }
                 fit_snapshot(&mut snapshot, SNAPSHOT_BYTES);
                 Ok(snapshot)
             }
@@ -2542,5 +2562,55 @@ mod tests {
         assert!(browser.browse(BrowseRequest::Snapshot).await.is_ok());
         fixture.abort();
         // Retained profile is evidence; no recursive removal.
+    }
+
+    #[tokio::test]
+    async fn snapshot_reports_checkout_platform_and_waf_blocks() {
+        let (shopify_url, s1) = crate::discovery::tests::fixture(
+            "<html><head><link rel=\"preconnect\" href=\"https://cdn.shopify.com\"></head><body><h1>Store</h1></body></html>".into(),
+        )
+        .await;
+        let (cf_url, s2) = crate::discovery::tests::fixture(
+            "<html><head><title>Just a moment...</title></head><body><h1>Verify you are human</h1></body></html>".into(),
+        )
+        .await;
+        let (waf_url, s3) = crate::discovery::tests::fixture(
+            "<html><head><title>403 Forbidden</title></head><body><h1>Access Denied</h1></body></html>".into(),
+        )
+        .await;
+        let root = tempfile::tempdir().unwrap().keep();
+        let browser = Browser::launch(
+            &crate::test_chromium(),
+            &root.join("profile"),
+            &["--no-sandbox".into(), "--ignore-certificate-errors".into()],
+        )
+        .await
+        .unwrap();
+
+        browser
+            .browse(BrowseRequest::Open { url: shopify_url })
+            .await
+            .unwrap();
+        let shopify = browser.browse(BrowseRequest::Snapshot).await.unwrap();
+        assert_eq!(shopify["checkout_platform"], "shopify");
+        assert!(shopify.get("blocked_reason").is_none());
+
+        browser
+            .browse(BrowseRequest::Open { url: cf_url })
+            .await
+            .unwrap();
+        let cf = browser.browse(BrowseRequest::Snapshot).await.unwrap();
+        assert_eq!(cf["blocked_reason"], "cloudflare_challenge");
+        assert!(cf.get("checkout_platform").is_none());
+
+        browser
+            .browse(BrowseRequest::Open { url: waf_url })
+            .await
+            .unwrap();
+        let waf = browser.browse(BrowseRequest::Snapshot).await.unwrap();
+        assert_eq!(waf["blocked_reason"], "waf_blocked");
+        s1.abort();
+        s2.abort();
+        s3.abort();
     }
 }
