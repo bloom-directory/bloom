@@ -651,10 +651,16 @@ impl CheckoutService {
             Request::Browse { request } => self.browser.browse(request).await,
             Request::Status { operation_id } => {
                 let mut status = self.store.get(&operation_id)?;
-                if self.private.lock().await.as_ref().is_some_and(|checkout| {
+                if let Some(checkout) = self.private.lock().await.as_ref().filter(|checkout| {
                     checkout.operation_id == operation_id && checkout.approved
                 }) {
-                    status.view_url = Some(format!("http://127.0.0.1:{}/view", self.view_port));
+                    status.view_url = Some(
+                        if checkout.mode == Mode::TakeOver && checkout.session.is_none() {
+                            challenge_url(self.view_port, &checkout.capability)
+                        } else {
+                            format!("http://127.0.0.1:{}/view", self.view_port)
+                        },
+                    );
                 }
                 Ok(serde_json::to_value(status)?)
             }
