@@ -14601,4 +14601,10 @@ mod tests {
             assert!(matches!(result, Err(TxEngineError::InvalidFeeOverride(_))));
         }
     }
+
+    #[test]
+    fn approval_denied_display_keeps_stable_prefix() {
+        let err = TxEngineError::ApprovalDenied("owner declined".into());
+        assert_eq!(err.to_string(), "approval denied: owner declined");
+    }
 }
