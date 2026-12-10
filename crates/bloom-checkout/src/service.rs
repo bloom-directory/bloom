@@ -3130,6 +3130,7 @@ const BROWSE_ERRORS: &[&str] = &[
     "Invalid browsing URL",
     "Only ordinary HTTP(S) shopping URLs are supported",
     "Only ordinary shopping documents can be observed",
+    "The site returned a browser error or blocked automated access",
     "Shopping document changed; request a new snapshot",
     "Choose an input for typing or a select for selection; request a new snapshot",
     "Choose an available option value from a new snapshot",
@@ -5056,7 +5057,7 @@ mod tests {
         let error = service
             .request(Request::Checkout {
                 operation_id: id.clone(),
-                card_id: Some("1".repeat(64)),
+                card_id: Some("fixture-card".into()),
                 record_id: None,
                 fields: Default::default(),
                 username_ref: None,

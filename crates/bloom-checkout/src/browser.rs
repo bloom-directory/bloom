@@ -305,6 +305,11 @@ impl Browser {
                     let parsed = url::Url::parse(&frame.url)?;
                     if !matches!(parsed.scheme(), "http" | "https") && frame.url != "about:blank" {
                         if position == 0 {
+                            if parsed.scheme() == "chrome-error" {
+                                bail!(
+                                    "The site returned a browser error or blocked automated access"
+                                );
+                            }
                             bail!("Only ordinary shopping documents can be observed");
                         }
                         continue;
