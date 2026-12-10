@@ -11,8 +11,10 @@ the `confirm` it names: it sends once they have approved. Writing `cancel`
 there discards the entry. The approval page stays open 90 s, but the message
 it approves is valid for about a minute of blocks (about 40 s on devnet), so
 the owner should approve promptly; a `confirm` written after Bloom has sent
-the entry succeeds and sends nothing more. If Bloom restarts while the owner
-is approving, write `confirm` again.
+the entry, at `pending/<id>/` or `latest/`, answers with that send and sends
+nothing more. If Bloom restarts while the owner is approving, write `confirm`
+again. If Bloom's own send fails before the entry leaves `pending/`, it tries
+again while the approval lasts; `pending/<id>/last_error.json` says why.
 
 An entry moves to `sent/` just before its transaction is submitted.
 `sent/<id>/submitted.json` means the network accepted it. If sending stopped
@@ -24,5 +26,7 @@ it again until `receipt.json` or `unresolved.md` appears beside it.
 `new.tx` takes the same body and only stages it. `latest/` is the entry
 staged last, and `plan.md` in it is what will be signed.
 
-The confirm answers with the result, `sent/<id>/receipt.json`. A refusal is in `failed/<id>/`.
+The confirm answers with the result, `sent/<id>/receipt.json`; one whose
+`outcome` is `failed` landed but did not transfer, and is final. A refusal is
+in `failed/<id>/`.
 `docs/examples/solana-account-aware-reads-and-transfer.md` has the details.
