@@ -3098,10 +3098,29 @@ impl WalletsHandler {
             .get("approval_id")
             .and_then(|id| id.as_str())
             .map(str::to_owned);
-        let live = match approval_id {
-            Some(id) => self.approval_status_for_wallet(wallet, &id).await.ok(),
+        let live = match &approval_id {
+            Some(id) => self.approval_status_for_wallet(wallet, id).await.ok(),
             None => None,
         };
+        // Bloom sends a native Solana transfer on approval only while this
+        // Machine watches the approval. The watch is in-memory, so after a
+        // restart the challenge asks for the confirm that starts it again
+        // instead of promising a send nobody will make.
+        if challenge["sends_on_approval"] == true {
+            let watched = match (
+                &approval_id,
+                challenge["chain"].as_str(),
+                challenge["tx_id"].as_str(),
+            ) {
+                (Some(approval), Some(chain), Some(id)) => {
+                    self.solana_approval_watched(wallet, chain, id, approval)
+                }
+                _ => false,
+            };
+            if !watched {
+                challenge["sends_on_approval"] = false.into();
+            }
+        }
         reconcile_approval_challenge(&mut challenge, live.as_ref());
         let mut out = serde_json::to_vec_pretty(&challenge).map_err(err_be)?;
         out.push(b'\n');
