@@ -8,6 +8,7 @@ description = "Read-only Solana chain client: layered JSON-RPC transport, accoun
 [dependencies]
 bloom-rpc-common.workspace = true
 bloom-proto.workspace = true
+futures.workspace = true
 parking_lot.workspace = true
 reqwest.workspace = true
 serde.workspace = true

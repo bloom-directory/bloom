@@ -117,10 +117,16 @@ pub struct SolanaBroadcastAttempt {
 pub const BROADCAST_ATTEMPT_FILE: &str = "broadcast_attempted.json";
 pub const BROADCAST_RAW_TX: &str = "raw_tx";
 pub const APPROVAL_CHALLENGE_FILE: &str = "approval_challenge.json";
+/// Written beside a `sent/` entry once the RPC accepted its transaction. An
+/// entry moves to `sent/` before simulation, so `sent/` alone means only
+/// that a submission may have been attempted.
+pub const SUBMISSION_FILE: &str = "submitted.json";
 const PRIVATE_SIGNATURE_FILE: &str = ".signature";
 const PRIVATE_APPROVAL_FILE: &str = "approval.json";
 const RESTAGE_RESERVATION_FILE: &str = ".restage_replacement";
-const BROADCAST_SCHEMA: &str = "bloom.solana-broadcast-attempt/1";
+/// The schema of a Solana `broadcast_attempted.json`, which tells it apart
+/// from the EVM file of the same name.
+pub const SOLANA_BROADCAST_SCHEMA: &str = "bloom.solana-broadcast-attempt/1";
 
 #[derive(Clone)]
 pub struct SolanaOutbox {
@@ -254,7 +260,7 @@ impl SolanaOutbox {
     ) -> Result<(), OutboxError> {
         let raw_blake3 = blake3_hash(raw_tx);
         let attempt = SolanaBroadcastAttempt {
-            schema: BROADCAST_SCHEMA.to_string(),
+            schema: SOLANA_BROADCAST_SCHEMA.to_string(),
             signature: signature.to_string(),
             raw_tx_blake3: raw_blake3,
             raw_tx_path: BROADCAST_RAW_TX.to_string(),
@@ -636,6 +642,22 @@ impl SolanaOutbox {
             });
         }
         self.write_artefact(&entry.dir, "simulation.json", body)
+    }
+
+    /// Record that the RPC accepted `entry`'s transaction.
+    pub fn write_submission(
+        &self,
+        entry: &SolanaOutboxEntry,
+        body: &[u8],
+    ) -> Result<(), OutboxError> {
+        if entry.state != SolanaOutboxState::Sent {
+            return Err(OutboxError::StateMismatch {
+                id: entry.staged.id.clone(),
+                expected: SolanaOutboxState::Sent.dirname(),
+                actual: entry.state.dirname(),
+            });
+        }
+        self.write_artefact(&entry.dir, SUBMISSION_FILE, body)
     }
 
     /// Atomically persist the approval-resume projection as a private host
