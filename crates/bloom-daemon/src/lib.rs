@@ -2976,6 +2976,10 @@ impl PetalHost for DaemonPetalHost {
             Err(bloom_tx::TxEngineError::PolicyDenied(_)) => Err(HostError::Backend(
                 petal_policy_denial(&service.tx_engine, &wallet, &chain_name, &outbox_id),
             )),
+            // The owner declined: final, as for a direct confirm.
+            Err(error @ bloom_tx::TxEngineError::ApprovalDenied(_)) => {
+                Err(HostError::Denied(format!("confirm EVM outbox: {error}")))
+            }
             Err(error) => Err(HostError::Backend(format!("confirm EVM outbox: {error}"))),
         }
     }
@@ -3685,7 +3689,7 @@ struct CanonicalBatchConfirmation {
 
 fn batch_confirmation_result_json(
     result: Result<ConfirmBatchResult, TxEngineError>,
-) -> Result<serde_json::Value, String> {
+) -> Result<serde_json::Value, bloom_tx::tx_engine::BatchConfirmError> {
     match result {
         Ok(result) => Ok(serde_json::json!({
             "status": "succeeded",
@@ -3706,7 +3710,7 @@ fn batch_confirmation_result_json(
             "ceremony_expires_at": requirement.expires_ms,
             "reason": requirement.reason,
         })),
-        Err(error) => Err(error.to_string()),
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -3718,12 +3722,10 @@ impl ipc::BatchConfirmationService for CanonicalBatchConfirmation {
         Box::pin(async move {
             let max = bloom_tx::tx_engine::MAX_BATCH_CHILDREN;
             if !(1..=max).contains(&request.txs.len()) {
-                return Err(format!(
-                    "transaction batch must contain 1 to {max} children"
-                ));
+                return Err(format!("transaction batch must contain 1 to {max} children").into());
             }
             if request.account >= (1_u32 << 31) {
-                return Err("account must be between 0 and 2147483647".into());
+                return Err("account must be between 0 and 2147483647".to_owned().into());
             }
             let wallet_id = bloom_broker_api::Token::new(request.wallet.clone())
                 .map_err(|error| format!("invalid wallet ID: {error}"))?;
@@ -3743,21 +3745,22 @@ impl ipc::BatchConfirmationService for CanonicalBatchConfirmation {
                 if chain_name.is_empty() || id.is_empty() {
                     return Err(format!(
                         "tx ref '{reference}' must include non-empty chain and id"
-                    ));
+                    )
+                    .into());
                 }
                 if !unique_refs.insert((chain_name.to_owned(), id.to_owned())) {
-                    return Err(format!(
-                        "transaction batch contains duplicate ref '{reference}'"
-                    ));
+                    return Err(
+                        format!("transaction batch contains duplicate ref '{reference}'").into(),
+                    );
                 }
                 self.wallets
                     .require_outbox_account(&request.wallet, request.account, chain_name, id)
                     .await
-                    .map_err(|error| error.to_string())?;
+                    .map_err(|e| bloom_tx::tx_engine::BatchConfirmError::Failed(e.to_string()))?;
                 self.wallets
                     .require_outbox_petal_eligibility(&request.wallet, chain_name, id)
                     .await
-                    .map_err(|error| error.to_string())?;
+                    .map_err(|e| bloom_tx::tx_engine::BatchConfirmError::Failed(e.to_string()))?;
                 let chain = self
                     .chains
                     .get(chain_name)
@@ -3820,7 +3823,7 @@ impl ipc::BatchConfirmationService for CanonicalBatchConfirmation {
             let projected = batch_confirmation_result_json(result);
             let (outcome, result_data) = match &projected {
                 Ok(value) => ("ok", value.clone()),
-                Err(error) => ("error", serde_json::json!({"error": error})),
+                Err(error) => ("error", serde_json::json!({"error": error.to_string()})),
             };
             self.audit
                 .append(AuditRecord {
