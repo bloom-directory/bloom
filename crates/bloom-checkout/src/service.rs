@@ -2466,12 +2466,43 @@ impl CheckoutService {
                     bail!("Private view capability rejected");
                 }
                 if checkout.approved {
-                    return claim_view_session(
+                    let first_claim = checkout.session.is_none();
+                    let session = claim_view_session(
                         &checkout.capability,
                         &mut checkout.session,
                         token,
                         previous,
-                    );
+                    )?;
+                    // Short-lived challenges (e.g. Fastly's 10s CAPTCHA cookie) often
+                    // expire between agent navigation and the human opening the link.
+                    // Reload on first take-over claim so the timer starts when they open it.
+                    if first_claim && checkout.mode == Mode::TakeOver {
+                        let tab = checkout.tab.clone();
+                        let view_session = checkout.view_session.clone();
+                        drop(private);
+                        if let Ok(Ok(page)) = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            tab.cdp.call(
+                                Some(&view_session),
+                                "Runtime.evaluate",
+                                json!({"expression":include_str!("sign-in.js"),"returnByValue":true}),
+                            ),
+                        )
+                        .await
+                            && page["result"]["value"]["challenge"] == true
+                        {
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(2),
+                                tab.cdp.call(
+                                    Some(&view_session),
+                                    "Page.reload",
+                                    json!({"ignoreCache": false}),
+                                ),
+                            )
+                            .await;
+                        }
+                    }
+                    return Ok(session);
                 }
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
