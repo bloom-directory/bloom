@@ -113,12 +113,21 @@ async fn sent_elsewhere(vfs: &Vfs, confirm: &VfsPath) -> bool {
     if vfs.lookup(&sent).await.is_err() {
         return false;
     }
-    if let Ok(sim_path) = VfsPath::parse(&format!("{}/simulation.json", sent.to_string_path()))
-        && let Ok(raw) = vfs.read(&sim_path).await
-        && let Ok(doc) = serde_json::from_slice::<Value>(&raw)
-        && doc.get("success").and_then(Value::as_bool) == Some(false)
-    {
-        return false;
+    let base = sent.to_string_path();
+    let has = |leaf: &str| {
+        let path = VfsPath::parse(&format!("{base}/{leaf}")).ok();
+        async move {
+            match path {
+                Some(path) => vfs.lookup(&path).await.is_ok(),
+                None => false,
+            }
+        }
+    };
+    // Solana moves entries to `sent/` before simulation and broadcast, writing
+    // `broadcast_attempted.json` (and `simulation.json`). Bare `sent/` does not
+    // prove submission; require `receipt.json` or `submitted.json`.
+    if has("broadcast_attempted.json").await || has("simulation.json").await {
+        return has("receipt.json").await || has("submitted.json").await;
     }
     true
 }
@@ -298,6 +307,9 @@ async fn write_with_grace(
                                 WriteError::Handler(HandlerError::Denied(format!(
                                     "{m}{staged_ref}"
                                 )))
+                            }
+                            WriteError::Handler(HandlerError::Refused(m)) => {
+                                WriteError::Handler(HandlerError::Refused(m))
                             }
                             WriteError::Handler(e) => WriteError::Handler(HandlerError::backend(
                                 format!("{e}{unknown_suffix}"),
@@ -2357,24 +2369,25 @@ mod tests {
     #[tokio::test]
     async fn sent_elsewhere_rejects_solana_failed_simulation_in_sent() {
         struct SentSimOutbox {
-            sim_json: Option<&'static str>,
+            files: &'static [&'static str],
         }
 
         #[async_trait::async_trait]
         impl Handler for SentSimOutbox {
             async fn lookup(&self, path: &VfsPath) -> Result<Entry, HandlerError> {
-                if path.to_string_path() == "/w/0/chains/solana/outbox/sent/tx-1" {
+                let p = path.to_string_path();
+                if p == "/w/0/chains/solana/outbox/sent/tx-1" {
                     return Ok(Entry::dir("tx-1"));
                 }
-                Err(HandlerError::not_found(path.to_string_path()))
+                if let Some(leaf) = p.strip_prefix("/w/0/chains/solana/outbox/sent/tx-1/")
+                    && self.files.contains(&leaf)
+                {
+                    return Ok(Entry::file(leaf));
+                }
+                Err(HandlerError::not_found(p))
             }
 
             async fn read(&self, path: &VfsPath) -> Result<Vec<u8>, HandlerError> {
-                if path.to_string_path() == "/w/0/chains/solana/outbox/sent/tx-1/simulation.json"
-                    && let Some(body) = self.sim_json
-                {
-                    return Ok(body.as_bytes().to_vec());
-                }
                 Err(HandlerError::not_found(path.to_string_path()))
             }
 
@@ -2386,30 +2399,34 @@ mod tests {
         let confirm =
             VfsPath::parse("/wallets/w/0/chains/solana/outbox/pending/tx-1/confirm").unwrap();
 
-        let failed_vfs = Vfs::builder()
+        let failed_sim_vfs = Vfs::builder()
             .mount(
                 "wallets",
                 Arc::new(SentSimOutbox {
-                    sim_json: Some(r#"{"schema":"bloom.solana-simulation/1","success":false}"#),
+                    files: &["broadcast_attempted.json", "simulation.json"],
                 }),
             )
             .build();
-        assert!(!sent_elsewhere(&failed_vfs, &confirm).await);
-        assert!(write_or_sent(&failed_vfs, &confirm, b"y").await.is_err());
+        assert!(!sent_elsewhere(&failed_sim_vfs, &confirm).await);
+        assert!(
+            write_or_sent(&failed_sim_vfs, &confirm, b"y")
+                .await
+                .is_err()
+        );
 
-        let ok_vfs = Vfs::builder()
+        let submitted_vfs = Vfs::builder()
             .mount(
                 "wallets",
                 Arc::new(SentSimOutbox {
-                    sim_json: Some(r#"{"schema":"bloom.solana-simulation/1","success":true}"#),
+                    files: &["broadcast_attempted.json", "submitted.json"],
                 }),
             )
             .build();
-        assert!(sent_elsewhere(&ok_vfs, &confirm).await);
-        assert!(write_or_sent(&ok_vfs, &confirm, b"y").await.is_ok());
+        assert!(sent_elsewhere(&submitted_vfs, &confirm).await);
+        assert!(write_or_sent(&submitted_vfs, &confirm, b"y").await.is_ok());
 
         let evm_vfs = Vfs::builder()
-            .mount("wallets", Arc::new(SentSimOutbox { sim_json: None }))
+            .mount("wallets", Arc::new(SentSimOutbox { files: &[] }))
             .build();
         assert!(sent_elsewhere(&evm_vfs, &confirm).await);
         assert!(write_or_sent(&evm_vfs, &confirm, b"y").await.is_ok());
