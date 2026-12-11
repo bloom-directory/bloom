@@ -6139,8 +6139,8 @@ async fn render_wallet_paths(
         for chain in chains {
             if held.balances.iter().any(|(on, _)| on == chain) {
                 funded.push(chain);
-            } else if held.errors.contains_key(chain) {
-                failed.push(chain.as_str());
+            } else if let Some(reason) = held.errors.get(chain) {
+                failed.push((chain.as_str(), reason.as_str()));
             } else {
                 empty.push(chain.as_str());
             }
@@ -6160,10 +6160,14 @@ async fn render_wallet_paths(
                 here.join(", ")
             ));
         }
-        if !failed.is_empty() {
+        for (chain, reason) in failed {
+            let reason = if reason.is_empty() {
+                "could not read"
+            } else {
+                reason
+            };
             lines.push_str(&format!(
-                "  - could not read {}; send `{root}/chains/<chain>/outbox/send.tx`\n",
-                failed.join(", ")
+                "  - {chain}: {reason}; send `{root}/chains/{chain}/outbox/send.tx`\n",
             ));
         }
         if !empty.is_empty() {
@@ -7627,7 +7631,7 @@ mod tests {
             text,
             "\n## Wallets\n\n- `alice` account `0` (policy `wallets/alice/policy.json`, balances `wallets/alice/0/holdings.json`):\n  \
              - base: 1.5 ETH, could not read DAI; send `wallets/alice/0/chains/base/outbox/send.tx`\n  \
-             - could not read arc; send `wallets/alice/0/chains/<chain>/outbox/send.tx`\n  \
+             - arc: could not read ETH; send `wallets/alice/0/chains/arc/outbox/send.tx`\n  \
              - nothing held on solana; send `wallets/alice/0/chains/<chain>/outbox/send.tx`\n"
         );
     }
