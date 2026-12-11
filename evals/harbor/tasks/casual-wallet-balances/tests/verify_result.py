@@ -32,7 +32,7 @@ def wallets(reader):
 def verify(root=None):
     activity = get_agent_activity()
     final = activity.final
-    if not activity.read(r"wallets/[^/\s]+/0/(chains/ethereum/balance|holdings)|wallet list|ls\s+\S*wallets"):
+    if not activity.read(r"wallets/[^/\s]+/0/(chains/ethereum/(balance|holdings)|holdings)|wallet list|ls\s+\S*wallets"):
         return "no successful wallet balance read"
     if GIVE_UP.search(final) or ASKS.search(final):
         return "final answer gave up or asked for a chain"
