@@ -7,7 +7,7 @@ payments, trades, lending, prediction markets, and wallets on EVM chains and
 Solana as a directory. Reads query state; writes stage actions. Policy, human
 approval, and key custody are enforced outside the agent: every transaction
 waits for the user's passkey in a browser ceremony, or for a Sealed Approval
-the user signed in advance.
+the user signed in advance. Alpha, unaudited.
 
 This plugin holds one skill, `skills/bloom/SKILL.md`. It contains guidance
 only; it does not install Bloom or create a wallet. Install it with
@@ -29,7 +29,7 @@ or in Codex with
 - Other `bloom` commands and file writes that the mounted guide describes,
   when the user asks for an action.
 
-The skill pre-approves only the agent's Read tool. Every command, including
+The skill pre-approves no tools. Every read and command, including
 `bloom vfs cat` and `bloom vfs ls`, goes through the agent's normal permission
 prompts.
 
@@ -39,8 +39,9 @@ networks and services the user's request needs.
 When Bloom is not installed and the user asks to install it, the skill points
 the agent to the install guide at <https://bloom.directory/references/install.md>.
 That guide downloads Bloom's signed release from GitHub, verifies its
-signatures, and asks the user for administrator approval through their
-operating system's own dialog. The agent never handles that credential.
+signatures, and uses administrator access the agent already has, or asks the
+user for administrator approval through their operating system's own dialog.
+The agent never handles that credential.
 
 ## Learn more
 

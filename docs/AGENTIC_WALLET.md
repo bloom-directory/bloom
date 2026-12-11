@@ -150,14 +150,14 @@ its authority sections are explicitly superseded by the triad architecture.
 
 ## Wallet policy and passkey review
 
-Each wallet has one canonical `policy.json`. Different sections cover different
-surfaces:
+Each wallet has one canonical `policy.json` enforced by Broker and Signer:
 
-- `[approval]` decides whether Bloom must ask before each money-moving action or may act later inside signed rules.
-- `[limits]` provides cross-surface USD budgets for autonomous execution.
-- `[caps]` applies broad EVM transaction caps.
-- `[defi]`, `[polymarket]`, and `[payments]` add surface-specific limits. Petal
-  authority is additionally bound to installer-pinned package and route scope.
+- `allowed_destinations` lists the per-chain destination addresses the wallet may send to.
+- `allowed_petal_packages` pins the installer-verified Petal package digests allowed to act on the wallet.
+- `maximum_approval_lifetime_ms` bounds how long a signed Sealed Approval may remain active.
+- `required_verifiers` names any external verifiers required before signing.
+
+Spending and rate limits live on signed Sealed Approvals (`limits` on the approval grant) and inside individual Petals rather than in `policy.json`.
 
 Writing `policy.json` first calls Broker `policy.validate_update`. Broker builds
 the exact review and originates a `policy_update` custody ceremony; Signer

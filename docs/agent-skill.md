@@ -75,7 +75,9 @@ Anthropic's plugin directory follows the default branch from the developer
 portal (<https://claude.ai/directory/manage>, plugin path `plugins/bloom`). A
 merged change that passes its scan is published; a held or failed version
 keeps the previous one live. The Propose Release workflow sets the plugin's
-`version` with the skill's.
+`version` with the skill's. Existing Claude Code plugin installs update only
+when that `version` advances, so edits merged between releases apply to
+existing installs at the next release.
 
 ## Codex, Antigravity, Hermes and other Agent Plugins clients
 
