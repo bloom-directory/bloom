@@ -13,11 +13,22 @@ use tokio::sync::Mutex;
 
 pub use bloom_checkout_api::BrowseRequest;
 
+/// The document that holds the agent's element refs.
+pub(crate) struct Bound {
+    pub session: String,
+    pub world: i64,
+    pub indexes: Vec<usize>,
+    /// The top document, not a frame.
+    pub top: bool,
+}
+
 #[derive(Clone)]
 struct ElementRef {
     session: String,
     world: i64,
     index: usize,
+    /// In the top document, not a frame.
+    top: bool,
 }
 
 struct Tab {
@@ -37,8 +48,55 @@ pub struct Browser {
     revoked: AtomicBool,
     unusable: AtomicBool,
     private_traveler_used: AtomicBool,
+    hidden_values_filled: AtomicBool,
+    /// Document numbers Bloom typed on the agent's page. Every reply to the
+    /// agent has them replaced, until Checkout stops.
+    hidden: std::sync::Mutex<Vec<zeroize::Zeroizing<String>>>,
     #[cfg(test)]
     fixture_payment_hosts: bool,
+}
+
+const HIDDEN: &str = "[hidden]";
+
+/// Replaces `secret` (letters and digits only) in `text`, also where the page
+/// wrote it with other characters between them (`12.345.678`, `12/345/678`).
+/// A value the page draws as an image or barcode is not text and stays.
+fn hide(text: &str, secret: &[char]) -> Option<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let same = |a: char, b: char| a.to_lowercase().eq(b.to_lowercase());
+    let (mut out, mut at, mut found) = (String::new(), 0, false);
+    while at < chars.len() {
+        let (mut end, mut matched) = (at, 0);
+        while matched < secret.len() && end < chars.len() {
+            if same(chars[end], secret[matched]) {
+                matched += 1;
+            } else if matched == 0 || chars[end].is_alphanumeric() {
+                break;
+            }
+            end += 1;
+        }
+        if matched == secret.len() {
+            out.push_str(HIDDEN);
+            (at, found) = (end, true);
+        } else {
+            out.push(chars[at]);
+            at += 1;
+        }
+    }
+    found.then_some(out)
+}
+
+fn hide_in(value: &mut Value, secret: &[char]) {
+    match value {
+        Value::String(text) => {
+            if let Some(hidden) = hide(text, secret) {
+                *text = hidden;
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(|v| hide_in(v, secret)),
+        Value::Object(fields) => fields.values_mut().for_each(|v| hide_in(v, secret)),
+        _ => {}
+    }
 }
 
 /// Private checkout access exists only after the public API has drained.
@@ -59,6 +117,25 @@ impl Browser {
 
     pub(crate) fn has_private_traveler_data(&self) -> bool {
         self.private_traveler_used.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn remember_hidden_values(&self) {
+        self.hidden_values_filled.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn has_hidden_values(&self) -> bool {
+        self.hidden_values_filled.load(Ordering::SeqCst)
+    }
+
+    /// Keeps `value` out of everything the agent reads from now on. Short
+    /// values are refused: hiding them would blank ordinary page text.
+    pub(crate) fn hide_from_agent(&self, value: &str) -> Result<()> {
+        let value: String = value.chars().filter(|c| c.is_alphanumeric()).collect();
+        if value.chars().count() < 6 {
+            bail!("Value too short to hide from the agent");
+        }
+        self.hidden.lock().unwrap().push(value.into());
+        Ok(())
     }
 
     pub fn needs_restart(&self) -> bool {
@@ -143,10 +220,35 @@ impl Browser {
             revoked: AtomicBool::new(false),
             unusable: AtomicBool::new(false),
             private_traveler_used: AtomicBool::new(false),
+            hidden_values_filled: AtomicBool::new(false),
+            hidden: Default::default(),
         }))
     }
 
-    pub async fn browse(&self, mut request: BrowseRequest) -> Result<Value> {
+    pub async fn browse(&self, request: BrowseRequest) -> Result<Value> {
+        let mut reply = self.browse_page(request).await?;
+        self.hide_value(&mut reply);
+        Ok(reply)
+    }
+
+    /// Replaces every value hidden from the agent in `value`. False when
+    /// nothing is hidden.
+    pub(crate) fn hide_value(&self, value: &mut Value) -> bool {
+        let hidden = self.hidden.lock().unwrap();
+        for secret in hidden.iter() {
+            hide_in(value, &secret.chars().collect::<Vec<_>>());
+        }
+        !hidden.is_empty()
+    }
+
+    /// `text` with every value hidden from the agent replaced.
+    pub(crate) fn hide_text(&self, text: String) -> String {
+        let mut value = Value::String(text);
+        self.hide_value(&mut value);
+        value.as_str().unwrap_or_default().to_owned()
+    }
+
+    async fn browse_page(&self, mut request: BrowseRequest) -> Result<Value> {
         self.available()?;
         let mut tab = self.tab.lock().await;
         self.available()?;
@@ -161,9 +263,44 @@ impl Browser {
         }
         match request {
             BrowseRequest::Open { url } => {
-                self.cdp
-                    .call(Some(&tab.session), "Page.navigate", json!({"url":url}))
-                    .await?;
+                // Chromium aborts a navigation when the computer's network
+                // changes (Wi-Fi, VPN, a container starting): try again.
+                let mut reply = json!({});
+                for _ in 0..3 {
+                    reply = self
+                        .cdp
+                        .call(Some(&tab.session), "Page.navigate", json!({"url":url}))
+                        .await?;
+                    if reply["errorText"] != "net::ERR_NETWORK_CHANGED" {
+                        break;
+                    }
+                    eprintln!("checkout open: the network changed, trying again");
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                }
+                // Let the new document load, for three seconds at most, so
+                // the next snapshot shows it. A slower page loads on in stages.
+                // Tests share a loaded machine and read the page at once.
+                let limit = if cfg!(test) { 30 } else { 3 };
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(limit), async {
+                    let loaded = json!({"expression":"document.readyState === 'complete'","returnByValue":true});
+                    loop {
+                        let current = self
+                            .cdp
+                            .call(Some(&tab.session), "Page.getFrameTree", json!({}))
+                            .await;
+                        if current.is_ok_and(|tree| tree["frameTree"]["frame"]["loaderId"] == reply["loaderId"])
+                            && self
+                                .cdp
+                                .call(Some(&tab.session), "Runtime.evaluate", loaded.clone())
+                                .await
+                                .is_ok_and(|reply| reply["result"]["value"] == true)
+                        {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    }
+                })
+                .await;
                 tab.refs.clear();
                 tab.generation += 1;
                 Ok(json!({"state":"opened"}))
@@ -252,6 +389,7 @@ impl Browser {
                             session: frame.session.clone(),
                             world: frame.world,
                             index,
+                            top: position == 0,
                         });
                         elements.push(element);
                     }
@@ -503,20 +641,76 @@ impl Browser {
     }
 
     pub(crate) async fn handoff(&self) -> Result<PrivateTab> {
+        Ok(self.handoff_with(&[]).await?.0)
+    }
+
+    /// Hands the tab to Checkout after resolving the agent's element refs
+    /// from its latest snapshot. Returns the one document that holds them
+    /// and each ref's index there; refs in different documents or from an
+    /// older snapshot are refused and shopping continues.
+    pub(crate) async fn handoff_with(
+        &self,
+        refs: &[String],
+    ) -> Result<(PrivateTab, Option<Bound>)> {
         self.available()?;
         if self.revoked.swap(true, Ordering::SeqCst) {
             bail!("Checkout is already private");
         }
         let mut tab = self.tab.lock().await; // Drain the one in-flight command.
+        let bound = (|| {
+            let mut bound: Option<Bound> = None;
+            for reference in refs {
+                let refused = |reason: &str| bloom_checkout_api::Refusal::FieldRefused {
+                    detail: format!("{reference} {reason}"),
+                };
+                let binding = reference
+                    .split_once(':')
+                    .filter(|(generation, _)| generation.parse() == Ok(tab.generation))
+                    .and_then(|(_, index)| tab.refs.get(index.parse::<usize>().ok()?))
+                    .ok_or_else(|| refused("is not in the latest snapshot"))?;
+                let found = bound.get_or_insert_with(|| Bound {
+                    session: binding.session.clone(),
+                    world: binding.world,
+                    indexes: Vec::new(),
+                    top: binding.top && binding.session == tab.session,
+                });
+                if found.session != binding.session || found.world != binding.world {
+                    return Err(refused(
+                        "is in a different frame from the other fields; send one request for each frame",
+                    ));
+                }
+                found.indexes.push(binding.index);
+            }
+            Ok(bound)
+        })();
+        let bound = match bound {
+            Ok(bound) => bound,
+            Err(error) => {
+                self.revoked.store(false, Ordering::SeqCst);
+                return Err(error.into());
+            }
+        };
         tab.refs.clear();
         tab.generation += 1;
-        Ok(PrivateTab {
-            cdp: self.cdp.clone(),
-            session: tab.session.clone(),
-            target: tab.target.clone(),
-            #[cfg(test)]
-            fixture_payment_hosts: self.fixture_payment_hosts,
-        })
+        Ok((
+            PrivateTab {
+                cdp: self.cdp.clone(),
+                session: tab.session.clone(),
+                target: tab.target.clone(),
+                #[cfg(test)]
+                fixture_payment_hosts: self.fixture_payment_hosts,
+            },
+            bound,
+        ))
+    }
+
+    /// Returns the same page to shopping after a fill whose values the agent
+    /// may read. Older element refs stay invalid.
+    pub(crate) async fn resume(&self) {
+        let mut tab = self.tab.lock().await;
+        tab.refs.clear();
+        tab.generation += 1;
+        self.revoked.store(false, Ordering::SeqCst);
     }
 
     #[cfg(test)]
@@ -611,8 +805,9 @@ impl Browser {
         let journey = tab.journey + 1;
         *tab = fresh;
         tab.journey = journey;
-        // The pages that held saved traveler values are gone.
+        // The pages that held saved traveler or hidden values are gone.
         self.private_traveler_used.store(false, Ordering::SeqCst);
+        self.hidden_values_filled.store(false, Ordering::SeqCst);
         self.revoked.store(false, Ordering::SeqCst);
         Ok(())
     }
@@ -814,6 +1009,34 @@ mod tests {
     }
 
     #[test]
+    fn a_typed_document_number_is_hidden_however_the_page_writes_it() {
+        let secret: Vec<char> = "12345678".chars().collect();
+        let mut reply = json!({"url":"https://shop.example/?dni=12345678","text":"DNI 12.345.678, CUIT 20-12345678-3",
+            "elements":[{"role":"input","label":"DNI o CUIT","value":"12345678"},{"role":"input","label":"Phone","value":"1234567"}]});
+        hide_in(&mut reply, &secret);
+        assert_eq!(reply["url"], "https://shop.example/?dni=[hidden]");
+        assert_eq!(reply["text"], "DNI [hidden], CUIT 20-[hidden]-3");
+        assert_eq!(reply["elements"][0]["value"], "[hidden]");
+        assert_eq!(reply["elements"][1]["value"], "1234567");
+        for written in [
+            "12/345/678",
+            "12_345_678",
+            "12 345-678",
+            "1,2:3(4)5\u{a0}678",
+        ] {
+            assert_eq!(
+                hide(written, &secret).as_deref(),
+                Some("[hidden]"),
+                "{written}"
+            );
+        }
+        // Hiding wins over a price with the same digits; other text stays.
+        assert_eq!(hide("Total $123.456,79", &secret), None);
+        assert_eq!(hide("Ref 1234-5679", &secret), None);
+        assert_eq!(hide("ab12c", &['A', 'B', '1', '2', 'C', '9']), None);
+    }
+
+    #[test]
     fn page_text_names_each_line_once() {
         let node = |id: &str, role: &str, name: &str, children: &[&str]| json!({"nodeId":id,"role":{"value":role},"name":{"value":name},"childIds":children});
         let tree = json!({"nodes":[
@@ -897,7 +1120,6 @@ mod tests {
                 .browse(BrowseRequest::Open { url: url.clone() })
                 .await
                 .unwrap();
-            tokio::time::sleep(std::time::Duration::from_millis(700)).await;
             let text = browser
                 .browse(BrowseRequest::Snapshot)
                 .await
@@ -967,7 +1189,6 @@ mod tests {
             .unwrap();
         });
         browser.browse(BrowseRequest::Open { url }).await.unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         let snapshot = browser.browse(BrowseRequest::Snapshot).await.unwrap();
         let reference = |label: &str| {
             snapshot["elements"]
@@ -1301,7 +1522,6 @@ mod tests {
                 .await.unwrap();
         });
         browser.browse(BrowseRequest::Open { url }).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(200)).await;
         let before = browser.browse(BrowseRequest::Snapshot).await.unwrap();
         let reference = |snapshot: &Value, label: &str| {
             snapshot["elements"]
@@ -1462,7 +1682,6 @@ mod tests {
                 .browse(BrowseRequest::Open { url: url.clone() })
                 .await
                 .unwrap();
-            tokio::time::sleep(Duration::from_millis(200)).await;
             let page = browser.browse(BrowseRequest::Snapshot).await.unwrap();
             serde_json::from_value::<bloom_checkout_api::BrowseResponse>(page.clone()).unwrap();
             let link = |label: &str| {
@@ -1497,7 +1716,6 @@ mod tests {
                 .browse(BrowseRequest::Open { url: url.clone() })
                 .await
                 .unwrap_or_else(|e| panic!("open after {label}: {e:#}"));
-            tokio::time::sleep(Duration::from_millis(200)).await;
             let again = browser
                 .browse(BrowseRequest::Snapshot)
                 .await
@@ -1534,7 +1752,7 @@ mod tests {
         browser.browse(BrowseRequest::Open { url }).await.unwrap();
         // The first button appears before the large response finishes parsing.
         // Wait for the end-of-document marker before testing the AX size limit.
-        let snapshot = tokio::time::timeout(Duration::from_secs(20), async {
+        let snapshot = tokio::time::timeout(Duration::from_secs(60), async {
             loop {
                 // Observing the entire page while its multi-megabyte response
                 // is still parsing repeatedly forces layout on an unfinished
@@ -1722,7 +1940,6 @@ mod tests {
             .unwrap();
         });
         browser.browse(BrowseRequest::Open { url }).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(200)).await;
         let snapshot = browser.browse(BrowseRequest::Snapshot).await.unwrap();
         let elements = snapshot["elements"].as_array().unwrap();
         let find = |label: &str| {
@@ -2005,7 +2222,6 @@ mod tests {
                 .browse(BrowseRequest::Open { url: url.clone() })
                 .await
                 .unwrap();
-            tokio::time::sleep(Duration::from_millis(200)).await;
             browser.browse(BrowseRequest::Snapshot).await.unwrap()["text"]
                 .as_str()
                 .unwrap()
@@ -2148,7 +2364,6 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
         browser.browse(BrowseRequest::Open { url }).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(300)).await;
         let snapshot = browser.browse(BrowseRequest::Snapshot).await.unwrap();
         assert!(snapshot["text"].as_str().unwrap().contains("Fixture shop"));
         assert!(snapshot.to_string().contains("shown-input-value"));

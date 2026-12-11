@@ -1,15 +1,15 @@
 use super::*;
 use crate::travelers::TravelerDiscovery;
+use bloom_signer_api::RecordKind;
 use zeroize::Zeroize;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SavedAction {
-    Traveler {
-        traveler_id: String,
-    },
+    /// Fill saved person details into the page.
+    Record { record_id: String },
     Pay {
         card_id: String,
         unpaid_checked: bool,
@@ -28,6 +28,12 @@ impl Drop for SavedState {
         self.ceremony_url.zeroize();
     }
 }
+
+/// The receipt and output binding Broker delivered for one approval.
+pub(super) type Delivered = (
+    Option<Box<CustodyResult>>,
+    Option<Box<CustodyOutputHpkeAad>>,
+);
 
 enum Release {
     Traveler(TravelerDiscovery, Recipient),
@@ -70,9 +76,9 @@ impl CheckoutService {
             authorize_view(private.as_ref().context("Private view unavailable")?, token)?;
         }
         match self.intake(json!({"method":"saved"})).await? {
-            IntakeResponse::Saved { cards, travelers } => {
-                Ok(json!({"cards":cards,"travelers":travelers}))
-            }
+            // The private view fills people; a login signs in only by request.
+            IntakeResponse::Saved { cards, records } => Ok(json!({"cards":cards,
+                "records":records.into_iter().filter(|r| r.kind == RecordKind::Person).collect::<Vec<_>>()})),
             _ => bail!("Saved details unavailable"),
         }
     }
@@ -109,22 +115,23 @@ impl CheckoutService {
         let recipient = Recipient::generate();
         let challenge = format!("http://127.0.0.1:{}/view", self.view_port);
         let (release, request, origin, payment) = match action {
-            SavedAction::Traveler { traveler_id } => {
-                Token::new(&traveler_id)?;
+            SavedAction::Record { record_id } => {
+                Token::new(&record_id)?;
                 let metadata = match self
-                    .intake(json!({"method":"traveler_info","traveler_id":traveler_id}))
+                    .intake(json!({"method":"record_info","record_id":record_id}))
                     .await?
                 {
-                    IntakeResponse::Traveler { traveler }
-                        if traveler.traveler_id.as_str() == traveler_id =>
+                    IntakeResponse::Record { record }
+                        if record.record_id.as_str() == record_id
+                            && record.kind == RecordKind::Person =>
                     {
-                        traveler
+                        record
                     }
                     _ => bail!("Traveler unavailable"),
                 };
                 let discovery = TravelerDiscovery::read(&tab, &metadata.fields).await?;
                 let origin = discovery.scope.origin.clone();
-                let request = json!({"method":"traveler","operation_id":operation,"traveler_id":traveler_id,
+                let request = json!({"method":"record","operation_id":operation,"record_id":record_id,
                     "scope":discovery.scope,"recipient_key":recipient.public,"challenge_url":challenge});
                 (
                     Release::Traveler(discovery, recipient),
@@ -162,10 +169,12 @@ impl CheckoutService {
             state: "requested".into(),
             ceremony_url: None,
             filled_fields: vec![],
+            unfilled_fields: vec![],
             outcome: None,
             paused: false,
             reason: None,
             view_url: None,
+            shop_text: None,
         };
         self.store.insert(
             &status,
@@ -222,41 +231,11 @@ impl CheckoutService {
         tab: PrivateTab,
         release: Release,
     ) {
-        let deadline = tokio::time::Instant::now() + APPROVAL_RESULT_WAIT;
-        let mut delivered = (None, None);
-        let result = loop {
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            if let Ok(IntakeResponse::Result {
-                status,
-                receipt,
-                output_aad,
-            }) = self
-                .intake(json!({"method":"result","operation_id":operation}))
-                .await
-            {
-                // Broker can hand over the one-time release while it still
-                // reports `prepared`; the `succeeded` reply then lacks it.
-                if receipt.is_some() {
-                    delivered = (receipt, output_aad);
-                }
-                match status.state {
-                    CardOperationState::Succeeded => break Some(delivered),
-                    CardOperationState::Cancelled
-                    | CardOperationState::Expired
-                    | CardOperationState::Failed
-                    | CardOperationState::Missing => break None,
-                    _ => {}
-                }
-            }
-            if tokio::time::Instant::now() >= deadline {
-                let _ = self
-                    .intake(json!({"method":"cancel","operation_id":operation}))
-                    .await;
-                let _gate = self.action_gate.lock().await;
-                self.set_state(&operation, "disclosure_unknown");
-                self.saved_done();
-                return;
-            }
+        let Some(result) = self.await_release(&operation).await else {
+            let _gate = self.action_gate.lock().await;
+            self.set_state(&operation, "disclosure_unknown");
+            self.saved_done();
+            return;
         };
         let gate = self.action_gate.lock().await;
         let mut private = self.private.lock().await;
@@ -324,6 +303,70 @@ impl CheckoutService {
         }
     }
 
+    /// Waits for the person's answer. `Some(Some(_))` carries the release,
+    /// `Some(None)` means nothing was released, and `None` means the wait
+    /// ended without an answer: the approval is cancelled and the outcome
+    /// is unknown.
+    pub(super) async fn await_release(&self, operation: &str) -> Option<Option<Delivered>> {
+        let deadline = tokio::time::Instant::now() + APPROVAL_RESULT_WAIT;
+        let mut delivered = (None, None);
+        loop {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            if let Ok(IntakeResponse::Result {
+                status,
+                receipt,
+                output_aad,
+            }) = self
+                .intake(json!({"method":"result","operation_id":operation}))
+                .await
+            {
+                // Broker can hand over the one-time release while it still
+                // reports `prepared`; the `succeeded` reply then lacks it.
+                if receipt.is_some() {
+                    delivered = (receipt, output_aad);
+                }
+                match status.state {
+                    CardOperationState::Succeeded => return Some(Some(delivered)),
+                    CardOperationState::Cancelled
+                    | CardOperationState::Expired
+                    | CardOperationState::Failed
+                    | CardOperationState::Missing => return Some(None),
+                    _ => {}
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                let _ = self
+                    .intake(json!({"method":"cancel","operation_id":operation}))
+                    .await;
+                return None;
+            }
+        }
+    }
+
+    /// Opens a record release bound to this operation.
+    pub(super) fn open_release(
+        operation: &str,
+        recipient: Recipient,
+        (receipt, aad): Delivered,
+    ) -> Result<BTreeMap<String, zeroize::Zeroizing<String>>> {
+        let receipt = receipt.context("Record receipt unavailable")?;
+        let aad = aad.context("Record binding unavailable")?;
+        if receipt.custody_operation_id.as_str() != operation
+            || aad.custody_operation_id.as_str() != operation
+            || receipt.surface.as_ref() != Some(&aad.surface)
+        {
+            bail!("Record binding changed");
+        }
+        let plaintext = recipient.open(
+            receipt
+                .encrypted_browser_result
+                .as_ref()
+                .context("Record release unavailable")?,
+            &aad.canonical_bytes()?,
+        )?;
+        Ok(serde_json::from_slice(&plaintext)?)
+    }
+
     async fn fill_saved_traveler(
         &self,
         operation: &str,
@@ -334,23 +377,7 @@ impl CheckoutService {
         aad: Option<Box<CustodyOutputHpkeAad>>,
     ) -> Result<()> {
         let mut status = self.store.consume(operation)?;
-        let receipt = receipt.context("Traveler receipt unavailable")?;
-        let aad = aad.context("Traveler binding unavailable")?;
-        if receipt.custody_operation_id.as_str() != operation
-            || aad.custody_operation_id.as_str() != operation
-            || receipt.surface.as_ref() != Some(&aad.surface)
-        {
-            bail!("Traveler binding changed");
-        }
-        let plaintext = recipient.open(
-            receipt
-                .encrypted_browser_result
-                .as_ref()
-                .context("Traveler release unavailable")?,
-            &aad.canonical_bytes()?,
-        )?;
-        let values: BTreeMap<String, zeroize::Zeroizing<String>> =
-            serde_json::from_slice(&plaintext)?;
+        let values = Self::open_release(operation, recipient, (receipt, aad))?;
         // The discovery's nonce, document and field mapping are rechecked by
         // the fill script. A navigation during approval cannot retarget it.
         // Mark the session first: a fill that fails part-way leaves values.

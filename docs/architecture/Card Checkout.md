@@ -72,26 +72,58 @@ Amounts use ISO 4217 minor units. Checkout conversion and Broker's approval
 display use those exponents, not the browser's currency display precision:
 for example, HUF28,826.50 is 2882650 minor units even when CLDR normally
 displays forints without fractions.
+The agent may quote the page's own label for the total (`total_label`) and
+for the order button (`pay_label`), in any language. Checkout adds the total
+label to the labels it knows, and uses the button label only when it
+recognises no payment button. Checkout still reads the amount from the page
+and requires one matching button; the recheck after approval uses the same
+labels. This trusts the agent to quote the right label: an agent that quotes
+the subtotal's label makes the approval show the subtotal. The approval page
+lists both quoted labels first. Currency signs come from the browser's
+currency data. A sign that several currencies share (`¥`, `kr`, `$`) needs
+the page's declared currency or the region of its language.
 A card is filled only into reviewed provider field origins, provider page
 origins, or merchant card origins (`PROVIDER_FIELD_ORIGINS`,
 `PROVIDER_PAGE_ORIGINS`, and `MERCHANT_CARD_ORIGINS`). Other pages go to the
 private view.
+Every frame between the page and a card frame must be the page's own or a
+reviewed provider's; another site's frame around a provider's card frame
+sends the payment to the private view (`receiving_origin_unreviewed`).
 
 The approval page can also show entered fields and a screenshot of the order.
 Checkout omits both after saved traveler data is used, because the approval
 link is available to the agent. These aids are not bound to the approval.
 
-## Saved booking party
+## Saved details and logins
 
-Machine never fills saved travelers. A merchant page that holds a saved value
-can re-encode it into any text, so no filter on page output can keep it from
-the agent. The agent requests a take-over; the person chooses a saved traveler
-in the private view and approves that one fill, bound to the page's origin,
-document and field mapping. Payment for that page also happens in the private
-view. On handback Checkout discards the browsing context, so Machine never
-observes a page that held traveler data. No raw saved values are accepted
-from or returned to Machine. Duplicate passenger forms are not filled by
-guessing DOM order: discovery refuses them and the person types privately.
+Saved records (a person's details, or a login for one origin) are released
+in one of three ways. The approval page states which.
+
+| Released as | Fields | After the fill |
+|---|---|---|
+| Visible (`agent_visible`) | name, contact, birth date, address | The page is kept. Machine continues on it and can read the values. |
+| Hidden, submitted | login | Checkout types both fields and submits, then closes every page and keeps the cookies. Machine never sees the password and reopens the shop signed in. |
+| Hidden, private view | any person field, documents included | Person-started in the private view; the page is discarded on handback. |
+
+Visible fills exist because a shipping address changes the total, so it must
+be on the page before the payment approval, and no filter can hide a value
+once a page holds it. The agent names the element for each field from its
+snapshot; Checkout checks structure only (a text box or list, not a password
+or card field, each element once) and fills with the private fill's code. The
+fields sit in the top document, or in one frame that a reviewed payment
+provider hosts; every frame around that frame must be the page's own or such
+a provider's. A document number or an item is typed and then replaced with
+`[hidden]` in everything the agent reads, including the order fields of a
+later payment approval; that approval carries no page picture. This holds for
+text only, for the value as typed (a page that rewrites it, such as
+percent-encoding in a link, can still show it), and until Checkout restarts. A field
+that keeps part of the value is emptied; a value under 6 letters or digits
+is not typed. Signer refuses the other document fields for a visible fill,
+and releases a login only to the origin it was saved for. A password goes only
+into a visible `input[type=password]` in the top document of that origin.
+No raw saved values are accepted from Machine. In the private view, duplicate
+passenger forms are not filled by guessing DOM order: discovery refuses them
+and the person types privately.
 
 Phone fill derives a country and calling code from the approved international
 number. Area/local derivation accepts the library's hyphenated groups as well
@@ -126,7 +158,7 @@ When an airline rejects Bloom's browser, the agent tries an agency selling
 the selected itinerary on Google's booking page. It reports the agency's
 price and booking terms before approval. If no listed seller works, it may
 search a known agency's normal website for the same flights, verifying actual
-airports, local dates/times, cabin and party before the traveler take-over. If
+airports, local dates/times, cabin and party before passenger details are filled. If
 no matching offer works, it gives the person the booking link. No fingerprint spoofing, automated CAPTCHA
 solving or cookie import is used.
 
@@ -152,8 +184,8 @@ capability, session secret and screenshots never appear in VFS. Approved
 active status includes a public `view_url` pointing to `/view`; it grants no
 access without that browser's existing origin-scoped session key. It is not reachable from another device.
 
-Takeover is for login, verification, saved-traveler entry or an unsupported
-field. Takeover buys nothing and releases no card; saved-card and site
+Takeover is for an unsaved login, verification, travel-document entry or an
+unsupported field. Takeover buys nothing and releases no card; saved-card and site
 payment need their separate approval for the exact merchant/total.
 
 ## Agent browsing and sign-ins
@@ -161,8 +193,8 @@ payment need their separate approval for the exact merchant/total.
 Machine may `click`, `type` and `select` on merchant pages, so the agent
 fills signup forms, chooses plans and options and builds the basket itself.
 Every session refuses three things: a control with payment wording, a card
-field and a password field. The person handles those in a take-over or an
-approved payment.
+field and a password field. The person handles those in a take-over, an
+approved payment, or an approved saved login.
 
 A take-over that sees password or one-time-code fields done closes by itself,
 unless the person already used a saved traveler or card there. It keeps the
@@ -241,6 +273,15 @@ The operation store is written before every irreversible step:
   view; it never clears the earlier result or permits another payment. This
   is a shop-wide safeguard, not independent settlement or reconciliation of
   individual bookings.
+- The status field `shop_text` gives the agent, who reads any language, the
+  shop's page after Bloom's own pay click. It is set only for a card or site
+  payment, when Bloom (not the person) pressed pay, no private traveler data
+  was used, the top document's origin is the recorded shop origin, and the text
+  is new since the text recorded before the click (nothing is set when that
+  record is missing or unreadable). Whitespace runs collapse to one space, runs
+  of 9 or more digits (single spaces or hyphens allowed between them) become
+  `[hidden]`, values hidden from the agent are replaced, and the text is cut to
+  1,000 characters. It never changes `state`, `reason` or `outcome`.
 
 `checkout/history.json` lists the 50 latest requests with mode, shop origin,
 the approved total and the current status, so an agent can avoid buying twice.

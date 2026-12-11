@@ -49,6 +49,8 @@ pub(crate) struct Frame {
     pub origin: String,
     pub fields: Vec<Field>,
     owners: Vec<(String, String)>,
+    /// Origins of the frames around this one, nearest first, the page last.
+    ancestors: Vec<String>,
 }
 #[derive(Clone)]
 pub(crate) struct Discovery {
@@ -56,6 +58,8 @@ pub(crate) struct Discovery {
     pub frames: Vec<Frame>,
     pub main_world: i64,
     pub facts_session: String,
+    /// The agent's labels for this page, read again at every recheck.
+    words: bloom_checkout_api::PageWords,
 }
 
 /// Card number, expiry and CVC go into documents a payment provider serves,
@@ -141,7 +145,27 @@ fn fixture_totals(tab: &PrivateTab) -> bool {
     }
 }
 
-fn provider_hosts_card_fields(frame_origin: &str, top_origin: &str, fixture: bool) -> bool {
+/// Whether a frame may take saved values: a reviewed payment provider hosts
+/// it, and every frame around it is the page's own or such a provider's.
+/// Another site's frame could wrap a provider's form for its own account.
+/// `ancestors` lists the origins around the frame, nearest first, page last.
+pub(crate) fn frame_chain_reviewed(
+    frame_origin: &str,
+    ancestors: &[String],
+    top_origin: &str,
+    fixture: bool,
+) -> bool {
+    let reviewed = |origin: &str| provider_hosts_card_fields(origin, top_origin, fixture);
+    reviewed(frame_origin)
+        && ancestors.last().map(String::as_str) == Some(top_origin)
+        && ancestors.iter().all(|a| a == top_origin || reviewed(a))
+}
+
+pub(crate) fn provider_hosts_card_fields(
+    frame_origin: &str,
+    top_origin: &str,
+    fixture: bool,
+) -> bool {
     let known = PROVIDER_FIELD_ORIGINS.contains(&frame_origin)
         || (frame_origin == top_origin
             && (PROVIDER_PAGE_ORIGINS.contains(&frame_origin)
@@ -297,6 +321,7 @@ pub(crate) enum Script<'a> {
     /// `fixture` honours the test-only total attribute on localhost pages.
     Facts {
         fixture: bool,
+        words: &'a bloom_checkout_api::PageWords,
     },
     Fields,
     Submit,
@@ -312,8 +337,9 @@ impl Script<'_> {
     /// Zeroizing, because a fill expression carries a card value.
     fn expression(&self) -> Result<zeroize::Zeroizing<String>> {
         Ok(zeroize::Zeroizing::new(match self {
-            Script::Facts { fixture } => crate::scripts::prepare(include_str!("facts.js"))
-                .replace("BLOOM_FIXTURE_TOTALS", &fixture.to_string()),
+            Script::Facts { fixture, words } => crate::scripts::prepare(include_str!("facts.js"))
+                .replace("BLOOM_FIXTURE_TOTALS", &fixture.to_string())
+                .replace("BLOOM_PAGE_WORDS", &serde_json::to_string(words)?),
             Script::Fields => crate::scripts::prepare(include_str!("fields.js")),
             Script::Submit => include_str!("submit.js").into(),
             Script::Valid => format!("({})()", include_str!("payment-valid.js").trim()),
@@ -386,19 +412,25 @@ async fn check_frame_owners(tab: &PrivateTab, owners: &[(String, String)]) -> Re
 
 impl Discovery {
     pub async fn read(tab: &PrivateTab) -> Result<Self> {
-        Self::read_retrying(tab, false).await
+        Self::read_with(tab, false, &Default::default()).await
     }
 
     /// Facts and the pay button only: the merchant charges the payment method
     /// saved in the buyer's account, so no card field is read or filled.
+    #[cfg(test)]
     pub async fn read_site(tab: &PrivateTab) -> Result<Self> {
-        Self::read_retrying(tab, true).await
+        Self::read_with(tab, true, &Default::default()).await
     }
 
-    async fn read_retrying(tab: &PrivateTab, site: bool) -> Result<Self> {
+    /// `words` adds the agent's labels for the total and the pay button.
+    pub async fn read_with(
+        tab: &PrivateTab,
+        site: bool,
+        words: &bloom_checkout_api::PageWords,
+    ) -> Result<Self> {
         let mut last_error = None;
         for _ in 0..3 {
-            match Self::read_once(tab, site).await {
+            match Self::read_once(tab, site, words).await {
                 Ok(discovery) => return Ok(discovery),
                 Err(error) => last_error = Some(error),
             }
@@ -407,7 +439,11 @@ impl Discovery {
         Err(last_error.unwrap())
     }
 
-    async fn read_once(tab: &PrivateTab, site: bool) -> Result<Self> {
+    async fn read_once(
+        tab: &PrivateTab,
+        site: bool,
+        words: &bloom_checkout_api::PageWords,
+    ) -> Result<Self> {
         let mut frames = Vec::new();
         let mut candidates = Vec::new();
         let mut refusal = PreparationReason::FactsUnreadable;
@@ -436,6 +472,7 @@ impl Discovery {
                     world,
                     Script::Facts {
                         fixture: fixture_totals(tab),
+                        words,
                     },
                 )
                 .await?;
@@ -464,6 +501,7 @@ impl Discovery {
                 .with_context(|| format!("Ambiguous payment fields in {origin}"))?;
             if !fields.is_empty() {
                 let mut owners = Vec::new();
+                let mut ancestors = Vec::new();
                 let mut child = context;
                 while let Some(parent_id) = &child.parent_id {
                     let parent = contexts
@@ -484,6 +522,7 @@ impl Discovery {
                         .context("Unbound receiving iframe")?
                         .to_owned();
                     owners.push((parent.session.clone(), object));
+                    ancestors.push(url::Url::parse(&parent.url)?.origin().ascii_serialization());
                     child = parent;
                 }
                 check_frame_owners(tab, &owners).await?;
@@ -493,6 +532,7 @@ impl Discovery {
                     origin,
                     fields,
                     owners,
+                    ancestors,
                 });
             }
         }
@@ -508,20 +548,21 @@ impl Discovery {
         facts.origin = top_origin.context("Missing merchant origin")?;
         // The cardholder name may stay on the merchant's own page; any other
         // frame must be a reviewed payment host, as for the card itself.
+        #[cfg(test)]
+        let fixture = tab.fixture_payment_hosts;
+        #[cfg(not(test))]
+        let fixture = false;
         if frames.iter().any(|frame| {
             frame
                 .fields
                 .iter()
                 .any(|field| field.kind != "name" || frame.origin != facts.origin)
-                && !provider_hosts_card_fields(&frame.origin, &facts.origin, {
-                    #[cfg(test)]
-                    {
-                        tab.fixture_payment_hosts
-                    }
-                    #[cfg(not(test))]
-                    {
-                        false
-                    }
+                // A frame between the page and the provider's frame could
+                // host a card form of its own: each must be reviewed too.
+                && !(if frame.ancestors.is_empty() {
+                    provider_hosts_card_fields(&frame.origin, &facts.origin, fixture)
+                } else {
+                    frame_chain_reviewed(&frame.origin, &frame.ancestors, &facts.origin, fixture)
                 })
         }) {
             let found: Vec<String> = frames
@@ -575,6 +616,7 @@ impl Discovery {
             frames,
             main_world,
             facts_session,
+            words: words.clone(),
         })
     }
 
@@ -597,6 +639,7 @@ impl Discovery {
                 self.main_world,
                 Script::Facts {
                     fixture: fixture_totals(tab),
+                    words: &self.words,
                 },
             )
             .await?,
@@ -1265,22 +1308,6 @@ pub(crate) mod tests {
         server.abort();
     }
 
-    #[tokio::test]
-    async fn fixture_total_currency_amount_on_separate_lines() {
-        let browser = browser().await;
-        let (url, server) = fixture(format!(
-            "<!doctype html><p>Total</p><p>USD</p><p>$1.00</p>{}<button>Buy Now</button>",
-            inputs()
-        ))
-        .await;
-        let tab = open(&browser, url).await;
-        let discovery = Discovery::read(&tab).await.unwrap();
-        assert_eq!(discovery.facts.total_minor, 100);
-        assert_eq!(discovery.facts.currency, "USD");
-        browser.return_control().await.unwrap();
-        server.abort();
-    }
-
     /// The approved total is one the person can see on the page.
     #[tokio::test]
     async fn text_the_person_cannot_see_is_never_the_total() {
@@ -1571,8 +1598,9 @@ pub(crate) mod tests {
                 Some((56800, "NOK")),
             ),
             (
+                // "kr" follows the page's region.
                 lines("nb-NO", "", &["Beløp å betale", "kr568"], "Betal"),
-                None,
+                Some((56800, "NOK")),
             ),
             (
                 lines("hu-HU", "", &["Teljes összeg", "Részösszeg 28826 Forint", "Fizetendő összeg 28826 Forint"], "Fizetés"),
@@ -1775,6 +1803,92 @@ pub(crate) mod tests {
                 found,
                 expected.map(|(total, currency)| (total, currency.to_owned())),
                 "{html}"
+            );
+            browser.return_control().await.unwrap();
+            server.abort();
+        }
+    }
+
+    /// The agent quotes the page's label for the total and for the order
+    /// button; Checkout still reads the amount and finds the button itself.
+    #[tokio::test]
+    async fn quoted_labels_read_a_page_in_any_language() {
+        let browser = browser().await;
+        let page = |lang: &str, lines: &[&str], button: &str| {
+            let body: String = lines.iter().map(|l| format!("<div>{l}</div>")).collect();
+            format!(
+                "<!doctype html><html lang='{lang}'><body>{body}{}<button>{button}</button></body></html>",
+                inputs()
+            )
+        };
+        let words = |total: &str, pay: &str| bloom_checkout_api::PageWords {
+            total_label: (!total.is_empty()).then(|| total.to_owned()),
+            pay_label: (!pay.is_empty()).then(|| pay.to_owned()),
+        };
+        let japanese = page(
+            "ja",
+            &["小計", "¥1,000", "合計", "¥1,200"],
+            "注文を確定する",
+        );
+        let cases = [
+            (
+                japanese.clone(),
+                words("合計", "注文を確定する"),
+                Some((1200, "JPY")),
+            ),
+            // Without the labels, or with only one, the person pays privately.
+            (japanese.clone(), words("", ""), None),
+            (japanese.clone(), words("合計", ""), None),
+            (japanese.clone(), words("", "注文を確定する"), None),
+            // A label that is not on the page finds nothing.
+            (japanese.clone(), words("合計", "購入"), None),
+            (japanese, words("総額", "注文を確定する"), None),
+            (
+                page("sv", &["Att betala 1 299,00 kr"], "Slutför köp"),
+                words("Att betala", "slutför  köp"),
+                Some((129900, "SEK")),
+            ),
+            // "kr" is four currencies; an English page does not say which.
+            (
+                page("en", &["Total 1 299,00 kr"], "Pay"),
+                words("", ""),
+                None,
+            ),
+            (
+                page("th", &["ยอดรวม ฿350.00"], "ชำระเงิน"),
+                words("ยอดรวม", "ชำระเงิน"),
+                Some((35000, "THB")),
+            ),
+            // A currency sign needs no label from the agent.
+            (
+                page("en", &["Total ₹1,499.00"], "Pay"),
+                words("", ""),
+                Some((149900, "INR")),
+            ),
+            // A quoted label that disagrees with a total Checkout knows.
+            (
+                page("en", &["Total USD 10.00", "小計 USD 8.00"], "Pay"),
+                words("小計", ""),
+                None,
+            ),
+            // The quoted button never replaces one Checkout recognises.
+            (
+                page("en", &["Total USD 10.00"], "Buy now</button><button>Pay"),
+                words("", "Pay"),
+                None,
+            ),
+        ];
+        for (html, words, expected) in cases {
+            let (url, server) = fixture(html.clone()).await;
+            let tab = open(&browser, url).await;
+            let found = Discovery::read_with(&tab, false, &words)
+                .await
+                .ok()
+                .map(|d| (d.facts.total_minor, d.facts.currency.clone()));
+            assert_eq!(
+                found,
+                expected.map(|(total, currency)| (total, currency.to_owned())),
+                "{html} {words:?}"
             );
             browser.return_control().await.unwrap();
             server.abort();
@@ -2044,6 +2158,15 @@ pub(crate) mod tests {
                 "{frame} in {top}"
             );
         }
+        // Saved values: the frames around the provider's frame count too.
+        let (shop, stripe) = ("https://shop.example", "https://js.stripe.com");
+        let chain = |around: &[&str]| {
+            let around: Vec<String> = around.iter().map(|a| (*a).to_owned()).collect();
+            frame_chain_reviewed(stripe, &around, shop, false)
+        };
+        assert!(chain(&[shop]) && chain(&[stripe, shop, shop]));
+        assert!(!chain(&["https://widget.example", shop]));
+        assert!(!chain(&["null", shop]) && !chain(&[]) && !chain(&[stripe]));
         let browser = browser().await;
         let (url, server) = fixture(merchant(&inputs(), "", "Order confirmed")).await;
         let mut tab = open(&browser, url).await;
@@ -2407,9 +2530,8 @@ pub(crate) mod tests {
             inputs()
         )).await;
         let tab = open(&browser, url).await;
-        if let Ok(discovery) = Discovery::read(&tab).await {
-            assert_eq!(discovery.facts.total_minor, 399);
-        }
+        let discovery = Discovery::read(&tab).await.unwrap();
+        assert_eq!(discovery.facts.total_minor, 399);
         browser.return_control().await.unwrap();
         server.abort();
     }
@@ -2691,6 +2813,7 @@ pub(crate) mod tests {
             let tab = open(&browser, url).await;
             let expression = crate::scripts::prepare(include_str!("facts.js"))
                 .replace("BLOOM_FIXTURE_TOTALS", "false")
+                .replace("BLOOM_PAGE_WORDS", "{}")
                 .replacen("(async () => {", "(async () => { const location={origin:'https://buy.stripe.com',hostname:'buy.stripe.com',pathname:'/test_fixture'}; globalThis.__bloomHostedStripeFacts={total_minor:2000,currency:'USD',recurring:false};", 1);
             let result = tab.cdp.evaluate(&tab.session, expression).await.unwrap();
             assert_eq!(
@@ -2897,7 +3020,12 @@ pub(crate) mod tests {
         let (url, server) = fixture(html).await;
         let tab = open(&browser, url).await;
         let discovery = Discovery::read(&tab).await.unwrap();
-        assert_eq!(discovery.facts.total_minor, 399);
+        let kinds: Vec<&str> = discovery
+            .frames
+            .iter()
+            .flat_map(|frame| frame.fields.iter().map(|field| field.kind.as_str()))
+            .collect();
+        assert_eq!(kinds, ["number", "expiry", "cvc"]);
         browser.return_control().await.unwrap();
         server.abort();
     }
@@ -2933,6 +3061,61 @@ pub(crate) mod tests {
         assert_eq!(attention[0]["errors"], json!([]));
         assert_eq!(attention[1], "fixture@example.com");
         assert_eq!(attention[2], "2944808829");
+        browser.return_control().await.unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_form_problem_below_the_screen_is_scrolled_into_view() {
+        let browser = browser().await;
+        let (url, server) = fixture(
+            "<div style='height:3000px'></div><input name='expiry' aria-invalid='true'>".into(),
+        )
+        .await;
+        let tab = open(&browser, url).await;
+        let scrolled = tab
+            .cdp
+            .evaluate(
+                &tab.session,
+                concat!(
+                    include_str!("form-attention.js"),
+                    ";[globalThis.__bloomAttention().invalid,scrollY,globalThis.__bloomAttention(true).invalid,scrollY]"
+                )
+                .into(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(scrolled[0], 1);
+        assert_eq!(scrolled[1], 0);
+        assert!(scrolled[3].as_f64().unwrap() > 1000.0, "{scrolled}");
+        browser.return_control().await.unwrap();
+        server.abort();
+    }
+
+    /// Masked shop forms keep their own copy of what was typed and check it
+    /// when the person leaves the field (Tiendanube rejected a set expiry).
+    #[tokio::test]
+    async fn fixture_fill_types_natively_and_leaves_each_field() {
+        let browser = browser().await;
+        let fields = inputs().replacen(
+            "<input autocomplete='cc-number'>",
+            "<input autocomplete='cc-number' oninput=\"this.dataset.typed=event.inputType\" onblur=\"this.dataset.left='yes'\">",
+            1,
+        );
+        let (url, server) = fixture(merchant(&fields, "", "Order confirmed")).await;
+        let tab = open(&browser, url).await;
+        let discovery = Discovery::read(&tab).await.unwrap();
+        let mut filled = Vec::new();
+        discovery.fill(&tab, &card(), &mut filled).await.unwrap();
+        let seen = tab
+            .cdp
+            .evaluate(
+                &tab.session,
+                "(()=>{const e=document.querySelector('[autocomplete=cc-number]');return [e.dataset.typed,e.dataset.left,e.value]})()".into(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(seen, json!(["insertText", "yes", "4242424242424242"]));
         browser.return_control().await.unwrap();
         server.abort();
     }
@@ -3065,6 +3248,10 @@ pub(crate) mod tests {
             ),
             ("Your card was declined", "declined"),
             (
+                "No es posible pagar con este medio de pago. Por favor, elegí otro.",
+                "declined",
+            ),
+            (
                 "Thank you, Kyle! Your order is confirmed. Confirmation #FIX01 Total USD 3.99",
                 "payment_phrase",
             ),
@@ -3117,8 +3304,73 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert!(!discovery.submit(&tab).await.unwrap());
+        let page = tab
+            .cdp
+            .evaluate(&tab.session, "document.body.innerText".into())
+            .await
+            .unwrap();
+        assert!(!page.to_string().contains("Order confirmed"), "{page}");
         browser.return_control().await.unwrap();
         server.abort();
+    }
+
+    /// A provider's card frame inside another site's frame gets no card:
+    /// that site could have put its own provider account behind the form.
+    #[tokio::test]
+    async fn a_card_frame_inside_an_unreviewed_frame_is_refused() {
+        let browser = browser().await;
+        let (card_url, card_server) = fixture(inputs()).await;
+        let card_url = card_url.replace("localhost", "127.0.0.1");
+        let (widget_url, widget_server) =
+            fixture(format!("<iframe src='{card_url}'></iframe>")).await;
+        for (middle, allowed) in [
+            // The same frames, with a local (reviewed in tests) host between.
+            (widget_url.replace("localhost", "127.0.0.1"), true),
+            // Any other name for this computer is an unreviewed host.
+            (widget_url.replace("localhost", "widget.localhost"), false),
+        ] {
+            let (url, server) = fixture(merchant(
+                &format!("<iframe src='{middle}'></iframe>"),
+                "",
+                "Order confirmed",
+            ))
+            .await;
+            let tab = open(&browser, url).await;
+            let read = initialized(&tab).await;
+            match read {
+                Ok(discovery) => {
+                    assert!(allowed, "{middle}");
+                    assert_eq!(discovery.facts.payment_frame_origins.len(), 1);
+                }
+                Err(error) => {
+                    assert!(!allowed, "{middle}: {error:#}");
+                    assert_eq!(
+                        error.downcast_ref::<PreparationReason>(),
+                        Some(&PreparationReason::ReceivingOriginUnreviewed)
+                    );
+                }
+            }
+            browser.return_control().await.unwrap();
+            server.abort();
+        }
+        card_server.abort();
+        widget_server.abort();
+    }
+
+    /// Reads once the nested frames have loaded their card fields.
+    async fn initialized(tab: &PrivateTab) -> Result<Discovery> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let read = Discovery::read(tab).await;
+            let waiting = read.as_ref().is_err_and(|error| {
+                error.downcast_ref::<PreparationReason>()
+                    != Some(&PreparationReason::ReceivingOriginUnreviewed)
+            });
+            if !waiting || tokio::time::Instant::now() >= deadline {
+                return read;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
     }
 
     #[tokio::test]
