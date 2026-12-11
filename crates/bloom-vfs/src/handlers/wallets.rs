@@ -3907,11 +3907,12 @@ impl Handler for WalletsHandler {
         matches!(segs, [_, leaf] if leaf == "policy.json")
     }
 
-    /// `<w>/<n>/chains/<c>/outbox/send.tx` and `new.tx` read as the outbox
-    /// README.
+    /// Command sinks whose read only explains what to write: `wallets/new`,
+    /// `wallets/recover`, and `<w>/<n>/chains/<c>/outbox/{send.tx,new.tx}`.
     fn is_write_sink(&self, path: &VfsPath) -> bool {
-        matches!(path.segments(), [_, _, chains, _, outbox, leaf]
-            if chains == "chains" && outbox == "outbox" && (leaf == "new.tx" || leaf == "send.tx"))
+        matches!(path.segments(), [leaf] if leaf == "new" || leaf == "recover")
+            || matches!(path.segments(), [_, _, chains, _, outbox, leaf]
+                if chains == "chains" && outbox == "outbox" && (leaf == "new.tx" || leaf == "send.tx"))
     }
 
     async fn prepare_write_open(&self, path: &VfsPath) -> Result<(), HandlerError> {
@@ -11394,6 +11395,15 @@ value = "0""#,
             assert!(f.handler.is_write_sink(sink));
         }
         assert!(!f.handler.is_write_sink(&path));
+        assert!(f.handler.is_write_sink(&VfsPath::parse("/new").unwrap()));
+        assert!(
+            f.handler
+                .is_write_sink(&VfsPath::parse("/recover").unwrap())
+        );
+        assert!(
+            !f.handler
+                .is_write_sink(&VfsPath::parse(&format!("/{}/new", f.wallet_name)).unwrap())
+        );
         for word in [
             "`send.tx`",
             "`new.tx`",
