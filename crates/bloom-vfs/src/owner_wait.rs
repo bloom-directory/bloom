@@ -967,12 +967,17 @@ pub async fn await_receipt(
 /// repeat after the owner declined it reports the decline instead of minting
 /// a second ceremony. Bounded to 32 entries with FIFO eviction (same bound as
 /// `PETAL_ASKED`) to keep daemon memory bounded.
-type PolicyAskKey = (String, Vec<u8>);
+type PolicyAskKey = (String, [u8; 32]);
 static POLICY_ASKED: std::sync::Mutex<Vec<(PolicyAskKey, String)>> =
     std::sync::Mutex::new(Vec::new());
 
+fn policy_ask_key(path: &VfsPath, bytes: &[u8]) -> PolicyAskKey {
+    use sha2::Digest as _;
+    (path.to_string_path(), sha2::Sha256::digest(bytes).into())
+}
+
 fn last_policy_ask(path: &VfsPath, bytes: &[u8]) -> Option<String> {
-    let key = (path.to_string_path(), bytes.to_vec());
+    let key = policy_ask_key(path, bytes);
     let asked = POLICY_ASKED.lock().unwrap_or_else(|e| e.into_inner());
     asked
         .iter()
@@ -981,7 +986,7 @@ fn last_policy_ask(path: &VfsPath, bytes: &[u8]) -> Option<String> {
 }
 
 fn record_policy_ask(path: &VfsPath, bytes: &[u8], action: &str) {
-    let key = (path.to_string_path(), bytes.to_vec());
+    let key = policy_ask_key(path, bytes);
     let mut asked = POLICY_ASKED.lock().unwrap_or_else(|e| e.into_inner());
     asked.retain(|(k, _)| *k != key);
     if asked.len() >= 32 {
@@ -991,12 +996,20 @@ fn record_policy_ask(path: &VfsPath, bytes: &[u8], action: &str) {
 }
 
 fn forget_policy_ask(path: &VfsPath, bytes: &[u8]) {
-    let key = (path.to_string_path(), bytes.to_vec());
+    let key = policy_ask_key(path, bytes);
     let mut asked = POLICY_ASKED.lock().unwrap_or_else(|e| e.into_inner());
     asked.retain(|(k, _)| *k != key);
 }
 
-fn policy_declined_error(doc: &Value, status_file: &str) -> WriteError {
+fn policy_declined_error(
+    path: &VfsPath,
+    bytes: &[u8],
+    wallet: &str,
+    id: &str,
+    doc: &Value,
+) -> WriteError {
+    forget_policy_ask(path, bytes);
+    let status_file = format!("wallets/{wallet}/policy-updates/failed/{id}/status.json");
     let state = doc["ceremony_state"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -1004,8 +1017,36 @@ fn policy_declined_error(doc: &Value, status_file: &str) -> WriteError {
         .or_else(|| doc["status"].as_str().map(str::to_ascii_lowercase))
         .unwrap_or_else(|| "in an unknown state".to_owned());
     WriteError::Approval(format!(
-        "permission denied: policy not changed: the update is {state} (declined, expired, or the policy changed meanwhile); see {status_file}"
+        "permission denied: policy not changed: the update is {state} (declined, expired, or the policy changed meanwhile); see {status_file}. Write the same policy again to open a new approval."
     ))
+}
+
+async fn check_policy_declined(
+    vfs: &Vfs,
+    wallet: &str,
+    path: &VfsPath,
+    bytes: &[u8],
+    id: &str,
+    latest: Option<&Value>,
+) -> Option<WriteError> {
+    const ACTIVE: &[&str] = &[
+        "awaiting_custody",
+        "prepare_pending",
+        "ready_to_commit",
+        "confirmed",
+    ];
+    if let Some(now) = latest.filter(|u| u["action_id"].as_str() == Some(id)) {
+        if matches!(now["status"].as_str(), Some(s) if ACTIVE.contains(&s)) {
+            return None;
+        }
+        return Some(policy_declined_error(path, bytes, wallet, id, now));
+    }
+    let failed_path = VfsPath::parse(&format!(
+        "/wallets/{wallet}/policy-updates/failed/{id}/status.json"
+    ))
+    .ok()?;
+    let failed = serde_json::from_slice::<Value>(&vfs.read(&failed_path).await.ok()?).ok()?;
+    Some(policy_declined_error(path, bytes, wallet, id, &failed))
 }
 
 /// A policy change needs the owner's approval, and the write alone reports
@@ -1030,30 +1071,23 @@ async fn write_policy(
     };
     let update =
         || async { serde_json::from_slice::<Value>(&vfs.read(&status_path).await.ok()?).ok() };
-    let failed_file = |id: &str| format!("wallets/{wallet}/policy-updates/failed/{id}/status.json");
     let confirmed_file =
         |id: &str| format!("wallets/{wallet}/policy-updates/confirmed/{id}/status.json");
     let before = update().await;
     if let Some(prev_id) = last_policy_ask(path, bytes) {
-        if let Some(now) = before
-            .as_ref()
-            .filter(|now| now["action_id"].as_str() == Some(prev_id.as_str()))
+        if let Some(err) =
+            check_policy_declined(vfs, wallet, path, bytes, &prev_id, before.as_ref()).await
         {
-            match now["status"].as_str() {
-                Some(WAITING | "prepare_pending") => {}
-                Some("ready_to_commit" | "confirmed") => forget_policy_ask(path, bytes),
-                _ => {
-                    forget_policy_ask(path, bytes);
-                    let file = failed_file(&prev_id);
-                    return Err(policy_declined_error(now, &file));
-                }
-            }
-        } else {
-            let file = failed_file(&prev_id);
-            if let Some(failed) = read_status(file.clone()).await {
-                forget_policy_ask(path, bytes);
-                return Err(policy_declined_error(&failed, &file));
-            }
+            return Err(err);
+        }
+        if before.as_ref().is_some_and(|now| {
+            now["action_id"].as_str() == Some(prev_id.as_str())
+                && matches!(
+                    now["status"].as_str(),
+                    Some("ready_to_commit" | "confirmed")
+                )
+        }) {
+            forget_policy_ask(path, bytes);
         }
     }
     let waiting_before = before
@@ -1080,23 +1114,11 @@ async fn write_policy(
         .filter(|update| update["status"] == WAITING)
         .cloned()
     else {
-        if let Some(prev_id) = last_policy_ask(path, bytes) {
-            if let Some(now) = asked
-                .as_ref()
-                .filter(|u| u["action_id"].as_str() == Some(prev_id.as_str()))
-                && !matches!(
-                    now["status"].as_str(),
-                    Some(WAITING | "prepare_pending" | "ready_to_commit" | "confirmed")
-                )
-            {
-                forget_policy_ask(path, bytes);
-                return Err(policy_declined_error(now, &status_file));
-            }
-            let file = failed_file(&prev_id);
-            if let Some(failed) = read_status(file.clone()).await {
-                forget_policy_ask(path, bytes);
-                return Err(policy_declined_error(&failed, &file));
-            }
+        if let Some(prev_id) = last_policy_ask(path, bytes)
+            && let Some(err) =
+                check_policy_declined(vfs, wallet, path, bytes, &prev_id, asked.as_ref()).await
+        {
+            return Err(err);
         }
         forget_policy_ask(path, bytes);
         return Err(denied.into());
@@ -1108,10 +1130,10 @@ async fn write_policy(
         while tokio::time::Instant::now() < deadline && !cancelled() {
             tokio::time::sleep(APPROVAL_POLL).await;
             let Some(now) = update().await else {
-                let file = failed_file(asked_id);
-                if let Some(failed) = read_status(file.clone()).await {
-                    forget_policy_ask(path, bytes);
-                    return Err(policy_declined_error(&failed, &file));
+                if let Some(err) =
+                    check_policy_declined(vfs, wallet, path, bytes, asked_id, None).await
+                {
+                    return Err(err);
                 }
                 if read_status(confirmed_file(asked_id)).await.is_some() {
                     forget_policy_ask(path, bytes);
@@ -1137,10 +1159,7 @@ async fn write_policy(
                     forget_policy_ask(path, bytes);
                     Ok(vfs.write(path, bytes).await?)
                 }
-                _ => {
-                    forget_policy_ask(path, bytes);
-                    Err(policy_declined_error(&now, &status_file))
-                }
+                _ => Err(policy_declined_error(path, bytes, wallet, asked_id, &now)),
             };
         }
     }
@@ -1210,6 +1229,10 @@ mod tests {
             let n = self.writes.fetch_add(1, Ordering::SeqCst) + 1;
             if n == 2 && self.decline_on_second_write.load(Ordering::SeqCst) {
                 self.declined.store(true, Ordering::SeqCst);
+                return Err(HandlerError::Refused(
+                    "policy not changed: the update is cancelled (declined, expired, or the policy changed meanwhile); see wallets/dave-decline-race/policy-updates/failed/a1/status.json. Write the same policy again to open a new approval."
+                        .into(),
+                ));
             }
             if !self.approved.load(Ordering::SeqCst) {
                 return Err(HandlerError::PermissionDenied);
@@ -1858,6 +1881,10 @@ mod tests {
             second.contains("wallets/bob/policy-updates/failed/a1/status.json"),
             "{second}"
         );
+        assert!(
+            second.contains("Write the same policy again to open a new approval."),
+            "{second}"
+        );
         assert_eq!(
             wallet.writes.load(Ordering::SeqCst),
             1,
@@ -1891,11 +1918,15 @@ mod tests {
             mid_err.contains("wallets/carol/policy-updates/failed/a1/status.json"),
             "{mid_err}"
         );
+        assert!(
+            mid_err.contains("Write the same policy again to open a new approval."),
+            "{mid_err}"
+        );
 
         // Declining during `vfs.write()` (between the pre-write `before` read
-        // and the post-write `latest/status.json` read) must still report the
-        // decline from `failed/a1/status.json` instead of erasing the tracked
-        // ask and returning bare `PermissionDenied`.
+        // and the post-write `latest/status.json` read) causes `wallets.rs` to
+        // retire the request and return `HandlerError::Refused`; `write_policy`
+        // propagates that refusal and forgets the tracked ask.
         let race_wallet = Arc::new(PolicyUpdate::default());
         race_wallet
             .decline_on_second_write
@@ -1914,7 +1945,7 @@ mod tests {
             .await
             .is_err()
         );
-        let Err(WriteError::Approval(race_err)) = write(
+        let Err(WriteError::Handler(HandlerError::Refused(race_err))) = write(
             &race_vfs,
             &race_path,
             b"{\"add\":\"race-sentinel\"}",
@@ -1924,11 +1955,15 @@ mod tests {
         )
         .await
         else {
-            panic!("decline during vfs.write() should report decline");
+            panic!("decline during vfs.write() should propagate HandlerError::Refused");
         };
         assert!(race_err.contains("cancelled"), "{race_err}");
         assert!(
             race_err.contains("wallets/dave-decline-race/policy-updates/failed/a1/status.json"),
+            "{race_err}"
+        );
+        assert!(
+            race_err.contains("Write the same policy again to open a new approval."),
             "{race_err}"
         );
     }
