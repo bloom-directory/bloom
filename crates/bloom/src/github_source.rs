@@ -28,6 +28,7 @@ pub(crate) const DEFAULT_PETALS: &[&str] = &[
     "near-intents",
     "feedback",
     "safe",
+    "pendle",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -517,6 +518,10 @@ pub(crate) fn release_lineage_predecessors(name: &str) -> &'static [ReleaseLinea
         "578ad00feced6178caf565e6cc6c8b66ec7a9886b2bf457864cc81fc881666f3",
         SAFE_V0_1_0_AUTHORITY_ROUTES,
     )];
+    const PENDLE: &[ReleaseLineagePredecessor] = &[baseline(
+        "17848b8267d369f28156f1b6820eed5185bbf226346630312a4417b241ab8a8d",
+        &[],
+    )];
     const TOLLY: &[ReleaseLineagePredecessor] = &[baseline(
         "f50f9f6f55eca103c11ed40d424311c6e5863ff5046231f57f58822d1aac6709",
         &[],
@@ -528,6 +533,7 @@ pub(crate) fn release_lineage_predecessors(name: &str) -> &'static [ReleaseLinea
         "near-intents" => NEAR_INTENTS,
         "feedback" => FEEDBACK,
         "safe" => SAFE,
+        "pendle" => PENDLE,
         "tolly" => TOLLY,
         _ => &[],
     }
@@ -632,6 +638,23 @@ const PREINSTALLED_SAFE: PreinstalledPetal = PreinstalledPetal {
         "578ad00feced6178caf565e6cc6c8b66ec7a9886b2bf457864cc81fc881666f3",
     ],
     authority_routes: SAFE_AUTHORITY_ROUTES,
+};
+
+const PREINSTALLED_PENDLE: PreinstalledPetal = PreinstalledPetal {
+    name: "pendle",
+    repository: "https://github.com/bloom-directory/bloom-petal-pendle",
+    commit: "56840b76070d09e7d225f4486c8b2b1df2a24e2f",
+    release_tag: "v0.1.0",
+    archive: "pendle-v0.1.0.petal.tar.gz",
+    expected_hash: Some("17848b8267d369f28156f1b6820eed5185bbf226346630312a4417b241ab8a8d"),
+    archive_sha256: "4951861f73a92b9dd3a02baa1920171f1377a66b3128e65cca7d957aeb87fbac",
+    tooling_commit: "7dd2722db5de305dd63ca4ed03591f3ab82fa40b",
+    petal_abi: "bloom.petal-host/triad-compatible-nonauthority-v1",
+    default_eligible: true,
+    lineage_id: None,
+    release_sequence: 1,
+    predecessor_package_hashes: &[],
+    authority_routes: &[],
 };
 
 const PREINSTALLED_ENSO: PreinstalledPetal = PreinstalledPetal {
@@ -1562,6 +1585,7 @@ pub(crate) fn preinstalled_petal(name: &str) -> Option<&'static PreinstalledPeta
         "near-intents" => Some(&PREINSTALLED_NEAR_INTENTS),
         "feedback" => Some(&PREINSTALLED_FEEDBACK),
         "safe" => Some(&PREINSTALLED_SAFE),
+        "pendle" => Some(&PREINSTALLED_PENDLE),
         "enso" => Some(&PREINSTALLED_ENSO),
         "gasless" => Some(&PREINSTALLED_GASLESS),
         "privacy-pools" => Some(&PREINSTALLED_PRIVACY_POOLS),
@@ -1573,7 +1597,7 @@ pub(crate) fn preinstalled_petal(name: &str) -> Option<&'static PreinstalledPeta
 
 /// Bundled releases whose signed lineage also controls private-state
 /// carry-forward. Non-authority Petals receive a lineage-only catalog record.
-pub(crate) fn release_lineage_petals() -> [&'static PreinstalledPetal; 6] {
+pub(crate) fn release_lineage_petals() -> [&'static PreinstalledPetal; 7] {
     [
         &PREINSTALLED_POLYMARKET,
         &PREINSTALLED_HYPERLIQUID,
@@ -1581,6 +1605,7 @@ pub(crate) fn release_lineage_petals() -> [&'static PreinstalledPetal; 6] {
         &PREINSTALLED_NEAR_INTENTS,
         &PREINSTALLED_FEEDBACK,
         &PREINSTALLED_SAFE,
+        &PREINSTALLED_PENDLE,
     ]
 }
 
@@ -2356,6 +2381,7 @@ mod tests {
             "near-intents",
             "feedback",
             "safe",
+            "pendle",
             "enso",
             "gasless",
             "privacy-pools",
@@ -2370,7 +2396,13 @@ mod tests {
                 entry.default_eligible,
                 matches!(
                     name,
-                    "polymarket" | "hyperliquid" | "enso" | "near-intents" | "feedback" | "safe"
+                    "polymarket"
+                        | "hyperliquid"
+                        | "enso"
+                        | "near-intents"
+                        | "feedback"
+                        | "safe"
+                        | "pendle"
                 )
             );
         }
