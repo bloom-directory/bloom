@@ -15,7 +15,7 @@ only; it does not install Bloom or create a wallet. Install it with
 in Claude Code with:
 
 ```text
-/plugin install bloom --marketplace bloom-directory/bloom
+/plugin install bloom-wallet --marketplace bloom-directory/bloom
 ```
 
 or in Codex with

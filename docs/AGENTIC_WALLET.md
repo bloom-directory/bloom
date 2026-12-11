@@ -36,7 +36,7 @@ An agent using Bloom can:
 - make free or paid HTTP requests through `/requests`, with paid HTTP 402
   challenges staged for review before any x402 or Tempo MPP credential is
   signed;
-- enforce wallet policy: spend caps, allow/deny lists, contract-call gates, private orderflow preferences, and audit logging;
+- enforce wallet policy: destination and Petal allow lists, spending limits on signed approvals, contract-call gates, private orderflow preferences, and audit logging;
 - use thirteen read-ready public EVM networks immediately after setup: Ethereum, Base, Tempo, Robinhood Chain, Arbitrum, Optimism, Polygon, BNB Smart Chain, Avalanche, Gnosis, Linea, HyperEVM, and Arc, plus local Anvil.
 
 Mainnet and L2 broadcast routing is enabled by default. Live sends still require the applicable signing, policy, confirmation, and Sealed Approval gates. After setup, the mounted `AGENTS.md` and `docs/` describe discovery, wallet creation, and the transaction loop for the installed version.
