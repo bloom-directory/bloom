@@ -8485,8 +8485,7 @@ value = "0""#,
                                 bloom_broker_api::PolicyUpdatePrepareResponse {
                                     operation_id: request.operation_id,
                                     ceremony_kind: CeremonyKind::PolicyUpdate,
-                                    ceremony_url: format!("https://example.invalid/policy-{n}")
-                                        .into(),
+                                    ceremony_url: format!("https://example.invalid/policy-{n}"),
                                     ceremony_expires_at_ms: DecimalU64::new(u64::MAX),
                                     review_manifest_digest: digest(90),
                                 },
