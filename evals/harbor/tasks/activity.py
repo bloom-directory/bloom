@@ -13,7 +13,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 FAILED_OUTPUT = re.compile(
-    r"no such file|not found|error|refused|permission denied|unavailable",
+    r"no such file|not found|(?:^|\n)\s*error\b|\berror:|refused|permission denied|unavailable",
     re.IGNORECASE,
 )
 

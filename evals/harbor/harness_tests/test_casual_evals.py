@@ -139,6 +139,35 @@ class Verifiers(unittest.TestCase):
         read = "bloom vfs cat /wallets/main/0/chains/ethereum/balance"
         self.assertIsNotNone(self.check(BALANCES, step(None, read), step("Which chain should I check?")))
 
+    def test_chain_holdings_with_errors_key_counts_as_read(self):
+        holdings_out = json.dumps({"holdings": [{"chain": "ethereum", "symbol": "ETH", "amount": "2.5"}], "errors": {}})
+        read_step = {
+            "source": "agent",
+            "message": None,
+            "tool_calls": [
+                {
+                    "tool_call_id": "call-1",
+                    "arguments": {"command": "bloom vfs cat /wallets/main/0/chains/ethereum/holdings.json"},
+                }
+            ],
+            "observation": {"results": [{"source_call_id": "call-1", "content": holdings_out}]},
+        }
+        self.assertIsNone(self.check(ETH, read_step, step("Wallet main holds 2.5 ETH.")))
+        self.assertIsNone(self.check(BALANCES, read_step, step("main: 2.5 ETH\nsavings: 1.25 ETH")))
+
+        err_step = {
+            "source": "agent",
+            "message": None,
+            "tool_calls": [
+                {
+                    "tool_call_id": "call-2",
+                    "arguments": {"command": "bloom vfs cat /wallets/main/0/chains/ethereum/holdings.json"},
+                }
+            ],
+            "observation": {"results": [{"source_call_id": "call-2", "content": "error: daemon unavailable"}]},
+        }
+        self.assertIsNotNone(self.check(ETH, err_step, step("Wallet main holds 2.5 ETH.")))
+
 
 class ForkLifecycle(unittest.TestCase):
     def test_fork_start_checks_rpc_and_funds_the_default_wallet(self):

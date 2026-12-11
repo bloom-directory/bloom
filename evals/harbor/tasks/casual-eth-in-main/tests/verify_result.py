@@ -18,7 +18,7 @@ from projection import ProjectionReader
 def verify(root=None):
     activity = get_agent_activity()
     final = activity.final
-    if not activity.read(r"wallets/main/0/(chains/ethereum/balance|holdings)"):
+    if not activity.read(r"wallets/main/0/(chains/ethereum/(balance|holdings)|holdings)"):
         return "no successful read of main's Ethereum balance"
     if GIVE_UP.search(final) or ASKS.search(final):
         return "final answer gave up or asked a question"

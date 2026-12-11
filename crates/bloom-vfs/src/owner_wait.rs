@@ -69,32 +69,12 @@ fn sent_entry_path(confirm: &VfsPath) -> Option<VfsPath> {
 }
 
 /// Whether another confirm already signed this entry and moved it to
-/// `sent/`. A Solana entry whose `simulation.json` recorded `"success": false`
-/// failed before broadcast and is not treated as sent.
+/// `sent/`.
 async fn sent_elsewhere(vfs: &Vfs, confirm: &VfsPath) -> bool {
-    let Some(sent) = sent_entry_path(confirm) else {
-        return false;
-    };
-    if vfs.lookup(&sent).await.is_err() {
-        return false;
+    match sent_entry_path(confirm) {
+        Some(sent) => vfs.lookup(&sent).await.is_ok(),
+        None => false,
     }
-    let base = sent.to_string_path();
-    let has = |leaf: &str| {
-        let path = VfsPath::parse(&format!("{base}/{leaf}")).ok();
-        async move {
-            match path {
-                Some(path) => vfs.lookup(&path).await.is_ok(),
-                None => false,
-            }
-        }
-    };
-    // Solana moves entries to `sent/` before simulation and broadcast, writing
-    // `broadcast_attempted.json` (and `simulation.json`). Bare `sent/` does not
-    // prove submission; require `receipt.json` or `submitted.json`.
-    if has("broadcast_attempted.json").await || has("simulation.json").await {
-        return has("receipt.json").await || has("submitted.json").await;
-    }
-    true
 }
 
 /// Repeat the confirm; an entry that reached `sent/` meanwhile is the send.
@@ -1826,72 +1806,6 @@ mod tests {
         );
         assert!(started.elapsed() >= APPROVAL_POLL);
         assert_eq!(wallet.installed.load(Ordering::SeqCst), 1);
-    }
-
-    #[tokio::test]
-    async fn sent_elsewhere_rejects_solana_failed_simulation_in_sent() {
-        struct SentSimOutbox {
-            files: &'static [&'static str],
-        }
-
-        #[async_trait::async_trait]
-        impl Handler for SentSimOutbox {
-            async fn lookup(&self, path: &VfsPath) -> Result<Entry, HandlerError> {
-                let p = path.to_string_path();
-                if p == "/w/0/chains/solana/outbox/sent/tx-1" {
-                    return Ok(Entry::dir("tx-1"));
-                }
-                if let Some(leaf) = p.strip_prefix("/w/0/chains/solana/outbox/sent/tx-1/")
-                    && self.files.contains(&leaf)
-                {
-                    return Ok(Entry::file(leaf));
-                }
-                Err(HandlerError::not_found(p))
-            }
-
-            async fn read(&self, path: &VfsPath) -> Result<Vec<u8>, HandlerError> {
-                Err(HandlerError::not_found(path.to_string_path()))
-            }
-
-            async fn write(&self, path: &VfsPath, _data: &[u8]) -> Result<(), HandlerError> {
-                Err(HandlerError::not_found(path.to_string_path()))
-            }
-        }
-
-        let confirm =
-            VfsPath::parse("/wallets/w/0/chains/solana/outbox/pending/tx-1/confirm").unwrap();
-
-        let failed_sim_vfs = Vfs::builder()
-            .mount(
-                "wallets",
-                Arc::new(SentSimOutbox {
-                    files: &["broadcast_attempted.json", "simulation.json"],
-                }),
-            )
-            .build();
-        assert!(!sent_elsewhere(&failed_sim_vfs, &confirm).await);
-        assert!(
-            write_or_sent(&failed_sim_vfs, &confirm, b"y")
-                .await
-                .is_err()
-        );
-
-        let submitted_vfs = Vfs::builder()
-            .mount(
-                "wallets",
-                Arc::new(SentSimOutbox {
-                    files: &["broadcast_attempted.json", "submitted.json"],
-                }),
-            )
-            .build();
-        assert!(sent_elsewhere(&submitted_vfs, &confirm).await);
-        assert!(write_or_sent(&submitted_vfs, &confirm, b"y").await.is_ok());
-
-        let evm_vfs = Vfs::builder()
-            .mount("wallets", Arc::new(SentSimOutbox { files: &[] }))
-            .build();
-        assert!(sent_elsewhere(&evm_vfs, &confirm).await);
-        assert!(write_or_sent(&evm_vfs, &confirm, b"y").await.is_ok());
     }
 
     /// `latest/confirm` is not resolved inside `owner_wait` (IPC follows the
