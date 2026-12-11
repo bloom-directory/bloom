@@ -2976,6 +2976,10 @@ impl PetalHost for DaemonPetalHost {
             Err(bloom_tx::TxEngineError::PolicyDenied(_)) => Err(HostError::Backend(
                 petal_policy_denial(&service.tx_engine, &wallet, &chain_name, &outbox_id),
             )),
+            // The owner declined: final, as for a direct confirm.
+            Err(error @ bloom_tx::TxEngineError::ApprovalDenied(_)) => {
+                Err(HostError::Denied(format!("confirm EVM outbox: {error}")))
+            }
             Err(error) => Err(HostError::Backend(format!("confirm EVM outbox: {error}"))),
         }
     }
@@ -3685,7 +3689,7 @@ struct CanonicalBatchConfirmation {
 
 fn batch_confirmation_result_json(
     result: Result<ConfirmBatchResult, TxEngineError>,
-) -> Result<serde_json::Value, String> {
+) -> Result<serde_json::Value, bloom_tx::tx_engine::BatchConfirmError> {
     match result {
         Ok(result) => Ok(serde_json::json!({
             "status": "succeeded",
@@ -3706,7 +3710,7 @@ fn batch_confirmation_result_json(
             "ceremony_expires_at": requirement.expires_ms,
             "reason": requirement.reason,
         })),
-        Err(error) => Err(error.to_string()),
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -3718,12 +3722,10 @@ impl ipc::BatchConfirmationService for CanonicalBatchConfirmation {
         Box::pin(async move {
             let max = bloom_tx::tx_engine::MAX_BATCH_CHILDREN;
             if !(1..=max).contains(&request.txs.len()) {
-                return Err(format!(
-                    "transaction batch must contain 1 to {max} children"
-                ));
+                return Err(format!("transaction batch must contain 1 to {max} children").into());
             }
             if request.account >= (1_u32 << 31) {
-                return Err("account must be between 0 and 2147483647".into());
+                return Err("account must be between 0 and 2147483647".to_owned().into());
             }
             let wallet_id = bloom_broker_api::Token::new(request.wallet.clone())
                 .map_err(|error| format!("invalid wallet ID: {error}"))?;
@@ -3743,21 +3745,29 @@ impl ipc::BatchConfirmationService for CanonicalBatchConfirmation {
                 if chain_name.is_empty() || id.is_empty() {
                     return Err(format!(
                         "tx ref '{reference}' must include non-empty chain and id"
-                    ));
+                    )
+                    .into());
                 }
                 if !unique_refs.insert((chain_name.to_owned(), id.to_owned())) {
-                    return Err(format!(
-                        "transaction batch contains duplicate ref '{reference}'"
-                    ));
+                    return Err(
+                        format!("transaction batch contains duplicate ref '{reference}'").into(),
+                    );
                 }
+                let map_refusal = |error: bloom_vfs::HandlerError| match error {
+                    bloom_vfs::HandlerError::Refused(message)
+                    | bloom_vfs::HandlerError::Denied(message) => {
+                        bloom_tx::tx_engine::BatchConfirmError::Refused(message)
+                    }
+                    other => bloom_tx::tx_engine::BatchConfirmError::Failed(other.to_string()),
+                };
                 self.wallets
                     .require_outbox_account(&request.wallet, request.account, chain_name, id)
                     .await
-                    .map_err(|error| error.to_string())?;
+                    .map_err(map_refusal)?;
                 self.wallets
                     .require_outbox_petal_eligibility(&request.wallet, chain_name, id)
                     .await
-                    .map_err(|error| error.to_string())?;
+                    .map_err(map_refusal)?;
                 let chain = self
                     .chains
                     .get(chain_name)
@@ -3820,7 +3830,7 @@ impl ipc::BatchConfirmationService for CanonicalBatchConfirmation {
             let projected = batch_confirmation_result_json(result);
             let (outcome, result_data) = match &projected {
                 Ok(value) => ("ok", value.clone()),
-                Err(error) => ("error", serde_json::json!({"error": error})),
+                Err(error) => ("error", serde_json::json!({"error": error.to_string()})),
             };
             self.audit
                 .append(AuditRecord {
@@ -11009,6 +11019,8 @@ ws_url = "wss://example.invalid"
         /// Keys whose approvals were revoked: the signing edge refuses them
         /// naming the revoked approval.
         revoked: parking_lot::Mutex<Vec<(bloom_broker_api::KeyRef, String)>>,
+        /// Optional status returned by `sealed_approval.status`.
+        approval_status: parking_lot::Mutex<Option<bloom_broker_api::ApprovalLifecycleState>>,
     }
 
     impl TwoFamilyAccountBroker {
@@ -11024,6 +11036,7 @@ ws_url = "wss://example.invalid"
                 revoke_results: parking_lot::Mutex::new(None),
                 revoke_requests: parking_lot::Mutex::new(Vec::new()),
                 revoked: parking_lot::Mutex::new(Vec::new()),
+                approval_status: parking_lot::Mutex::new(None),
             })
         }
 
@@ -11256,6 +11269,36 @@ ws_url = "wss://example.invalid"
                     MachineBrokerRequest::SigningSignBatch(r) => Ok(
                         MachineBrokerResponse::SigningSignBatch(self.signing_result(&r)),
                     ),
+                    MachineBrokerRequest::SealedApprovalPrepare(r) => {
+                        Ok(MachineBrokerResponse::SealedApprovalPrepare(
+                            bloom_broker_api::SealedApprovalPrepareResponse {
+                                approval_id: r.terms.approval_id()?,
+                                state: bloom_broker_api::ApprovalPrepareState::AwaitingCeremony,
+                                ceremony_url: "http://localhost:18734/ceremony/test-petal-decline"
+                                    .into(),
+                                ceremony_expires_at_ms: r.terms.expires_at_ms,
+                                review_manifest_digest: bloom_broker_api::Digest32::from_bytes(
+                                    [8; 32],
+                                ),
+                            },
+                        ))
+                    }
+                    MachineBrokerRequest::SealedApprovalStatus(r) => {
+                        let state = self
+                            .approval_status
+                            .lock()
+                            .unwrap_or(bloom_broker_api::ApprovalLifecycleState::AwaitingCeremony);
+                        Ok(MachineBrokerResponse::SealedApprovalStatus(
+                            bloom_broker_api::ApprovalPublicStatus {
+                                approval_id: r.id,
+                                wallet_id: bloom_broker_api::Token::new("w").unwrap(),
+                                state,
+                                effective_claim_assurance: None,
+                                ceremony_url: None,
+                                ceremony_expires_at_ms: None,
+                            },
+                        ))
+                    }
                     other => Err(ProtocolError::new(
                         ProtocolErrorCode::UnknownMethod,
                         format!("unhandled {other:?}"),
@@ -11680,6 +11723,106 @@ allowed = ["bloom:vfs.read"]
             .read("w", "ethereum", &warned.id)
             .unwrap();
         assert_eq!(entry.state, bloom_tx::outbox::OutboxState::Pending);
+        assert!(broker.sign_calls.lock().is_empty());
+    }
+
+    /// An owner-declined Petal confirm fails with `HostError::Denied` keeping
+    /// the `"approval denied:"` prefix that downstream Petals match on, moves
+    /// the entry to `failed/`, and never signs.
+    #[tokio::test]
+    async fn petal_confirm_of_a_declined_entry_fails_with_approval_denied_prefix() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let rpc_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buf = vec![0u8; 8192];
+                    let _ = socket.read(&mut buf).await;
+                    let body = r#"{"jsonrpc":"2.0","id":1,"result":"0x"}"#;
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        let (_dir, daemon, broker) = isolation_daemon().await;
+        daemon.chains.add(
+            ChainClient::new(ChainSpec {
+                name: "anvil".into(),
+                chain_id: 31337,
+                rpc_urls: vec![format!("http://{addr}/")],
+                rpc_endpoints: Vec::new(),
+                etherscan_api_url: None,
+                display_name: None,
+                native_symbol: "ETH".into(),
+                native_decimals: 18,
+                legacy_tx: false,
+                op_stack: false,
+            })
+            .unwrap(),
+        );
+        let host =
+            test_petal_host(&daemon).with_broker(Some(MachineBrokerClient::new(broker.clone())));
+        let context = account_route_context("w", Some(0), None);
+        let staged: bloom_proto::StagedTx = serde_json::from_value(serde_json::json!({
+            "id": "declined-outbox", "wallet": "w", "chain": "anvil", "chain_id": 31337,
+            "from": broker.child(true, 0).address, "to": broker.child(true, 1).address,
+            "value_wei": "0", "data_hex": "0x", "gas_limit": 21000, "nonce": 0,
+            "policy_checks": [],
+            "created_ms": 1, "expires_ms": 99999999999999u64, "status": "pending",
+            "execution_origin": DaemonPetalHost::petal_execution_origin(&context).unwrap(),
+        }))
+        .unwrap();
+        daemon
+            .tx_engine
+            .outbox
+            .write_pending(&staged, "# declined fixture")
+            .unwrap();
+        // First confirm prepares the approval ceremony.
+        let prepared = host
+            .evm_tx_confirm(
+                "w".into(),
+                "anvil".into(),
+                staged.id.clone(),
+                false,
+                Some(context.clone()),
+            )
+            .await
+            .unwrap();
+        assert!(prepared.approval_required.is_some());
+
+        // Owner declines the ceremony; second confirm must report Denied with
+        // the stable "approval denied:" prefix and move the entry to failed/.
+        *broker.approval_status.lock() = Some(bloom_broker_api::ApprovalLifecycleState::Cancelled);
+        let error = host
+            .evm_tx_confirm(
+                "w".into(),
+                "anvil".into(),
+                staged.id.clone(),
+                false,
+                Some(context),
+            )
+            .await
+            .unwrap_err();
+        rpc_task.abort();
+        assert!(
+            matches!(error, HostError::Denied(ref msg) if msg.contains("approval denied:")),
+            "expected HostError::Denied with 'approval denied:', got: {error}"
+        );
+        assert!(error.to_string().contains("approval denied:"), "{error}");
+        let entry = daemon
+            .tx_engine
+            .outbox
+            .read("w", "anvil", &staged.id)
+            .unwrap();
+        assert_eq!(entry.state, bloom_tx::outbox::OutboxState::Failed);
         assert!(broker.sign_calls.lock().is_empty());
     }
 

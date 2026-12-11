@@ -22,8 +22,10 @@ disappeared: list `sent/` and `failed/` first.
 
 An entry a Petal staged is confirmed where that Petal's README says, and that
 confirm never waits for approval: retry it there once the owner approves.
-`Operation not permitted` on the entry's own `confirm` means that Petal
-confirms it; its `plan.md` says where.
+`Operation not permitted` on the entry's own `confirm` means either that Petal
+confirms it (its `plan.md` says where) or the owner declined (on EVM the entry
+moves to `failed/` with `last_error.json`; on Solana it stays in `pending/`
+with `approval_challenge.json` showing `cancelled`).
 Identify an entry by its `intent.json` and `plan.md`, never by position.
 
 When a Petal stages a canonical ERC-20 `transfer(address,uint256)` with no
