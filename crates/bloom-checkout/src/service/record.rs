@@ -423,7 +423,7 @@ impl CheckoutService {
 
     /// Types the released values the form asks for. Returns the fields the
     /// page took.
-    async fn type_details(
+    pub(super) async fn type_details(
         &self,
         tab: &PrivateTab,
         discovery: &TravelerDiscovery,
@@ -439,6 +439,9 @@ impl CheckoutService {
                 withheld.push(field.clone());
                 typed.insert(field.clone(), Default::default());
             } else {
+                if hide {
+                    self.browser.remember_hidden_values();
+                }
                 typed.insert(field.clone(), value.clone());
             }
         }

@@ -252,8 +252,10 @@ relay readiness separately; it does not block local readiness.
 
 ### Linux post-install readiness
 
-`BLOOM_RELOGIN_REQUIRED=1` means a first install or same-release reinstall;
-`0` means an upgrade. Check readiness as the selected login using a fresh
+`BLOOM_RELOGIN_REQUIRED=1` means a first install, a same-release reinstall,
+or an upgrade that added the Checkout group to the login. After such an
+upgrade, checkout answers "log out and back in" until the person does so.
+`0` means an upgrade that added no group. Check readiness as the selected login using a fresh
 `runuser` process for installed groups. A running systemd user manager retains
 its old groups: only for the new dedicated login created during this setup,
 with no other workloads, refresh the manager and recreate its per-user runtime
@@ -265,7 +267,7 @@ systemctl restart 'user@UID.service' 'user-runtime-dir@UID.service'
 
 Never restart a shared user manager or alter group permissions. If an existing
 manager lacks the installed groups, report a fresh-login blocker. Upgrades
-normally keep their groups and need no manager restart.
+that print `0` keep their groups and need no manager restart.
 
 Once the session has the groups, the package starts Machine and mounts `~/bloom` through
 `bloom-machine.service`; the agent must not launch a second Machine. Ensure

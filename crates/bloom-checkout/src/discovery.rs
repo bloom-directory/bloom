@@ -1354,6 +1354,55 @@ pub(crate) mod tests {
         server.abort();
     }
 
+    /// The approved total is one the person can see on the page.
+    #[tokio::test]
+    async fn text_the_person_cannot_see_is_never_the_total() {
+        let browser = browser().await;
+        for (page, total) in [
+            // An old price struck through above the new one.
+            (
+                "<p>Total</p><p><s>USD <b>120</b>.00</s></p><p>USD 99.00</p>",
+                Some(9900),
+            ),
+            (
+                "<p>Total</p><p style='font-size:0'>USD 1.00</p><p>USD 99.00</p>",
+                Some(9900),
+            ),
+            (
+                "<div style='opacity:0'><p>Total USD 5.00</p></div><p>Total USD 99.00</p>",
+                Some(9900),
+            ),
+            // Hidden wrappers that draw their text are still read.
+            (
+                "<div style='display:contents'><p>Total USD 99.00</p></div>",
+                Some(9900),
+            ),
+            (
+                "<div style='font-size:0'><p style='font-size:16px'>Total USD 99.00</p></div>",
+                Some(9900),
+            ),
+            // The struck price also appears as visible text: not told apart.
+            (
+                "<p>Total</p><p><s>USD 120.00</s></p><p>USD 99.00</p><p>Shipping</p><p>USD 120.00</p>",
+                None,
+            ),
+        ] {
+            let (url, server) = fixture(format!(
+                "<!doctype html>{page}{}<button>Pay</button>",
+                inputs()
+            ))
+            .await;
+            let tab = open(&browser, url).await;
+            let read = Discovery::read(&tab)
+                .await
+                .ok()
+                .map(|d| d.facts.total_minor);
+            assert_eq!(read, total, "{page}");
+            browser.return_control().await.unwrap();
+            server.abort();
+        }
+    }
+
     /// A logged-in merchant charging its own saved card shows no card fields.
     #[tokio::test]
     async fn fixture_site_checkout_reads_facts_without_card_fields_and_submits_once() {

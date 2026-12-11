@@ -165,7 +165,7 @@ document.getElementById('pay-saved').addEventListener('click', () => {
 const describe = state => ({
   bundle_ready: 'Approved. Bloom is filling your saved details and preparing payment now.',
   submitted: 'Payment sent once. Waiting for the site to confirm it; do not click Pay again. Finish any bank or email check here.',
-  needs_input: 'The shop did not accept the form, so Bloom did not finish. The picture below is the live shop page: click and type in it. Correct the fields marked in red, then press the shop\'s pay button once. If the shop refuses the card itself, close this view and tell your agent.',
+  needs_input: 'The site needs attention. A form error does not prove no charge. Check the merchant and your bank before attempting payment again.',
   booked: 'The site confirmed the booking.' + (state.outcome?.order_id ? ` Booking code: ${state.outcome.order_id}.` : ' The booking code is in the confirmation email.'),
   paid: 'Done: the site confirmed the purchase.' + (state.outcome?.order_id ? ` Order code: ${state.outcome.order_id}.` : ''),
   declined: 'The payment was declined. Bloom will not try again.',
@@ -232,7 +232,7 @@ async function refresh() {
     finishBtn.classList.toggle('primary', !showVerdict);
     finishBtn.textContent = showVerdict ? 'Close (unsure)' : 'Close';
     note.textContent = state.state==='needs_input'
-      ? 'Press the pay button once only. If you close without paying, check your email and bank before paying again.'
+      ? 'A form error does not prove no payment was sent. Check the merchant and your bank before paying again.'
       : showVerdict
         ? 'Confirm what you see on the page, or close as unsure to keep this shop locked until you check your bank.'
         : 'Closing before the site confirms leaves the result unknown. Check your email and bank before paying again.';

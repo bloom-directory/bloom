@@ -30,7 +30,14 @@ impl CheckoutClient {
     async fn exchange(&self, request: &Request) -> Result<Value, String> {
         let stream = tokio::net::UnixStream::connect(&self.socket)
             .await
-            .map_err(|_| "Checkout service unavailable")?;
+            .map_err(|error| match error.kind() {
+                // An upgrade added this login to the Checkout group, which a
+                // session started before it does not have.
+                std::io::ErrorKind::PermissionDenied => {
+                    "Checkout needs a fresh login: log out and back in"
+                }
+                _ => "Checkout service unavailable",
+            })?;
         if stream
             .peer_cred()
             .map_err(|_| "Checkout identity unavailable")?
@@ -122,6 +129,23 @@ fn checkout_refusal(line: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn a_login_without_the_checkout_group_is_told_to_log_in_again() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let socket = root.path().join("api.sock");
+        let _listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o000)).unwrap();
+        let error = CheckoutClient::new(socket, 0)
+            .call(&Request::Status {
+                operation_id: "a".repeat(64),
+            })
+            .await
+            .unwrap_err();
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(error, "Checkout needs a fresh login: log out and back in");
+    }
+
     #[tokio::test]
     async fn checkout_refusals_cross_the_socket_without_page_text() {
         use std::os::unix::fs::MetadataExt;

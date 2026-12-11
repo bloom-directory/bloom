@@ -510,6 +510,23 @@ fn make_staging(root: &Path) -> PathBuf {
     staging
 }
 
+/// The `current` state schema that `compatibility-v1.toml` declares for
+/// `component`, read the way the installers' `compat_field` reads it.
+fn declared_current_state(component: &str) -> u32 {
+    let compatibility = fs::read_to_string(release_script("compatibility-v1.toml")).unwrap();
+    let section = format!("[state.{component}]");
+    compatibility
+        .lines()
+        .skip_while(|line| line.trim() != section)
+        .skip(1)
+        .take_while(|line| !line.trim_start().starts_with('['))
+        .find_map(|line| {
+            let (key, value) = line.split_once('=')?;
+            (key.trim() == "current").then(|| value.trim().trim_matches('"').parse().unwrap())
+        })
+        .unwrap_or_else(|| panic!("compatibility-v1.toml declares no {section} current"))
+}
+
 fn make_installer_payload(root: &Path) -> PathBuf {
     let payload = make_staging(root);
     fs::write(payload.join("SHA256SUMS"), b"test payload\n").unwrap();
@@ -3338,14 +3355,26 @@ fn macos_staged_lifecycle_upgrades_repairs_retains_restores_and_rejects_downgrad
     );
     assert_eq!(fs::read(&identity).unwrap(), identity_before);
 
+    // Installed Machine state one past what the candidate declares, so the
+    // candidate would be a downgrade whatever the current schema is.
     fs::write(
         root.join("Library/Application Support/BloomTriad/state-schema"),
-        b"machine=4\nbroker=2\nsigner=2\n",
+        format!(
+            "machine={}\nbroker={}\nsigner={}\n",
+            declared_current_state("machine") + 1,
+            declared_current_state("broker"),
+            declared_current_state("signer"),
+        ),
     )
     .unwrap();
     let downgrade = stage_macos_install_digest(&installer, &root, &candidate, &new_digest);
     assert!(!downgrade.status.success());
-    assert!(String::from_utf8_lossy(&downgrade.stderr).contains("downgrade rejected"));
+    assert!(
+        String::from_utf8_lossy(&downgrade.stderr)
+            .contains("machine state-schema downgrade rejected"),
+        "{}",
+        String::from_utf8_lossy(&downgrade.stderr)
+    );
     assert_eq!(fs::read(&identity).unwrap(), identity_before);
 
     fs::write(
@@ -3440,8 +3469,9 @@ linux_checkout_relogin_required
     }
 }
 
+// The `checkout_macos_` tests run on Linux: CI skips names that start `macos_`.
 #[test]
-fn macos_legacy_checkout_identity_is_persisted_before_reloading() {
+fn checkout_macos_legacy_checkout_identity_is_persisted_before_reloading() {
     let source = fs::read_to_string(release_script("install-macos.sh")).unwrap();
     let start = source.find("persist_legacy_log_identity() {").unwrap();
     let end = source.find("\nallocate_accounts() {").unwrap();
@@ -5769,7 +5799,7 @@ fn linux_legacy_interrupted_upgrade_recovers_without_operator_intervention() {
     );
 }
 #[test]
-fn macos_conformance_installs_checkout_browser_in_every_job() {
+fn checkout_macos_conformance_installs_checkout_browser_in_every_job() {
     for name in [
         "macos-unix-conformance.yml",
         "macos-two-login-conformance.yml",
@@ -5786,7 +5816,7 @@ fn macos_conformance_installs_checkout_browser_in_every_job() {
 }
 
 #[test]
-fn macos_rollback_restores_or_removes_checkout_plist() {
+fn checkout_macos_rollback_restores_or_removes_checkout_plist() {
     let source = fs::read_to_string(release_script("install-macos.sh")).unwrap();
     let start = source.find("restore_macos_upgrade_state() {").unwrap();
     let end = start + source[start..].find("\n}\n").unwrap() + 3;

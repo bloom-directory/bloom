@@ -50,6 +50,7 @@ pub struct Browser {
     private_traveler_used: AtomicBool,
     /// True once a signed-in session or cookies from a private take-over were kept.
     may_charge: AtomicBool,
+    hidden_values_filled: AtomicBool,
     /// Document numbers Bloom typed on the agent's page. Every reply to the
     /// agent has them replaced, until Checkout stops.
     hidden: std::sync::Mutex<Vec<zeroize::Zeroizing<String>>>,
@@ -118,6 +119,14 @@ impl Browser {
 
     pub(crate) fn has_private_traveler_data(&self) -> bool {
         self.private_traveler_used.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn remember_hidden_values(&self) {
+        self.hidden_values_filled.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn has_hidden_values(&self) -> bool {
+        self.hidden_values_filled.load(Ordering::SeqCst)
     }
 
     /// Keeps `value` out of everything the agent reads from now on. Short
@@ -214,24 +223,31 @@ impl Browser {
             unusable: AtomicBool::new(false),
             private_traveler_used: AtomicBool::new(false),
             may_charge: AtomicBool::new(false),
+            hidden_values_filled: AtomicBool::new(false),
             hidden: Default::default(),
         }))
     }
 
     pub async fn browse(&self, request: BrowseRequest) -> Result<Value> {
         let mut reply = self.browse_page(request).await?;
-        for secret in self.hidden.lock().unwrap().iter() {
-            hide_in(&mut reply, &secret.chars().collect::<Vec<_>>());
-        }
+        self.hide_value(&mut reply);
         Ok(reply)
+    }
+
+    /// Replaces every value hidden from the agent in `value`. False when
+    /// nothing is hidden.
+    pub(crate) fn hide_value(&self, value: &mut Value) -> bool {
+        let hidden = self.hidden.lock().unwrap();
+        for secret in hidden.iter() {
+            hide_in(value, &secret.chars().collect::<Vec<_>>());
+        }
+        !hidden.is_empty()
     }
 
     /// `text` with every value hidden from the agent replaced.
     pub(crate) fn hide_text(&self, text: String) -> String {
         let mut value = Value::String(text);
-        for secret in self.hidden.lock().unwrap().iter() {
-            hide_in(&mut value, &secret.chars().collect::<Vec<_>>());
-        }
+        self.hide_value(&mut value);
         value.as_str().unwrap_or_default().to_owned()
     }
 
@@ -923,8 +939,9 @@ impl Browser {
         let journey = tab.journey + 1;
         *tab = fresh;
         tab.journey = journey;
-        // The pages that held saved traveler values are gone.
+        // The pages that held saved traveler or hidden values are gone.
         self.private_traveler_used.store(false, Ordering::SeqCst);
+        self.hidden_values_filled.store(false, Ordering::SeqCst);
         self.revoked.store(false, Ordering::SeqCst);
         Ok(())
     }

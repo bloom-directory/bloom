@@ -113,7 +113,10 @@ or card field, each element once) and fills with the private fill's code. The
 fields sit in the top document, or in one frame that a reviewed payment
 provider hosts; every frame around that frame must be the page's own or such
 a provider's. A document number or an item is typed and then replaced with
-`[hidden]` in everything the agent reads. This holds for text only. A field
+`[hidden]` in everything the agent reads, including the order fields of a
+later payment approval; that approval carries no page picture. This holds for
+text only, for the value as typed (a page that rewrites it, such as
+percent-encoding in a link, can still show it), and until Checkout restarts. A field
 that keeps part of the value is emptied; a value under 6 letters or digits
 is not typed. Signer refuses the other document fields for a visible fill,
 and releases a login only to the origin it was saved for. A password goes only
@@ -256,8 +259,7 @@ The operation store is written before every irreversible step:
   failure so its service manager can restart it. New handoffs and shopping
   actions are refused while that restart is pending. A fresh process clears
   stale browser-pause flags without erasing
-  uncertain outcomes. Confirmed pre-release failures and cancellations can retry
-  browser cleanup through `cancel`; approved or submitted checkouts cannot.
+  uncertain outcomes.
 - Form errors, timeout and closing the private view do not establish that no
   charge occurred. The UI asks the person to check the merchant and bank before
   another attempt; it never promises that nothing was charged.

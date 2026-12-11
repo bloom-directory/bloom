@@ -216,7 +216,7 @@ impl std::fmt::Display for Refusal {
         match self {
             Self::Blocked { operation_id } => write!(
                 f,
-                "{operation_id}: payment result unknown. Ask the person to check it: request a take-over with \"resolves\": \"{operation_id}\""
+                "{operation_id}: payment result unknown. Bloom will not pay at this shop again. To let the person check that payment, request a take-over with \"resolves\": \"{operation_id}\"; it does not lift this block"
             ),
             Self::FormErrors => f.write_str("The page shows form errors; fix them before payment"),
             Self::IdUsed => f.write_str("Operation ID already used; check its status"),

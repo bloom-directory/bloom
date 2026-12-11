@@ -355,6 +355,46 @@ async fn a_later_form_at_the_same_shop_needs_no_second_approval() {
     assert_eq!(status["state"], "awaiting_approval", "{status}");
 }
 
+/// What the person released for one site is not typed on another.
+#[tokio::test]
+async fn kept_values_stay_on_the_site_they_were_approved_for() {
+    let values = json!({"given_name":"Aino"});
+    let (f, approve) = fixture(FORM, person, values).await;
+    let fields = refs(&f.service, &[("given_name", "Etunimi")]).await;
+    request(&f.service, fields, None).await.unwrap();
+    approve.store(1, Ordering::SeqCst);
+    assert_eq!(settled(&f.service).await.filled_fields, ["given_name"]);
+    // The same server under its other name is another origin.
+    let other = if f.origin.contains("localhost") {
+        f.origin.replace("localhost", "127.0.0.1")
+    } else {
+        f.origin.replace("127.0.0.1", "localhost")
+    };
+    assert_ne!(other, f.origin);
+    f.service
+        .browser
+        .browse(BrowseRequest::Open { url: other })
+        .await
+        .unwrap();
+    let fields = refs(&f.service, &[("given_name", "Etunimi")]).await;
+    let status = f
+        .service
+        .request(Request::Checkout {
+            operation_id: "b".repeat(64),
+            card_id: None,
+            record_id: Some("me".into()),
+            fields,
+            username_ref: None,
+            words: Default::default(),
+            agent_description: "Other site".into(),
+            take_over: false,
+            resolves: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(status["state"], "awaiting_approval", "{status}");
+}
+
 /// A payment provider's frame takes saved values too (Tiendanube asks for
 /// the account holder's tax ID inside its processor's frame).
 #[tokio::test]
