@@ -72,6 +72,36 @@
     return total === null ? null : {total, currency};
   };
   let totalRefusal = 'total_or_currency';
+  // innerText keeps text the person cannot see: transparent, zero-size, or
+  // struck through (an old price above the new one). `seen` drops every line
+  // that is only such text. A line that also appears as visible text cannot
+  // be told apart; it is `unclear`, and a total that needs it is not read.
+  let unclear = new Set();
+  const seen = lines => {
+    const boxed = e => { while (e !== document.body && getComputedStyle(e).display === 'contents') e = e.parentElement; return e; };
+    const shown = (e, opacity) => boxed(e).checkVisibility({opacityProperty:opacity});
+    const struck = e => { for (; e && e !== document.body; e = e.parentElement) if (getComputedStyle(e).textDecorationLine.includes('line-through')) return e; };
+    const hidden = new Set();
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    for (let node; (node = walker.nextNode());) {
+      let e = node.parentElement;
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      const rect = range.getBoundingClientRect();
+      // innerText already omits text that is not rendered at all.
+      if (!node.data.trim() || !range.getClientRects().length || !shown(e, false) || getComputedStyle(e).visibility !== 'visible') continue;
+      const old = struck(e);
+      if (!old && shown(e, true) && rect.width && rect.height) continue;
+      while (!old && e.parentElement !== document.body && !shown(e.parentElement, true)) e = e.parentElement;
+      hidden.add(old || e);
+    }
+    const count = new Map();
+    for (const e of hidden) for (const line of clean(e.innerText).split('\n').map(line => line.trim()).filter(Boolean))
+      count.set(line, (count.get(line) || 0) + 1);
+    const all = line => lines.filter(other => other === line).length;
+    unclear = new Set([...count.keys()].filter(line => all(line) > count.get(line)));
+    return lines.filter(line => !count.has(line) || unclear.has(line));
+  };
   const pageTotal = lines => {
     // A converted display total is not the charge. Gotogate labels the actual
     // charge separately; unclear or conflicting charge labels stay manual.
@@ -81,6 +111,7 @@
     for (let i = 0; i < lines.length; i++) {
       const match = lines[i].match(amountLabel);
       if (!match) continue;
+      if (unclear.has(lines[i])) return null;
       const rest = lines[i].slice(match[0].length).replace(/\([^)]*\)/g, '').replace(/^[\s:]+/, '');
       // A price-breakdown heading has no amount of its own. Keep the actual
       // labelled totals below it, including their disagreement checks.
@@ -91,6 +122,7 @@
       // Take the amount from the next lines, then at most one currency line
       // after it (JetSMART: "Total", ":", "$371.805,17", "ARS").
       for (let j = i + 1; j < Math.min(lines.length, i + 4) && amountOnly(lines[j]); j++) {
+        if (unclear.has(lines[j])) return null;
         const priced = /\d/.test(segment.join(' '));
         if (priced && /\d/.test(lines[j])) break;
         segment.push(lines[j]);
@@ -213,7 +245,7 @@
   } else if (explicit.length === 1) {
     total = Number(explicit[0].dataset.bloomTotalMinor); currency = explicit[0].dataset.bloomCurrency;
   } else {
-    const found = pageTotal(text.split('\n').map(line => line.trim()).filter(Boolean));
+    const found = pageTotal(seen(text.split('\n').map(line => line.trim()).filter(Boolean)));
     if (!found) return {refusal:totalRefusal};
     ({total,currency} = found);
   }
