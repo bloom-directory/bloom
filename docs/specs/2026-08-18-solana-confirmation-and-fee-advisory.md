@@ -116,7 +116,16 @@ For an expired pending entry, writing non-empty content to `restage` creates a
 new immutable stage with the same destination and lamports but a fresh
 blockhash and fee quote. The old entry becomes `failed/expired` and links to
 the replacement through `restage_advice.json`; approval and signature state
-are not reused.
+are not reused. `bloom wallet restage` is the same write from the CLI.
+
+Two paths run that restage without being asked. The expiry sweep writes
+`restage.md` beside an unsigned entry it retires, naming the sink and the
+command, because nobody is watching an entry the sweep finds. And a `confirm`
+of an entry whose blockhash expired before any ceremony was prepared (no
+approval challenge, no recorded signature, no broadcast marker) restages it
+and asks the owner for the replacement in the same write; the response names
+the replacement's challenge. Once a ceremony, signature or broadcast marker
+exists, an expired entry is left for the operator exactly as before.
 
 A `sent` transfer gets a receipt only from a finalized observation, from the
 failover endpoint or from any configured endpoint asked directly. If no

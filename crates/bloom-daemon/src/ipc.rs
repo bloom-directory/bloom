@@ -855,6 +855,15 @@ pub enum MachineCommand {
         id: String,
         intent: String,
     },
+    /// Stage an expired Solana transfer again with a fresh blockhash.
+    WalletOutboxRestage {
+        wallet: String,
+        #[serde(default, skip_serializing_if = "is_account_zero")]
+        account: u32,
+        chain: String,
+        id: String,
+        text: String,
+    },
     Ceremony {
         action: MachineCeremonyAction,
         operation_id: String,
@@ -1351,6 +1360,7 @@ impl IpcServer {
                     command,
                     MachineCommand::WalletOutboxCancel { account: 0, .. }
                         | MachineCommand::WalletOutboxReplace { account: 0, .. }
+                        | MachineCommand::WalletOutboxRestage { account: 0, .. }
                 ) {
                     params
                         .as_object_mut()
@@ -4293,6 +4303,21 @@ summary = "Demo app used by IPC tests."
             })
             .unwrap()
         };
+        let restage = |account| {
+            serde_json::to_value(MachineCommand::WalletOutboxRestage {
+                wallet: "w".into(),
+                account,
+                chain: "solana-devnet".into(),
+                id: "sol-1".into(),
+                text: "y".into(),
+            })
+            .unwrap()
+        };
+        assert_eq!(
+            restage(0),
+            json!({ "command": "wallet_outbox_restage", "wallet": "w", "chain": "solana-devnet", "id": "sol-1", "text": "y" })
+        );
+        assert_eq!(restage(2)["account"], json!(2));
         assert_eq!(
             batch(0),
             json!({ "wallet": "w", "txs": ["base:tx-1"], "text": "y" })

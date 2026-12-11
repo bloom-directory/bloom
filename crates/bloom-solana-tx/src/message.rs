@@ -14,6 +14,11 @@ use thiserror::Error;
 pub enum MessageError {
     #[error("lamports amount is zero")]
     ZeroLamports,
+    /// A transfer to the fee payer compiles to two account keys, not the
+    /// canonical three, and the Broker's transfer verifier refuses that
+    /// layout after the owner has approved it.
+    #[error("destination is the fee payer itself; a Solana transfer to its own account is refused")]
+    SelfTransfer,
     #[error("message is not a canonical legacy message: {0}")]
     MalformedMessage(String),
 }
@@ -31,6 +36,9 @@ pub fn build_transfer_message(
 ) -> Result<Vec<u8>, MessageError> {
     if lamports == 0 {
         return Err(MessageError::ZeroLamports);
+    }
+    if destination == fee_payer {
+        return Err(MessageError::SelfTransfer);
     }
     use solana_message::{Address, Hash, Message};
     use solana_system_interface::instruction::transfer;
@@ -114,6 +122,16 @@ mod tests {
             build_transfer_message(&fee_payer(), &destination(), 0, &blockhash()),
             Err(MessageError::ZeroLamports)
         ));
+    }
+
+    /// Paying the fee payer dedupes to `[fee_payer, system_program]`, a
+    /// layout `solana-system-transfer-v1` refuses; refuse it before any
+    /// blockhash is fetched or anyone is asked.
+    #[test]
+    fn rejects_a_transfer_to_the_fee_payer() {
+        let error =
+            build_transfer_message(&fee_payer(), &fee_payer(), 1, &blockhash()).unwrap_err();
+        assert!(matches!(error, MessageError::SelfTransfer), "{error:?}");
     }
 
     #[test]

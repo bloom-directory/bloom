@@ -550,6 +550,9 @@ impl bloom_daemon::ipc::MachineCommandService for RecordingMachineCommands {
             bloom_daemon::ipc::MachineCommand::WalletOutboxReplace { id, .. } => {
                 format!("replacement submitted for {id}\n")
             }
+            bloom_daemon::ipc::MachineCommand::WalletOutboxRestage { id, .. } => {
+                format!("restaged {id} as {id}-2\n")
+            }
             _ => String::new(),
         };
         self.commands.lock().unwrap().push(command);
@@ -1145,6 +1148,7 @@ fn wallet_help_lists_outbox_cancel_and_replace() {
         .success()
         .stdout(predicate::str::contains("cancel"))
         .stdout(predicate::str::contains("replace"))
+        .stdout(predicate::str::contains("restage"))
         .stdout(predicate::str::contains("confirm"));
 }
 
@@ -3013,6 +3017,141 @@ fn wallet_confirm_reports_an_already_broadcast_transaction_instead_of_not_found(
     stop_ipc_server(server, server_thread);
 }
 
+/// A Solana entry's public `intent.json` carries no `tx_hash`; its signature
+/// lives in `broadcast_attempted.json`. Confirm reports it from there and
+/// reads the finalized receipt.
+#[test]
+fn wallet_confirm_reports_a_solana_broadcast_by_its_signature() {
+    let home = fresh_home();
+    let mut files = std::collections::HashMap::new();
+    files.insert(
+        "/alice/0/chains/solana-devnet/outbox/sent/sol-0001/intent.json".to_string(),
+        b"{\"status\":\"sent\"}".to_vec(),
+    );
+    files.insert(
+        "/alice/0/chains/solana-devnet/outbox/sent/sol-0001/broadcast_attempted.json".to_string(),
+        b"{\"signature\":\"5SigSigSig\"}".to_vec(),
+    );
+    files.insert(
+        "/alice/0/chains/solana-devnet/outbox/sent/sol-0001/receipt.json".to_string(),
+        b"{\"outcome\":\"success\",\"signature\":\"5SigSigSig\",\"confirmation_status\":\"finalized\"}\n".to_vec(),
+    );
+    let handler = Arc::new(ServingHandler {
+        files,
+        write_error: HandlerError::NotFound("state mismatch".into()),
+    });
+    let vfs = bloom_vfs::Vfs::builder().mount("wallets", handler).build();
+    let (server, server_thread) = spawn_ipc_server(home.path(), vfs);
+
+    bloom_cmd(home.path())
+        .args(["wallet", "confirm", "alice", "solana-devnet", "sol-0001"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Already broadcast: 5SigSigSig"))
+        .stdout(predicate::str::contains("outbox/sent/sol-0001"))
+        .stdout(predicate::str::contains(
+            "\"confirmation_status\":\"finalized\"",
+        ));
+
+    stop_ipc_server(server, server_thread);
+}
+
+/// A Solana entry whose blockhash expired before the owner was asked is
+/// staged again by the confirm itself; the CLI names the replacement and the
+/// confirm to run next, and exits 3 because nothing is signed yet.
+#[test]
+fn wallet_confirm_reports_a_restaged_expired_entry() {
+    let home = fresh_home();
+    let mut files = std::collections::HashMap::new();
+    files.insert(
+        "/alice/0/chains/solana-devnet/outbox/failed/sol-0001/restage_advice.json".to_string(),
+        b"{\"schema\":\"bloom.solana-restage-advice/1\",\"reason\":\"blockhash_expired\",\"replacement_id\":\"sol-0002\"}".to_vec(),
+    );
+    let handler = Arc::new(ServingHandler {
+        files,
+        write_error: HandlerError::ApprovalPending(
+            "wallets/alice/0/chains/solana-devnet/outbox/pending/sol-0002/approval_challenge.json"
+                .into(),
+        ),
+    });
+    let vfs = bloom_vfs::Vfs::builder().mount("wallets", handler).build();
+    let (server, server_thread) = spawn_ipc_server(home.path(), vfs);
+
+    bloom_cmd(home.path())
+        .args(["wallet", "confirm", "alice", "solana-devnet", "sol-0001"])
+        .assert()
+        .code(3)
+        .stdout(predicate::str::contains("Restaged as sol-0002"))
+        .stdout(predicate::str::contains(
+            "Next: bloom wallet confirm alice solana-devnet sol-0002",
+        ));
+
+    stop_ipc_server(server, server_thread);
+}
+
+/// If confirming the replacement failed for an unrelated reason (e.g. Broker or
+/// RPC backend error), the error must propagate instead of being masked as
+/// approval-pending restage guidance.
+#[test]
+fn wallet_confirm_surfaces_unrelated_failures_despite_restage_advice() {
+    let home = fresh_home();
+    let mut files = std::collections::HashMap::new();
+    files.insert(
+        "/alice/0/chains/solana-devnet/outbox/failed/sol-0001/restage_advice.json".to_string(),
+        b"{\"schema\":\"bloom.solana-restage-advice/1\",\"reason\":\"blockhash_expired\",\"replacement_id\":\"sol-0002\"}".to_vec(),
+    );
+    let handler = Arc::new(ServingHandler {
+        files,
+        write_error: HandlerError::Backend("broker unavailable for replacement".into()),
+    });
+    let vfs = bloom_vfs::Vfs::builder().mount("wallets", handler).build();
+    let (server, server_thread) = spawn_ipc_server(home.path(), vfs);
+
+    bloom_cmd(home.path())
+        .args(["wallet", "confirm", "alice", "solana-devnet", "sol-0001"])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains("Restaged as sol-0002").not())
+        .stderr(predicate::str::contains(
+            "broker unavailable for replacement",
+        ))
+        .stderr(predicate::str::contains("staged again as sol-0002"));
+
+    stop_ipc_server(server, server_thread);
+}
+
+/// A Solana transfer that landed but failed reports `failed`, not
+/// `reverted`; confirm must not exit 0 for it either.
+#[test]
+fn wallet_confirm_fails_on_a_failed_solana_receipt() {
+    let home = fresh_home();
+    let mut files = std::collections::HashMap::new();
+    files.insert(
+        "/alice/0/chains/solana-devnet/outbox/sent/sol-0002/broadcast_attempted.json".to_string(),
+        b"{\"signature\":\"5BadBadBad\"}".to_vec(),
+    );
+    files.insert(
+        "/alice/0/chains/solana-devnet/outbox/sent/sol-0002/receipt.json".to_string(),
+        b"{\"outcome\":\"failed\",\"signature\":\"5BadBadBad\",\"err\":{\"InstructionError\":[0,\"Custom\"]}}\n".to_vec(),
+    );
+    let handler = Arc::new(ServingHandler {
+        files,
+        write_error: HandlerError::NotFound("state mismatch".into()),
+    });
+    let vfs = bloom_vfs::Vfs::builder().mount("wallets", handler).build();
+    let (server, server_thread) = spawn_ipc_server(home.path(), vfs);
+
+    bloom_cmd(home.path())
+        .args(["wallet", "confirm", "alice", "solana-devnet", "sol-0002"])
+        .assert()
+        .failure()
+        .stdout(predicate::str::contains("Already broadcast: 5BadBadBad"))
+        .stderr(predicate::str::contains("landed but failed"))
+        .stderr(predicate::str::contains("InstructionError"));
+
+    stop_ipc_server(server, server_thread);
+}
+
 #[test]
 fn wallet_confirm_surfaces_unrelated_failures_despite_an_existing_ceremony() {
     let home = fresh_home();
@@ -3294,6 +3433,43 @@ fn wallet_cancel_uses_daemon_owned_machine_command_while_home_lock_is_live() {
             "chain": "base",
             "id": "0001-deadbeef",
             "text": "approve"
+        }])
+    );
+}
+
+#[test]
+fn wallet_restage_uses_daemon_owned_machine_command_while_home_lock_is_live() {
+    let home = fresh_home();
+    let _permit = bloom_proto::HomeWritePermit::acquire(&bloom_proto::HomeDir::at(home.path()))
+        .expect("hold home write permit");
+    let commands = Arc::new(RecordingMachineCommands::default());
+    let (server, server_thread) = spawn_machine_ipc_server(home.path(), commands.clone());
+
+    bloom_cmd(home.path())
+        .args([
+            "wallet",
+            "restage",
+            "alice",
+            "solana-devnet",
+            "sol-0001",
+            "--account",
+            "1",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::eq("restaged sol-0001 as sol-0001-2\n"))
+        .stderr(predicate::str::contains("already open for writing").not());
+
+    stop_ipc_server(server, server_thread);
+    assert_eq!(
+        serde_json::to_value(commands.commands()).unwrap(),
+        serde_json::json!([{
+            "command": "wallet_outbox_restage",
+            "wallet": "alice",
+            "account": 1,
+            "chain": "solana-devnet",
+            "id": "sol-0001",
+            "text": "y"
         }])
     );
 }

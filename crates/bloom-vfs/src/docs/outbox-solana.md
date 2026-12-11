@@ -24,7 +24,12 @@ transaction is signed and can land until its blockhash expires: do not stage
 it again until `receipt.json` or `unresolved.md` appears beside it.
 
 `new.tx` takes the same body and only stages it. `latest/` is the entry
-staged last, and `plan.md` in it is what will be signed.
+staged last, and `plan.md` in it is what will be signed. A destination the
+wallet policy does not allow is refused at staging, with the policy change
+that fixes it. An entry whose message expires before the owner is asked is
+staged again by the next `confirm`, which answers with the replacement; one
+swept to `failed/` first says so in `restage.md`, and `y` to its `restage`
+does the same.
 
 The confirm answers with the result, `sent/<id>/receipt.json`; one whose
 `outcome` is `failed` landed but did not transfer, and is final. A refusal is

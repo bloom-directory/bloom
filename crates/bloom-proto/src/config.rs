@@ -719,22 +719,7 @@ impl Config {
             stage_ttl: default_stage_ttl(),
             wallet_projection_max_age: default_wallet_projection_max_age(),
             chains,
-            solana_chains: BTreeMap::from([(
-                "solana-mainnet".into(),
-                SolanaSpec {
-                    name: "solana-mainnet".into(),
-                    endpoints: vec![crate::chain::EndpointSpec {
-                        url: "https://api.mainnet.solana.com".into(),
-                        weight: 100,
-                        cu_per_sec: None,
-                        max_rps: None,
-                        http_only: true,
-                    }],
-                    expected_genesis_base58: Some(
-                        crate::chain::SOLANA_MAINNET_BETA_GENESIS_HASH.into(),
-                    ),
-                },
-            )]),
+            solana_chains: Self::default_solana_chains(),
             etherscan: None,
             petals: PetalsConfig::default(),
             setup: SetupConfig::default(),
@@ -874,6 +859,41 @@ impl Config {
     /// Apply post-load migrations for backwards compatibility.
     ///
     /// Add the release's new networks without replacing operator configuration,
+    /// The Solana clusters a fresh config knows, each pinned to its genesis so
+    /// a transfer can be broadcast on it: mainnet-beta, and devnet so the same
+    /// flow can be rehearsed with free SOL first.
+    fn default_solana_chains() -> BTreeMap<String, SolanaSpec> {
+        let pinned = |name: &str, url: &str, genesis: &str| SolanaSpec {
+            name: name.into(),
+            endpoints: vec![crate::chain::EndpointSpec {
+                url: url.into(),
+                weight: 100,
+                cu_per_sec: None,
+                max_rps: None,
+                http_only: true,
+            }],
+            expected_genesis_base58: Some(genesis.into()),
+        };
+        BTreeMap::from([
+            (
+                "solana-mainnet".into(),
+                pinned(
+                    "solana-mainnet",
+                    "https://api.mainnet.solana.com",
+                    crate::chain::SOLANA_MAINNET_BETA_GENESIS_HASH,
+                ),
+            ),
+            (
+                "solana-devnet".into(),
+                pinned(
+                    "solana-devnet",
+                    "https://api.devnet.solana.com",
+                    crate::chain::SOLANA_DEVNET_GENESIS_HASH,
+                ),
+            ),
+        ])
+    }
+
     /// and swap retired default endpoints that a saved config still holds verbatim.
     /// Like other load migrations, this updates the effective config; save persists it.
     fn migrate(&mut self) {
@@ -883,13 +903,12 @@ impl Config {
             self.chains
                 .insert("arc".into(), defaults.chains.remove("arc").unwrap());
         }
-        if !self.solana_chains.contains_key("solana-mainnet")
-            && !self.chains.contains_key("solana-mainnet")
-        {
-            self.solana_chains.insert(
-                "solana-mainnet".into(),
-                defaults.solana_chains.remove("solana-mainnet").unwrap(),
-            );
+        // Each default Solana cluster is added when a saved config predates
+        // it. An existing entry is never touched: a pin is a decision.
+        for (name, spec) in std::mem::take(&mut defaults.solana_chains) {
+            if !self.solana_chains.contains_key(&name) && !self.chains.contains_key(&name) {
+                self.solana_chains.insert(name, spec);
+            }
         }
         for spec in self.chains.values_mut() {
             spec.infer_op_stack();
@@ -1113,7 +1132,7 @@ mod tests {
         assert!(cfg.petals.preinstalled.is_empty());
         assert!(!toml::to_string(&cfg).unwrap().contains("allow_broadcast"));
         assert_eq!(cfg.chains.len(), 13);
-        assert_eq!(cfg.solana_chains.len(), 1);
+        assert_eq!(cfg.solana_chains.len(), 2);
         let solana = cfg
             .solana_chains
             .get("solana-mainnet")
@@ -1124,6 +1143,19 @@ mod tests {
             Some(crate::chain::SOLANA_MAINNET_BETA_GENESIS_HASH)
         );
         assert_eq!(solana.endpoints[0].url, "https://api.mainnet.solana.com");
+        // Devnet ships pinned, so a transfer can be broadcast there without
+        // the operator looking up and pasting a genesis hash.
+        let devnet = cfg
+            .solana_chains
+            .get("solana-devnet")
+            .expect("Solana devnet entry");
+        assert_eq!(devnet.name, "solana-devnet");
+        assert_eq!(
+            devnet.expected_genesis_base58.as_deref(),
+            Some(crate::chain::SOLANA_DEVNET_GENESIS_HASH)
+        );
+        assert_eq!(devnet.endpoints[0].url, "https://api.devnet.solana.com");
+        assert!(devnet.endpoints[0].http_only);
         let ethereum = cfg.chains.get("ethereum").expect("ethereum entry");
         assert_eq!(ethereum.chain_id, 1);
         assert!(!ethereum.rpc_urls.is_empty());
@@ -1731,18 +1763,65 @@ native_symbol = "POL"
 
     #[test]
     fn migration_does_not_invent_genesis_for_existing_solana_network() {
+        for network in ["solana-mainnet", "solana-devnet"] {
+            let td = tempdir().unwrap();
+            let path = td.path().join("config.toml");
+            let mut cfg = Config::local_default();
+            let solana = cfg.solana_chains.get_mut(network).unwrap();
+            solana.expected_genesis_base58 = None;
+            cfg.save(&path).unwrap();
+            let loaded = Config::load(&path).unwrap();
+            assert!(
+                loaded.solana_chains[network]
+                    .expected_genesis_base58
+                    .is_none(),
+                "{network}: an operator's unpinned entry stays unpinned"
+            );
+        }
+    }
+
+    /// A config saved before devnet shipped gains it on load, pinned, while
+    /// its own mainnet entry is left exactly as saved.
+    #[test]
+    fn migration_adds_devnet_to_a_mainnet_only_config() {
         let td = tempdir().unwrap();
         let path = td.path().join("config.toml");
         let mut cfg = Config::local_default();
-        let solana = cfg.solana_chains.get_mut("solana-mainnet").unwrap();
-        solana.expected_genesis_base58 = None;
+        cfg.solana_chains.remove("solana-devnet").unwrap();
+        let mainnet = cfg.solana_chains.get_mut("solana-mainnet").unwrap();
+        mainnet.endpoints[0].url = "https://operator.example/solana".into();
         cfg.save(&path).unwrap();
-        let loaded = Config::load(&path).unwrap();
         assert!(
-            loaded.solana_chains["solana-mainnet"]
-                .expected_genesis_base58
-                .is_none()
+            !std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("solana-devnet")
         );
+
+        let loaded = Config::load(&path).unwrap();
+        assert_eq!(loaded.solana_chains.len(), 2);
+        assert_eq!(
+            loaded.solana_chains["solana-devnet"]
+                .expected_genesis_base58
+                .as_deref(),
+            Some(crate::chain::SOLANA_DEVNET_GENESIS_HASH)
+        );
+        assert_eq!(
+            loaded.solana_chains["solana-mainnet"].endpoints[0].url,
+            "https://operator.example/solana"
+        );
+        // A name the operator already uses for an EVM chain is respected.
+        let mut taken = Config::local_default();
+        taken.solana_chains.remove("solana-devnet").unwrap();
+        let mut evm = taken.chains["arc"].clone();
+        evm.name = "solana-devnet".into();
+        taken.chains.insert(evm.name.clone(), evm);
+        let expected = taken.clone();
+        taken.migrate();
+        taken.validate().unwrap();
+        assert_configs_equivalent(&taken, &expected);
+        // Saving and loading the migrated config is a fixed point.
+        loaded.save(&path).unwrap();
+        assert_configs_equivalent(&Config::load(&path).unwrap(), &loaded);
     }
 
     #[test]

@@ -75,6 +75,22 @@ cat /bloom/outbox/sent/<action_id>/status.json
 cat /bloom/outbox/sent/<action_id>/result.json
 ```
 
+## Solana transfer on devnet
+
+A Solana outbox takes one JSON body and asks the owner in the same write;
+Bloom then signs and sends as soon as they approve:
+
+```sh
+printf '%s' '{"destination":"<address>","lamports":10000000}' \
+  > /bloom/wallets/alice/0/chains/solana-devnet/outbox/send.tx
+cat /bloom/wallets/alice/0/chains/solana-devnet/outbox/latest/approval_challenge.json
+cat /bloom/wallets/alice/0/chains/solana-devnet/outbox/latest/receipt.json   # finalized, ~15-30 s later
+```
+
+The destination must be allowed in the wallet policy as `{"chain":"solana",…}`;
+[docs/guides/solana-devnet-rehearsal.md](docs/guides/solana-devnet-rehearsal.md)
+covers funding, policy, expiry and restage.
+
 ## Update policy
 
 The only writable policy surface is the complete canonical JSON document:

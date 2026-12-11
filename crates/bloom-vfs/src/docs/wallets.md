@@ -45,7 +45,8 @@ Chain health is per chain: `status/chains/<chain>/status.json` renders even
 when calls fail (failed fields are `null`, `errors` says why).
 `broadcast.eligible` means an attempt is permitted (genesis verified on every
 endpoint), not that it will land. Solana submission requires a valid pinned
-genesis; the default `solana-mainnet` configuration includes it.
+genesis; the default `solana-mainnet` and `solana-devnet` configurations
+include it, so a transfer can be rehearsed on devnet with free SOL.
 
 ## Creating a wallet
 
