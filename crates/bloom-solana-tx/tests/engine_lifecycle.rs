@@ -13,7 +13,7 @@ use bloom_broker_api::{
 };
 use bloom_machine_client::MachineBrokerClient;
 use bloom_solana::{EndpointSpec, SolanaClient, SolanaSpec};
-use bloom_solana_tx::engine::SolanaTransferEngine;
+use bloom_solana_tx::engine::{SolanaSentOutcome, SolanaTransferEngine};
 use bloom_solana_tx::outbox::{SolanaOutbox, SolanaOutboxState};
 use bloom_solana_tx::signing::SolanaTransferSigner;
 use bloom_solana_tx::types::SolanaTxStatus;
@@ -29,6 +29,8 @@ fn digest(byte: u8) -> Digest32 {
 struct BrokerFixture {
     child_signing_key: ed25519_dalek::SigningKey,
     child_key_ref: KeyRef,
+    /// How many `signing.sign` requests reached the Broker.
+    signs: std::sync::atomic::AtomicUsize,
 }
 
 impl BrokerFixture {
@@ -37,6 +39,7 @@ impl BrokerFixture {
         let pubkey = child_signing_key.verifying_key().to_bytes();
         Self {
             child_signing_key,
+            signs: std::sync::atomic::AtomicUsize::new(0),
             child_key_ref: KeyRef {
                 backend: token("local"),
                 backend_instance: token("primary"),
@@ -106,6 +109,7 @@ impl MachineBrokerService for BrokerFixture {
                     }))
                 }
                 MachineBrokerRequest::SigningSign(sign_request) => {
+                    self.signs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     let SigningPayloads::Single { payload } = &sign_request.payloads else {
                         return Err(ProtocolError::new(
                             ProtocolErrorCode::MalformedFrame,
@@ -510,6 +514,136 @@ async fn full_transfer_lifecycle_stage_sign_broadcast() {
     assert_eq!(
         bloom_solana_tx::outbox::SolanaOutboxState::from_status(&sent.staged.status),
         SolanaOutboxState::Sent
+    );
+    // Only an accepted submission is recorded as one.
+    let submission: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(sent.dir.join(bloom_solana_tx::outbox::SUBMISSION_FILE)).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(submission["signature"], expected_signature);
+    assert!(
+        !sent
+            .dir
+            .join(bloom_solana_tx::outbox::BROADCAST_ERROR_FILE)
+            .exists()
+    );
+    assert_eq!(
+        engine.sent_outcome("wallet", &staged.id).await.unwrap(),
+        SolanaSentOutcome::Submitted
+    );
+    // A finalized receipt decides: a transaction that failed on chain is not
+    // a send, though the RPC accepted it.
+    std::fs::write(
+        sent.dir.join("receipt.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "outcome": "failed",
+            "signature": expected_signature,
+            "err": {"InstructionError": [0, {"Custom": 1}]},
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        engine.sent_outcome("wallet", &staged.id).await.unwrap(),
+        SolanaSentOutcome::FailedOnChain { error } if error.contains("InstructionError")
+    ));
+}
+
+// ------------------------------------------------------------------
+// Signing idempotency: a recorded signature is the approval's single use.
+// ------------------------------------------------------------------
+
+/// Bloom confirms a Solana transfer itself once the owner approves, and an
+/// agent may write `confirm` again meanwhile, so two confirms can reach
+/// `sign` for one entry. The second must hand back the signature the first
+/// recorded instead of asking the Broker to sign again: that request would
+/// be refused as a replay of a used approval, and the caller would believe
+/// nothing was signed while signed bytes sat ready to broadcast.
+#[tokio::test]
+async fn a_recorded_signature_is_returned_without_a_second_broker_request() {
+    let endpoint = spawn_node().await;
+    let dir = tempfile::tempdir().unwrap();
+    let outbox = SolanaOutbox::new(dir.path().join("outbox")).unwrap();
+    let broker = Arc::new(BrokerFixture::new());
+    let signer =
+        SolanaTransferSigner::from_catalog(MachineBrokerClient::new(broker.clone()), &catalog())
+            .unwrap();
+    let engine =
+        SolanaTransferEngine::new(outbox.clone(), client(&endpoint), signer, "solana-devnet");
+    let fee_payer = broker.child_pubkey();
+    let destination = [0xbb; 32];
+    let staged = engine
+        .stage(
+            "wallet",
+            &fee_payer,
+            Default::default(),
+            &destination,
+            1_000_000,
+            1_000,
+        )
+        .await
+        .unwrap();
+    let bloom_solana_tx::signing::SolanaSignOutcome::ApprovalRequired {
+        approval_id,
+        ceremony_expires_at_ms,
+        ..
+    } = engine
+        .sign("wallet", &staged.id, &fee_payer, None, None, 1_100)
+        .await
+        .unwrap()
+    else {
+        panic!("the first confirm prepares the ceremony");
+    };
+    // The approval, and so the owner's ceremony, outlives the blockhash
+    // window at real block times: 90 s, not the minute that cut still
+    // signable transfers short.
+    assert_eq!(ceremony_expires_at_ms, 1_100 + 90_000);
+    let first = engine
+        .sign(
+            "wallet",
+            &staged.id,
+            &fee_payer,
+            None,
+            Some(approval_id.clone()),
+            1_200,
+        )
+        .await
+        .unwrap();
+    let bloom_solana_tx::signing::SolanaSignOutcome::Signed { signature: first } = first else {
+        panic!("an active approval signs");
+    };
+    assert_eq!(broker.signs.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // The repeat, with or without the approval id, returns the same
+    // signature and leaves the Broker alone.
+    for approval in [Some(approval_id), None] {
+        let again = engine
+            .sign("wallet", &staged.id, &fee_payer, None, approval, 1_300)
+            .await
+            .unwrap();
+        let bloom_solana_tx::signing::SolanaSignOutcome::Signed { signature: again } = again else {
+            panic!("a signed entry stays signed");
+        };
+        assert_eq!(again, first);
+    }
+    assert_eq!(
+        broker.signs.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "a recorded signature must not cost a second signing request"
+    );
+
+    // The entry is still pending and broadcasts exactly those bytes once.
+    let signature = engine.broadcast("wallet", &staged.id, 1_400).await.unwrap();
+    assert_eq!(signature, bs58::encode(first).into_string());
+    assert!(
+        outbox
+            .read_in_state(
+                "wallet",
+                "solana-devnet",
+                &staged.id,
+                SolanaOutboxState::Sent
+            )
+            .is_ok()
     );
 }
 
@@ -925,6 +1059,31 @@ async fn ambiguous_broadcast_failure_is_durable_and_not_retried() {
         expected_signature
     );
 
+    // The failure is recorded beside the `sent/` entry: the request was
+    // made, so whether it was submitted is unknown, and the entry is not
+    // reported as submitted.
+    assert!(
+        !entry
+            .dir
+            .join(bloom_solana_tx::outbox::SUBMISSION_FILE)
+            .exists()
+    );
+    let recorded: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(
+            entry
+                .dir
+                .join(bloom_solana_tx::outbox::BROADCAST_ERROR_FILE),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(recorded["submitted"], "unknown");
+    assert_eq!(recorded["signature"], expected_signature);
+    assert!(matches!(
+        engine.sent_outcome("wallet", &staged.id).await.unwrap(),
+        SolanaSentOutcome::Unknown { error: Some(_) }
+    ));
+
     // Neither retry nor cancellation may create a second economic effect.
     assert!(engine.broadcast("wallet", &staged.id, 1_400).await.is_err());
     assert!(engine.cancel("wallet", &staged.id).await.is_err());
@@ -1173,6 +1332,42 @@ async fn failed_signature_verifying_simulation_is_persisted_and_blocks_broadcast
     assert_eq!(artifact["success"], false);
     assert_eq!(artifact["units_consumed"], 321);
     assert!(artifact.get("signature").is_none());
+    // In `sent/`, but recorded as never submitted: a later confirm must not
+    // report it as sent.
+    assert!(
+        !sent
+            .dir
+            .join(bloom_solana_tx::outbox::SUBMISSION_FILE)
+            .exists()
+    );
+    let recorded: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(sent.dir.join(bloom_solana_tx::outbox::BROADCAST_ERROR_FILE)).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(recorded["submitted"], false);
+    assert!(
+        recorded["error"]
+            .as_str()
+            .unwrap()
+            .contains("simulation failed"),
+        "{recorded}"
+    );
+    assert!(matches!(
+        engine.sent_outcome("wallet", &staged.id).await.unwrap(),
+        SolanaSentOutcome::NotSubmitted { error, valid_until_block_height }
+            if error.contains("simulation failed")
+                && valid_until_block_height == staged.last_valid_block_height
+    ));
+    // The signed bytes reached the RPC for simulation, so the record must
+    // not invite a replacement while the transaction can still land.
+    let next = recorded["next"].as_str().unwrap();
+    assert!(
+        next.contains(&format!(
+            "valid until block height {}",
+            staged.last_valid_block_height
+        )) && next.contains("Do not stage it again"),
+        "{next}"
+    );
 
     let requests = requests.lock().unwrap();
     let simulation = requests

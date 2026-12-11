@@ -95,6 +95,64 @@ blockheight, and live cluster genesis; runs signature-verifying simulation over
 the exact transaction bytes; and requires `sendTransaction` to return the
 same signature before advancing durable state.
 
+## Approval completion is Machine's job, not the agent's
+
+The approval binds the exact message bytes, blockhash included. Two clocks
+bound it: the ceremony stays open for the approval TTL (`SIGN_TTL_MS`, 90 s),
+while the blockhash it binds is valid for about 150 blocks, roughly a minute
+on mainnet-beta and about 40 s on devnet. The shorter one wins, so everything
+between the owner's approval and `sendTransaction` competes with the blockhash
+window. An agent that has to notice the approval and write `confirm` again
+routinely loses that race, and the owner is asked to approve the same transfer
+twice (#259 records the mainnet evidence).
+
+Machine therefore finishes the confirm itself. When a `confirm` prepares a
+ceremony, the wallets handler writes the public `approval_challenge.json`
+(with `sends_on_approval: true`) and starts a completer for that approval id.
+The completer polls the Broker's approval status every 500 ms until the
+ceremony or the blockhash window closes, the approval reaches a terminal
+state, the entry leaves `pending/`, or a later confirm replaced the ceremony
+it watches. The moment the Broker reports the approval active it runs the
+same sign-and-broadcast path a repeated `confirm` would, so no signing or
+broadcast rule is bypassed; it only removes the agent's round trip. On a
+refusal it records `last_error.json` beside the entry, because it has no
+caller to report to. It writes that `confirm` through the router (`Vfs`),
+which hands every mounted handler a non-owning `WeakVfs` when it is built, so
+Bloom's own confirm is journalled as a Machine effect and refused while the
+journal is unavailable, exactly like an agent's.
+
+Two properties make the repeated `confirm` harmless while a completer runs:
+`SolanaTransferEngine::sign` holds the entry's operation lock, and it returns
+an already recorded signature instead of asking the Broker to sign a second
+time (which the Broker would refuse as a replay of a used approval). A
+confirm that arrives after the entry has been sent asked for what already
+happened, so it gets that send's answer; `cancel` of a sent entry is refused
+with where the entry now is.
+
+`sent/` alone does not mean sent: `broadcast` moves the entry there before
+simulating it, so a failed simulation or a failed `sendTransaction` leaves it
+there too. The engine therefore records how each broadcast ended beside the
+entry: `submitted.json` once the RPC accepted the transaction, or
+`broadcast_error.json` with `submitted: false` (stopped before
+`sendTransaction`) or `submitted: "unknown"` (the request was made; only
+reconciliation by signature can settle it). A late confirm waits on the
+entry's operation lock for any broadcast still running, then succeeds only on
+`submitted.json` or a receipt, and otherwise fails with the recorded reason.
+An IPC confirm that was waiting on the approval applies the same test before
+reporting success. A repeated confirm while the owner has not yet approved
+is answered as still awaiting approval: Broker refuses to sign under an
+inactive approval, and the handler checks the approval's status before
+treating that refusal as a failure.
+
+The completer is in-memory state. A Machine restart ends every watch, and no
+watcher is started for entries already in `pending/`: an entry whose ceremony
+is still open is finished by the next `confirm`, and one whose ceremony has
+expired is swept and must be staged again, exactly as before the completer.
+
+This does not lengthen the window itself. A multi-minute ceremony still needs
+the approval decoupled from the blockhash (durable nonces or a normalized
+binding), which is tracked in #259 and pm#58.
+
 ## Provenance and operator configuration
 
 The provenance catalog gains a `solana.transfer.confirm` entry
