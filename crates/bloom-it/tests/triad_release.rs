@@ -3469,8 +3469,9 @@ linux_checkout_relogin_required
     }
 }
 
+// The `checkout_macos_` tests run on Linux: CI skips names that start `macos_`.
 #[test]
-fn macos_legacy_checkout_identity_is_persisted_before_reloading() {
+fn checkout_macos_legacy_checkout_identity_is_persisted_before_reloading() {
     let source = fs::read_to_string(release_script("install-macos.sh")).unwrap();
     let start = source.find("persist_legacy_log_identity() {").unwrap();
     let end = source.find("\nallocate_accounts() {").unwrap();
@@ -5798,7 +5799,7 @@ fn linux_legacy_interrupted_upgrade_recovers_without_operator_intervention() {
     );
 }
 #[test]
-fn macos_conformance_installs_checkout_browser_in_every_job() {
+fn checkout_macos_conformance_installs_checkout_browser_in_every_job() {
     for name in [
         "macos-unix-conformance.yml",
         "macos-two-login-conformance.yml",
@@ -5815,7 +5816,7 @@ fn macos_conformance_installs_checkout_browser_in_every_job() {
 }
 
 #[test]
-fn macos_rollback_restores_or_removes_checkout_plist() {
+fn checkout_macos_rollback_restores_or_removes_checkout_plist() {
     let source = fs::read_to_string(release_script("install-macos.sh")).unwrap();
     let start = source.find("restore_macos_upgrade_state() {").unwrap();
     let end = start + source[start..].find("\n}\n").unwrap() + 3;
