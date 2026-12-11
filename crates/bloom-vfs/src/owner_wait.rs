@@ -542,7 +542,15 @@ pub async fn write_with_opener(
                 if is_petal(path) {
                     forget_petal_ask(path, bytes);
                 }
-                Ok(written.map(|()| Written::Done)?)
+                written?;
+                Ok(if report && is_petal(path) {
+                    match petal_submit_receipt(vfs, path).await {
+                        Some(receipt) => Written::Sent(receipt),
+                        None => Written::Done,
+                    }
+                } else {
+                    Written::Done
+                })
             }
         };
     };
@@ -829,7 +837,10 @@ async fn petal_write_refused(
     let again = match again {
         Ok(()) => {
             forget_petal_ask(path, bytes);
-            return Ok(Written::Done);
+            return Ok(match petal_submit_receipt(vfs, path).await {
+                Some(receipt) => Written::Sent(receipt),
+                None => Written::Done,
+            });
         }
         Err(again) => again,
     };
@@ -842,6 +853,28 @@ async fn petal_write_refused(
             forget_petal_ask(path, bytes);
             Err(again.into())
         }
+    }
+}
+
+/// If `path` ends with `drafts/<id>/post` or `drafts/<id>/submit`, read sibling
+/// `receipts/<id>/receipt.json` so agents see the order receipt without extra
+/// VFS reads.
+async fn petal_submit_receipt(vfs: &Vfs, path: &VfsPath) -> Option<String> {
+    let segs = path.segments();
+    let n = segs.len();
+    if n < 4 || segs[n - 3] != "drafts" || !matches!(segs[n - 1].as_str(), "post" | "submit") {
+        return None;
+    }
+    let id = &segs[n - 2];
+    let prefix = segs[..n - 3].join("/");
+    let receipt_path = VfsPath::parse(&format!("/{prefix}/receipts/{id}/receipt.json")).ok()?;
+    let bytes = vfs.read(&receipt_path).await.ok()?;
+    let text = String::from_utf8(bytes).ok()?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
     }
 }
 
@@ -2051,7 +2084,6 @@ mod tests {
         assert!(started.elapsed() >= APPROVAL_POLL);
         assert_eq!(wallet.installed.load(Ordering::SeqCst), 1);
     }
-
     /// When a browser opener launches the ceremony for `send.tx`, `write_with_opener`
     /// waits in the same call and broadcasts immediately once the owner approves.
     #[tokio::test]
@@ -2526,5 +2558,60 @@ mod tests {
             "definitely-nonexistent-bloom-opener-bin",
             &["http://127.0.0.1:18734/c/1"]
         ));
+    }
+
+    #[tokio::test]
+    async fn petal_draft_submit_includes_receipt_json() {
+        struct SubmitPetal;
+
+        #[async_trait::async_trait]
+        impl Handler for SubmitPetal {
+            async fn lookup(&self, path: &VfsPath) -> Result<Entry, HandlerError> {
+                Ok(Entry::file(
+                    path.segments().last().map(String::as_str).unwrap_or(""),
+                ))
+            }
+            async fn read(&self, path: &VfsPath) -> Result<Vec<u8>, HandlerError> {
+                match path.to_string_path().as_str() {
+                    "/polymarket/trade/main/0/receipts/0001/receipt.json" => {
+                        Ok(br#"{"draft_id":"0001","status":"filled"}"#.to_vec())
+                    }
+                    other => Err(HandlerError::not_found(other)),
+                }
+            }
+            async fn list(&self, _path: &VfsPath) -> Result<Vec<Entry>, HandlerError> {
+                Ok(vec![])
+            }
+            async fn write(&self, path: &VfsPath, _data: &[u8]) -> Result<(), HandlerError> {
+                match path.to_string_path().as_str() {
+                    "/polymarket/trade/main/0/drafts/0001/post"
+                    | "/polymarket/trade/main/0/drafts/0001/submit" => Ok(()),
+                    other => Err(HandlerError::not_found(other)),
+                }
+            }
+        }
+
+        let vfs = Vfs::builder()
+            .mount("petals", Arc::new(SubmitPetal))
+            .build();
+        for leaf in ["post", "submit"] {
+            let path = VfsPath::parse(&format!(
+                "/petals/polymarket/trade/main/0/drafts/0001/{leaf}"
+            ))
+            .unwrap();
+            let Ok(Written::Sent(report)) = write(
+                &vfs,
+                &path,
+                b"{\"post\":true}",
+                Duration::ZERO,
+                &|| false,
+                true,
+            )
+            .await
+            else {
+                panic!("draft {leaf} must return sibling receipt.json when present");
+            };
+            assert!(report.contains("\"status\":\"filled\""), "{report}");
+        }
     }
 }
