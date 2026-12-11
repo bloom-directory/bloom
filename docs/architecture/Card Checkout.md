@@ -259,8 +259,7 @@ The operation store is written before every irreversible step:
   failure so its service manager can restart it. New handoffs and shopping
   actions are refused while that restart is pending. A fresh process clears
   stale browser-pause flags without erasing
-  uncertain outcomes. Confirmed pre-release failures and cancellations can retry
-  browser cleanup through `cancel`; approved or submitted checkouts cannot.
+  uncertain outcomes.
 - Form errors, timeout and closing the private view do not establish that no
   charge occurred. The UI asks the person to check the merchant and bank before
   another attempt; it never promises that nothing was charged.

@@ -157,7 +157,7 @@ bank charge.
 | `restart_cancelling` | Checkout restarted and is reconciling the old approval with Broker. Wait for a definite result; do not request another payment. Checkout remains unavailable while Broker cannot confirm the outcome. |
 | `filled`, `submitted` | Payment details were filled or a submission was attempted; neither proves payment. Bloom refuses another checkout at that shop. |
 | `needs_input` | The page wants more input; payment may already be submitted. The person finishes in the private view. Optional wallet signup can add fields: complete or decline it there. |
-| `partially_filled`, `disclosure_unknown`, `uncertain` | Unknown whether money moved. Bloom refuses another checkout at that shop. A take-over with `"resolves": "<id>"` lets the person inspect it; Done alone does not clear uncertainty or permit a duplicate attempt. |
+| `partially_filled`, `disclosure_unknown`, `uncertain` | Unknown whether money moved; a decline shown by the merchant also ends here. Bloom refuses another checkout at that shop. A take-over with `"resolves": "<id>"` lets the person inspect it; Done alone does not clear uncertainty or permit a duplicate attempt. |
 | `manual_required`, `human_control` | The person must continue in the private view. |
 | `failed_before_release`, `cancelled`, `expired`, `resolved` | The request has ended. Check its history before deciding what to do next. |
 
@@ -165,9 +165,8 @@ bank charge.
 text. Tell the person what it says. It is not proof: follow `state`.
 
 `paused` is a separate status field: Checkout could not hand the browser back.
-Check status before anything else; for a request that never released a card,
-write its `cancel` again to retry cleanup. A restart clears `paused`, not an
-uncertain result.
+Checkout then restarts itself. Read status once it answers again. The restart
+clears `paused`, not an uncertain result.
 
 Never buy again after a timeout, form error or closed view. Read
 `checkout/history.json` (latest 50 requests, with shop, total and status)

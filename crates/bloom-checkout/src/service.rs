@@ -127,7 +127,7 @@ impl Store {
         // converted them to not_submitted; neither state proves no charge.
         // The person may have paid in the private view even when no saved
         // card was released. Restarting cannot turn that into proof of no charge.
-        conn.execute("UPDATE operations SET state='uncertain',status=json_set(status,'$.state','uncertain','$.ceremony_url',NULL) WHERE state IN ('submitted','needs_input','not_submitted','manual_required','human_control')",[])?;
+        conn.execute("UPDATE operations SET state='uncertain',status=json_set(status,'$.state','uncertain','$.ceremony_url',NULL) WHERE state IN ('submitted','needs_input','not_submitted','declined','manual_required','human_control')",[])?;
         conn.execute("UPDATE operations SET state='disclosure_unknown',status=json_set(status,'$.state','disclosure_unknown','$.ceremony_url',NULL) WHERE state IN ('release_started','filled','partially_filled')",[])?;
         // A URL is not published until awaiting_approval is committed. No
         // earlier request can have reached the person for approval.
@@ -208,15 +208,12 @@ impl Store {
     }
     /// The shop and, when Bloom read one, the total the human approved.
     fn unresolved(&self, shop: &str) -> Result<Option<String>> {
-        self.unresolved_except(shop, "")
-    }
-    fn unresolved_except(&self, shop: &str, except: &str) -> Result<Option<String>> {
         let conn = self.0.lock();
         match conn.query_row(
-            "SELECT id FROM operations WHERE shop=?1 AND id!=?2 AND kind IN ('card','site') AND state IN \
-             ('submitted','needs_input','uncertain','declined','disclosure_unknown','partially_filled','filled','release_started','restart_cancelling') \
+            "SELECT id FROM operations WHERE shop=?1 AND kind IN ('card','site') AND state IN \
+             ('submitted','needs_input','uncertain','disclosure_unknown','partially_filled','filled','release_started','restart_cancelling') \
              LIMIT 1",
-            [shop, except],
+            [shop],
             |row| row.get(0),
         ) {
             Ok(id) => Ok(Some(id)),
@@ -552,9 +549,6 @@ impl CheckoutService {
                     .filter(|status| status.operation_id.as_str() == id)
                     .map(|status| status.state)
                 {
-                    Some(CardOperationState::Succeeded) if kind == "card" => {
-                        Some("disclosure_unknown")
-                    }
                     // A fill released before the restart was never written.
                     Some(CardOperationState::Succeeded)
                         if matches!(kind.as_str(), "traveler" | "record") =>
@@ -951,23 +945,6 @@ impl CheckoutService {
                     bail!("Checkout not active");
                 }
                 let status = self.store.get(&operation_id)?;
-                if matches!(
-                    status.state.as_str(),
-                    "cancelled" | "failed_before_release" | "expired"
-                ) && private
-                    .as_ref()
-                    .is_some_and(|p| !p.approved && !p.submitted)
-                {
-                    if let Err(error) = self.return_unreleased().await {
-                        self.mark_paused(&operation_id);
-                        return Err(error);
-                    }
-                    let mut status = status;
-                    status.paused = false;
-                    self.store.update(&status)?;
-                    *private = None;
-                    return Ok(serde_json::to_value(status)?);
-                }
                 if status.state != "awaiting_approval" {
                     bail!("Release may have started; inspect the private view instead");
                 }
@@ -1259,7 +1236,7 @@ pub enum ViewAction {
 /// a recorded result stays; anything else is uncertain until checked.
 fn closing_state(current: &str) -> &str {
     match current {
-        "paid" | "booked" | "declined" | "resolved" | "cancelled" => current,
+        "paid" | "booked" | "resolved" | "cancelled" => current,
         _ => "uncertain",
     }
 }
@@ -1550,7 +1527,6 @@ impl CheckoutService {
                     status.state.as_str(),
                     "submitted"
                         | "needs_input"
-                        | "declined"
                         | "manual_required"
                         | "uncertain"
                         | "partially_filled"
@@ -1645,10 +1621,7 @@ impl CheckoutService {
                 // or the person pressed pay. "needs_input" alone may mean the
                 // pay button was never pressed.
                 let completed_allowed = status.state == "submitted"
-                    || (matches!(
-                        status.state.as_str(),
-                        "needs_input" | "uncertain" | "declined"
-                    ) && submitted);
+                    || (matches!(status.state.as_str(), "needs_input" | "uncertain") && submitted);
                 let outcome = observed
                     .iter()
                     .find_map(|(is_top, outcome)| {
@@ -1728,7 +1701,7 @@ impl CheckoutService {
                             .is_some_and(|s| s.operation == id)
                             && matches!(
                                 status.state.as_str(),
-                                "submitted" | "needs_input" | "uncertain" | "declined"
+                                "submitted" | "needs_input" | "uncertain"
                             );
                         status.state = state.into();
                         status.outcome = serde_json::from_value(recorded).ok();
@@ -2506,59 +2479,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancelled_checkout_can_retry_cleanup_without_releasing_a_card() {
-        for state in ["cancelled", "failed_before_release", "expired"] {
-            let (service, id, _, server) =
-                watched_checkout("<h1>Checkout</h1>", state, false, false).await;
-            // A final state alone is insufficient: approved private access
-            // must never be discarded through the pre-release cancel path.
-            assert!(
-                service
-                    .request(Request::Cancel {
-                        operation_id: id.clone()
-                    })
-                    .await
-                    .is_err()
-            );
-            service.private.lock().await.as_mut().unwrap().approved = false;
-            service.mark_paused(&id);
-            // The person's sign-in survives: nothing was released.
-            let tab = service.private.lock().await.as_ref().unwrap().tab.clone();
-            let url = tab_url(&tab).await.unwrap();
-            tab.cdp
-                .evaluate(
-                    &tab.session,
-                    "document.cookie='signed=in; max-age=999'".into(),
-                )
-                .await
-                .unwrap();
-            let result = service
-                .request(Request::Cancel {
-                    operation_id: id.clone(),
-                })
-                .await
-                .unwrap();
-            assert_eq!(result["state"], state);
-            assert!(!serde_json::from_value::<Status>(result).unwrap().paused);
-            assert!(service.private.lock().await.is_none());
-            service
-                .request(Request::Browse {
-                    request: BrowseRequest::Open { url },
-                })
-                .await
-                .unwrap();
-            let tab = service.browser.handoff().await.unwrap();
-            let cookie = tab
-                .cdp
-                .evaluate(&tab.session, "document.cookie".into())
-                .await
-                .unwrap();
-            assert_eq!(cookie, "signed=in", "{state}");
-            server.abort();
-        }
-    }
-
-    #[tokio::test]
     async fn payment_phrase_counts_only_after_a_recorded_submission() {
         let page = "<h1>Thank you for your order</h1>";
         let (service, id, _, server) = watched_checkout(page, "needs_input", false, false).await;
@@ -2899,7 +2819,7 @@ mod tests {
 
     #[test]
     fn closing_without_a_result_is_uncertain_but_keeps_recorded_ones() {
-        for kept in ["paid", "booked", "declined", "resolved"] {
+        for kept in ["paid", "booked", "resolved"] {
             assert_eq!(closing_state(kept), kept);
         }
         for open in ["submitted", "needs_input", "manual_required", "filled"] {
@@ -3379,7 +3299,9 @@ mod tests {
         .unwrap();
         let store = Store::open(&path).unwrap();
         assert_eq!(store.get(&ids[0]).unwrap().state, "failed_before_release");
-        assert_eq!(store.get(&ids[1]).unwrap().state, "disclosure_unknown");
+        // Approved, but never consumed: the card was sealed to a key this
+        // restart destroyed, so nothing was decrypted or typed.
+        assert_eq!(store.get(&ids[1]).unwrap().state, "failed_before_release");
         assert_eq!(store.get(&ids[2]).unwrap().state, "failed_before_release");
         peer.abort();
     }

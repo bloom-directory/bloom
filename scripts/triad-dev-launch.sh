@@ -105,7 +105,7 @@ ceremony_port="$(parse_port '--ceremony-port (or BLOOM_TRIAD_DEV_CEREMONY_PORT)'
 # Checkout starts by default whenever a Chromium is installed. It builds from
 # this checkout, picks a free view port, and on Linux uses Xvfb when present;
 # its display stays in Checkout's own namespace. --no-checkout opts out.
-if [ -z "$checkout_bin" ] && [ "$no_checkout" -eq 0 ] && [ -z "$checkout_chromium$checkout_view_port$checkout_xvfb" ]; then
+if [ -z "$checkout_bin" ] && [ "$no_checkout" -eq 0 ] && [ -z "$checkout_chromium$checkout_xvfb" ]; then
   checkout_chromium="$(command -v chromium chromium-browser google-chrome-stable google-chrome | head -n 1 || true)"
   if [ -n "$checkout_chromium" ]; then
     checkout_bin="${BLOOM_INTEGRATION_CHECKOUT_BIN:-${repo_root}/target/debug/bloom-checkout}"
@@ -288,7 +288,12 @@ if [ -z "${BLOOM_INTEGRATION_MACHINE_BIN:-}" ]; then
   (cd "$repo_root" && cargo build -p bloom --no-default-features --features mount,triad-dev-harness)
 fi
 if [ "$checkout_build" -eq 1 ]; then
-  (cd "$repo_root" && cargo build -p bloom-checkout)
+  # Only the harness build accepts --fixture-allow-insecure-tls.
+  if [ "$checkout_fixture_tls" -eq 1 ]; then
+    (cd "$repo_root" && cargo build -p bloom-checkout --features triad-dev-harness)
+  else
+    (cd "$repo_root" && cargo build -p bloom-checkout)
+  fi
 fi
 
 if [ -z "${BLOOM_INTEGRATION_BROKER_BIN:-}" ]; then
@@ -718,7 +723,7 @@ if [ -n "$checkout_bin" ]; then
     --state "${developer_root}/state/checkout/operations.sqlite3" \
     --socket "$checkout_socket" --broker-socket "$checkout_intake_socket" \
     --broker-uid "$(id -u)" --machine-uid "$(id -u)" \
-    --view-port "$checkout_view_port" "${checkout_extra[@]}" > "${log_dir}/checkout.log" 2>&1 &
+    --view-port "$checkout_view_port" ${checkout_extra[@]+"${checkout_extra[@]}"} > "${log_dir}/checkout.log" 2>&1 &
   checkout_pid=$!
   wait_for_socket "$checkout_socket" "$checkout_pid" checkout
 fi
@@ -860,6 +865,9 @@ else
 fi
 # Stop the whole Triad when any child service exits, so a supervisor such as
 # a systemd user unit can restart it.
-# shellcheck disable=SC2086 # checkout_pid is empty without Checkout.
-wait -n "$session_pid" "$machine_pid" $checkout_pid || true
+# bash 3.2 (macOS) has no `wait -n`. checkout_pid is empty without Checkout.
+while kill -0 "$session_pid" 2>/dev/null && kill -0 "$machine_pid" 2>/dev/null &&
+  { [ -z "$checkout_pid" ] || kill -0 "$checkout_pid" 2>/dev/null; }; do
+  sleep 1
+done
 die "a Triad service exited"
