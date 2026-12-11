@@ -9,8 +9,6 @@ description = "Layered RPC engine (retry + fallback + throttle) for bloom"
 bloom-proto.workspace = true
 bloom-rpc-common.workspace = true
 futures.workspace = true
-parking_lot.workspace = true
-serde.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
@@ -20,6 +18,7 @@ tower = "0.5"
 serde_json.workspace = true
 
 [dev-dependencies]
+parking_lot.workspace = true
 tracing-subscriber.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 serde_json.workspace = true
