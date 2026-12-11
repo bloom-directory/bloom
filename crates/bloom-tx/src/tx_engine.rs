@@ -2602,29 +2602,22 @@ impl TxEngine {
                 // continue cleaning up remaining entries even if one cancel fails, and
                 // still return the original refusal.
                 for target in &targets {
-                    match self
+                    let cancel_err = match self
                         .outbox_cancel(wallet, &target.chain_name, &target.id)
                         .await
                     {
-                        Ok(Ok(())) | Ok(Err(OutboxError::PossiblySigned { .. })) => {}
-                        Ok(Err(error)) => {
-                            tracing::warn!(
-                                wallet = %wallet,
-                                chain = %target.chain_name,
-                                id = %target.id,
-                                error = %error,
-                                "failed to cancel batch entry after approval denial"
-                            );
-                        }
-                        Err(error) => {
-                            tracing::warn!(
-                                wallet = %wallet,
-                                chain = %target.chain_name,
-                                id = %target.id,
-                                error = %error,
-                                "failed to cancel batch entry after approval denial"
-                            );
-                        }
+                        Ok(Ok(())) | Ok(Err(OutboxError::PossiblySigned { .. })) => None,
+                        Ok(Err(error)) => Some(error.to_string()),
+                        Err(error) => Some(error.to_string()),
+                    };
+                    if let Some(error) = cancel_err {
+                        tracing::warn!(
+                            wallet = %wallet,
+                            chain = %target.chain_name,
+                            id = %target.id,
+                            error = %error,
+                            "failed to cancel batch entry after approval denial"
+                        );
                     }
                 }
                 return Err(e);

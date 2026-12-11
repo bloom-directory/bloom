@@ -2990,9 +2990,7 @@ fn reconcile_approval_challenge(
         (None, None) => "write retry_body to retry_path".into(),
     };
     let direct = petal.is_none() && command.is_none();
-    let is_solana = challenge["retry_path"]
-        .as_str()
-        .is_some_and(|p| p.contains("/chains/solana"));
+    let is_solana = challenge["schema"].as_str() == Some("bloom.solana-approval-challenge/1");
     let (state, mut next) = match live {
         Some(status) => approval_next_step(status.state, &retry, direct, is_solana),
         None => (
@@ -3493,6 +3491,20 @@ mod tests {
             challenge["ceremony_url"],
             "https://example.relay.bloom.directory/ceremony/#cap=old"
         );
+
+        // Solana detection uses the challenge schema, not the chain name, so a
+        // custom-named Solana chain does not claim that confirm discards it.
+        let mut solana_custom = serde_json::json!({
+            "schema": "bloom.solana-approval-challenge/1",
+            "retry_path": "wallets/main/0/chains/sol-custom/outbox/pending/tx-1/confirm",
+        });
+        reconcile_approval_challenge(
+            &mut solana_custom,
+            Some(&status(ApprovalLifecycleState::Cancelled, None, None)),
+        );
+        assert_eq!(solana_custom["state"], "cancelled");
+        let next = solana_custom["next"].as_str().unwrap();
+        assert!(!next.contains("discard"), "{next}");
     }
 
     #[test]

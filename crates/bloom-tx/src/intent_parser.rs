@@ -335,7 +335,10 @@ pub fn parse(input: &str) -> Result<RawIntent, ParseError> {
     // JSON syntax error that should be reported by serde_json below.
     let non_empty: Vec<&str> = s.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
     let opens = |line: &&str| line.starts_with("send ") || line.starts_with('{');
-    let one_object = (s.starts_with('{') && s.ends_with('}'))
+    let mut stream = serde_json::Deserializer::from_str(s).into_iter::<serde::de::IgnoredAny>();
+    let first_ended_early =
+        matches!(stream.next(), Some(Ok(_))) && !s[stream.byte_offset()..].trim().is_empty();
+    let one_object = (!first_ended_early && s.starts_with('{') && s.ends_with('}'))
         || serde_json::from_str::<serde::de::IgnoredAny>(s).is_ok();
     if !one_object
         && non_empty.len() > 1
@@ -954,6 +957,15 @@ usd_value_hint = "42.5""#,
                 "{err}"
             );
         }
+        // A comment line between two JSON bodies also names that line instead
+        // of failing inside serde_json with `trailing characters`.
+        let between = format!("{json}\n# note\n{json}");
+        let err = parse(&between).unwrap_err();
+        assert!(matches!(err, ParseError::Invalid(_)), "{err}");
+        assert!(
+            err.to_string().contains("line 2 is not a transaction body"),
+            "{err}"
+        );
         // One pretty-printed object is a single body.
         assert!(parse("{\n  \"kind\": \"send\",\n  \"to\": \"0x1111111111111111111111111111111111111111\",\n  \"token\": \"USDC\",\n  \"amount\": \"1\"\n}").is_ok());
     }
