@@ -27,13 +27,16 @@ use bloom_broker_api::{AccountLifecycleState, DerivationProfile, DerivedAccountP
 /// projected an address for it; there is no family-less `address`.
 /// `public_key` presents the display key independently: the EVM key when the
 /// account has one, otherwise its Solana key.
-pub const ACCOUNT_KEY_FILES: [&str; 7] = [
+pub const ACCOUNT_KEY_FILES: [&str; 10] = [
     "address.evm",
     "address.evm.qr.png",
     "address.evm.qr.svg",
     "address.sol",
     "address.sol.qr.png",
     "address.sol.qr.svg",
+    "address.btc",
+    "address.btc.qr.png",
+    "address.btc.qr.svg",
     "public_key",
 ];
 
@@ -125,6 +128,7 @@ const SEND_TX: &str = "send.tx";
 const OUTBOX_README: &str = "README.md";
 const EVM_OUTBOX_README: &str = include_str!("../../docs/outbox-evm.md");
 const SOLANA_OUTBOX_README: &str = include_str!("../../docs/outbox-solana.md");
+const BITCOIN_OUTBOX_README: &str = include_str!("../../docs/outbox-bitcoin.md");
 
 fn outbox_readme_entry(text: &str) -> Entry {
     Entry::file(OUTBOX_README).with_size(text.len() as u64)
@@ -144,6 +148,7 @@ pub(super) struct AccountView {
     number: u32,
     evm: Option<FamilyKey>,
     solana: Option<FamilyKey>,
+    bitcoin: Option<FamilyKey>,
     freshness: bloom_machine_client::ProjectionFreshness,
 }
 
@@ -161,6 +166,9 @@ pub fn derivation_path_number(profile: DerivationProfile, path: &str) -> Option<
         DerivationProfile::Bip44EvmSecp256k1V1 => path.strip_prefix("m/44'/60'/0'/0/")?,
         DerivationProfile::Bip44SolanaSlip10Ed25519V1 => {
             path.strip_prefix("m/44'/501'/")?.strip_suffix("'/0'")?
+        }
+        DerivationProfile::Bip84BitcoinSecp256k1V1 => {
+            path.strip_prefix("m/84'/0'/")?.strip_suffix("'/0/0")?
         }
     };
     parse_account_segment(digits)
@@ -281,6 +289,7 @@ impl WalletsHandler {
                 number: 0,
                 evm,
                 solana,
+                bitcoin: None,
                 freshness: projection.freshness,
             }]);
         }
@@ -311,11 +320,13 @@ impl WalletsHandler {
                 number,
                 evm: None,
                 solana: None,
+                bitcoin: None,
                 freshness: projection.freshness,
             });
             let (slot, family_name) = match account.derivation_profile {
                 DerivationProfile::Bip44EvmSecp256k1V1 => (&mut view.evm, "EVM"),
                 DerivationProfile::Bip44SolanaSlip10Ed25519V1 => (&mut view.solana, "Solana"),
+                DerivationProfile::Bip84BitcoinSecp256k1V1 => (&mut view.bitcoin, "Bitcoin"),
             };
             if slot.is_some() {
                 return Err(integrity(&format!(
@@ -376,6 +387,7 @@ impl WalletsHandler {
             "freshness": view.freshness,
             "evm": family_json(view.evm.as_ref()),
             "solana": family_json(view.solana.as_ref()),
+            "bitcoin": family_json(view.bitcoin.as_ref()),
         }))
         .map_err(err_be)?;
         out.push(b'\n');
@@ -419,6 +431,464 @@ impl WalletsHandler {
             .as_ref()
             .ok_or_else(|| HandlerError::backend("Solana account without a projection entry"))?;
         Ok((family, SolanaAccount::from_projection(derived)?))
+    }
+
+    fn bitcoin_family<'a>(
+        view: &'a AccountView,
+        chain: &str,
+    ) -> Result<&'a FamilyKey, HandlerError> {
+        let family = view.bitcoin.as_ref().ok_or_else(|| {
+            HandlerError::not_found(format!(
+                "account {} has no Bitcoin key; chain '{chain}' cannot be read through it",
+                view.number
+            ))
+        })?;
+        if family.address.is_none() {
+            return Err(HandlerError::not_found(format!(
+                "account {} has no Broker-projected Bitcoin address; chain '{chain}' cannot be read through it",
+                view.number
+            )));
+        }
+        Ok(family)
+    }
+
+    fn bitcoin_latest_target(
+        &self,
+        wallet: &str,
+        family: &FamilyKey,
+        chain: &str,
+    ) -> Result<Option<String>, HandlerError> {
+        let engine = self.bitcoin_engine(chain).ok_or_else(|| {
+            HandlerError::not_found(format!(
+                "chain '{chain}' is configured for reads only; staging is unavailable"
+            ))
+        })?;
+        let entries = engine
+            .outbox()
+            .list_entries(wallet, chain, bloom_bitcoin_tx::BitcoinOutboxState::Pending)
+            .map_err(|e| HandlerError::backend(e.to_string()))?;
+        let pending: Vec<(u128, String)> = entries
+            .into_iter()
+            .filter(|entry| entry.account_key_ref == family.key_ref)
+            .map(|entry| (u128::from(entry.created_at_ms), entry.id))
+            .collect();
+        let mut done: Option<(u128, String)> = None;
+        for state in [
+            bloom_bitcoin_tx::BitcoinOutboxState::Sent,
+            bloom_bitcoin_tx::BitcoinOutboxState::Failed,
+        ] {
+            let state_entries = engine
+                .outbox()
+                .list_entries(wallet, chain, state)
+                .map_err(|e| HandlerError::backend(e.to_string()))?;
+            for entry in state_entries {
+                if entry.account_key_ref != family.key_ref {
+                    continue;
+                }
+                let staged_ms = u128::from(entry.created_at_ms);
+                if done.as_ref().is_none_or(|(ms, _)| staged_ms > *ms) {
+                    done = Some((staged_ms, format!("{}/{}", state.dir_name(), entry.id)));
+                }
+            }
+        }
+        let newest_pending = pending.iter().map(|(ms, _)| *ms).max();
+        Ok(match done {
+            Some((ms, target)) if newest_pending.is_none_or(|pending| ms > pending) => Some(target),
+            _ => newest_pending_target(pending),
+        })
+    }
+
+    async fn lookup_account_bitcoin_chain(
+        &self,
+        wallet: &str,
+        family: &FamilyKey,
+        chain: &str,
+        rest: &[String],
+    ) -> Result<Entry, HandlerError> {
+        match rest {
+            [] => Ok(Entry::dir(chain)),
+            [leaf]
+                if matches!(
+                    leaf.as_str(),
+                    "address" | "balance" | "balance.raw" | "balance.json"
+                ) =>
+            {
+                Ok(Entry::file(leaf))
+            }
+            [dir] if dir == "outbox" => Ok(Entry::dir("outbox")),
+            [dir, leaf] if dir == "outbox" && leaf == OUTBOX_README => {
+                Ok(outbox_readme_entry(BITCOIN_OUTBOX_README))
+            }
+            [dir, leaf] if dir == "outbox" && (leaf == "new.tx" || leaf == SEND_TX) => {
+                Ok(Entry::writable_file(leaf))
+            }
+            [dir, leaf] if dir == "outbox" && leaf == "latest" => {
+                let target = self
+                    .bitcoin_latest_target(wallet, family, chain)?
+                    .ok_or_else(|| HandlerError::not_found("outbox/latest"))?;
+                Ok(Entry::symlink("latest", &target))
+            }
+            [dir, state]
+                if dir == "outbox"
+                    && bloom_bitcoin_tx::BitcoinOutboxState::parse(state).is_some() =>
+            {
+                Ok(Entry::dir(state))
+            }
+            [dir, state, id]
+                if dir == "outbox"
+                    && bloom_bitcoin_tx::BitcoinOutboxState::parse(state).is_some() =>
+            {
+                let engine = self.bitcoin_engine(chain).ok_or_else(|| {
+                    HandlerError::not_found(format!("Bitcoin engine unavailable for '{chain}'"))
+                })?;
+                let st = bloom_bitcoin_tx::BitcoinOutboxState::parse(state).unwrap();
+                let entry = engine
+                    .outbox()
+                    .load(wallet, chain, st, id)
+                    .map_err(|e| HandlerError::not_found(e.to_string()))?;
+                if entry.account_key_ref != family.key_ref {
+                    return Err(HandlerError::not_found(id.clone()));
+                }
+                Ok(Entry::dir(id))
+            }
+            [dir, state, id, leaf]
+                if dir == "outbox"
+                    && bloom_bitcoin_tx::BitcoinOutboxState::parse(state).is_some() =>
+            {
+                let st = bloom_bitcoin_tx::BitcoinOutboxState::parse(state).unwrap();
+                match (st, leaf.as_str()) {
+                    (bloom_bitcoin_tx::BitcoinOutboxState::Pending, "confirm" | "cancel") => {
+                        Ok(Entry::writable_file(leaf))
+                    }
+                    (
+                        _,
+                        "plan.md"
+                        | "status.json"
+                        | "intent.json"
+                        | "tx_hash"
+                        | "receipt.json"
+                        | "unresolved.md"
+                        | "approval_challenge.json",
+                    ) => {
+                        let engine = self.bitcoin_engine(chain).ok_or_else(|| {
+                            HandlerError::not_found(format!(
+                                "Bitcoin engine unavailable for '{chain}'"
+                            ))
+                        })?;
+                        let entry = engine
+                            .outbox()
+                            .load(wallet, chain, st, id)
+                            .map_err(|_| HandlerError::not_found(id.clone()))?;
+                        if entry.account_key_ref != family.key_ref {
+                            return Err(HandlerError::not_found(id.clone()));
+                        }
+                        let path = engine.outbox().entry_dir(wallet, chain, st, id).join(leaf);
+                        if !path.exists() {
+                            return Err(HandlerError::not_found(leaf.clone()));
+                        }
+                        Ok(Entry::file(leaf))
+                    }
+                    _ => Err(HandlerError::not_found(rest.join("/"))),
+                }
+            }
+            _ => Err(HandlerError::not_found(rest.join("/"))),
+        }
+    }
+
+    async fn list_account_bitcoin_chain(
+        &self,
+        wallet: &str,
+        family: &FamilyKey,
+        chain: &str,
+        rest: &[String],
+    ) -> Result<Vec<Entry>, HandlerError> {
+        match rest {
+            [] => Ok(vec![
+                Entry::file("address"),
+                Entry::file("balance"),
+                Entry::file("balance.raw"),
+                Entry::file("balance.json"),
+                Entry::dir("outbox"),
+            ]),
+            [dir] if dir == "outbox" => {
+                let mut entries = vec![
+                    outbox_readme_entry(BITCOIN_OUTBOX_README),
+                    Entry::writable_file("new.tx"),
+                    Entry::writable_file(SEND_TX),
+                    Entry::dir("pending"),
+                    Entry::dir("sent"),
+                    Entry::dir("failed"),
+                ];
+                if let Ok(Some(target)) = self.bitcoin_latest_target(wallet, family, chain) {
+                    entries.push(Entry::symlink("latest", &target));
+                }
+                Ok(entries)
+            }
+            [dir, state]
+                if dir == "outbox"
+                    && bloom_bitcoin_tx::BitcoinOutboxState::parse(state).is_some() =>
+            {
+                let Some(engine) = self.bitcoin_engine(chain) else {
+                    return Ok(Vec::new());
+                };
+                let st = bloom_bitcoin_tx::BitcoinOutboxState::parse(state).unwrap();
+                let entries = engine
+                    .outbox()
+                    .list_entries(wallet, chain, st)
+                    .map_err(|e| HandlerError::backend(e.to_string()))?;
+                Ok(entries
+                    .into_iter()
+                    .filter(|entry| entry.account_key_ref == family.key_ref)
+                    .map(|entry| Entry::dir(&entry.id))
+                    .collect())
+            }
+            [dir, state, id]
+                if dir == "outbox"
+                    && bloom_bitcoin_tx::BitcoinOutboxState::parse(state).is_some() =>
+            {
+                let engine = self.bitcoin_engine(chain).ok_or_else(|| {
+                    HandlerError::not_found(format!("Bitcoin engine unavailable for '{chain}'"))
+                })?;
+                let st = bloom_bitcoin_tx::BitcoinOutboxState::parse(state).unwrap();
+                let entry = engine
+                    .outbox()
+                    .load(wallet, chain, st, id)
+                    .map_err(|_| HandlerError::not_found(id.clone()))?;
+                if entry.account_key_ref != family.key_ref {
+                    return Err(HandlerError::not_found(id.clone()));
+                }
+                let dir_path = engine.outbox().entry_dir(wallet, chain, st, id);
+                let mut entries = Vec::new();
+                for name in [
+                    "plan.md",
+                    "intent.json",
+                    "status.json",
+                    "tx_hash",
+                    "receipt.json",
+                    "unresolved.md",
+                    "approval_challenge.json",
+                ] {
+                    if dir_path.join(name).exists() {
+                        entries.push(Entry::file(name));
+                    }
+                }
+                if st == bloom_bitcoin_tx::BitcoinOutboxState::Pending {
+                    entries.push(Entry::writable_file("confirm"));
+                    entries.push(Entry::writable_file("cancel"));
+                }
+                Ok(entries)
+            }
+            _ => Err(HandlerError::NotADir(rest.join("/"))),
+        }
+    }
+
+    async fn read_account_bitcoin_chain(
+        &self,
+        wallet: &str,
+        family: &FamilyKey,
+        chain: &str,
+        rest: &[String],
+    ) -> Result<Vec<u8>, HandlerError> {
+        let address = family
+            .address
+            .as_deref()
+            .ok_or_else(|| HandlerError::not_found("Bitcoin address unavailable"))?;
+        match rest {
+            [leaf] if leaf == "address" => Ok(format!("{address}\n").into_bytes()),
+            [leaf] if matches!(leaf.as_str(), "balance" | "balance.raw" | "balance.json") => {
+                let engine = self
+                    .bitcoin_engine(chain)
+                    .ok_or_else(|| HandlerError::not_found(format!("chain '{chain}'")))?;
+                let breakdown = engine
+                    .balance_breakdown(wallet, chain, address)
+                    .await
+                    .map_err(HandlerError::backend)?;
+                let total_sats = breakdown
+                    .confirmed_sats
+                    .saturating_add(breakdown.unconfirmed_incoming_sats)
+                    .saturating_add(breakdown.unconfirmed_change_sats);
+                match leaf.as_str() {
+                    "balance" => Ok(
+                        format!("{} BTC\n", bloom_bitcoin_tx::format_btc(total_sats)).into_bytes(),
+                    ),
+                    "balance.raw" => Ok(format!("{total_sats}\n").into_bytes()),
+                    "balance.json" => {
+                        let mut v = serde_json::to_vec_pretty(&breakdown).map_err(err_be)?;
+                        v.push(b'\n');
+                        Ok(v)
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            [dir, leaf] if dir == "outbox" && leaf == OUTBOX_README => {
+                Ok(BITCOIN_OUTBOX_README.as_bytes().to_vec())
+            }
+            [dir, state, id, leaf]
+                if dir == "outbox"
+                    && bloom_bitcoin_tx::BitcoinOutboxState::parse(state).is_some() =>
+            {
+                let engine = self.bitcoin_engine(chain).ok_or_else(|| {
+                    HandlerError::not_found(format!("Bitcoin engine unavailable for '{chain}'"))
+                })?;
+                let st = bloom_bitcoin_tx::BitcoinOutboxState::parse(state).unwrap();
+                let entry = engine
+                    .outbox()
+                    .load(wallet, chain, st, id)
+                    .map_err(|_| HandlerError::not_found(id.clone()))?;
+                if entry.account_key_ref != family.key_ref {
+                    return Err(HandlerError::not_found(id.clone()));
+                }
+                let path = engine.outbox().entry_dir(wallet, chain, st, id).join(leaf);
+                let bytes =
+                    std::fs::read(&path).map_err(|_| HandlerError::not_found(leaf.clone()))?;
+                if leaf == bloom_bitcoin_tx::APPROVAL_CHALLENGE_FILE {
+                    let challenge: serde_json::Value =
+                        serde_json::from_slice(&bytes).map_err(err_be)?;
+                    return self.live_approval_challenge(wallet, challenge).await;
+                }
+                Ok(bytes)
+            }
+            _ => Err(HandlerError::NotAFile(rest.join("/"))),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn confirm_bitcoin_entry(
+        &self,
+        wallet: &str,
+        account: u32,
+        chain: &str,
+        id: &str,
+        entry: &bloom_bitcoin_tx::StagedBitcoinTransfer,
+        engine: &Arc<bloom_bitcoin_tx::BitcoinTransferEngine>,
+    ) -> Result<(), HandlerError> {
+        match engine
+            .confirm(wallet, chain, id)
+            .await
+            .map_err(HandlerError::backend)?
+        {
+            bloom_bitcoin_tx::BitcoinSignOutcome::ApprovalRequired {
+                approval_id,
+                ceremony_url,
+                ceremony_expires_at_ms,
+            } => {
+                let outbox_path = format!("wallets/{wallet}/{account}/chains/{chain}/outbox");
+                let challenge_path = engine
+                    .outbox()
+                    .entry_dir(
+                        wallet,
+                        chain,
+                        bloom_bitcoin_tx::BitcoinOutboxState::Pending,
+                        id,
+                    )
+                    .join(bloom_bitcoin_tx::APPROVAL_CHALLENGE_FILE);
+                let payload = serde_json::json!({
+                    "schema": "bloom.bitcoin-approval-challenge/1",
+                    "action_id": id,
+                    "tx_id": id,
+                    "wallet": wallet,
+                    "chain": chain,
+                    "approval_id": approval_id.as_str(),
+                    "ceremony_url": ceremony_url,
+                    "expiry_ms": ceremony_expires_at_ms,
+                    "destination": entry.to,
+                    "amount_sats": entry.amount_sats,
+                    "fee_sats": entry.fee_sats,
+                    "plan_path": format!("{outbox_path}/pending/{id}/plan.md"),
+                    "retry_path": format!("{outbox_path}/pending/{id}/confirm"),
+                });
+                let bytes = serde_json::to_vec_pretty(&payload).map_err(err_be)?;
+                std::fs::write(&challenge_path, bytes).map_err(err_be)?;
+                Err(approval_pending(&outbox_path, id))
+            }
+            bloom_bitcoin_tx::BitcoinSignOutcome::Signed { .. } => Ok(()),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn write_bitcoin_outbox(
+        &self,
+        wallet: &str,
+        account: u32,
+        chain: &str,
+        family: &FamilyKey,
+        rest: &[String],
+        data: &[u8],
+        engine: &Arc<bloom_bitcoin_tx::BitcoinTransferEngine>,
+    ) -> Result<(), HandlerError> {
+        self.write_permit()?;
+        match rest {
+            [leaf] if leaf == "new.tx" || leaf == SEND_TX => {
+                let intent: bloom_bitcoin_tx::BitcoinTransferIntent = serde_json::from_slice(data)
+                    .map_err(|e| {
+                        HandlerError::invalid(format!("invalid Bitcoin intent JSON: {e}"))
+                    })?;
+                let compressed_pubkey =
+                    bloom_bitcoin_tx::secp256k1_compressed_from_spki(&family.public_key)
+                        .map_err(HandlerError::backend)?;
+                let pin = bloom_bitcoin_tx::BitcoinAccountPin {
+                    wallet: wallet.to_owned(),
+                    chain: chain.to_owned(),
+                    compressed_pubkey,
+                    key_ref: family.key_ref.clone(),
+                };
+                let (staged, _plan_md) = engine
+                    .stage(&pin, &intent)
+                    .await
+                    .map_err(HandlerError::invalid)?;
+                if leaf == SEND_TX {
+                    return self
+                        .confirm_bitcoin_entry(wallet, account, chain, &staged.id, &staged, engine)
+                        .await;
+                }
+                Ok(())
+            }
+            [state, id, leaf] if state == "pending" && (leaf == "confirm" || leaf == "cancel") => {
+                let entry = engine
+                    .outbox()
+                    .load(
+                        wallet,
+                        chain,
+                        bloom_bitcoin_tx::BitcoinOutboxState::Pending,
+                        id,
+                    )
+                    .map_err(|_| HandlerError::not_found(format!("outbox/pending/{id}")))?;
+                if entry.account_key_ref != family.key_ref {
+                    return Err(HandlerError::not_found(format!("outbox/pending/{id}")));
+                }
+                let text = std::str::from_utf8(data)
+                    .map_err(|_| HandlerError::invalid("non-utf8 input"))?
+                    .trim();
+                let lower = text.to_ascii_lowercase();
+                if leaf == "cancel" {
+                    if !matches!(lower.as_str(), "y" | "yes" | "cancel") {
+                        return Err(HandlerError::invalid(
+                            "write 'y' or 'cancel' to discard this transfer",
+                        ));
+                    }
+                    engine
+                        .cancel(wallet, chain, id)
+                        .await
+                        .map_err(HandlerError::backend)?;
+                    return Ok(());
+                }
+                if matches!(lower.as_str(), "cancel" | "n" | "no") {
+                    engine
+                        .cancel(wallet, chain, id)
+                        .await
+                        .map_err(HandlerError::backend)?;
+                    return Ok(());
+                }
+                if !matches!(lower.as_str(), "y" | "yes" | "confirm") {
+                    return Err(HandlerError::invalid(
+                        "write 'y' or 'confirm' to confirm, or 'cancel' to discard",
+                    ));
+                }
+                self.confirm_bitcoin_entry(wallet, account, chain, id, &entry, engine)
+                    .await
+            }
+            _ => Err(HandlerError::PermissionDenied),
+        }
     }
 
     fn evm_address(family: &FamilyKey) -> Result<alloy::primitives::Address, HandlerError> {
@@ -670,7 +1140,14 @@ impl WalletsHandler {
             "address.sol" | "address.sol.qr.png" | "address.sol.qr.svg" => {
                 view.solana.as_ref().filter(|key| key.address.is_some())
             }
-            "public_key" => view.evm.as_ref().or(view.solana.as_ref()),
+            "address.btc" | "address.btc.qr.png" | "address.btc.qr.svg" => {
+                view.bitcoin.as_ref().filter(|key| key.address.is_some())
+            }
+            "public_key" => view
+                .evm
+                .as_ref()
+                .or(view.solana.as_ref())
+                .or(view.bitcoin.as_ref()),
             _ => None,
         }
     }
@@ -692,7 +1169,9 @@ impl WalletsHandler {
                 key.address.clone().ok_or_else(|| {
                     HandlerError::not_found(format!("account {} has no {leaf}", view.number))
                 })?,
-                leaf.strip_prefix("address.sol").unwrap_or(leaf),
+                leaf.strip_prefix("address.sol")
+                    .or_else(|| leaf.strip_prefix("address.btc"))
+                    .unwrap_or(leaf),
             ),
         };
         match form {
@@ -745,6 +1224,9 @@ impl WalletsHandler {
                 names.extend(solana.keys().cloned());
             }
         }
+        if view.bitcoin.as_ref().and_then(FamilyKey::address).is_some() {
+            names.extend(self.bitcoin_chain_names());
+        }
         names
     }
 
@@ -752,14 +1234,20 @@ impl WalletsHandler {
     /// balances on every chain it lists. Chains are read concurrently, each
     /// under one deadline; a chain keeps the rows it read and lists what it
     /// could not read under `errors`.
-    async fn holdings_json(&self, view: &AccountView) -> Result<Vec<u8>, HandlerError> {
+    async fn holdings_json(
+        &self,
+        wallet: &str,
+        view: &AccountView,
+    ) -> Result<Vec<u8>, HandlerError> {
         let names = self.chain_names(view);
         let deadline = tokio::time::Instant::now() + HOLDINGS_CHAIN_TIMEOUT;
-        let reads =
-            futures::future::join_all(names.iter().map(|chain| async move {
-                (chain, self.chain_holdings(view, chain, deadline).await)
-            }))
-            .await;
+        let reads = futures::future::join_all(names.iter().map(|chain| async move {
+            (
+                chain,
+                self.chain_holdings(wallet, view, chain, deadline).await,
+            )
+        }))
+        .await;
         let mut holdings = Vec::new();
         let mut errors = serde_json::Map::new();
         for (chain, read) in reads {
@@ -790,6 +1278,7 @@ impl WalletsHandler {
     /// `unread`; completed rows are kept.
     async fn chain_holdings(
         &self,
+        wallet: &str,
         view: &AccountView,
         chain: &str,
         deadline: tokio::time::Instant,
@@ -813,6 +1302,37 @@ impl WalletsHandler {
                 Err(_) => {
                     read.timed_out = true;
                     read.unread.push(SOL_SYMBOL.into());
+                }
+            }
+        } else if self.is_bitcoin_chain(chain) {
+            let family = Self::bitcoin_family(view, chain)?;
+            let address = family.address.as_deref().unwrap_or_default();
+            let engine = self
+                .bitcoin_engine(chain)
+                .ok_or_else(|| HandlerError::not_found(format!("chain '{chain}'")))?;
+            match tokio::time::timeout_at(
+                deadline,
+                engine.balance_breakdown(wallet, chain, address),
+            )
+            .await
+            {
+                Ok(Ok(breakdown)) => {
+                    let total_sats = breakdown
+                        .confirmed_sats
+                        .saturating_add(breakdown.unconfirmed_incoming_sats)
+                        .saturating_add(breakdown.unconfirmed_change_sats);
+                    read.found.push(amount_fields(
+                        chain,
+                        "native",
+                        "BTC",
+                        8,
+                        U256::from(total_sats),
+                    ));
+                }
+                Ok(Err(err)) => return Err(HandlerError::backend(err)),
+                Err(_) => {
+                    read.timed_out = true;
+                    read.unread.push("BTC".into());
                 }
             }
         } else {
@@ -975,6 +1495,12 @@ impl WalletsHandler {
                         .lookup_account_solana_chain(wallet, family, chain, chain_rest)
                         .await;
                 }
+                if self.is_bitcoin_chain(chain) {
+                    let family = Self::bitcoin_family(&view, chain)?;
+                    return self
+                        .lookup_account_bitcoin_chain(wallet, family, chain, chain_rest)
+                        .await;
+                }
                 let family = Self::evm_family(&view, chain)?;
                 self.lookup_account_evm_chain(wallet, family, chain, chain_rest)
                     .await
@@ -1000,7 +1526,7 @@ impl WalletsHandler {
         };
         match rest {
             [leaf] if leaf == "account.json" => self.account_json(wallet, &view),
-            [leaf] if leaf == "holdings.json" => self.holdings_json(&view).await,
+            [leaf] if leaf == "holdings.json" => self.holdings_json(wallet, &view).await,
             [leaf] if leaf == CONFIRM_BATCH => Ok(self.batch_status(wallet, number)),
             [leaf] if ACCOUNT_KEY_FILES.contains(&leaf.as_str()) => {
                 Self::read_account_key_file(&view, leaf)
@@ -1018,6 +1544,12 @@ impl WalletsHandler {
                     let (family, account) = Self::solana_family(&view, chain)?;
                     return self
                         .read_account_solana_chain(wallet, family, &account, chain, chain_rest)
+                        .await;
+                }
+                if self.is_bitcoin_chain(chain) {
+                    let family = Self::bitcoin_family(&view, chain)?;
+                    return self
+                        .read_account_bitcoin_chain(wallet, family, chain, chain_rest)
                         .await;
                 }
                 let family = Self::evm_family(&view, chain)?;
@@ -1074,6 +1606,12 @@ impl WalletsHandler {
                     let (family, _) = Self::solana_family(&view, chain)?;
                     return self
                         .list_account_solana_chain(wallet, family, chain, chain_rest)
+                        .await;
+                }
+                if self.is_bitcoin_chain(chain) {
+                    let family = Self::bitcoin_family(&view, chain)?;
+                    return self
+                        .list_account_bitcoin_chain(wallet, family, chain, chain_rest)
                         .await;
                 }
                 let family = Self::evm_family(&view, chain)?;
@@ -1152,6 +1690,17 @@ impl WalletsHandler {
                     Self::solana_sender(family),
                     number,
                 )
+                .await;
+        }
+        if self.is_bitcoin_chain(chain) {
+            let family = Self::bitcoin_family(&view, chain)?;
+            let engine = self.bitcoin_engine(chain).ok_or_else(|| {
+                HandlerError::not_found(format!(
+                    "chain '{chain}' is configured for reads only; staging is unavailable"
+                ))
+            })?;
+            return self
+                .write_bitcoin_outbox(wallet, number, chain, family, chain_rest, data, &engine)
                 .await;
         }
         let family = Self::evm_family(&view, chain)?;
@@ -2446,6 +2995,8 @@ pub(super) struct AccountCreationRecord {
     /// Set only from the authenticated custody receipt's derivation paths,
     /// never guessed before Signer numbers the account.
     number: Option<u32>,
+    #[serde(default)]
+    bitcoin_only: bool,
     created_at_ms: u64,
 }
 
@@ -2462,7 +3013,7 @@ enum AccountCreationState {
 const ACCOUNT_CREATION_SCHEMA: &str = "bloom.machine.account-creation.v1";
 const ACCOUNT_CREATIONS_SCHEMA: &str = "bloom.machine.account-creations.v1";
 
-/// Build one of the two fixed family requests created for every account number.
+/// Build one of the fixed family requests supported for account allocation.
 fn family_request(family: &str) -> Result<bloom_broker_api::DerivedAccountRequest, HandlerError> {
     let (profile, role) = match family {
         "evm" => (
@@ -2473,9 +3024,13 @@ fn family_request(family: &str) -> Result<bloom_broker_api::DerivedAccountReques
             bloom_broker_api::DerivationProfile::Bip44SolanaSlip10Ed25519V1,
             "solana-account",
         ),
+        "bitcoin" => (
+            bloom_broker_api::DerivationProfile::Bip84BitcoinSecp256k1V1,
+            "bitcoin-account",
+        ),
         other => {
             return Err(HandlerError::invalid(format!(
-                "unknown family '{other}'; supported families are \"evm\" and \"solana\""
+                "unknown family '{other}'; supported families are \"evm\", \"solana\", and \"bitcoin\""
             )));
         }
     };
@@ -2535,13 +3090,23 @@ impl WalletsHandler {
         #[serde(deny_unknown_fields)]
         struct AccountCreationRequest {
             request_id: String,
+            #[serde(default)]
+            bitcoin_only: bool,
         }
 
         let request: AccountCreationRequest = serde_json::from_slice(data)
             .map_err(|error| HandlerError::invalid(format!("bad creation request: {error}")))?;
         let request_id = request.request_id.as_str();
         validate_request_id(request_id)?;
-        let requests = vec![family_request("evm")?, family_request("solana")?];
+        let requests = if request.bitcoin_only {
+            vec![family_request("bitcoin")?]
+        } else {
+            vec![
+                family_request("evm")?,
+                family_request("solana")?,
+                family_request("bitcoin")?,
+            ]
+        };
 
         let path = self.account_creation_path(wallet, request_id);
         if path.exists() {
@@ -2629,6 +3194,7 @@ impl WalletsHandler {
             ceremony_expires_at_ms: prepared.ceremony_expires_at_ms,
             state: AccountCreationState::Pending,
             number: None,
+            bitcoin_only: request.bitcoin_only,
             created_at_ms: now_ms_u64(),
         };
         std::fs::create_dir_all(self.account_creation_root(wallet))?;
@@ -2672,11 +3238,16 @@ impl WalletsHandler {
             })
             .await
             .map_err(|error| HandlerError::backend(error.to_string()))?;
+        let expected_len = if record.bitcoin_only {
+            receipt.public_key_refs.len() == 1
+        } else {
+            matches!(receipt.public_key_refs.len(), 2 | 3)
+        };
         if receipt
             .wallet_id
             .as_ref()
             .is_none_or(|wallet| wallet.as_str() != record.wallet_id)
-            || receipt.public_key_refs.len() != 2
+            || !expected_len
         {
             return Err(HandlerError::backend(
                 "account-creation receipt contradicts the stored request",
@@ -2697,10 +3268,13 @@ impl WalletsHandler {
             };
             if wallet_seed_ref.as_str() != record.wallet_id
                 || !seen.insert(profile)
+                || (record.bitcoin_only
+                    && profile != bloom_broker_api::DerivationProfile::Bip84BitcoinSecp256k1V1)
                 || !matches!(
                     profile,
                     bloom_broker_api::DerivationProfile::Bip44EvmSecp256k1V1
                         | bloom_broker_api::DerivationProfile::Bip44SolanaSlip10Ed25519V1
+                        | bloom_broker_api::DerivationProfile::Bip84BitcoinSecp256k1V1
                 )
             {
                 return Err(HandlerError::backend(
@@ -2715,6 +3289,10 @@ impl WalletsHandler {
                     .strip_prefix("m/44'/501'/")
                     .and_then(|rest| rest.strip_suffix("'/0'"))
                     .ok_or_else(|| HandlerError::backend("unexpected Solana path in receipt"))?,
+                bloom_broker_api::DerivationProfile::Bip84BitcoinSecp256k1V1 => derivation_path
+                    .strip_prefix("m/84'/0'/")
+                    .and_then(|rest| rest.strip_suffix("'/0/0"))
+                    .ok_or_else(|| HandlerError::backend("unexpected Bitcoin path in receipt"))?,
             };
             let child_number: u32 = digits
                 .parse()
@@ -3506,11 +4084,13 @@ mod tests {
 
     fn derived(profile: DerivationProfile, path: &str) -> DerivedAccountPublic {
         let (key_spec, encoding, public_key) = match profile {
-            DerivationProfile::Bip44EvmSecp256k1V1 => (
-                bloom_broker_api::KeySpec::Secp256k1,
-                bloom_broker_api::PublicKeyEncoding::Secp256k1SpkiDer,
-                vec![2u8; 88],
-            ),
+            DerivationProfile::Bip44EvmSecp256k1V1 | DerivationProfile::Bip84BitcoinSecp256k1V1 => {
+                (
+                    bloom_broker_api::KeySpec::Secp256k1,
+                    bloom_broker_api::PublicKeyEncoding::Secp256k1SpkiDer,
+                    vec![2u8; 88],
+                )
+            }
             DerivationProfile::Bip44SolanaSlip10Ed25519V1 => (
                 bloom_broker_api::KeySpec::Ed25519,
                 bloom_broker_api::PublicKeyEncoding::Ed25519SpkiDer,

@@ -13,6 +13,8 @@ members = [
   "crates/bloom-rpc-common",
   "crates/bloom-solana",
   "crates/bloom-solana-tx",
+  "crates/bloom-bitcoin",
+  "crates/bloom-bitcoin-tx",
   "crates/bloom-tx",
   "crates/bloom-mempool",
   "crates/bloom-machine-client",
@@ -110,6 +112,9 @@ alloy-dyn-abi = { version = "1.5", features = ["eip712"] }
 # OP Stack typed RPC (Base, Optimism deposit/system transactions & receipts).
 op-alloy = { version = "2", features = ["rpc-types", "consensus", "serde", "network"] }
 
+# Bitcoin stack
+bitcoin = { version = "0.32", default-features = false, features = ["std"] }
+
 # Internal crates
 bloom-mempool  = { path = "crates/bloom-mempool" }
 bloom-proto    = { path = "crates/bloom-proto" }
@@ -118,6 +123,8 @@ bloom-rpc-common = { path = "crates/bloom-rpc-common" }
 bloom-evm      = { path = "crates/bloom-evm" }
 bloom-solana   = { path = "crates/bloom-solana" }
 bloom-solana-tx = { path = "crates/bloom-solana-tx" }
+bloom-bitcoin  = { path = "crates/bloom-bitcoin" }
+bloom-bitcoin-tx = { path = "crates/bloom-bitcoin-tx" }
 bloom-tx       = { path = "crates/bloom-tx" }
 bloom-vfs      = { path = "crates/bloom-vfs" }
 bloom-mcp      = { path = "crates/bloom-mcp" }
@@ -135,7 +142,7 @@ bloom-petals   = { path = "crates/bloom-petals" }
 bloom-petal-contract = { git = "https://github.com/bloom-directory/petal", rev = "7dd2722db5de305dd63ca4ed03591f3ab82fa40b" }
 bloom-daemon   = { path = "crates/bloom-daemon" }
 bloom-update   = { path = "crates/bloom-update" }
-bloom-broker-api = { git = "https://github.com/bloom-directory/bloom-broker.git", rev = "64b14d75cddb1a34c8d2f388e1bca99298738916" }
+bloom-broker-api = { git = "https://github.com/bloom-directory/bloom-broker.git", rev = "d7550dcfb11db8a8fca9395b4516305630b6343e" }
 bloom-rpc-wire = { git = "https://github.com/bloom-directory/bloom-service-runtime.git", rev = "49fbea461b9a58889b8b08be0c0c851f31fdafd2" }
 bloom-triad-local-transport = { git = "https://github.com/bloom-directory/bloom-service-runtime.git", rev = "49fbea461b9a58889b8b08be0c0c851f31fdafd2" }
 bloom-service-activation = { git = "https://github.com/bloom-directory/bloom-service-runtime.git", rev = "49fbea461b9a58889b8b08be0c0c851f31fdafd2" }

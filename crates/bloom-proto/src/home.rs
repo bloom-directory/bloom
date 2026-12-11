@@ -68,6 +68,7 @@ impl HomeDir {
             self.blobs_dir(),
             self.outbox_dir(),
             self.solana_outbox_dir(),
+            self.bitcoin_outbox_dir(),
             self.watch_dir(),
             self.logs_dir(),
         ];
@@ -109,6 +110,10 @@ impl HomeDir {
     /// user wallet named `solana` in the legacy `<wallet>/<chain>` layout.
     pub fn solana_outbox_dir(&self) -> PathBuf {
         self.root.join(".solana-outbox")
+    }
+    /// Dedicated Bitcoin outbox root. Sibling of `outbox/` and `.solana-outbox/`.
+    pub fn bitcoin_outbox_dir(&self) -> PathBuf {
+        self.root.join(".bitcoin-outbox")
     }
     pub fn watch_dir(&self) -> PathBuf {
         self.root.join("watch")

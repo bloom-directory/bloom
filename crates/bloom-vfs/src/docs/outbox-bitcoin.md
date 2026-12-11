@@ -1,0 +1,19 @@
+# Outbox
+
+Write one JSON body to `send.tx` to stage a native BTC send and ask the owner for passkey approval (or to `new.tx` to stage without requesting approval yet):
+
+```json
+{"to":"bc1q...","amount":"0.001 BTC","fee_rate":"fast"}
+```
+
+Recipients are deny-by-default; add a Bitcoin destination to wallet policy first via `{"add_destinations":[{"chain":"bitcoin","destination":"bc1q..."}]}` on `wallets/<wallet>/policy.json`.
+
+`amount` accepts BTC (`"0.001 BTC"` or `"0.001"`), satoshis (`"100000 sats"`), or `"all"` (sweeps up to the 32 largest spendable UTXOs that fit the evidence wire limit). `fee_rate` defaults to `"fast"` (1–2 blocks, >= 2 sat/vB) and accepts `"medium"`, `"slow"`, or an integer `sat/vB`. Unknown fields are rejected.
+
+`latest` points to the newest entry across `pending/`, `sent/`, and `failed/`. Read `pending/<id>/plan.md` to review inputs, fee, and change. Write `y` (or `confirm`) to `pending/<id>/confirm` to wait for owner passkey approval (`approval_challenge.json`) and broadcast once approved; write `y` to `pending/<id>/cancel` to discard and release locked UTXOs. Unapproved pending stages move to `failed/` after 30 minutes (entries awaiting a live approval are kept).
+
+Once signed and broadcast, the entry moves to `sent/<id>/`:
+- `tx_hash` holds the transaction ID (written only after broadcast succeeds).
+- `status.json` tracks confirmation state (10–60 min typical).
+- `receipt.json` appears at 1+ confirmations.
+- `unresolved.md` appears if Esplora drops the transaction (Bloom also rebroadcasts the saved signed bytes automatically on 404). Its inputs stay locked; retry with `"replaces_unresolved_id":"<id>"` to safely replace it without risking a double spend.

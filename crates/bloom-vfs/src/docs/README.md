@@ -43,10 +43,12 @@ Representative paths, relative to the mount:
 | NFT kind/owner | `chains/<chain>/contracts/<contract>/nft/{kind,owner_of/<token-id>}` |
 | ENS / price | `ens/<name>/address`, `prices/spot/eth.usd` |
 | Wallet identity | `wallets/<wallet>/{kind,projection.json,accounts.json}` |
-| Account keys | `wallets/<wallet>/<n>/{account.json,address.evm,address.sol,public_key}` |
+| Account keys | `wallets/<wallet>/<n>/{account.json,address.evm,address.sol,address.btc,public_key}` |
 | Account funds on every chain | `wallets/<wallet>/<n>/holdings.json` |
 | Solana account | `wallets/<wallet>/<n>/chains/<solana-chain>/{address,balance,balance.raw,balance.json}` |
+| Bitcoin account | `wallets/<wallet>/<n>/chains/bitcoin/{address,balance,balance.raw,balance.json}` |
 | Solana status | `status/chains/<chain>/{status.json,slot,block_height}` |
+| Bitcoin status | `status/chains/bitcoin/{status.json,connected,tip_height}` |
 
 Braces abbreviate separate leaves. Delegated sessions are under
 `wallets/<wallet>/<n>/sessions/`; Petal routes name the wallet and account,
@@ -60,6 +62,7 @@ for example `petals/enso/intents/<wallet>/<n>/new`.
 | Recover wallet | `wallets/recover`; [recovery](./examples/recovering-a-wallet.md) |
 | EVM transaction | `wallets/<wallet>/0/chains/<chain>/outbox/`; its `README.md` |
 | Solana transaction | Its own JSON body, written to `new.tx`; [Solana workflow](./examples/solana-account-aware-reads-and-transfer.md) |
+| Bitcoin transaction | `wallets/<wallet>/0/chains/bitcoin/outbox/`; its `README.md` |
 | Update policy | `wallets/<wallet>/policy.json`; [policy workflow](./examples/updating-wallet-policy.md) |
 | Reusable authority | `wallets/<wallet>/sealed-approvals/` |
 | Petal operation | Package-defined `<wallet>/<index>` routes; [installed package workflow](./examples/installed-petal-workflow.md) |

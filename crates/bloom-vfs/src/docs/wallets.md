@@ -11,9 +11,9 @@ state, suites and chain projections. It never contains a mnemonic, seed,
 passphrase, PRF output or private key.
 
 Each entry's `number` is the derivation path itself (EVM `m/44'/60'/0'/0/<n>`,
-Solana `m/44'/501'/<n>'/0'`), so it is stable across restarts and
+Solana `m/44'/501'/<n>'/0'`, Bitcoin BIP-84 `m/84'/0'/<n>'/0/0`), so it is stable across restarts and
 reorderings. A single-key wallet is account 0. `wallets/<wallet>/<n>/` holds
-`account.json` (its EVM and Solana keys), `address.evm`, `address.sol` (each
+`account.json` (its EVM, Solana, and Bitcoin keys), `address.evm`, `address.sol`, `address.btc` (each
 with `.qr.svg` and `.qr.png`), `public_key`, and `chains/<chain>/` for every
 configured chain of its key families. The wallet directory itself has no key
 files.
@@ -23,14 +23,16 @@ Outbox entries under an account are only the ones its key staged. A body
 path's own account; one naming another account is rejected.
 
 To create another account number, write `{"request_id":"<id>"}` to
-`wallets/<wallet>/new`. The ceremony creates both the EVM and Solana keys under
-the number Signer chooses. Reusing the request ID resumes or returns that same
-creation. Reading `new` reports `failed`, `expired` or `cancelled` when a
-ceremony ends unsuccessfully; write a new request ID to start another.
+`wallets/<wallet>/new`. The ceremony creates the EVM, Solana, and Bitcoin keys
+under the number Signer chooses. On an upgraded BIP-39 wallet whose account 0
+predates Bitcoin support, write `{"request_id":"<id>","bitcoin_only":true}` to
+backfill its Bitcoin key at account 0. Reusing the request ID resumes or returns
+that same creation. Reading `new` reports `failed`, `expired` or `cancelled`
+when a ceremony ends unsuccessfully; write a new request ID to start another.
 
 Mnemonic import is an owner custody ceremony, not a mounted write. It accepts
 a standard mnemonic without a passphrase. BIP-39 registration and import create
-the EVM and Solana account-zero keys together.
+the EVM, Solana, and Bitcoin account-zero keys together.
 
 ## Solana accounts and chain health
 

@@ -4395,6 +4395,9 @@ pub struct Daemon {
     /// staged blockhash is genuinely past its validity window before
     /// terminalizing an entry.
     pub solana_chains: bloom_solana::SolanaChainRegistry,
+    pub bitcoin_chains: bloom_bitcoin::BitcoinChainRegistry,
+    pub bitcoin_engines:
+        std::collections::BTreeMap<String, Arc<bloom_bitcoin_tx::BitcoinTransferEngine>>,
 }
 
 /// Regular `*.json` records directly under a Petal ceremony projection root.
@@ -4904,6 +4907,42 @@ impl Daemon {
         // capture whether there's anything to reconcile before that happens.
         let has_solana_chains = !solana_engines.is_empty();
 
+        let mut bitcoin_engines: std::collections::BTreeMap<
+            String,
+            Arc<bloom_bitcoin_tx::BitcoinTransferEngine>,
+        > = std::collections::BTreeMap::new();
+        let mut bitcoin_chain_registry = bloom_bitcoin::BitcoinChainRegistry::default();
+        for (name, spec) in &config.bitcoin_chains {
+            let client = match bloom_bitcoin::BitcoinClient::new(spec.clone()) {
+                Ok(client) => Arc::new(client),
+                Err(e) => {
+                    warn!(chain = %name, error = %e, "daemon.bitcoin_chain_degraded");
+                    continue;
+                }
+            };
+            bitcoin_chain_registry.insert(name.clone(), client.clone());
+            let signer = match (&broker, &provenance_catalog) {
+                (Some(broker), Some(catalog)) => {
+                    match bloom_bitcoin_tx::BitcoinTransferSigner::from_catalog(
+                        broker.clone(),
+                        catalog,
+                    ) {
+                        Ok(s) => Some(Arc::new(s)),
+                        Err(e) => {
+                            warn!(chain = %name, error = %e, "daemon.bitcoin_signer_skipped");
+                            None
+                        }
+                    }
+                }
+                _ => None,
+            };
+            let outbox = bloom_bitcoin_tx::BitcoinOutbox::new(home.bitcoin_outbox_dir())
+                .map_err(|e| DaemonError::Outbox(e.to_string()))?;
+            let engine = bloom_bitcoin_tx::BitcoinTransferEngine::new(client, outbox, signer);
+            bitcoin_engines.insert(name.clone(), Arc::new(engine));
+        }
+        let has_bitcoin_chains = !bitcoin_chain_registry.is_empty();
+
         let address_book_path = home.root().join("addressbook.toml");
         let address_book = match AddressBook::load(&address_book_path) {
             Ok(b) => {
@@ -5119,6 +5158,7 @@ impl Daemon {
             )
             .with_ceremony_broker(broker.clone())
             .with_solana_chains(solana_chain_registry.clone())
+            .with_bitcoin_chains(bitcoin_chain_registry.clone())
             .with_mempool_statuses(initial_mempool_statuses)
             .with_update_snapshot_fn(Arc::new(move || {
                 // Always produce a snapshot. The VFS renders the
@@ -5189,6 +5229,7 @@ impl Daemon {
             .with_mempool_indexes(mempool_indexes.clone())
             .with_solana(solana_engines)
             .with_solana_reads(solana_chain_registry.clone())
+            .with_bitcoin(bitcoin_engines.clone())
             .with_default_policy_packages(default_policy_packages),
         );
         let petal_registry = Arc::new(
@@ -5331,7 +5372,8 @@ impl Daemon {
                         central_outbox_handler.clone(),
                     )
                     .with_address_book(address_book_arc.clone())
-                    .with_solana_reads(solana_chain_registry.clone()),
+                    .with_solana_reads(solana_chain_registry.clone())
+                    .with_bitcoin_reads(bitcoin_chain_registry.clone()),
                 ) as _,
             )
             .mount("outbox", central_outbox_handler.clone() as _)
@@ -5488,6 +5530,38 @@ impl Daemon {
             bump_shutdown.push(solana_reconciler.spawn());
             debug!("daemon.solana_reconciler_spawned");
         }
+        if has_bitcoin_chains && tokio::runtime::Handle::try_current().is_ok() {
+            let btc_outbox = bloom_bitcoin_tx::BitcoinOutbox::new(home.bitcoin_outbox_dir())
+                .map_err(|e| DaemonError::Outbox(e.to_string()))?;
+            let btc_registry = bitcoin_chain_registry.clone();
+            let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
+            bump_shutdown.push(tx);
+            tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(Duration::from_secs(45));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tokio::select! {
+                        _ = &mut rx => break,
+                        _ = ticker.tick() => {
+                            if let Ok(pairs) = btc_outbox.list_wallets_and_chains() {
+                                for (wallet, chain) in pairs {
+                                    if let Some(client) = btc_registry.get(&chain) {
+                                        let reconciler = bloom_bitcoin_tx::BitcoinReconciler::new(
+                                            client,
+                                            btc_outbox.clone(),
+                                        );
+                                        if let Err(err) = reconciler.reconcile_wallet_chain(&wallet, &chain).await {
+                                            warn!(%wallet, %chain, error = %err, "daemon.bitcoin_reconcile_failed");
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+            debug!("daemon.bitcoin_reconciler_spawned");
+        }
 
         // Spawn the backends probe task. Every 60s it:
         //   * refreshes `status/backends/mempool` from the live handler state
@@ -5597,6 +5671,8 @@ impl Daemon {
             update_shutdown: Arc::new(parking_lot::Mutex::new(Vec::new())),
             wallet_projection_refresh_started: Arc::new(AtomicBool::new(false)),
             solana_chains: solana_chain_registry,
+            bitcoin_chains: bitcoin_chain_registry,
+            bitcoin_engines,
             active_session_slots: Some(active_session_slots),
         })
     }
@@ -5734,6 +5810,7 @@ impl Daemon {
         // The sweep terminalizes entries from blockhash liveness, so it needs
         // the same read registry the reconciler uses.
         let solana_chains = self.solana_chains.clone();
+        let bitcoin_engines = self.bitcoin_engines.clone();
         let (tx, mut rx) = watch::channel(false);
         let interval = Duration::from_secs(60);
         let background_span = tracing::Span::current();
@@ -5803,6 +5880,26 @@ impl Daemon {
                                 Ok(0) => tracing::trace!("solana_outbox.sweep_expired.empty"),
                                 Ok(n) => info!(swept = n, "solana_outbox.sweep_expired"),
                                 Err(e) => warn!(error = %e, "solana_outbox.sweep_expired_failed"),
+                            }
+                        }
+                        if let Some(engine) = bitcoin_engines.values().next() {
+                            const BITCOIN_PENDING_TTL_MS: u64 = 30 * 60 * 1_000;
+                            match engine.sweep_expired(now_ms as u64, BITCOIN_PENDING_TTL_MS).await {
+                                Ok(swept) if swept.is_empty() => {
+                                    tracing::trace!("bitcoin_outbox.sweep_expired.empty")
+                                }
+                                Ok(swept) => {
+                                    for entry in &swept {
+                                        info!(
+                                            id = %entry.id,
+                                            wallet = %entry.wallet,
+                                            chain = %entry.chain,
+                                            "bitcoin_outbox.sweep_expired.entry"
+                                        );
+                                    }
+                                    info!(swept = swept.len(), "bitcoin_outbox.sweep_expired");
+                                }
+                                Err(e) => warn!(error = %e, "bitcoin_outbox.sweep_expired_failed"),
                             }
                         }
                     }

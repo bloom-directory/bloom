@@ -117,6 +117,7 @@ pub struct StatusHandler {
     /// Read-only Solana clients. Chain status is chain-scoped, so it lives
     /// here rather than being repeated under every wallet.
     pub solana_chains: Option<bloom_solana::SolanaChainRegistry>,
+    pub bitcoin_chains: Option<bloom_bitcoin::BitcoinChainRegistry>,
     pub wallet_projections: Option<Arc<dyn WalletProjectionReader>>,
     pub tx_engine: TxEngine,
     pub audit: Arc<AuditLog>,
@@ -203,6 +204,7 @@ impl StatusHandler {
             ceremony_broker: None,
             chains,
             solana_chains: None,
+            bitcoin_chains: None,
             wallet_projections: Some(wallet_projections),
             tx_engine,
             audit,
@@ -234,6 +236,11 @@ impl StatusHandler {
     /// registry rather than under each wallet.
     pub fn with_solana_chains(mut self, chains: bloom_solana::SolanaChainRegistry) -> Self {
         self.solana_chains = Some(chains);
+        self
+    }
+
+    pub fn with_bitcoin_chains(mut self, chains: bloom_bitcoin::BitcoinChainRegistry) -> Self {
+        self.bitcoin_chains = Some(chains);
         self
     }
 
@@ -331,13 +338,27 @@ impl StatusHandler {
             .unwrap_or_default()
     }
 
-    /// Every chain name status can serve, EVM and Solana together.
+    fn bitcoin_client(&self, name: &str) -> Option<Arc<bloom_bitcoin::BitcoinClient>> {
+        self.bitcoin_chains.as_ref().and_then(|c| c.get(name))
+    }
+
+    fn bitcoin_chain_names(&self) -> Vec<String> {
+        self.bitcoin_chains
+            .as_ref()
+            .map(|c| c.names())
+            .unwrap_or_default()
+    }
+
+    /// Every chain name status can serve, EVM, Solana, and Bitcoin together.
     fn all_chain_names(&self) -> Vec<String> {
         let mut names: std::collections::BTreeSet<String> =
             self.chains.list_names().into_iter().collect();
         names.extend(self.solana_chain_names());
+        names.extend(self.bitcoin_chain_names());
         names.into_iter().collect()
     }
+
+    const BITCOIN_CHAIN_LEAVES: [&'static str; 3] = ["status.json", "connected", "tip_height"];
 
     /// The leaves published under a Solana chain directory. Deliberately not
     /// the EVM set: Solana has no `chain_id` and no single `block_number`,
@@ -730,6 +751,16 @@ impl StatusHandler {
                     Err(HandlerError::not_found(path.to_string_path()))
                 }
             }
+            [a, name] if a == "chains" && self.bitcoin_client(name).is_some() => {
+                Ok(Entry::dir(name))
+            }
+            [a, name, leaf] if a == "chains" && self.bitcoin_client(name).is_some() => {
+                if Self::BITCOIN_CHAIN_LEAVES.contains(&leaf.as_str()) {
+                    Ok(Entry::file(leaf))
+                } else {
+                    Err(HandlerError::not_found(path.to_string_path()))
+                }
+            }
             [a, name] if a == "chains" => {
                 if self.chains.get(name).is_none() {
                     return Err(HandlerError::not_found(name.clone()));
@@ -937,6 +968,37 @@ impl StatusHandler {
                         None => Ok(b"\n".to_vec()),
                     },
                     _ => Err(HandlerError::not_found(path.to_string_path())),
+                }
+            }
+            [a, name, leaf] if a == "chains" && self.bitcoin_client(name).is_some() => {
+                let client = self.bitcoin_client(name).expect("checked");
+                match client.status().await {
+                    Ok(st) => match leaf.as_str() {
+                        "status.json" => {
+                            let mut v = serde_json::to_vec_pretty(&st)
+                                .map_err(|e| HandlerError::backend(e.to_string()))?;
+                            v.push(b'\n');
+                            Ok(v)
+                        }
+                        "connected" => Ok(b"true\n".to_vec()),
+                        "tip_height" => Ok(format!("{}\n", st.tip_height).into_bytes()),
+                        _ => Err(HandlerError::not_found(path.to_string_path())),
+                    },
+                    Err(err) => match leaf.as_str() {
+                        "status.json" => {
+                            let mut v = serde_json::to_vec_pretty(&serde_json::json!({
+                                "chain": name,
+                                "connected": false,
+                                "error": err.to_string(),
+                            }))
+                            .map_err(|e| HandlerError::backend(e.to_string()))?;
+                            v.push(b'\n');
+                            Ok(v)
+                        }
+                        "connected" => Ok(b"false\n".to_vec()),
+                        "tip_height" => Ok(b"\n".to_vec()),
+                        _ => Err(HandlerError::not_found(path.to_string_path())),
+                    },
                 }
             }
             [a, name, leaf] if a == "chains" => {
@@ -1228,6 +1290,12 @@ impl StatusHandler {
                     .iter()
                     .map(|l| Entry::file(l))
                     .chain(std::iter::once(Entry::dir("endpoints")))
+                    .collect())
+            }
+            [a, name] if a == "chains" && self.bitcoin_client(name).is_some() => {
+                Ok(Self::BITCOIN_CHAIN_LEAVES
+                    .iter()
+                    .map(|l| Entry::file(l))
                     .collect())
             }
             [a, name, eps]

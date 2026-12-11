@@ -534,6 +534,10 @@ pub struct WalletsHandler {
     /// client, while staging needs the whole signing seam. A chain present
     /// here but absent from `solana` is readable but cannot stage.
     solana_reads: Option<bloom_solana::SolanaChainRegistry>,
+    /// Bitcoin transfer engines keyed by chain name.
+    bitcoin: Option<
+        Arc<std::collections::BTreeMap<String, Arc<bloom_bitcoin_tx::BitcoinTransferEngine>>>,
+    >,
     /// Late-bound: the Petal runtime is built after this handler because its
     /// host needs this handler, so there is exactly one of each and the
     /// session seam is attached once both exist.
@@ -573,6 +577,7 @@ impl WalletsHandler {
             passkey_enrollment_lock: Arc::new(tokio::sync::Mutex::new(())),
             solana: None,
             solana_reads: None,
+            bitcoin: None,
             account_petals: Arc::new(parking_lot::RwLock::new(None)),
             default_policy_packages: None,
             batch_confirm: Arc::new(parking_lot::RwLock::new(None)),
@@ -657,6 +662,31 @@ impl WalletsHandler {
         self.solana
             .as_ref()
             .and_then(|engines| engines.get(chain).cloned())
+    }
+
+    pub fn with_bitcoin(
+        mut self,
+        engines: std::collections::BTreeMap<String, Arc<bloom_bitcoin_tx::BitcoinTransferEngine>>,
+    ) -> Self {
+        self.bitcoin = Some(Arc::new(engines));
+        self
+    }
+
+    fn bitcoin_engine(&self, chain: &str) -> Option<Arc<bloom_bitcoin_tx::BitcoinTransferEngine>> {
+        self.bitcoin
+            .as_ref()
+            .and_then(|engines| engines.get(chain).cloned())
+    }
+
+    fn is_bitcoin_chain(&self, chain: &str) -> bool {
+        self.bitcoin_engine(chain).is_some()
+    }
+
+    fn bitcoin_chain_names(&self) -> Vec<String> {
+        self.bitcoin
+            .as_ref()
+            .map(|engines| engines.keys().cloned().collect())
+            .unwrap_or_default()
     }
 
     pub fn with_projection_reader(mut self, projections: Arc<dyn WalletProjectionReader>) -> Self {
@@ -3694,6 +3724,9 @@ fn projected_family_address(
         bloom_broker_api::DerivationProfile::Bip44SolanaSlip10Ed25519V1 => {
             ("solana", bloom_broker_api::AddressEncoding::Base58)
         }
+        bloom_broker_api::DerivationProfile::Bip84BitcoinSecp256k1V1 => {
+            ("bitcoin", bloom_broker_api::AddressEncoding::Bech32)
+        }
     };
     // The derivation profile defines the account family. `chain_family` is
     // Broker-owned routing metadata and may name a custom compatible family,
@@ -3714,7 +3747,8 @@ fn projected_family_address(
             )));
         }
         let agrees = match account.derivation_profile {
-            bloom_broker_api::DerivationProfile::Bip44EvmSecp256k1V1 => {
+            bloom_broker_api::DerivationProfile::Bip44EvmSecp256k1V1
+            | bloom_broker_api::DerivationProfile::Bip84BitcoinSecp256k1V1 => {
                 projection.address.eq_ignore_ascii_case(&first.address)
             }
             bloom_broker_api::DerivationProfile::Bip44SolanaSlip10Ed25519V1 => {
@@ -3740,6 +3774,13 @@ fn projected_family_address(
             })?;
             if bytes.len() != 32 {
                 return Err(integrity("projected Solana address is not 32 bytes"));
+            }
+        }
+        bloom_broker_api::DerivationProfile::Bip84BitcoinSecp256k1V1 => {
+            if !first.address.starts_with("bc1q") {
+                return Err(integrity(
+                    "projected Bitcoin address must be a bc1q Bech32 address",
+                ));
             }
         }
     }
@@ -6042,6 +6083,14 @@ mod tests {
                     bloom_broker_api::AddressEncoding::Base58,
                 )
             }
+            Profile::Bip84BitcoinSecp256k1V1 => (
+                KeySpec::Secp256k1,
+                bloom_broker_api::PublicKeyEncoding::Secp256k1SpkiDer,
+                vec![seed; 88],
+                "bitcoin",
+                "bip122:000000000019d6689c085ae165831e93",
+                bloom_broker_api::AddressEncoding::Bech32,
+            ),
         };
         let fingerprint = Digest32::from_bytes(sha2::Sha256::digest(&spki).into());
         bloom_broker_api::DerivedAccountPublic {
@@ -6156,8 +6205,14 @@ mod tests {
                             0x32,
                             &bs58::encode([0x32; 32]).into_string(),
                         );
+                        let bitcoin = derived_account(
+                            bloom_broker_api::DerivationProfile::Bip84BitcoinSecp256k1V1,
+                            "m/84'/0'/2'/0/0",
+                            0x33,
+                            "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu",
+                        );
                         let mut key_refs = Vec::new();
-                        for account in [evm, solana] {
+                        for account in [evm, solana, bitcoin] {
                             let mut key = account.key_ref.clone();
                             key.derivation =
                                 Some(bloom_broker_api::DerivationRef::Bip39Multicurve {
@@ -6379,9 +6434,9 @@ mod tests {
 
         // The prepared request carried the multi-family list and terms.
         let prepared = shared_service.prepared.lock().unwrap().clone().unwrap();
-        assert_eq!(prepared.derivation_requests.len(), 2);
+        assert_eq!(prepared.derivation_requests.len(), 3);
         let terms = prepared.account_terms.unwrap();
-        assert_eq!(terms.derivations.len(), 2);
+        assert_eq!(terms.derivations.len(), 3);
 
         // A retry with the same request id returns the same account without
         // allocating again.

@@ -289,6 +289,10 @@ jobs:
             -E 'package(bloom-daemon) and binary(m2_no_legacy_authority_store)' \
             --no-tests=fail \
             --no-fail-fast
+          cargo nextest run --archive-file target/nextest-archive.tar.zst \
+            -E 'package(bloom-bitcoin-tx) and binary(lifecycle)' \
+            --no-tests=fail \
+            --no-fail-fast
       # The triad release binary asserts the content of the packaged
       # installers, launcher, and release gates. It was previously not run at
       # all, so a launcher change could silently invalidate its assertions.
@@ -370,8 +374,8 @@ jobs:
       github.ref_name == 'triad-architecture'
     uses: ./.github/workflows/macos-unix-conformance.yml
     with:
-      broker_ref: 64b14d75cddb1a34c8d2f388e1bca99298738916
-      signer_ref: ea1f7bc9bb9d47f0b8ec57718ce695e8171577ce
+      broker_ref: d7550dcfb11db8a8fca9395b4516305630b6343e
+      signer_ref: dd0f2f40bf204762fdd52fa894c6a37f34f6220d
 
   linux_w0_isolation:
     name: Linux W0 principal and socket isolation
