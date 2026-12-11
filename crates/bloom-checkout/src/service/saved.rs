@@ -143,7 +143,7 @@ impl CheckoutService {
                 }
                 let discovery = Discovery::read(&tab).await?;
                 let origin = discovery.facts.origin.clone();
-                if let Some(operation_id) = self.store.unresolved_except(&origin, &parent)? {
+                if let Some(operation_id) = self.store.unresolved(&origin)? {
                     return Err(Refusal::Blocked { operation_id }.into());
                 }
                 // This acknowledgment concerns only this live navigation
