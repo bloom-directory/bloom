@@ -412,7 +412,7 @@ enum IntakeResponse {
 
 impl CheckoutService {
     async fn approval_order_details(&self, tab: &PrivateTab) -> (Option<String>, Value) {
-        if self.browser.has_private_traveler_data() {
+        if self.browser.has_private_traveler_data() || self.browser.has_hidden_values() {
             return (None, json!([]));
         }
         // The agent can open the approval link. A value Bloom hides from the
@@ -3951,6 +3951,41 @@ mod tests {
             "{fields}"
         );
         assert!(fields.contains("Salta"), "{fields}");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn approval_details_skip_preview_and_fields_after_hidden_record_fill() {
+        let (service, browser, _, server) = shopping_service(
+            "<label>Passport number <input name='passport'></label><label>City <input value='Salta'></label>",
+        )
+        .await;
+        let tab = browser.handoff().await.unwrap();
+        let (_, fields) = service.approval_order_details(&tab).await;
+        assert!(fields.to_string().contains("Salta"));
+        let discovery = crate::travelers::TravelerDiscovery::read(
+            &tab,
+            &[bloom_signer_api::RecordField::DocumentNumber],
+        )
+        .await
+        .unwrap();
+        let values: BTreeMap<String, zeroize::Zeroizing<String>> = [(
+            "document_number".to_owned(),
+            zeroize::Zeroizing::new("AA1234567".to_owned()),
+        )]
+        .into();
+        let filled = service
+            .type_details(&tab, &discovery, &values)
+            .await
+            .unwrap();
+        assert_eq!(filled, vec!["document_number"]);
+        assert!(browser.has_hidden_values());
+        let (preview, fields) = service.approval_order_details(&tab).await;
+        assert!(preview.is_none());
+        assert_eq!(fields, json!([]));
+        // Handback discards the pages that held the hidden values.
+        browser.return_control().await.unwrap();
+        assert!(!browser.has_hidden_values());
         server.abort();
     }
 
