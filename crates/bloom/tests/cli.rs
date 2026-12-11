@@ -3089,6 +3089,37 @@ fn wallet_confirm_reports_a_restaged_expired_entry() {
     stop_ipc_server(server, server_thread);
 }
 
+/// If confirming the replacement failed for an unrelated reason (e.g. Broker or
+/// RPC backend error), the error must propagate instead of being masked as
+/// approval-pending restage guidance.
+#[test]
+fn wallet_confirm_surfaces_unrelated_failures_despite_restage_advice() {
+    let home = fresh_home();
+    let mut files = std::collections::HashMap::new();
+    files.insert(
+        "/alice/0/chains/solana-devnet/outbox/failed/sol-0001/restage_advice.json".to_string(),
+        b"{\"schema\":\"bloom.solana-restage-advice/1\",\"reason\":\"blockhash_expired\",\"replacement_id\":\"sol-0002\"}".to_vec(),
+    );
+    let handler = Arc::new(ServingHandler {
+        files,
+        write_error: HandlerError::Backend("broker unavailable for replacement".into()),
+    });
+    let vfs = bloom_vfs::Vfs::builder().mount("wallets", handler).build();
+    let (server, server_thread) = spawn_ipc_server(home.path(), vfs);
+
+    bloom_cmd(home.path())
+        .args(["wallet", "confirm", "alice", "solana-devnet", "sol-0001"])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains("Restaged as sol-0002").not())
+        .stderr(predicate::str::contains(
+            "broker unavailable for replacement",
+        ))
+        .stderr(predicate::str::contains("staged again as sol-0002"));
+
+    stop_ipc_server(server, server_thread);
+}
+
 /// A Solana transfer that landed but failed reports `failed`, not
 /// `reverted`; confirm must not exit 0 for it either.
 #[test]

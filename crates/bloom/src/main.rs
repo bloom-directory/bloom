@@ -5756,7 +5756,13 @@ async fn wallet_confirm(
         // The blockhash expired before the owner was asked, so the confirm
         // staged the same transfer again and asked for the replacement; this
         // entry is finished, the replacement is what waits for approval.
-        (_, Some(ConfirmProjection::Restaged { replacement })) if !is_cancel => {
+        // Only expected outcomes (approval pending, a repeat confirm against
+        // the already-retired entry, or Ok) are translated here; real errors
+        // from confirming the replacement fall through to error reporting.
+        (
+            Ok(_) | Err((IPC_ERR_PERMISSION_DENIED | IPC_ERR_NOT_FOUND, _)),
+            Some(ConfirmProjection::Restaged { replacement }),
+        ) if !is_cancel => {
             let account_flag = if account == 0 {
                 String::new()
             } else {
