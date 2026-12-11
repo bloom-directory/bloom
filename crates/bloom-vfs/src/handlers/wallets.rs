@@ -5554,12 +5554,12 @@ impl WalletsHandler {
                 Ok(SolanaConfirm::ApprovalRequired { id: id.to_owned() })
             }
             bloom_solana_tx::signing::SolanaSignOutcome::Signed { .. } => {
-                engine
-                    .outbox()
-                    .clear_approval_challenge(entry)
-                    .map_err(solana_outbox_err)?;
                 match engine.broadcast(wallet, id, now).await {
                     Ok(_) => {
+                        engine
+                            .outbox()
+                            .clear_approval_challenge(entry)
+                            .map_err(solana_outbox_err)?;
                         tracing::info!(wallet, chain, id, "solana_outbox.broadcast");
                         Ok(SolanaConfirm::Sent)
                     }
@@ -5569,9 +5569,18 @@ impl WalletsHandler {
                     // the entry was cancelled or swept meanwhile.
                     Err(bloom_solana_tx::engine::EngineError::Outbox(
                         bloom_solana_tx::outbox::OutboxError::StateMismatch { actual, .. },
-                    )) => self.solana_moved_answer(engine, wallet, id, actual).await,
+                    )) => {
+                        engine
+                            .outbox()
+                            .clear_approval_challenge(entry)
+                            .map_err(solana_outbox_err)?;
+                        self.solana_moved_answer(engine, wallet, id, actual).await
+                    }
                     // A failure after the entry moved to `sent/` is recorded
-                    // there by the engine, in `broadcast_error.json`.
+                    // there by the engine, in `broadcast_error.json` (and the
+                    // transition already cleared `approval_challenge.json`).
+                    // A failure before the move leaves the entry in `pending/`
+                    // with its challenge intact so the approval watcher retries.
                     Err(error) => Err(HandlerError::backend(error.to_string())),
                 }
             }
@@ -9339,7 +9348,34 @@ value = "0""#,
 
     /// A stub node; with `simulation_fails`, every simulation reports an
     /// instruction error.
+    fn take_one(counter: &std::sync::atomic::AtomicUsize) -> bool {
+        let mut current = counter.load(std::sync::atomic::Ordering::SeqCst);
+        while let Some(next) = current.checked_sub(1) {
+            match counter.compare_exchange(
+                current,
+                next,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            ) {
+                Ok(_) => return true,
+                Err(observed) => current = observed,
+            }
+        }
+        false
+    }
+
     async fn spawn_solana_node_with(simulation_fails: bool) -> String {
+        spawn_solana_node_with_failures(
+            simulation_fails,
+            std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        )
+        .await
+    }
+
+    async fn spawn_solana_node_with_failures(
+        simulation_fails: bool,
+        transient_block_height_failures: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -9347,6 +9383,7 @@ value = "0""#,
                 let Ok((mut socket, _)) = listener.accept().await else {
                     break;
                 };
+                let transient_block_height_failures = transient_block_height_failures.clone();
                 tokio::spawn(async move {
                     use tokio::io::{AsyncReadExt, AsyncWriteExt};
                     let mut buf = vec![0u8; 8192];
@@ -9356,6 +9393,16 @@ value = "0""#,
                     let request_json = serde_json::from_str::<serde_json::Value>(body)
                         .unwrap_or(serde_json::Value::Null);
                     let method = request_json["method"].as_str().unwrap_or_default();
+                    if method == "getBlockHeight" && take_one(&transient_block_height_failures) {
+                        let payload = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32005,"message":"transient block height error"}}"#;
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                            payload.len(),
+                            payload
+                        );
+                        let _ = socket.write_all(response.as_bytes()).await;
+                        return;
+                    }
                     let result = match method {
                         "getGenesisHash" => r#""test-genesis""#.to_string(),
                         "getLatestBlockhash" => {
@@ -9756,15 +9803,7 @@ value = "0""#,
                                 "approval is not active",
                             ));
                         }
-                        if self
-                            .transient_sign_failures
-                            .fetch_update(
-                                std::sync::atomic::Ordering::SeqCst,
-                                std::sync::atomic::Ordering::SeqCst,
-                                |left| left.checked_sub(1),
-                            )
-                            .is_ok()
-                        {
+                        if take_one(&self.transient_sign_failures) {
                             return Err(bloom_broker_api::ProtocolError::new(
                                 bloom_broker_api::ProtocolErrorCode::LimitExceededRate,
                                 "try again shortly",
@@ -9840,6 +9879,7 @@ value = "0""#,
         _solana_tmp: tempfile::TempDir,
         handler: WalletsHandler,
         broker: std::sync::Arc<SolanaApprovingBroker>,
+        transient_block_height_failures: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         outbox: bloom_solana_tx::outbox::SolanaOutbox,
         // Kept alive: the handler holds the router only weakly.
         _vfs: crate::router::Vfs,
@@ -9855,7 +9895,13 @@ value = "0""#,
             ..
         } = make_handler_with_chain(true);
         let f = (handler, wallet_addr);
-        let node = spawn_solana_node_with(simulation_fails).await;
+        let transient_block_height_failures =
+            std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let node = spawn_solana_node_with_failures(
+            simulation_fails,
+            transient_block_height_failures.clone(),
+        )
+        .await;
         let broker = std::sync::Arc::new(SolanaApprovingBroker::new());
         let child_pubkey = broker.pubkey();
 
@@ -9931,6 +9977,7 @@ value = "0""#,
             _solana_tmp: solana_tmp,
             handler,
             broker,
+            transient_block_height_failures,
             outbox,
             _vfs: vfs,
             audit,
@@ -9974,6 +10021,7 @@ value = "0""#,
             _tmp,
             _solana_tmp,
             _vfs,
+            ..
         } = solana_completer_fixture(false).await;
         let outbox_path = "/alice/0/chains/solana-devnet/outbox";
         let confirm = VfsPath::parse(&format!("{outbox_path}/pending/{id}/confirm")).unwrap();
@@ -10879,6 +10927,48 @@ value = "0""#,
         assert_eq!(broker.signs.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
+    /// When signing succeeds but preflight broadcast fails before the entry
+    /// leaves `pending/`, the approval challenge stays in place so the
+    /// watcher retries and finishes the send without signing again.
+    #[tokio::test]
+    async fn bloom_retries_a_transient_broadcast_failure_before_sent() {
+        let SolanaCompleterFixture {
+            handler,
+            broker,
+            transient_block_height_failures,
+            outbox,
+            id,
+            _tmp,
+            _solana_tmp,
+            _vfs,
+            ..
+        } = solana_completer_fixture(false).await;
+        let outbox_path = "/alice/0/chains/solana-devnet/outbox";
+        let pending = VfsPath::parse(&format!("{outbox_path}/pending/{id}/confirm")).unwrap();
+        let _ = handler.write(&pending, b"y").await.unwrap_err();
+        transient_block_height_failures.store(1, std::sync::atomic::Ordering::SeqCst);
+        broker
+            .active
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let sent = await_solana_sent(&outbox, &id, bloom_solana_tx::outbox::SUBMISSION_FILE).await;
+        assert_eq!(
+            transient_block_height_failures.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        assert_eq!(
+            broker.signs.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the retry reuses the recorded signature instead of signing again"
+        );
+        assert!(
+            !sent
+                .dir
+                .join(bloom_solana_tx::outbox::APPROVAL_CHALLENGE_FILE)
+                .exists(),
+            "the approval challenge is cleared once the entry moves to sent/"
+        );
+    }
+
     #[tokio::test]
     async fn solana_confirm_after_a_failed_simulation_is_not_reported_as_sent() {
         let SolanaCompleterFixture {
@@ -10890,6 +10980,7 @@ value = "0""#,
             _tmp,
             _solana_tmp,
             _vfs,
+            ..
         } = solana_completer_fixture(true).await;
         let outbox_path = "/alice/0/chains/solana-devnet/outbox";
         let confirm = VfsPath::parse(&format!("{outbox_path}/pending/{id}/confirm")).unwrap();
