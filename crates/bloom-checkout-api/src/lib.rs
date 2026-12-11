@@ -27,6 +27,7 @@ pub struct PageWords {
 
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "method", rename_all = "snake_case", deny_unknown_fields)]
+#[allow(clippy::large_enum_variant)]
 pub enum Request {
     Browse {
         request: BrowseRequest,

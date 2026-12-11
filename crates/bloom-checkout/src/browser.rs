@@ -327,15 +327,15 @@ impl Browser {
                         url = snapshot["url"].as_str().unwrap_or("").into();
                         checkout_platform = snapshot["platform"].as_str().map(str::to_string);
                         blocked_reason = snapshot["blocked_reason"].as_str().map(str::to_string);
-                    } else if checkout_platform.is_none() {
-                        if let Some(host) = parsed.host_str() {
-                            if host.ends_with(".stripe.com") || host == "js.stripe.com" {
-                                checkout_platform = Some("stripe".into());
-                            } else if host.ends_with(".shopifycs.com")
-                                || host.ends_with(".shopifyinc.com")
-                            {
-                                checkout_platform = Some("shopify".into());
-                            }
+                    } else if checkout_platform.is_none()
+                        && let Some(host) = parsed.host_str()
+                    {
+                        if host.ends_with(".stripe.com") || host == "js.stripe.com" {
+                            checkout_platform = Some("stripe".into());
+                        } else if host.ends_with(".shopifycs.com")
+                            || host.ends_with(".shopifyinc.com")
+                        {
+                            checkout_platform = Some("shopify".into());
                         }
                     }
                     let projected = snapshot["elements"]
@@ -612,7 +612,12 @@ impl Browser {
                     .as_str()
                     .or_else(|| details["text"].as_str())
                     .unwrap_or("");
-                if reason.lines().next().unwrap_or("").contains("payment requires approval") {
+                if reason
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .contains("payment requires approval")
+                {
                     bail!("payment requires approval");
                 }
                 bail!("Shopping document changed; request a new snapshot");
@@ -855,7 +860,11 @@ impl Browser {
                 if self.has_private_traveler_data() {
                     let _ = self
                         .cdp
-                        .call(Some(&fresh.session), "Network.clearBrowserCookies", json!({}))
+                        .call(
+                            Some(&fresh.session),
+                            "Network.clearBrowserCookies",
+                            json!({}),
+                        )
                         .await;
                 }
             } else if let Err(error) = self

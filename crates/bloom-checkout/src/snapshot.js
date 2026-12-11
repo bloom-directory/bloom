@@ -158,10 +158,14 @@
         : null;
   const title = (document.title || '').trim();
   const bodyHead = (document.body?.innerText || '').slice(0, 1200);
+  let cookie = '';
+  try {
+    cookie = document.cookie || '';
+  } catch {}
   const blocked_reason = (/just a moment|attention required|verify you are human|checking your browser/i.test(title + ' ' + bodyHead)
     || Boolean(document.querySelector('iframe[src*="challenges.cloudflare.com"],#cf-wrapper,#challenge-running')))
     ? 'cloudflare_challenge'
-    : (/client challenge/i.test(title) || document.cookie.includes('_fs_ch_'))
+    : (/client challenge/i.test(title) || cookie.includes('_fs_ch_'))
       ? 'fastly_challenge'
       : (/access denied|403 forbidden|406 not acceptable|request blocked|pardon our interruption/i.test(title + ' ' + bodyHead.slice(0, 300)))
         ? 'waf_blocked'

@@ -651,9 +651,11 @@ impl CheckoutService {
             Request::Browse { request } => self.browser.browse(request).await,
             Request::Status { operation_id } => {
                 let mut status = self.store.get(&operation_id)?;
-                if let Some(checkout) = self.private.lock().await.as_ref().filter(|checkout| {
-                    checkout.operation_id == operation_id && checkout.approved
-                }) {
+                if let Some(checkout) =
+                    self.private.lock().await.as_ref().filter(|checkout| {
+                        checkout.operation_id == operation_id && checkout.approved
+                    })
+                {
                     status.view_url = Some(
                         if checkout.mode == Mode::TakeOver && checkout.session.is_none() {
                             challenge_url(self.view_port, &checkout.capability)
@@ -685,13 +687,12 @@ impl CheckoutService {
                     bail!("Description exceeds limit");
                 }
                 if !bundle_records.is_empty() {
-                    let card_id = card_id
-                        .context("A checkout bundle requires card_id")?;
+                    let card_id = card_id.context("A checkout bundle requires card_id")?;
                     let max_total_minor = max_total_minor
                         .filter(|&v| v > 0)
                         .context("A checkout bundle requires a positive max_total_minor")?;
-                    let currency = currency
-                        .context("A checkout bundle requires a 3-letter currency")?;
+                    let currency =
+                        currency.context("A checkout bundle requires a 3-letter currency")?;
                     if record_id.is_some() || take_over || resolves.is_some() || !fields.is_empty()
                     {
                         return Err(Refusal::OneAction.into());
@@ -1286,7 +1287,10 @@ impl CheckoutService {
                     self.store.update(&status)?;
                 }
                 Err(error) => {
-                    eprintln!("checkout {} site submit error: {error:#}", checkout.operation_id);
+                    eprintln!(
+                        "checkout {} site submit error: {error:#}",
+                        checkout.operation_id
+                    );
                     checkout.submitted = true;
                     status.state = "uncertain".into();
                     status.shop_text = Some(
@@ -1387,7 +1391,10 @@ impl CheckoutService {
             Err(error) => {
                 // The card was disclosed, so the result stays uncertain. A
                 // stop before the click is not an attempted payment.
-                eprintln!("checkout {} card submit error: {error:#}", checkout.operation_id);
+                eprintln!(
+                    "checkout {} card submit error: {error:#}",
+                    checkout.operation_id
+                );
                 checkout.submitted = error.downcast_ref::<BeforeSubmit>().is_none();
                 status.state = "uncertain".into();
                 status.shop_text = Some(
@@ -1590,7 +1597,9 @@ impl CheckoutService {
                                 let mut kept = self.kept.lock();
                                 kept.retain(|k| k.until > tokio::time::Instant::now());
                                 for (rid, values) in payload.records {
-                                    kept.retain(|k| !(k.record_id == rid && k.origin == shop_origin));
+                                    kept.retain(|k| {
+                                        !(k.record_id == rid && k.origin == shop_origin)
+                                    });
                                     kept.push(record::Kept {
                                         record_id: rid,
                                         origin: shop_origin.clone(),
@@ -1978,10 +1987,7 @@ impl CheckoutService {
         }
         let prior = {
             let mut resolving = self.resolving.lock();
-            if resolving
-                .as_ref()
-                .is_some_and(|(op, _)| op == operation_id)
-            {
+            if resolving.as_ref().is_some_and(|(op, _)| op == operation_id) {
                 resolving.take().map(|(_, p)| p)
             } else {
                 None
@@ -2017,13 +2023,13 @@ impl CheckoutService {
                 let _ = self.store.update(&status);
             }
             Some(HumanVerdict::NotCharged) => {
-                if let Some(prior_id) = prior {
-                    if let Ok(mut prior_status) = self.store.get(&prior_id) {
-                        prior_status.state = "resolved".into();
-                        prior_status.outcome = None;
-                        prior_status.ceremony_url = None;
-                        let _ = self.store.update(&prior_status);
-                    }
+                if let Some(prior_id) = prior
+                    && let Ok(mut prior_status) = self.store.get(&prior_id)
+                {
+                    prior_status.state = "resolved".into();
+                    prior_status.outcome = None;
+                    prior_status.ceremony_url = None;
+                    let _ = self.store.update(&prior_status);
                 }
                 status.state = "resolved".into();
                 status.outcome = None;
@@ -2170,11 +2176,17 @@ impl CheckoutService {
                 {
                     Ok(Ok(contexts)) => contexts,
                     Ok(Err(error)) => {
-                        eprintln!("checkout {} watch_outcome contexts error: {error:#}", &id[..8.min(id.len())]);
+                        eprintln!(
+                            "checkout {} watch_outcome contexts error: {error:#}",
+                            &id[..8.min(id.len())]
+                        );
                         Vec::new()
                     }
                     Err(_) => {
-                        eprintln!("checkout {} watch_outcome contexts timeout", &id[..8.min(id.len())]);
+                        eprintln!(
+                            "checkout {} watch_outcome contexts timeout",
+                            &id[..8.min(id.len())]
+                        );
                         Vec::new()
                     }
                 };
@@ -2252,15 +2264,10 @@ impl CheckoutService {
                     } else {
                         format!("{text}\n{}", child_texts.join("\n"))
                     };
-                    let same_shop = self
-                        .store
-                        .shop(&id)
-                        .ok()
-                        .flatten()
-                        .is_some_and(|shop| {
-                            url::Url::parse(&url)
-                                .is_ok_and(|u| u.origin().ascii_serialization() == shop)
-                        });
+                    let same_shop = self.store.shop(&id).ok().flatten().is_some_and(|shop| {
+                        url::Url::parse(&url)
+                            .is_ok_and(|u| u.origin().ascii_serialization() == shop)
+                    });
                     let words = if !same_shop {
                         let origin_path = url::Url::parse(&url)
                             .map(|u| format!("{}{}", u.origin().ascii_serialization(), u.path()))
@@ -2511,11 +2518,16 @@ impl CheckoutService {
     }
 
     fn completed_private_state(&self, token: &str) -> Result<Value> {
-        if self.bundle_view.lock().as_ref().is_some_and(|(_, session)| {
-            session
-                .as_ref()
-                .is_some_and(|session| same_token(session, token))
-        }) {
+        if self
+            .bundle_view
+            .lock()
+            .as_ref()
+            .is_some_and(|(_, session)| {
+                session
+                    .as_ref()
+                    .is_some_and(|session| same_token(session, token))
+            })
+        {
             return Ok(json!({"state":"bundle_ready","outcome":null,"closed":false,"pages":[]}));
         }
         let completed = self.completed.lock();
@@ -5001,7 +5013,10 @@ mod tests {
         let result: Value = serde_json::from_str(&response).unwrap();
         assert_eq!(result["state"], "failed_before_release");
         let desc = service.store.description(&"b".repeat(64)).unwrap();
-        assert!(desc.contains("unknown result") && desc.contains(&origin), "{desc}");
+        assert!(
+            desc.contains("unknown result") && desc.contains(&origin),
+            "{desc}"
+        );
         api.abort();
         server.abort();
     }
@@ -5275,7 +5290,10 @@ mod tests {
             .unwrap();
         assert_eq!(again["state"], "failed_before_release");
         let desc = service.store.description(&again_id).unwrap();
-        assert!(desc.contains("unknown result") && desc.contains(&origin), "{desc}");
+        assert!(
+            desc.contains("unknown result") && desc.contains(&origin),
+            "{desc}"
+        );
         let pending = "d".repeat(64);
         service
             .store
@@ -5993,12 +6011,18 @@ mod tests {
             "Equipaje\nReserva confirmada: AB12CD",
             "https://booking.jetsmart.com/V2/Confirmation",
         );
-        assert_eq!(navigated, "URL: /V2/Confirmation | Reserva confirmada: AB12CD");
+        assert_eq!(
+            navigated,
+            "URL: /V2/Confirmation | Reserva confirmada: AB12CD"
+        );
     }
 
     #[test]
     fn sanitize_order_id_rejects_card_numbers_and_keeps_booking_codes() {
-        assert_eq!(sanitize_order_id(Some("  AB12CD  ".into())).as_deref(), Some("AB12CD"));
+        assert_eq!(
+            sanitize_order_id(Some("  AB12CD  ".into())).as_deref(),
+            Some("AB12CD")
+        );
         assert_eq!(sanitize_order_id(Some("4242-4242-4242-4242".into())), None);
         assert_eq!(sanitize_order_id(Some("   ".into())), None);
     }
