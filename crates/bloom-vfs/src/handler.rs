@@ -303,6 +303,14 @@ pub trait Handler: Send + Sync {
         let _ = path;
         false
     }
+
+    /// Whether `path` is a command sink whose read only explains what to
+    /// write. A mount reports it empty, so an append or a read-write open
+    /// writes at offset 0 instead of after that text.
+    fn is_write_sink(&self, path: &VfsPath) -> bool {
+        let _ = path;
+        false
+    }
 }
 
 #[cfg(test)]

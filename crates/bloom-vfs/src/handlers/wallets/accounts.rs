@@ -122,6 +122,8 @@ const CONFIRM_BATCH_HELP: &str = "write the staged entries to send under one app
 const SEND_TX: &str = "send.tx";
 
 /// The outbox explains itself where it is used, so the root guide need not.
+/// Reading `send.tx` or `new.tx` returns the same README; a mount reports
+/// them empty (see `is_write_sink`).
 const OUTBOX_README: &str = "README.md";
 const EVM_OUTBOX_README: &str = include_str!("../../docs/outbox-evm.md");
 const SOLANA_OUTBOX_README: &str = include_str!("../../docs/outbox-solana.md");
@@ -1636,7 +1638,9 @@ impl WalletsHandler {
         rest: &[String],
     ) -> Result<Vec<u8>, HandlerError> {
         match rest {
-            [leaf] if leaf == OUTBOX_README => Ok(EVM_OUTBOX_README.as_bytes().to_vec()),
+            [leaf] if leaf == OUTBOX_README || leaf == "new.tx" || leaf == SEND_TX => {
+                Ok(EVM_OUTBOX_README.as_bytes().to_vec())
+            }
             [state, id, fname] => {
                 let entry = self.evm_outbox_entry(wallet, family, chain, state, id)?;
                 if fname == APPROVAL_CHALLENGE {
@@ -2223,7 +2227,9 @@ impl WalletsHandler {
         rest: &[String],
     ) -> Result<Vec<u8>, HandlerError> {
         match rest {
-            [leaf] if leaf == OUTBOX_README => Ok(SOLANA_OUTBOX_README.as_bytes().to_vec()),
+            [leaf] if leaf == OUTBOX_README || leaf == "new.tx" || leaf == SEND_TX => {
+                Ok(SOLANA_OUTBOX_README.as_bytes().to_vec())
+            }
             [state, id, fname] => {
                 if !is_public_solana_outbox_artifact(fname) {
                     return Err(HandlerError::not_found(fname));
