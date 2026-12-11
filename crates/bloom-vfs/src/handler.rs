@@ -189,8 +189,13 @@ pub enum HandlerError {
     /// own agent-facing prose — which approval is required, which policy
     /// forbids the write, why the venue cannot be asked — and that reason is
     /// what the caller needs next; a bare `PermissionDenied` hides it in the
-    /// Machine log. The text is logged, so like every error here it must
-    /// never carry a ceremony link.
+    /// Machine log. The text is the Petal's, not Machine's. Before it lands
+    /// here, the Petal router caps it, makes it one line of ASCII (other
+    /// characters show as `\u{…}` escapes), withholds links and the phrase
+    /// `Owner approval link`, and puts it in backticks after
+    /// `<name> Petal:`. It cannot read as a prompt Machine writes, or end
+    /// early so that text after it does. A bare domain can remain, and it is
+    /// never Bloom's.
     #[error("permission denied: {0}")]
     Denied(String),
     #[error("operation not permitted")]
