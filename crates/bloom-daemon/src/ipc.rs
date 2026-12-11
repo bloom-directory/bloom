@@ -1584,6 +1584,15 @@ impl IpcServer {
             return Err(HandlerError::PermissionDenied.into());
         }
         let bytes = parse_write_bytes(params)?;
+        let no_browser = params
+            .get("no_browser")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let opener = if no_browser {
+            None
+        } else {
+            self.browser_opener.as_ref()
+        };
         owner_wait::write_with_opener(
             &self.vfs,
             &path,
@@ -1591,7 +1600,7 @@ impl IpcServer {
             self.approval_wait,
             &|| context.is_cancelled(),
             true,
-            self.browser_opener.as_ref(),
+            opener,
         )
         .await
     }
@@ -2487,8 +2496,15 @@ impl IpcClient {
     pub async fn call_with_protocol(
         &self,
         method: &str,
-        params: Value,
+        mut params: Value,
     ) -> Result<IpcCallResult, IpcClientError> {
+        if method == "write"
+            && let Some(obj) = params.as_object_mut()
+            && !obj.contains_key("no_browser")
+            && owner_wait::client_disables_browser_open()
+        {
+            obj.insert("no_browser".into(), Value::Bool(true));
+        }
         let mut streamed_data = Vec::new();
         let mut reply = self
             .call_streaming(method, params, |event| {
@@ -5575,6 +5591,88 @@ summary = "Demo app used by IPC tests."
             let response: Value = serde_json::from_str(line.trim()).unwrap();
             assert_eq!(response["error"]["code"], -32601, "{method}");
         }
+
+        server.trigger_shutdown();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), handle).await;
+    }
+
+    #[tokio::test]
+    async fn write_no_browser_param_skips_server_browser_opener() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct PendingSendHandler;
+
+        #[async_trait::async_trait]
+        impl bloom_vfs::Handler for PendingSendHandler {
+            async fn lookup(&self, _path: &VfsPath) -> Result<bloom_vfs::Entry, HandlerError> {
+                Ok(bloom_vfs::Entry::file("file"))
+            }
+            async fn read(&self, path: &VfsPath) -> Result<Vec<u8>, HandlerError> {
+                if path.to_string_path().ends_with("approval_challenge.json") {
+                    return Ok(serde_json::to_vec(&json!({
+                        "approval_id": "appr-1",
+                        "ceremony_url": "http://127.0.0.1:18734/c/appr-1",
+                        "state": "awaiting_ceremony",
+                    }))
+                    .unwrap());
+                }
+                Err(HandlerError::not_found(path.to_string_path()))
+            }
+            async fn write(&self, path: &VfsPath, _bytes: &[u8]) -> Result<(), HandlerError> {
+                if path.to_string_path().ends_with("/send.tx") {
+                    return Err(HandlerError::ApprovalPending(
+                        "wallets/w/0/chains/solana/outbox/pending/tx-1/approval_challenge.json"
+                            .into(),
+                    ));
+                }
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("no-browser.sock");
+        let vfs = Vfs::builder()
+            .mount("wallets", Arc::new(PendingSendHandler))
+            .build();
+        let opened = Arc::new(AtomicUsize::new(0));
+        let opened_cb = opened.clone();
+        let server = Arc::new(
+            IpcServer::new(vfs, "0.1.0", vec!["solana".into()])
+                .with_approval_wait(std::time::Duration::from_millis(200))
+                .with_browser_opener(Arc::new(move |_| {
+                    opened_cb.fetch_add(1, Ordering::SeqCst);
+                    true
+                })),
+        );
+        let server2 = server.clone();
+        let sock2 = sock.clone();
+        let handle = tokio::spawn(async move {
+            server2.serve(&sock2).await.unwrap();
+        });
+        for _ in 0..50 {
+            if sock.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        let client = IpcClient::new(&sock);
+        let res = client
+            .call(
+                "write",
+                json!({
+                    "path": "/wallets/w/0/chains/solana/outbox/send.tx",
+                    "bytes_b64": B64.encode(b"{}"),
+                    "no_browser": true,
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            res["approval_pending"]["ceremony_url"],
+            "http://127.0.0.1:18734/c/appr-1"
+        );
+        assert_eq!(opened.load(Ordering::SeqCst), 0);
 
         server.trigger_shutdown();
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), handle).await;

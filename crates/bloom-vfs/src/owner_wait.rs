@@ -31,9 +31,6 @@ async fn try_open_browser(opener: Option<&BrowserOpener>, url: &str) -> bool {
 /// It stays under the 60 s request timeout common MCP clients default to.
 pub const APPROVAL_WAIT: Duration = Duration::from_secs(50);
 pub const APPROVAL_POLL: Duration = Duration::from_millis(500);
-/// Solana blockhashes expire in ~60-90 s, so Solana approval challenges poll
-/// faster than EVM/policy waits without increasing Broker load on EVM entries.
-pub const SOLANA_APPROVAL_POLL: Duration = Duration::from_millis(100);
 pub const BATCH_APPROVAL_POLL: Duration = Duration::from_secs(2);
 /// A receipt read waits this many polls (5 s) for the transaction to be mined.
 pub const RECEIPT_POLLS: u32 = 10;
@@ -76,9 +73,9 @@ fn reap_in_background(child: std::process::Child) {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn spawn_browser_opener(cmd: &str, url: &str) -> bool {
+fn spawn_browser_opener(cmd: &str, args: &[&str]) -> bool {
     let Ok(mut child) = std::process::Command::new(cmd)
-        .arg(url)
+        .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -87,9 +84,9 @@ fn spawn_browser_opener(cmd: &str, url: &str) -> bool {
         return false;
     };
     // Give the launcher a brief window to report an immediate failure (e.g.
-    // stale DISPLAY or headless macOS) so the ceremony link is not withheld
-    // for the full approval wait. Called via `spawn_blocking` so it never
-    // blocks a tokio worker thread.
+    // stale DISPLAY, missing systemd user bus, or headless macOS) so the
+    // ceremony link is not withheld for the full approval wait. Called via
+    // `spawn_blocking` so it never blocks a tokio worker thread.
     for _ in 0..8 {
         match child.try_wait() {
             Ok(Some(status)) => return status.success(),
@@ -102,9 +99,61 @@ fn spawn_browser_opener(cmd: &str, url: &str) -> bool {
     true
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn spawn_linux_browser_with<P, F>(primary: P, fallback: F, url: &str) -> bool
+where
+    P: FnOnce(&str) -> bool,
+    F: FnOnce(&str) -> bool,
+{
+    primary(url) || fallback(url)
+}
+
+fn env_disables_browser_open(no_browser: Option<&str>, has_ssh: bool, has_display: bool) -> bool {
+    if no_browser
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+    {
+        return true;
+    }
+    if has_ssh {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if !has_display {
+            return true;
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = has_display;
+    false
+}
+
+/// Whether the current process environment indicates that ceremony auto-open
+/// should be skipped: `BLOOM_NO_BROWSER` (`1`/`true`/`yes`), an SSH session
+/// (`SSH_CONNECTION` or `SSH_TTY`), or on Linux a headless session without
+/// `DISPLAY` or `WAYLAND_DISPLAY`.
+///
+/// IPC clients call this so Machine (which may run as a systemd user service
+/// or macOS LaunchAgent without the caller's SSH or `BLOOM_NO_BROWSER`
+/// environment) suppresses auto-open and returns the approval link immediately.
+pub fn client_disables_browser_open() -> bool {
+    let no_browser = std::env::var("BLOOM_NO_BROWSER").ok();
+    let has_ssh = std::env::var_os("SSH_CONNECTION").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("SSH_TTY").is_some_and(|v| !v.is_empty());
+    let has_display = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+    env_disables_browser_open(no_browser.as_deref(), has_ssh, has_display)
+}
+
 /// Open a ceremony URL in the user's default browser when a local desktop
-/// session is available. Returns `false` in headless sessions, when the
-/// launcher fails to start, or when `BLOOM_NO_BROWSER` is enabled.
+/// session is available. Returns `false` in headless or SSH sessions, when
+/// `BLOOM_NO_BROWSER` (`1`/`true`/`yes`) is set, or when the launcher fails to
+/// start.
+///
+/// On Linux, prefers `systemd-run --user --scope -- xdg-open <url>` so a
+/// cold-started browser runs in its own transient user scope instead of
+/// `bloom-machine.service`'s cgroup, falling back to plain `xdg-open` if
+/// `systemd-run` is unavailable or fails.
 pub fn open_in_default_browser(url: &str) -> bool {
     if !(url.starts_with("http://127.0.0.1:")
         || url.starts_with("http://localhost:")
@@ -113,29 +162,20 @@ pub fn open_in_default_browser(url: &str) -> bool {
     {
         return false;
     }
-    if std::env::var("BLOOM_NO_BROWSER")
-        .ok()
-        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-    {
+    if client_disables_browser_open() {
         return false;
     }
     #[cfg(target_os = "linux")]
     {
-        let has_display = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
-            || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
-        if !has_display {
-            return false;
-        }
-        spawn_browser_opener("xdg-open", url)
+        spawn_linux_browser_with(
+            |u| spawn_browser_opener("systemd-run", &["--user", "--scope", "--", "xdg-open", u]),
+            |u| spawn_browser_opener("xdg-open", &[u]),
+            url,
+        )
     }
     #[cfg(target_os = "macos")]
     {
-        let is_ssh = std::env::var_os("SSH_CONNECTION").is_some_and(|v| !v.is_empty())
-            || std::env::var_os("SSH_TTY").is_some_and(|v| !v.is_empty());
-        if is_ssh {
-            return false;
-        }
-        spawn_browser_opener("open", url)
+        spawn_browser_opener("open", &[url])
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
@@ -1223,13 +1263,8 @@ async fn await_approval(
             )));
         }
         first = false;
-        let poll = if challenge["schema"].as_str() == Some("bloom.solana-approval-challenge/1") {
-            SOLANA_APPROVAL_POLL
-        } else {
-            APPROVAL_POLL
-        };
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        tokio::time::sleep(poll.min(remaining)).await;
+        tokio::time::sleep(APPROVAL_POLL.min(remaining)).await;
     }
 }
 
@@ -2441,5 +2476,55 @@ mod tests {
     fn open_in_default_browser_rejects_non_http_schemes() {
         assert!(!open_in_default_browser("javascript:alert(1)"));
         assert!(!open_in_default_browser("file:///etc/passwd"));
+    }
+
+    #[test]
+    fn env_disables_browser_open_handles_opt_out_ssh_and_display() {
+        assert!(env_disables_browser_open(Some("1"), false, true));
+        assert!(env_disables_browser_open(Some("TRUE"), false, true));
+        assert!(env_disables_browser_open(Some(" yes "), false, true));
+        assert!(!env_disables_browser_open(Some("0"), false, true));
+        assert!(env_disables_browser_open(None, true, true));
+        assert!(!env_disables_browser_open(None, false, true));
+        #[cfg(target_os = "linux")]
+        assert!(env_disables_browser_open(None, false, false));
+    }
+
+    #[test]
+    fn spawn_linux_browser_with_falls_back_when_primary_fails() {
+        let mut fallback_called = false;
+        let ok = spawn_linux_browser_with(
+            |_| false,
+            |url| {
+                fallback_called = true;
+                url == "http://127.0.0.1:18734/c/1"
+            },
+            "http://127.0.0.1:18734/c/1",
+        );
+        assert!(ok);
+        assert!(fallback_called);
+
+        let mut fallback_called = false;
+        let ok = spawn_linux_browser_with(
+            |_| true,
+            |_| {
+                fallback_called = true;
+                true
+            },
+            "http://127.0.0.1:18734/c/1",
+        );
+        assert!(ok);
+        assert!(!fallback_called);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn spawn_browser_opener_reports_immediate_exit_status() {
+        assert!(spawn_browser_opener("true", &[]));
+        assert!(!spawn_browser_opener("false", &[]));
+        assert!(!spawn_browser_opener(
+            "definitely-nonexistent-bloom-opener-bin",
+            &["http://127.0.0.1:18734/c/1"]
+        ));
     }
 }
