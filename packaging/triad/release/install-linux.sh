@@ -4,7 +4,7 @@ set -euo pipefail
 usage() {
   cat >&2 <<'EOF'
 usage:
-  install-linux.sh install ROOT LOGIN_UID LOGIN_USER PAYLOAD_DIR
+  install-linux.sh install [--allow-unmigrated-v1-passkey] ROOT LOGIN_UID LOGIN_USER PAYLOAD_DIR
   install-linux.sh uninstall --retain-custody ROOT LOGIN_UID
   install-linux.sh uninstall ROOT LOGIN_UID CONFIRM_TOKEN
 EOF
@@ -1413,8 +1413,94 @@ verify_release_payload() {
   }
 }
 
+# A legacy v1 passkey wallet has finished migrating when its expected address
+# (from its staging receipt or legacy address file) matches either the address
+# the running Machine reports for that wallet or a live entry in Machine's
+# cached wallet projections. Anything that cannot be confirmed counts as
+# unmigrated so preflight never lets an owner lose access to v1 custody.
+linux_legacy_wallet_migrated() {
+  local user_home="$1" wallet_name="$2" wallet_dir="$3" uid="$4" user="$5" install_root="$6"
+  local receipt staged staged_lower current projections
+  receipt="$user_home/.bloom/$wallet_name.triad-migration-receipt.json"
+  staged=""
+  if [[ -f "$receipt" && ! -L "$receipt" ]]; then
+    staged="$(read_json_string "$receipt" address 2>/dev/null || true)"
+  fi
+  if [[ ! "$staged" =~ ^0x[0-9a-fA-F]{40}$ && -f "$wallet_dir/address" && ! -L "$wallet_dir/address" ]]; then
+    staged="$(tr -d '[:space:]' <"$wallet_dir/address" 2>/dev/null || true)"
+  fi
+  [[ "$staged" =~ ^0x[0-9a-fA-F]{40}$ ]] || return 1
+  staged_lower="$(printf '%s' "$staged" | tr 'A-F' 'a-f')"
+  if [[ "$install_root" == "/" && -x /usr/libexec/bloom/current/bloom ]]; then
+    current="$(runuser -u "$user" -- env XDG_RUNTIME_DIR="/run/user/$uid" /usr/libexec/bloom/current/bloom --home "$user_home/.bloom" -q wallet address "$wallet_name" 2>/dev/null || true)"
+    if [[ "$(printf '%s' "$current" | tr 'A-F' 'a-f')" == "$staged_lower" ]]; then
+      return 0
+    fi
+  fi
+  projections="$user_home/.bloom/cache/wallet-projections.json"
+  if [[ -f "$projections" && ! -L "$projections" ]]; then
+    if command -v python3 >/dev/null 2>&1; then
+      if python3 - "$projections" "$wallet_name" "$staged_lower" <<'PY' 2>/dev/null
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+entry = (data.get("wallets") or {}).get(sys.argv[2]) or {}
+if entry.get("state") != "live":
+    sys.exit(1)
+expected = sys.argv[3].lower()
+for key in (entry.get("projection") or {}).get("keys") or []:
+    for addr in key.get("addresses") or []:
+        if isinstance(addr, str) and addr.lower() == expected:
+            sys.exit(0)
+sys.exit(1)
+PY
+      then
+        return 0
+      fi
+    elif command -v jq >/dev/null 2>&1; then
+      if jq -e --arg w "$wallet_name" --arg a "$staged_lower" \
+        '(.wallets[$w].state == "live") and any(.wallets[$w].projection.keys[]?.addresses[]?; ascii_downcase == $a)' \
+        "$projections" >/dev/null 2>&1
+      then
+        return 0
+      fi
+    fi
+  fi
+  return 1
+}
+
+preflight_linux_legacy_wallets() {
+  local user_home="$1" uid="$2" user="$3" install_root="$4" allow="$5"
+  local wallet_root wallet_dir kind_file kind wallet_name unmigrated=""
+  [[ "$allow" == true ]] && return 0
+  wallet_root="$user_home/.bloom/keystore"
+  [[ -d "$wallet_root" && ! -L "$wallet_root" ]] || return 0
+  for wallet_dir in "$wallet_root"/*; do
+    [[ -e "$wallet_dir" || -L "$wallet_dir" ]] || continue
+    [[ -d "$wallet_dir" && ! -L "$wallet_dir" ]] || continue
+    kind_file="$wallet_dir/kind"
+    [[ -f "$kind_file" && ! -L "$kind_file" ]] || continue
+    kind="$(cat "$kind_file" 2>/dev/null || true)"
+    [[ "$kind" == passkey ]] || continue
+    wallet_name="${wallet_dir##*/}"
+    if linux_legacy_wallet_migrated "$user_home" "$wallet_name" "$wallet_dir" "$uid" "$user" "$install_root"; then
+      continue
+    fi
+    unmigrated="${unmigrated:+$unmigrated, }$wallet_name"
+  done
+  if [[ -n "$unmigrated" ]]; then
+    echo "Unmigrated legacy v1 passkey wallet(s) found under $wallet_root: $unmigrated. Migrate legacy v1 passkey wallets with Bloom v0.5.x before upgrading to v0.6.0, or pass --allow-unmigrated-v1-passkey to proceed anyway." >&2
+    exit 65
+  fi
+}
+
 case "$action" in
   install)
+    allow_unmigrated_v1_passkey=false
+    if [[ "${1:-}" == --allow-unmigrated-v1-passkey ]]; then
+      allow_unmigrated_v1_passkey=true
+      shift
+    fi
     [[ $# -eq 4 ]] || usage
     validate_root_uid "$1" "$2"
     login_user="$3"
@@ -1529,6 +1615,7 @@ case "$action" in
         exit 65
       fi
     done
+    preflight_linux_legacy_wallets "${root%/}$login_home" "$login_uid" "$login_user" "$root" "$allow_unmigrated_v1_passkey"
     release_digest="$(sha256_digest "$payload/SHA256SUMS")"
     [[ "$release_digest" =~ ^[0-9a-f]{64}$ ]] || {
       echo "signed payload release digest is invalid" >&2

@@ -753,3 +753,108 @@ fn workflow_pin_scan_rejects_a_stale_same_line_fallback() {
         "2222222222222222222222222222222222222222",
     );
 }
+
+#[test]
+fn macos_installer_preflight_refuses_unmigrated_v1_passkey_and_skips_migrated() {
+    let source =
+        fs::read_to_string(workspace().join("packaging/triad/release/install-macos.sh")).unwrap();
+    let start = source
+        .find("# A legacy v1 passkey wallet has finished migrating")
+        .unwrap();
+    let report = source[start..].find("report_legacy_wallets() {").unwrap() + start;
+    let end = report + source[report..].find("\n}\n").unwrap() + 3;
+    let functions = &source[start..end];
+
+    let home = tempfile::tempdir().unwrap();
+    let keystore = home.path().join(".bloom/keystore");
+    for name in ["done-live", "done-cached", "differs", "pending"] {
+        fs::create_dir_all(keystore.join(name)).unwrap();
+        fs::write(keystore.join(name).join("kind"), "passkey\n").unwrap();
+    }
+    fs::write(
+        home.path().join(".bloom/done-live.triad-migration-receipt.json"),
+        r#"{"address":"0x62D236408548f0F4694Acc9CcD2B1CB6a9551154"}"#,
+    )
+    .unwrap();
+    fs::write(
+        keystore.join("done-cached/address"),
+        "0x2222222222222222222222222222222222222222\n",
+    )
+    .unwrap();
+    fs::write(
+        home.path().join(".bloom/differs.triad-migration-receipt.json"),
+        r#"{"address":"0x10ad25D496aFeD7e172bF7b79F1CD786CFE30722"}"#,
+    )
+    .unwrap();
+    fs::create_dir_all(home.path().join(".bloom/cache")).unwrap();
+    fs::write(
+        home.path().join(".bloom/cache/wallet-projections.json"),
+        r#"{"wallets":{"done-cached":{"state":"live","projection":{"keys":[{"addresses":["0x2222222222222222222222222222222222222222"]}]}}}}"#,
+    )
+    .unwrap();
+
+    let run = |extra: &str| {
+        let harness = format!(
+            r#"set -Eeuo pipefail
+die() {{ echo "$*" >&2; exit 65; }}
+live=true; login_uid=501; login_user=alice; release_base=/unused
+allow_unmigrated_v1_passkey=false
+resolve_login_home() {{ login_home='{home}'; }}
+/usr/bin/sudo() {{ shift 3; "$@"; }}
+/usr/bin/plutil() {{
+  local key="$2" file="${{@: -1}}"
+  python3 - "$file" "$key" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1]))
+cur = data
+for part in sys.argv[2].split('.'):
+    if not isinstance(cur, dict) or part not in cur:
+        sys.exit(1)
+    cur = cur[part]
+print(json.dumps(cur) if isinstance(cur, (dict, list)) else cur)
+PY
+}}
+launchctl() {{
+  case "${{@: -1}}" in
+    done-live) echo 0x62d236408548f0f4694acc9ccd2b1cb6a9551154 ;;
+    differs) echo 0x943431A21c2DFF4aB97e9AB41E5dfF9E306c4bD5 ;;
+    *) return 1 ;;
+  esac
+}}
+{functions}
+{extra}
+"#,
+            home = home.path().display(),
+        );
+        Command::new("bash").arg("-c").arg(harness).output().unwrap()
+    };
+
+    // Unmigrated wallets (differs, pending) are refused; migrated ones are not listed.
+    let refused = run("preflight_legacy_wallets");
+    assert_eq!(refused.status.code(), Some(65), "{refused:?}");
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("differs"), "{stderr}");
+    assert!(stderr.contains("pending"), "{stderr}");
+    assert!(!stderr.contains("done-live"), "{stderr}");
+    assert!(!stderr.contains("done-cached"), "{stderr}");
+    assert!(
+        stderr.contains("Migrate legacy v1 passkey wallets with Bloom v0.5.x before upgrading to v0.6.0, or pass --allow-unmigrated-v1-passkey to proceed anyway."),
+        "{stderr}"
+    );
+
+    // Override lets preflight succeed.
+    let overridden = run("allow_unmigrated_v1_passkey=true; preflight_legacy_wallets");
+    assert!(overridden.status.success(), "{overridden:?}");
+
+    // Removing the unmigrated wallets leaves only migrated wallets: both
+    // preflight and post-activation report stay clean and silent (I46).
+    fs::remove_dir_all(keystore.join("differs")).unwrap();
+    fs::remove_dir_all(keystore.join("pending")).unwrap();
+    let migrated_only = run("preflight_legacy_wallets; report_legacy_wallets");
+    assert!(migrated_only.status.success(), "{migrated_only:?}");
+    assert!(
+        migrated_only.stdout.is_empty(),
+        "already-migrated wallets must not trigger legacy notice: {}",
+        String::from_utf8_lossy(&migrated_only.stdout)
+    );
+}

@@ -94,10 +94,20 @@ mkdir -p "$legacy_wallet"
 printf 'passkey\n' >"$legacy_wallet/kind"
 resolved_root="$(cd "$root" && pwd -P)"
 
-# Fresh install exposes the exact relative link and removes only the staged
-# login's supported legacy entry after enrollment convergence. Wallet sources
-# remain untouched, and the notice says v1 wallets are unsupported.
-install_output="$(run_installer "$digest_a" install "$root" 501 releaseuser "$payload_a" 2>&1)"
+# Unmigrated v1 passkey wallets refuse activation before any state changes.
+if refused_output="$(run_installer "$digest_a" install "$root" 501 releaseuser "$payload_a" 2>&1)"; then
+  echo "installer accepted an unmigrated v1 passkey wallet without override" >&2
+  exit 1
+fi
+grep -F "Migrate legacy v1 passkey wallets with Bloom v0.5.x before upgrading to v0.6.0, or pass --allow-unmigrated-v1-passkey to proceed anyway." <<<"$refused_output" >/dev/null
+[[ ! -e "$root/usr/local/bin/bloom" && ! -L "$root/usr/local/bin/bloom" ]]
+[[ -f "$legacy" ]]
+
+# Fresh install with the explicit override exposes the exact relative link and
+# removes only the staged login's supported legacy entry after enrollment
+# convergence. Wallet sources remain untouched, and the notice says v1 wallets
+# are unsupported.
+install_output="$(run_installer "$digest_a" install --allow-unmigrated-v1-passkey "$root" 501 releaseuser "$payload_a" 2>&1)"
 [[ -L "$root/usr/local/bin/bloom" ]]
 [[ ! -e "$root/usr/local/bin/bloom-ceremonies" && ! -L "$root/usr/local/bin/bloom-ceremonies" ]]
 [[ "$(readlink "$root/usr/local/bin/bloom")" == ../libexec/bloom/current/bloom ]]
@@ -108,13 +118,13 @@ grep -F "Legacy v1 Bloom wallets are not supported and were not modified: $resol
 
 # The exact managed link is accepted; repair also retires legacy PF orphans.
 seed_legacy_pf
-run_installer "$digest_a" install "$root" 501 releaseuser "$payload_a"
+run_installer "$digest_a" install --allow-unmigrated-v1-passkey "$root" 501 releaseuser "$payload_a"
 [[ "$(readlink "$root/usr/local/bin/bloom")" == ../libexec/bloom/current/bloom ]]
 assert_legacy_pf_removed
 
 # Upgrade leaves the stable PATH entry following the new current release.
 seed_legacy_pf
-run_installer "$digest_b" install "$root" 501 releaseuser "$payload_b"
+run_installer "$digest_b" install --allow-unmigrated-v1-passkey "$root" 501 releaseuser "$payload_b"
 [[ "$(readlink "$root/usr/local/libexec/bloom/current")" == "releases/$digest_b" ]]
 [[ "$("$root/usr/local/bin/bloom")" == release-b ]]
 assert_legacy_pf_removed
@@ -126,7 +136,7 @@ assert_legacy_pf_removed
 [[ ! -e "$root/usr/local/bin/bloom-ceremonies" && ! -L "$root/usr/local/bin/bloom-ceremonies" ]]
 [[ -d "$root/usr/local/libexec/bloom" ]]
 seed_legacy_pf
-run_installer "$digest_b" restore "$root" 501 releaseuser "$payload_b"
+run_installer "$digest_b" restore --allow-unmigrated-v1-passkey "$root" 501 releaseuser "$payload_b"
 assert_legacy_pf_removed
 [[ "$(readlink "$root/usr/local/bin/bloom")" == ../libexec/bloom/current/bloom ]]
 

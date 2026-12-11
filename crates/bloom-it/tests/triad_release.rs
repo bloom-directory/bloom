@@ -5635,3 +5635,87 @@ fn installers_wait_for_a_slow_machine_and_report_a_plain_timeout() {
     let installer = fs::read_to_string(release_script("install-macos.sh")).unwrap();
     assert!(installer.contains("previous Bloom release is reinstated and its services are loaded"));
 }
+
+#[test]
+fn linux_installer_preflight_refuses_unmigrated_v1_passkey_and_skips_migrated() {
+    let directory = tempfile::tempdir().unwrap();
+    let payload = make_installer_payload(&directory.path().join("payload"));
+
+    // 1. Unmigrated v1 passkey wallet is refused before any state changes.
+    let root = directory.path().join("root-unmigrated");
+    let keystore = root.join("home/alice/.bloom/keystore");
+    fs::create_dir_all(keystore.join("pending")).unwrap();
+    fs::write(keystore.join("pending/kind"), "passkey\n").unwrap();
+    fs::write(
+        keystore.join("pending/address"),
+        "0x1111111111111111111111111111111111111111\n",
+    )
+    .unwrap();
+
+    let refused = Command::new(release_script("install-linux.sh"))
+        .args(["install"])
+        .arg(&root)
+        .args(["1000", "alice"])
+        .arg(&payload)
+        .env("BLOOM_ALLOW_TEST_UNCLAIMED", "true")
+        .output()
+        .unwrap();
+    assert_eq!(refused.status.code(), Some(65), "{refused:?}");
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("pending"), "{stderr}");
+    assert!(
+        stderr.contains("Migrate legacy v1 passkey wallets with Bloom v0.5.x before upgrading to v0.6.0, or pass --allow-unmigrated-v1-passkey to proceed anyway."),
+        "{stderr}"
+    );
+    assert!(
+        !root.join("usr/libexec/bloom").exists(),
+        "refused install must not mutate installed state"
+    );
+
+    // 2. Explicit --allow-unmigrated-v1-passkey override allows install to proceed.
+    let allowed = Command::new(release_script("install-linux.sh"))
+        .args(["install", "--allow-unmigrated-v1-passkey"])
+        .arg(&root)
+        .args(["1000", "alice"])
+        .arg(&payload)
+        .env("BLOOM_ALLOW_TEST_UNCLAIMED", "true")
+        .output()
+        .unwrap();
+    assert!(
+        allowed.status.success(),
+        "override must succeed: {}",
+        String::from_utf8_lossy(&allowed.stderr)
+    );
+
+    // 3. Already-migrated v1 passkey wallet (matching live projection cache)
+    // is NOT refused even without --allow-unmigrated-v1-passkey (I46).
+    let root_migrated = directory.path().join("root-migrated");
+    let migrated_ks = root_migrated.join("home/alice/.bloom/keystore/migrated");
+    fs::create_dir_all(&migrated_ks).unwrap();
+    fs::write(migrated_ks.join("kind"), "passkey\n").unwrap();
+    fs::write(
+        migrated_ks.join("address"),
+        "0x2222222222222222222222222222222222222222\n",
+    )
+    .unwrap();
+    fs::create_dir_all(root_migrated.join("home/alice/.bloom/cache")).unwrap();
+    fs::write(
+        root_migrated.join("home/alice/.bloom/cache/wallet-projections.json"),
+        r#"{"wallets":{"migrated":{"state":"live","projection":{"keys":[{"addresses":["0x2222222222222222222222222222222222222222"]}]}}}}"#,
+    )
+    .unwrap();
+
+    let migrated = Command::new(release_script("install-linux.sh"))
+        .args(["install"])
+        .arg(&root_migrated)
+        .args(["1000", "alice"])
+        .arg(&payload)
+        .env("BLOOM_ALLOW_TEST_UNCLAIMED", "true")
+        .output()
+        .unwrap();
+    assert!(
+        migrated.status.success(),
+        "already-migrated wallet must not be refused: {}",
+        String::from_utf8_lossy(&migrated.stderr)
+    );
+}
