@@ -6,6 +6,8 @@ action on a Broker browser page; Bloom signs and sends. Reach paths with
 `/AGENTS.md`). Balances are in `wallets/<wallet>/<n>/holdings.json` and below,
 under Next Actions; `docs/` has one short file per refused or failed write.
 
+When `cards/` is present, read `docs/pay-with-a-saved-card.md` before shopping.
+
 To send, approve or call a contract, use the account's outbox,
 `wallets/<wallet>/<n>/chains/<chain>/outbox/`. Write a body to `send.tx`:
 
