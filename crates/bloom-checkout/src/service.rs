@@ -416,13 +416,18 @@ enum IntakeResponse {
 impl CheckoutService {
     async fn approval_order_details(&self, tab: &PrivateTab) -> (Option<String>, Value) {
         if self.browser.has_private_traveler_data() {
-            (None, json!([]))
-        } else {
-            (
-                crate::discovery::order_preview(tab).await,
-                crate::discovery::order_fields(tab).await,
-            )
+            return (None, json!([]));
         }
+        // The agent can open the approval link. A value Bloom hides from the
+        // agent is replaced in the fields, and a page that may show one is
+        // not pictured.
+        let mut fields = crate::discovery::order_fields(tab).await;
+        let preview = if self.browser.hide_value(&mut fields) {
+            None
+        } else {
+            crate::discovery::order_preview(tab).await
+        };
+        (preview, fields)
     }
     /// An earlier card or site checkout whose result the person must check.
     async fn resolvable(&self, operation_id: &str) -> Result<Status> {
@@ -4003,6 +4008,27 @@ mod tests {
         // Handback discards the pages that held the values.
         browser.return_control().await.unwrap();
         assert!(!browser.has_private_traveler_data());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn approval_details_do_not_expose_a_value_hidden_from_the_agent() {
+        let (service, browser, _, server) = shopping_service(
+            "<label>Tax ID <input value='20-12345678-3'></label><label>City <input value='Salta'></label>",
+        )
+        .await;
+        let tab = browser.handoff().await.unwrap();
+        let (preview, fields) = service.approval_order_details(&tab).await;
+        assert!(preview.is_some() && fields.to_string().contains("12345678"));
+        browser.hide_from_agent("20123456783").unwrap();
+        let (preview, fields) = service.approval_order_details(&tab).await;
+        assert!(preview.is_none());
+        let fields = fields.to_string();
+        assert!(
+            !fields.contains("12345678") && fields.contains("[hidden]"),
+            "{fields}"
+        );
+        assert!(fields.contains("Salta"), "{fields}");
         server.abort();
     }
 

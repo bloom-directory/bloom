@@ -217,18 +217,24 @@ impl Browser {
 
     pub async fn browse(&self, request: BrowseRequest) -> Result<Value> {
         let mut reply = self.browse_page(request).await?;
-        for secret in self.hidden.lock().unwrap().iter() {
-            hide_in(&mut reply, &secret.chars().collect::<Vec<_>>());
-        }
+        self.hide_value(&mut reply);
         Ok(reply)
+    }
+
+    /// Replaces every value hidden from the agent in `value`. False when
+    /// nothing is hidden.
+    pub(crate) fn hide_value(&self, value: &mut Value) -> bool {
+        let hidden = self.hidden.lock().unwrap();
+        for secret in hidden.iter() {
+            hide_in(value, &secret.chars().collect::<Vec<_>>());
+        }
+        !hidden.is_empty()
     }
 
     /// `text` with every value hidden from the agent replaced.
     pub(crate) fn hide_text(&self, text: String) -> String {
         let mut value = Value::String(text);
-        for secret in self.hidden.lock().unwrap().iter() {
-            hide_in(&mut value, &secret.chars().collect::<Vec<_>>());
-        }
+        self.hide_value(&mut value);
         value.as_str().unwrap_or_default().to_owned()
     }
 

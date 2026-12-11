@@ -113,7 +113,10 @@ or card field, each element once) and fills with the private fill's code. The
 fields sit in the top document, or in one frame that a reviewed payment
 provider hosts; every frame around that frame must be the page's own or such
 a provider's. A document number or an item is typed and then replaced with
-`[hidden]` in everything the agent reads. This holds for text only. A field
+`[hidden]` in everything the agent reads, including the order fields of a
+later payment approval; that approval carries no page picture. This holds for
+text only, for the value as typed (a page that rewrites it, such as
+percent-encoding in a link, can still show it), and until Checkout restarts. A field
 that keeps part of the value is emptied; a value under 6 letters or digits
 is not typed. Signer refuses the other document fields for a visible fill,
 and releases a login only to the origin it was saved for. A password goes only
