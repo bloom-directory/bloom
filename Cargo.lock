@@ -716,7 +716,7 @@ dependencies = [
  "futures",
  "futures-utils-wasm",
  "http",
- "lru 0.18.2",
+ "lru 0.18.5",
  "parking_lot",
  "pin-project",
  "reqwest 0.13.4",
@@ -2617,7 +2617,7 @@ dependencies = [
  "bytes",
  "embednfs",
  "futures",
- "lru 0.18.2",
+ "lru 0.19.2",
  "parking_lot",
  "rustix 1.1.6",
  "thiserror 2.0.21",
@@ -2699,7 +2699,7 @@ dependencies = [
  "futures",
  "getrandom 0.2.17",
  "hex",
- "lru 0.18.2",
+ "lru 0.19.2",
  "parking_lot",
  "serde",
  "serde_jcs",
@@ -3038,7 +3038,7 @@ dependencies = [
  "fs2",
  "futures",
  "hex",
- "lru 0.18.2",
+ "lru 0.19.2",
  "mpp",
  "parking_lot",
  "qrcode",
@@ -5027,8 +5027,6 @@ version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
 dependencies = [
- "allocator-api2",
- "equivalent",
  "foldhash 0.2.0",
  "serde",
  "serde_core",
@@ -5915,9 +5913,18 @@ dependencies = [
 
 [[package]]
 name = "lru"
-version = "0.18.2"
+version = "0.18.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5d2f2f9b4ba7e6b24d95e7e899329d35be83bcded72c8540cdd5368932d1d90a"
+checksum = "ef9ac18847474e638e3702b76c65d4eb93428471a74778ef0f1be711717f89b5"
+dependencies = [
+ "hashbrown 0.17.1",
+]
+
+[[package]]
+name = "lru"
+version = "0.19.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d4e2a1b977b42ee8b53a2a4adbd1183431c493f1d1960b7ccd893e2f0b9407ba"
 dependencies = [
  "hashbrown 0.17.1",
 ]
