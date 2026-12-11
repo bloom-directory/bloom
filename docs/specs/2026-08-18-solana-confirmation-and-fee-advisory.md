@@ -127,6 +127,12 @@ and asks the owner for the replacement in the same write; the response names
 the replacement's challenge. Once a ceremony, signature or broadcast marker
 exists, an expired entry is left for the operator exactly as before.
 
+The reconciler polls sent transfers every 5 s. A `processed` or `confirmed`
+observation is published as `confirmation.json` beside the entry and
+rewritten as the view changes; it is an observation, not an outcome, and is
+superseded by the receipt. `broadcast_attempted.json` and the receipt carry
+an `explorer_url` on the clusters Bloom pins (mainnet-beta and devnet).
+
 A `sent` transfer gets a receipt only from a finalized observation, from the
 failover endpoint or from any configured endpoint asked directly. If no
 endpoint reports it after the blockhash window closes, it stays in `sent`

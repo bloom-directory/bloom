@@ -112,6 +112,9 @@ pub struct SolanaBroadcastAttempt {
     pub lamports: u64,
     pub blockhash: String,
     pub created_ms: u128,
+    /// Where to look the signature up, when the cluster has a public explorer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explorer_url: Option<String>,
 }
 
 pub const BROADCAST_ATTEMPT_FILE: &str = "broadcast_attempted.json";
@@ -272,6 +275,7 @@ impl SolanaOutbox {
             lamports: entry.staged.lamports,
             blockhash: entry.staged.blockhash.clone(),
             created_ms,
+            explorer_url: crate::types::explorer_url(&entry.staged.genesis_hash, signature),
         };
         // The marker makes this entry non-cancellable and discoverable by
         // reconciliation, so publish it only after the complete private raw
