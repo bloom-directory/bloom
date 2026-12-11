@@ -3238,6 +3238,29 @@ fn err_be(e: impl std::fmt::Display) -> HandlerError {
     HandlerError::backend(e.to_string())
 }
 
+fn solana_sign_approval_error(
+    state: bloom_broker_api::ApprovalLifecycleState,
+    outbox_path: &str,
+    id: &str,
+) -> Option<HandlerError> {
+    use bloom_broker_api::ApprovalLifecycleState as S;
+    match state {
+        S::Prepared | S::AwaitingCeremony => Some(approval_pending(outbox_path, id)),
+        S::Cancelled => Some(HandlerError::Refused("owner approval was cancelled".into())),
+        S::Expired => Some(HandlerError::Refused("owner approval expired".into())),
+        S::Revoked => Some(HandlerError::Refused("owner approval was revoked".into())),
+        S::Failed => Some(HandlerError::Refused("owner approval failed".into())),
+        S::Orphaned => Some(HandlerError::Refused("owner approval was orphaned".into())),
+        // Single-use approval was consumed; a concurrent confirm may be
+        // broadcasting or a prior sign may have failed before broadcast.
+        // Never report an uncertain outcome as a clean refusal.
+        S::Exhausted => Some(HandlerError::backend(format!(
+            "owner approval was already used; transfer outcome is unknown — check {outbox_path}/sent/{id} and {outbox_path}/pending/{id} before retrying or restaging"
+        ))),
+        S::Active => None,
+    }
+}
+
 /// The refusal for a write waiting on owner approval, naming the entry's
 /// public challenge. It never carries the ceremony link: errors are logged.
 fn approval_pending(outbox: &str, id: &str) -> HandlerError {
@@ -3646,6 +3669,7 @@ const PUBLIC_SOLANA_OUTBOX_ARTIFACTS: &[&str] = &[
     "simulation.json",
     "receipt.json",
     "broadcast_attempted.json",
+    bloom_solana_tx::outbox::SUBMISSION_FILE,
     "approval_challenge.json",
     "restage_advice.json",
     "restage.md",
@@ -4964,7 +4988,9 @@ impl WalletsHandler {
                                 .and_then(|s| bloom_broker_api::Digest32::new(s.to_owned()).ok())
                         })
                 });
-                match engine
+                let outbox_path = format!("wallets/{wallet}/{account}/chains/{chain}/outbox");
+                let resumed = approval_id.clone();
+                let signed = match engine
                     .sign(
                         wallet,
                         id,
@@ -4974,15 +5000,31 @@ impl WalletsHandler {
                         now,
                     )
                     .await
-                    .map_err(|e| HandlerError::backend(e.to_string()))?
                 {
+                    Ok(signed) => signed,
+                    Err(error) => {
+                        // Broker maps APPROVAL_INACTIVE through ClaimInvalid, so
+                        // ask Broker for the approval's lifecycle state directly
+                        // instead of matching error text.
+                        if let Some(approval) = &resumed
+                            && matches!(error, bloom_solana_tx::engine::EngineError::Signer(_))
+                            && let Ok(status) = self
+                                .approval_status_for_wallet(wallet, approval.as_str())
+                                .await
+                            && let Some(mapped) =
+                                solana_sign_approval_error(status.state, &outbox_path, id)
+                        {
+                            return Err(mapped);
+                        }
+                        return Err(HandlerError::backend(error.to_string()));
+                    }
+                };
+                match signed {
                     bloom_solana_tx::signing::SolanaSignOutcome::ApprovalRequired {
                         approval_id,
                         ceremony_url,
                         ceremony_expires_at_ms,
                     } => {
-                        let outbox_path =
-                            format!("wallets/{wallet}/{account}/chains/{chain}/outbox");
                         let challenge = serde_json::to_vec_pretty(&serde_json::json!({
                             "schema": "bloom.solana-approval-challenge/1",
                             "action_id": entry.staged.id,
@@ -14790,5 +14832,36 @@ value = "0""#,
                 1
             );
         }
+    }
+
+    #[test]
+    fn solana_sign_approval_error_treats_exhausted_as_uncertain_not_refused() {
+        use bloom_broker_api::ApprovalLifecycleState as S;
+        let outbox = "wallets/w/0/chains/solana/outbox";
+        let id = "0001-00001";
+
+        let exhausted = solana_sign_approval_error(S::Exhausted, outbox, id).unwrap();
+        assert!(
+            matches!(exhausted, HandlerError::Backend(_)),
+            "Exhausted must not map to Refused: {exhausted:?}"
+        );
+        let msg = exhausted.to_string();
+        assert!(msg.contains("outcome is unknown"), "{msg}");
+        assert!(msg.contains(&format!("{outbox}/sent/{id}")), "{msg}");
+        assert!(msg.contains(&format!("{outbox}/pending/{id}")), "{msg}");
+
+        for pending in [S::Prepared, S::AwaitingCeremony] {
+            assert!(matches!(
+                solana_sign_approval_error(pending, outbox, id),
+                Some(HandlerError::ApprovalPending(_))
+            ));
+        }
+        for refused in [S::Cancelled, S::Expired, S::Revoked, S::Failed, S::Orphaned] {
+            assert!(matches!(
+                solana_sign_approval_error(refused, outbox, id),
+                Some(HandlerError::Refused(_))
+            ));
+        }
+        assert!(solana_sign_approval_error(S::Active, outbox, id).is_none());
     }
 }
