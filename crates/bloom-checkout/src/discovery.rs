@@ -96,6 +96,8 @@ const PROVIDER_FIELD_ORIGINS: &[&str] = &[
     "https://frontend-payments.payment-prod.etraveligroup.net",
     // Jetabroad number/CVC frames, observed 2026-10-24; Spreedly's documented iframe SDK origin.
     "https://core.spreedly.com",
+    // Tiendanube / Pago Nube secure card fields, observed on docogrow.com.ar 2026-12-09.
+    "https://checkout-security.ms.tiendanube.com",
 ];
 
 /// Provider-hosted checkout pages whose own document holds the card fields.
@@ -246,20 +248,22 @@ pub(crate) async fn hosted_stripe_facts(
 /// JPEG of the merchant's checkout page for the approval page, captured before
 /// any card field is filled. None when it cannot fit in 1 MiB.
 pub(crate) async fn order_preview(tab: &PrivateTab) -> Option<String> {
+    order_preview_session(&tab.cdp, &tab.session).await
+}
+
+pub(crate) async fn order_preview_session(cdp: &crate::cdp::Cdp, session: &str) -> Option<String> {
     use base64::Engine;
-    let metrics = tab
-        .cdp
-        .call(Some(&tab.session), "Page.getLayoutMetrics", json!({}))
+    let metrics = cdp
+        .call(Some(session), "Page.getLayoutMetrics", json!({}))
         .await
         .ok()?;
     let width = metrics["cssContentSize"]["width"].as_f64()?.min(1280.0);
     let height = metrics["cssContentSize"]["height"].as_f64()?;
     // Show the human what was entered: the part of the page holding the
     // filled fields (names, contact, card holder), not the page top.
-    let filled = tab
-        .cdp
+    let filled = cdp
         .call(
-            Some(&tab.session),
+            Some(session),
             "Runtime.evaluate",
             json!({"expression":include_str!("filled-region.js"),"returnByValue":true}),
         )
@@ -277,10 +281,9 @@ pub(crate) async fn order_preview(tab: &PrivateTab) -> Option<String> {
         None => (0.0, height.min(3000.0)),
     };
     for (quality, scale) in [(70, 1.0), (45, 0.6)] {
-        let shot = tab
-            .cdp
+        let shot = cdp
             .call(
-                Some(&tab.session),
+                Some(session),
                 "Page.captureScreenshot",
                 json!({
             "format":"jpeg","quality":quality,"captureBeyondViewport":true,
@@ -301,10 +304,13 @@ pub(crate) async fn order_preview(tab: &PrivateTab) -> Option<String> {
 /// Labels and values of every filled field on the merchant page, except
 /// card and password fields, for the human's review page only.
 pub(crate) async fn order_fields(tab: &PrivateTab) -> Value {
-    let fields = tab
-        .cdp
+    order_fields_session(&tab.cdp, &tab.session).await
+}
+
+pub(crate) async fn order_fields_session(cdp: &crate::cdp::Cdp, session: &str) -> Value {
+    let fields = cdp
         .call(
-            Some(&tab.session),
+            Some(session),
             "Runtime.evaluate",
             json!({"expression":crate::scripts::prepare(include_str!("order-fields.js")),"returnByValue":true}),
         )
@@ -620,7 +626,9 @@ impl Discovery {
         })
     }
 
-    pub async fn recheck(&self, tab: &PrivateTab) -> Result<()> {
+    /// Checks that the top-page origin, approved facts (total/currency), and
+    /// payment frame owner chains have not changed.
+    async fn recheck_facts(&self, tab: &PrivateTab) -> Result<()> {
         let target = tab
             .cdp
             .call(None, "Target.getTargetInfo", json!({"targetId":tab.target}))
@@ -632,19 +640,21 @@ impl Discovery {
         if url::Url::parse(&url)?.origin().ascii_serialization() != self.facts.origin {
             bail!("Payment tab origin changed");
         }
-        let mut current: CheckoutFacts = serde_json::from_value(
-            run(
-                tab,
-                &self.facts_session,
-                self.main_world,
-                Script::Facts {
-                    fixture: fixture_totals(tab),
-                    words: &self.words,
-                },
-            )
-            .await?,
+        let raw = run(
+            tab,
+            &self.facts_session,
+            self.main_world,
+            Script::Facts {
+                fixture: fixture_totals(tab),
+                words: &self.words,
+            },
         )
-        .context("Payment facts changed")?;
+        .await?;
+        if let Some(reason) = raw.get("refusal").and_then(Value::as_str) {
+            bail!("Payment facts refused: {reason}");
+        }
+        let mut current: CheckoutFacts =
+            serde_json::from_value(raw).context("Payment facts changed")?;
         current.origin = self.facts.origin.clone();
         current.payment_frame_origins = self.frames.iter().map(|f| f.origin.clone()).collect();
         current.payment_frame_origins.sort();
@@ -654,6 +664,13 @@ impl Discovery {
         }
         for frame in &self.frames {
             check_frame_owners(tab, &frame.owners).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn recheck(&self, tab: &PrivateTab) -> Result<()> {
+        self.recheck_facts(tab).await?;
+        for frame in &self.frames {
             let current = run(tab, &frame.session, frame.world, Script::Valid).await?;
             if current["origin"] != frame.origin || current["valid"] != true {
                 bail!("Payment targets changed");
@@ -696,8 +713,37 @@ impl Discovery {
     /// True only when the pay control was clicked. False is a known local
     /// validation stop, not an ambiguous payment attempt.
     pub async fn submit(&self, tab: &PrivateTab) -> Result<bool> {
-        self.recheck(tab).await.context(BeforeSubmit)?;
+        // After card fill, payment widgets (e.g. Yuno BIN lookup) may mutate
+        // their own already-filled inputs; still verify origin, total/currency,
+        // and frame owners before clicking Pay.
+        self.recheck_facts(tab).await.context(BeforeSubmit)?;
         let response = run(tab, &self.facts_session, self.main_world, Script::Submit).await?;
+        if response["click_point"] == true
+            && let (Some(x), Some(y)) = (response["x"].as_f64(), response["y"].as_f64())
+        {
+            tab.cdp
+                .call(
+                    Some(&self.facts_session),
+                    "Input.dispatchMouseEvent",
+                    json!({"type":"mouseMoved","x":x,"y":y}),
+                )
+                .await?;
+            tab.cdp
+                .call(
+                    Some(&self.facts_session),
+                    "Input.dispatchMouseEvent",
+                    json!({"type":"mousePressed","x":x,"y":y,"button":"left","buttons":1,"clickCount":1}),
+                )
+                .await?;
+            tab.cdp
+                .call(
+                    Some(&self.facts_session),
+                    "Input.dispatchMouseEvent",
+                    json!({"type":"mouseReleased","x":x,"y":y,"button":"left","buttons":0,"clickCount":1}),
+                )
+                .await?;
+            return Ok(true);
+        }
         response
             .as_bool()
             .context("Payment submission result unavailable")
@@ -3494,6 +3540,36 @@ pub(crate) mod tests {
         let mut filled = Vec::new();
         assert!(discovery.fill(&tab, &card(), &mut filled).await.is_err());
         assert!(filled.len() <= 1);
+        browser.return_control().await.unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn submit_dispatches_trusted_click() {
+        let browser = browser().await;
+        let (url, server) = fixture(
+            "<!doctype html><html lang='en-US'><body>\
+             <div style='height:1400px'>Spacer</div>\
+             <div data-bloom-total-minor='1234' data-bloom-currency='USD'>Total $12.34</div>\
+             <button id='pay' type='button'>Pay now</button>\
+             <script>\
+               window.__trusted = null;\
+               document.getElementById('pay').addEventListener('click', e => { window.__trusted = e.isTrusted; });\
+             </script></body></html>"
+                .into(),
+        )
+        .await;
+        let tab = open(&browser, url).await;
+        let discovery = Discovery::read_with(&tab, true, &Default::default())
+            .await
+            .unwrap();
+        assert!(discovery.submit(&tab).await.unwrap());
+        let trusted = tab
+            .cdp
+            .evaluate(&tab.session, "window.__trusted".into())
+            .await
+            .unwrap();
+        assert_eq!(trusted, json!(true));
         browser.return_control().await.unwrap();
         server.abort();
     }

@@ -6,10 +6,13 @@ use bloom_signer_api::{Digest32, FillScope, RecordField, RecordKind, RecordPubli
 use std::collections::BTreeMap;
 
 /// Field parts `traveler-fill.js` can fill separately.
-const PARTS: [&str; 5] = [
+const PARTS: [&str; 8] = [
     "born_on.day",
     "born_on.month",
     "born_on.year",
+    "document_expiry.day",
+    "document_expiry.month",
+    "document_expiry.year",
     "phone.area",
     "phone.local",
 ];
@@ -24,12 +27,13 @@ const SHOP_VISIT: Duration = Duration::from_secs(30 * 60);
 /// A record the person released, kept in memory for [`SHOP_VISIT`] and only
 /// for the site they approved. A restart forgets it.
 pub(super) struct Kept {
-    record_id: String,
-    origin: String,
-    /// The documents the approval named as receiving the values.
-    frames: Vec<String>,
-    values: BTreeMap<String, zeroize::Zeroizing<String>>,
-    until: tokio::time::Instant,
+    pub(super) record_id: String,
+    pub(super) origin: String,
+    /// The documents the approval named as receiving the values. Empty means
+    /// any frame on `origin` (authorized by a checkout bundle).
+    pub(super) frames: Vec<String>,
+    pub(super) values: BTreeMap<String, zeroize::Zeroizing<String>>,
+    pub(super) until: tokio::time::Instant,
 }
 
 enum Prepared {
@@ -74,11 +78,6 @@ fn wanted(record: &RecordPublic, fields: &BTreeMap<String, String>) -> Result<Ve
             };
             let field: RecordField = serde_json::from_value(json!(name))
                 .map_err(|_| refused(format!("{key} is not a record field")))?;
-            // Bloom hides a document number from the agent after typing it.
-            // The other document fields are too short to hide.
-            if field.is_document() && field != RecordField::DocumentNumber {
-                return Err(refused(format!("{key} needs a take-over")));
-            }
             if !record.fields.contains(&field) {
                 return Err(refused(format!("{key} is not saved in this record")));
             }
@@ -231,12 +230,7 @@ impl CheckoutService {
                     // Ask for every field the agent may see, not only the
                     // ones on this form: the release covers the shop visit.
                     let mut scope = discovery.scope.clone();
-                    scope.fields = record
-                        .fields
-                        .iter()
-                        .filter(|f| !f.is_document() || **f == RecordField::DocumentNumber)
-                        .cloned()
-                        .collect();
+                    scope.fields = record.fields.clone();
                     (scope, true)
                 }
                 Use::Login(_, origin, binding) => (

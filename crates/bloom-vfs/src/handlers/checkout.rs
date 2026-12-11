@@ -344,6 +344,12 @@ struct CheckoutInput {
     take_over: bool,
     #[serde(default)]
     resolves: Option<String>,
+    #[serde(default)]
+    bundle_records: Vec<String>,
+    #[serde(default)]
+    max_total_minor: Option<u64>,
+    #[serde(default)]
+    currency: Option<String>,
 }
 
 #[async_trait]
@@ -468,6 +474,9 @@ impl Handler for CheckoutHandler {
                         agent_description: request.agent_description,
                         take_over: request.take_over,
                         resolves: request.resolves,
+                        bundle_records: request.bundle_records,
+                        max_total_minor: request.max_total_minor,
+                        currency: request.currency,
                     })
                     .await?;
                 let response: bloom_checkout_api::Status = serde_json::from_value(response)

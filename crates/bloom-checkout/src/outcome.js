@@ -19,6 +19,8 @@
   if (attention?.confirm_contact) return {state:'waiting',reason:'confirm_contact'};
   // A form error after the click: the merchant kept the human on the form.
   if (attention && (attention.errors.length || attention.invalid)) return {state:'needs_input',reason:'form_errors'};
+  const expired = /(?:tu |your |la )?(?:sesi[oó]n|session) (?:se ha agotado|ha expirado|expir[oó]|caduc[oó]|has expired|expired|timed out|is no longer valid)/i.exec(text);
+  if (expired) return {state:'needs_input',reason:'session_expired',phrase:expired[0].toLowerCase()};
   if (booking) return {state:'waiting',reason:'reservation_reference_only',order_id:booking[1]};
   const hostedSubscription = location.origin === 'https://buy.stripe.com' && /\bThanks for subscribing\b/.exec(text);
   // Shopify's thank-you page is reached only after the order is created.
