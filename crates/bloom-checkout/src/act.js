@@ -29,26 +29,46 @@
     }
     return true;
   };
+  const guardTarget = target => {
+    if (!target || target.disabled || target.getAttribute?.('aria-disabled') === 'true') throw Error('stale');
+    const namedBy = (target.getAttribute?.('aria-labelledby') || '').split(/\s+/).filter(Boolean)
+      .map(id => target.getRootNode().getElementById(id)?.textContent || '').join(' ');
+    const slotted = [...target.querySelectorAll('slot')].flatMap(s => s.assignedNodes({flatten: true}))
+      .map(n => n.nodeType === Node.TEXT_NODE ? n.textContent : n.innerText || '').join(' ');
+    // Also test every label source the snapshot shows the agent.
+    const shown = globalThis.__bloomLabels;
+    if (typeof shown !== 'function') throw Error('stale');
+    const labels = [target.innerText, target.value, target.getAttribute?.('aria-label'), target.getAttribute?.('alt'), target.title, namedBy, slotted, ...shown(target)];
+    if (labels.some(ordering)) throw Error('payment requires approval');
+  };
   const guardPayment = () => {
     const targets = [e];
     // Clicking a label can activate its submit/button control, even when that
     // control is hidden and the label itself says only "Continue".
     if (e.tagName === 'LABEL' && e.control?.matches('button,input[type=submit],input[type=button],input[type=image]')) targets.push(e.control);
     for (const target of targets) {
-      if (target.disabled || target.getAttribute('aria-disabled') === 'true') throw Error('stale');
-      const namedBy = (target.getAttribute('aria-labelledby') || '').split(/\s+/).filter(Boolean)
-        .map(id => target.getRootNode().getElementById(id)?.textContent || '').join(' ');
-      const slotted = [...target.querySelectorAll('slot')].flatMap(s => s.assignedNodes({flatten: true}))
-        .map(n => n.nodeType === Node.TEXT_NODE ? n.textContent : n.innerText || '').join(' ');
-      // Also test every label source the snapshot shows the agent.
-      const shown = globalThis.__bloomLabels;
-      if (typeof shown !== 'function') throw Error('stale');
-      const labels = [target.innerText, target.value, target.getAttribute('aria-label'), target.getAttribute('alt'), target.title, namedBy, slotted, ...shown(target)];
-      if (labels.some(ordering)) throw Error('payment requires approval');
+      guardTarget(target);
     }
+  };
+  const guardPoint = (x, y) => {
+    const hit = document.elementFromPoint(x, y);
+    if (!hit) throw Error('stale');
+    const interactive = hit.closest?.('button,a,label,input,summary,[role=button],[role=link]');
+    guardTarget(hit);
+    if (interactive && interactive !== hit) {
+      guardTarget(interactive);
+      if (interactive.tagName === 'LABEL' && interactive.control?.matches('button,input[type=submit],input[type=button],input[type=image]')) {
+        guardTarget(interactive.control);
+      }
+    }
+    if (!(e.contains(hit) || hit.contains(e))) throw Error('stale');
   };
   if (kind === 'guard_click') {
     guardPayment();
+    if (value) {
+      const pt = JSON.parse(value);
+      guardPoint(pt.x, pt.y);
+    }
     return {state: 'ok'};
   }
   if (kind === 'click') {

@@ -389,6 +389,9 @@ async fn kept_values_stay_on_the_site_they_were_approved_for() {
             agent_description: "Other site".into(),
             take_over: false,
             resolves: None,
+            bundle_records: vec![],
+            max_total_minor: None,
+            currency: None,
         })
         .await
         .unwrap();

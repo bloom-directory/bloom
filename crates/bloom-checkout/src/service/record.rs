@@ -410,12 +410,11 @@ impl CheckoutService {
             .find(|k| {
                 k.record_id == record_id
                     && k.origin == discovery.scope.origin
-                    && (k.frames.is_empty()
-                        || discovery
-                            .scope
-                            .frame_origins
-                            .iter()
-                            .all(|frame| k.frames.contains(frame)))
+                    && discovery
+                        .scope
+                        .frame_origins
+                        .iter()
+                        .all(|frame| k.frames.contains(frame))
                     && names.iter().all(|field| k.values.contains_key(field))
             })
             .map(|k| k.values.clone())

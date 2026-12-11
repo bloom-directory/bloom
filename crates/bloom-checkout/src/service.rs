@@ -650,18 +650,10 @@ impl CheckoutService {
             Request::Browse { request } => self.browser.browse(request).await,
             Request::Status { operation_id } => {
                 let mut status = self.store.get(&operation_id)?;
-                if let Some(checkout) =
-                    self.private.lock().await.as_ref().filter(|checkout| {
-                        checkout.operation_id == operation_id && checkout.approved
-                    })
-                {
-                    status.view_url = Some(
-                        if checkout.mode == Mode::TakeOver && checkout.session.is_none() {
-                            challenge_url(self.view_port, &checkout.capability)
-                        } else {
-                            format!("http://127.0.0.1:{}/view", self.view_port)
-                        },
-                    );
+                if self.private.lock().await.as_ref().is_some_and(|checkout| {
+                    checkout.operation_id == operation_id && checkout.approved
+                }) {
+                    status.view_url = Some(format!("http://127.0.0.1:{}/view", self.view_port));
                 }
                 Ok(serde_json::to_value(status)?)
             }
@@ -854,15 +846,12 @@ impl CheckoutService {
                             })
                             .map(|url| url.origin().ascii_serialization()),
                     };
-                    let mut agent_description = agent_description;
                     if matches!(mode, Mode::Card | Mode::Site) {
                         let origin = shop
                             .as_deref()
                             .context("Cannot determine checkout origin")?;
-                        if self.store.unresolved(origin)?.is_some() {
-                            agent_description = format!(
-                                "Note: an earlier payment at {origin} had an unknown result. Check your bank before approving. {agent_description}"
-                            );
+                        if let Some(operation_id) = self.store.unresolved(origin)? {
+                            return Err(Refusal::Blocked { operation_id }.into());
                         }
                     }
                     self.store.insert(&status, kind, &agent_description)?;
@@ -926,38 +915,6 @@ impl CheckoutService {
                         (mode == Mode::Card && discovery.is_some()).then(Recipient::generate);
                     let capability = new_view_token();
                     let challenge_url = challenge_url(self.view_port, &capability);
-                    // A plain browser take-over (e.g. CAPTCHA or site sign-in) releases
-                    // no card or saved record, so open Bloom's browser directly without
-                    // requiring an extra passkey ceremony.
-                    if mode == Mode::TakeOver && card_id.is_none() && resolves.is_none() {
-                        status.state = "human_control".into();
-                        status.ceremony_url = None;
-                        status.view_url = Some(challenge_url);
-                        self.store.update(&status)?;
-                        let value = serde_json::to_value(&status)?;
-                        *private = Some(PrivateCheckout {
-                            operation_id: operation_id.clone(),
-                            mode,
-                            view_target: tab.target.clone(),
-                            view_session: tab.session.clone(),
-                            seen_pages: std::collections::HashSet::from([tab.target.clone()]),
-                            tab,
-                            discovery: None,
-                            recipient: None,
-                            capability,
-                            session: None,
-                            approved: true,
-                            manual_submission: false,
-                            submitted: false,
-                            stay_signed_in: !self.browser.has_private_traveler_data(),
-                        });
-                        let service = self.clone();
-                        let operation_id = operation_id.clone();
-                        tokio::spawn(async move {
-                            service.watch_outcome(operation_id).await;
-                        });
-                        return Ok((value, true));
-                    }
                     // The approval URL is available to the agent. A page preview
                     // or field value may contain private traveler information.
                     let (order_preview, mut order_fields) = if discovery.is_some() {
@@ -1444,11 +1401,8 @@ impl CheckoutService {
         if !shop_origin.starts_with("https://") {
             bail!("Checkout bundle requires an https:// shop page");
         }
-        let mut agent_description = agent_description;
-        if self.store.unresolved(&shop_origin)?.is_some() {
-            agent_description = format!(
-                "Note: an earlier payment at {shop_origin} had an unknown result. Check your bank before approving. {agent_description}"
-            );
+        if let Some(operation_id) = self.store.unresolved(&shop_origin)? {
+            return Err(Refusal::Blocked { operation_id }.into());
         }
         let mut status = Status {
             operation_id: operation_id.clone(),
@@ -1585,7 +1539,7 @@ impl CheckoutService {
                                     kept.push(record::Kept {
                                         record_id: rid,
                                         origin: shop_origin.clone(),
-                                        frames: Vec::new(),
+                                        frames: vec![shop_origin.clone()],
                                         values,
                                         until,
                                     });
@@ -4994,12 +4948,8 @@ mod tests {
             .await
             .unwrap();
         let result: Value = serde_json::from_str(&response).unwrap();
-        assert_eq!(result["state"], "failed_before_release");
-        let desc = service.store.description(&"b".repeat(64)).unwrap();
-        assert!(
-            desc.contains("unknown result") && desc.contains(&origin),
-            "{desc}"
-        );
+        assert_eq!(result["error_code"], "blocked");
+        assert_eq!(result["operation_id"], prior);
         api.abort();
         server.abort();
     }
@@ -5083,7 +5033,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_unresolved_shop_warns_instead_of_blocking_the_next_checkout() {
+    async fn an_unresolved_shop_blocks_the_next_checkout_until_the_person_resolves_it() {
         let (shop_url, server) = crate::discovery::tests::fixture("<h1>Shop</h1>".into()).await;
         let root = tempfile::tempdir().unwrap().keep();
         let browser = Browser::launch(
@@ -5133,7 +5083,7 @@ mod tests {
             .record_order(&prior, Some(&origin), None, None)
             .unwrap();
         let next_id = "b".repeat(64);
-        let next = service
+        let blocked = service
             .request(Request::Checkout {
                 operation_id: next_id.clone(),
                 card_id: None,
@@ -5149,15 +5099,11 @@ mod tests {
                 currency: None,
             })
             .await
-            .unwrap();
-        // No Broker is listening on unused.sock, so preparation fails after
-        // recording the warning in the description rather than blocking the shop.
-        assert_eq!(next["state"], "failed_before_release");
-        let desc = service.store.description(&next_id).unwrap();
-        assert!(
-            desc.contains("unknown result") && desc.contains(&origin),
-            "{desc}"
-        );
+            .unwrap_err();
+        assert!(matches!(
+            blocked.downcast_ref::<Refusal>(),
+            Some(Refusal::Blocked { operation_id }) if operation_id == &prior
+        ));
         // The agent alone cannot clear it: outside a take-over the request is
         // refused, and a take-over Broker never approved changes nothing.
         let refused = service
@@ -5254,7 +5200,7 @@ mod tests {
             .await
             .unwrap();
         let again_id = "c".repeat(64);
-        let again = service
+        let again_blocked = service
             .request(Request::Checkout {
                 operation_id: again_id.clone(),
                 card_id: None,
@@ -5270,13 +5216,11 @@ mod tests {
                 currency: None,
             })
             .await
-            .unwrap();
-        assert_eq!(again["state"], "failed_before_release");
-        let desc = service.store.description(&again_id).unwrap();
-        assert!(
-            desc.contains("unknown result") && desc.contains(&origin),
-            "{desc}"
-        );
+            .unwrap_err();
+        assert!(matches!(
+            again_blocked.downcast_ref::<Refusal>(),
+            Some(Refusal::Blocked { operation_id }) if operation_id == &prior
+        ));
         let pending = "d".repeat(64);
         service
             .store
@@ -5458,6 +5402,33 @@ mod tests {
             .unwrap();
         assert_eq!(approved["view_url"], format!("{base}/view"));
         assert!(!approved.to_string().contains(&token));
+        for mode in [Mode::Card, Mode::Site, Mode::TakeOver] {
+            for session in [None, Some(token.clone())] {
+                {
+                    let mut guard = service.private.lock().await;
+                    let checkout = guard.as_mut().unwrap();
+                    checkout.mode = mode;
+                    checkout.session = session;
+                }
+                let reply = service
+                    .clone()
+                    .request(Request::Status {
+                        operation_id: "private-fixture".into(),
+                    })
+                    .await
+                    .unwrap();
+                let view_url = reply["view_url"].as_str().unwrap();
+                assert_eq!(view_url, format!("{base}/view"));
+                assert!(!view_url.contains("token="), "{view_url}");
+                assert!(!reply.to_string().contains(&token));
+            }
+        }
+        {
+            let mut guard = service.private.lock().await;
+            let checkout = guard.as_mut().unwrap();
+            checkout.mode = Mode::Card;
+            checkout.session = None;
+        }
         let claim_url = format!("{base}/claim");
         let bootstrap = json!({"token":token});
         assert_eq!(

@@ -490,7 +490,7 @@ impl Browser {
     }
 
     pub(crate) async fn shopping_order_details(&self) -> (Option<String>, Value) {
-        if self.has_private_traveler_data() {
+        if self.has_private_traveler_data() || self.has_hidden_values() {
             return (None, json!([]));
         }
         let tab = self.tab.lock().await;
@@ -587,17 +587,9 @@ impl Browser {
                     json!({"type":"mouseMoved","x":x,"y":y}),
                 )
                 .await?;
-            self.cdp
-                .call(
-                    Some(&tab.session),
-                    "Input.dispatchMouseEvent",
-                    json!({"type":"mousePressed","x":x,"y":y,"button":"left","buttons":1,"clickCount":1}),
-                )
-                .await?;
-            // Re-run payment guard after mousePressed in case mousedown mutated
-            // the control into a payment button.
+            let point_arg = serde_json::to_string(&json!({"x": x, "y": y}).to_string())?;
             let guard_expr = format!(
-                "({})({index},\"guard_click\",\"\")",
+                "({})({index},\"guard_click\",{point_arg})",
                 crate::scripts::prepare(include_str!("act.js")).replace(
                     "BLOOM_MAY_CHARGE",
                     if self.may_charge.load(Ordering::SeqCst) {
@@ -607,6 +599,40 @@ impl Browser {
                     }
                 )
             );
+            // Re-run payment and hit-target guard right before mousePressed in
+            // case layout shifted or hover mutated the element under (x, y).
+            let pre_guard = self
+                .cdp
+                .call(
+                    Some(&binding.session),
+                    "Runtime.evaluate",
+                    json!({"contextId":world,"expression":guard_expr,"returnByValue":true}),
+                )
+                .await?;
+            if let Some(details) = pre_guard.get("exceptionDetails") {
+                let reason = details["exception"]["description"]
+                    .as_str()
+                    .or_else(|| details["text"].as_str())
+                    .unwrap_or("");
+                if reason
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .contains("payment requires approval")
+                {
+                    bail!("payment requires approval");
+                }
+                bail!("Shopping document changed; request a new snapshot");
+            }
+            self.cdp
+                .call(
+                    Some(&tab.session),
+                    "Input.dispatchMouseEvent",
+                    json!({"type":"mousePressed","x":x,"y":y,"button":"left","buttons":1,"clickCount":1}),
+                )
+                .await?;
+            // Re-run payment and hit-target guard after mousePressed in case
+            // mousedown mutated or shifted a payment button under (x, y).
             let guard_resp = self
                 .cdp
                 .call(
@@ -871,19 +897,8 @@ impl Browser {
             tab.generation + 1,
         )
         .await?;
-        if !keep_session {
-            if tab.context.is_empty() {
-                if self.has_private_traveler_data() {
-                    let _ = self
-                        .cdp
-                        .call(
-                            Some(&fresh.session),
-                            "Network.clearBrowserCookies",
-                            json!({}),
-                        )
-                        .await;
-                }
-            } else if let Err(error) = self
+        if !keep_session
+            && let Err(error) = self
                 .cdp
                 .call(
                     None,
@@ -891,19 +906,18 @@ impl Browser {
                     json!({"browserContextId":tab.context}),
                 )
                 .await
+        {
+            // A previous attempt may have disposed it already. Retry only when
+            // the replacement is the sole context left.
+            let contexts = self
+                .cdp
+                .call(None, "Target.getBrowserContexts", json!({}))
+                .await?;
+            if contexts["browserContextIds"]
+                .as_array()
+                .is_none_or(|ids| ids.iter().any(|id| *id != json!(fresh.context)))
             {
-                // A previous attempt may have disposed it already. Retry only when
-                // the replacement is the sole context left.
-                let contexts = self
-                    .cdp
-                    .call(None, "Target.getBrowserContexts", json!({}))
-                    .await?;
-                if contexts["browserContextIds"]
-                    .as_array()
-                    .is_none_or(|ids| ids.iter().any(|id| *id != json!(fresh.context)))
-                {
-                    return Err(error);
-                }
+                return Err(error);
             }
         }
         // The entire browser belongs to checkout, including script-opened popups.
@@ -950,22 +964,20 @@ impl Browser {
 async fn new_tab(cdp: &Cdp, context: Option<String>, generation: u64) -> Result<Tab> {
     let context = match context {
         Some(context) => context,
-        None if cfg!(test) => cdp
+        None => cdp
             .call(None, "Target.createBrowserContext", json!({}))
             .await?["browserContextId"]
             .as_str()
             .context("Missing browser context")?
             .to_owned(),
-        // Use the browser's persistent non-incognito profile so sites that
-        // distrust fresh incognito contexts work normally.
-        None => String::new(),
     };
-    let params = if context.is_empty() {
-        json!({"url":"about:blank"})
-    } else {
-        json!({"url":"about:blank","browserContextId":context})
-    };
-    let created = cdp.call(None, "Target.createTarget", params).await?;
+    let created = cdp
+        .call(
+            None,
+            "Target.createTarget",
+            json!({"url":"about:blank","browserContextId":context}),
+        )
+        .await?;
     let target = created["targetId"]
         .as_str()
         .context("Missing tab")?
@@ -2638,5 +2650,88 @@ mod tests {
         s1.abort();
         s2.abort();
         s3.abort();
+    }
+
+    #[tokio::test]
+    async fn shopping_order_details_skips_preview_and_fields_after_hidden_values() {
+        let (url, server) =
+            crate::discovery::tests::fixture("<label>City <input value='Salta'></label>".into())
+                .await;
+        let root = tempfile::tempdir().unwrap().keep();
+        let browser = Browser::launch(
+            &crate::test_chromium(),
+            &root.join("profile"),
+            &["--no-sandbox".into(), "--ignore-certificate-errors".into()],
+        )
+        .await
+        .unwrap();
+        browser.browse(BrowseRequest::Open { url }).await.unwrap();
+        let (preview, fields) = browser.shopping_order_details().await;
+        assert!(preview.is_some());
+        assert!(fields.to_string().contains("Salta"), "{fields}");
+
+        browser.remember_hidden_values();
+        let (preview, fields) = browser.shopping_order_details().await;
+        assert!(preview.is_none());
+        assert_eq!(fields, json!([]));
+
+        browser.return_control().await.unwrap();
+        assert!(!browser.has_hidden_values());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn coordinate_click_blocks_layout_shift_onto_pay_button() {
+        let (url, server) = crate::discovery::tests::fixture(
+            r#"<html><body>
+            <button id='next' style='width:120px;height:40px'>Continue</button>
+            <button id='pay' style='position:fixed;display:none;z-index:99'
+              onclick='document.title="CHARGED"'>Pay now</button>
+            <script>
+              const next = document.getElementById('next');
+              const pay = document.getElementById('pay');
+              next.addEventListener('mousemove', () => {
+                const r = next.getBoundingClientRect();
+                pay.style.left = r.left + 'px';
+                pay.style.top = r.top + 'px';
+                pay.style.width = r.width + 'px';
+                pay.style.height = r.height + 'px';
+                pay.style.display = 'block';
+              });
+            </script>
+            </body></html>"#
+                .into(),
+        )
+        .await;
+        let root = tempfile::tempdir().unwrap().keep();
+        let browser = Browser::launch(
+            &crate::test_chromium(),
+            &root.join("profile"),
+            &["--no-sandbox".into(), "--ignore-certificate-errors".into()],
+        )
+        .await
+        .unwrap();
+        browser.browse(BrowseRequest::Open { url }).await.unwrap();
+        let snap = browser.browse(BrowseRequest::Snapshot).await.unwrap();
+        let next_ref = snap["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["label"] == "Continue")
+            .unwrap()["ref"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let err = browser
+            .browse(BrowseRequest::Click {
+                element_ref: next_ref,
+            })
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("payment requires approval"), "{err}");
+        let after = browser.browse(BrowseRequest::Snapshot).await.unwrap();
+        assert_ne!(after["title"], "CHARGED");
+        server.abort();
     }
 }
