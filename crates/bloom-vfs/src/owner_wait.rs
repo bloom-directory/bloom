@@ -543,8 +543,16 @@ pub async fn write_with_opener(
             }
             // A mount cannot wait or show the text, so it keeps the error.
             Err(error) if report && is_petal(path) => {
-                petal_write_refused(vfs, path, bytes, error, report_by - REPORT_WAIT, cancelled)
-                    .await
+                petal_write_refused(
+                    vfs,
+                    path,
+                    bytes,
+                    error,
+                    report_by - REPORT_WAIT,
+                    cancelled,
+                    opener,
+                )
+                .await
             }
             written => {
                 if is_petal(path) {
@@ -800,15 +808,22 @@ async fn petal_write_refused(
     error: HandlerError,
     deadline: tokio::time::Instant,
     cancelled: Cancelled<'_>,
+    opener: Option<&BrowserOpener>,
 ) -> Result<Written, WriteError> {
     let Some(action) = petal_pending_action(&error) else {
         forget_petal_ask(path, bytes);
         return Err(error.into());
     };
     let mut approval = petal_approval(vfs, &action).await;
-    if first_petal_ask(path, bytes, &action)
-        || !approval.as_ref().is_some_and(PetalApproval::awaiting)
+    let awaiting = approval.as_ref().is_some_and(PetalApproval::awaiting);
+    let opened = if awaiting
+        && let Some(url) = approval.as_ref().and_then(|a| a.url.as_deref())
     {
+        try_open_browser(opener, url).await
+    } else {
+        false
+    };
+    if (!opened && first_petal_ask(path, bytes, &action)) || !awaiting {
         return Err(ask_owner(&error, approval.as_ref()));
     }
     // A read that fails mid-wait (Broker busy, say) keeps waiting.
