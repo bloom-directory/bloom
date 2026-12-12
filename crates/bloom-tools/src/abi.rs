@@ -179,7 +179,7 @@ pub fn json_to_sol(ty: &DynSolType, v: &serde_json::Value) -> Result<DynSolValue
             }
             if *n == 32 && looks_like_right_padded_address(&b) {
                 return Err(
-                    "bytes32 looks like a right-padded 20-byte address (12 trailing zero bytes, e.g. from `cast --to-bytes32`). If this parameter is an address, pass the 20-byte 0x address: it is left-padded. If you mean this exact right-aligned value (a conduit key or salt, say), send the calldata with `kind: raw`"
+                    "bytes32 looks like a right-padded 20-byte address (12 trailing zero bytes, e.g. from `cast --to-bytes32`). If this parameter is an address, pass the 20-byte 0x address: it is left-padded. If you mean this exact left-aligned value (a conduit key or salt, say), send the calldata with `kind: raw`"
                         .into(),
                 );
             }
