@@ -837,13 +837,14 @@ impl WalletsHandler {
             match tokio::time::timeout_at(deadline, self.solana_balance(chain, &account.address))
                 .await
             {
-                Ok(lamports) => read.found.push(amount_fields(
+                Ok(Ok(lamports)) => read.found.push(amount_fields(
                     chain,
                     "native",
                     SOL_SYMBOL,
                     SOL_DECIMALS,
-                    U256::from(lamports?),
+                    U256::from(lamports),
                 )),
+                Ok(Err(_)) => read.unread.push(SOL_SYMBOL.into()),
                 Err(_) => {
                     read.timed_out = true;
                     read.unread.push(SOL_SYMBOL.into());

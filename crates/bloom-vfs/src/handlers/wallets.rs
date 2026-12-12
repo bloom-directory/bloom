@@ -13894,6 +13894,28 @@ value = "0""#,
         ));
     }
 
+    #[tokio::test]
+    async fn solana_chain_holdings_reports_rpc_failure_in_errors_field() {
+        let f = make_handler();
+        // Port 1 refuses connections immediately, exercising the Solana RPC error path.
+        let handler = solana_reads_handler(&f, "http://127.0.0.1:1".into(), &[0xaa]);
+        let w = &f.wallet_name;
+
+        let body = handler
+            .read(&vfs(format!("/{w}/0/chains/solana-devnet/holdings.json")))
+            .await
+            .expect("Solana RPC failure should surface in errors instead of returning Err");
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["holdings"], serde_json::json!([]));
+        assert!(
+            v["errors"]["solana-devnet"]
+                .as_str()
+                .unwrap_or("")
+                .contains("SOL"),
+            "expected SOL in errors.solana-devnet: {v}"
+        );
+    }
+
     // ---- errno semantics -------------------------------------------------
     // A client cannot act on an error it cannot read. "No such file" is a fact
     // it can use; "input/output error" is a fault worth retrying. Mounts render
