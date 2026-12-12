@@ -5362,7 +5362,7 @@ impl Daemon {
                     wallet_tree.as_ref(),
                     Some(petal_signing.as_ref()),
                     &installed,
-                    Some(path_cache.as_ref()),
+                    path_cache.as_ref(),
                 )
                 .await
             }
@@ -5891,7 +5891,7 @@ async fn render_next_actions(
     wallet_tree: &dyn Handler,
     petal_signing: Option<&PetalSigningRequestsHandler>,
     installed: &InstalledPetals,
-    path_cache: Option<&PathCache>,
+    path_cache: &PathCache,
 ) -> Vec<u8> {
     render_next_actions_with_timeout(
         projections,
@@ -5910,7 +5910,7 @@ async fn render_next_actions_with_timeout(
     wallet_tree: &dyn Handler,
     petal_signing: Option<&PetalSigningRequestsHandler>,
     installed: &InstalledPetals,
-    path_cache: Option<&PathCache>,
+    path_cache: &PathCache,
     live_timeout: Duration,
 ) -> Vec<u8> {
     let mut md = String::from("# Next Actions\n\n");
@@ -5977,7 +5977,7 @@ async fn held_now(
     tree: &dyn Handler,
     wallet: &str,
     account: &str,
-    path_cache: Option<&PathCache>,
+    path_cache: &PathCache,
     limit: Duration,
 ) -> Option<Vec<(String, String)>> {
     let path = VfsPath::parse(&format!("/{wallet}/{account}/holdings.json")).ok()?;
@@ -5985,15 +5985,15 @@ async fn held_now(
     // so repeat `/AGENTS.md` and `/next.md` reads avoid re-querying every chain RPC
     // while still invalidating on writes.
     let cache_key = format!("wallets/{wallet}/{account}/holdings.json");
-    let bytes = if let Some(bytes) = path_cache.and_then(|c| c.get(&cache_key)) {
+    let bytes = if let Some(bytes) = path_cache.get(&cache_key) {
         bytes
     } else {
         let read = tokio::time::timeout(limit.min(Duration::from_secs(3)), tree.read(&path)).await;
         let bytes = read.ok()?.ok()?;
-        if let (Some(cache), Some(ttl)) = (path_cache, tree.cache_ttl(&path))
+        if let Some(ttl) = tree.cache_ttl(&path)
             && !ttl.is_zero()
         {
-            cache.put(&cache_key, bytes.clone(), ttl);
+            path_cache.put(&cache_key, bytes.clone(), ttl);
         }
         bytes
     };
@@ -6042,7 +6042,7 @@ async fn account_addresses(
 async fn render_wallet_paths(
     wallet_tree: &dyn Handler,
     wallet_ids: &[String],
-    path_cache: Option<&PathCache>,
+    path_cache: &PathCache,
     live_timeout: Duration,
 ) -> String {
     const SHOWN: usize = 8;
@@ -7571,8 +7571,13 @@ mod tests {
             .into(),
             ..Default::default()
         };
-        let text =
-            render_wallet_paths(&tree, &["alice".to_owned()], None, Duration::from_secs(1)).await;
+        let text = render_wallet_paths(
+            &tree,
+            &["alice".to_owned()],
+            &PathCache::new(),
+            Duration::from_secs(1),
+        )
+        .await;
         assert!(text.contains("`alice` account `0`"), "{text}");
         assert!(text.contains("and 2 more; list `wallets/alice/`"), "{text}");
     }
@@ -7593,8 +7598,13 @@ mod tests {
             .into(),
             ..Default::default()
         };
-        let text =
-            render_wallet_paths(&tree, &["alice".to_owned()], None, Duration::from_secs(1)).await;
+        let text = render_wallet_paths(
+            &tree,
+            &["alice".to_owned()],
+            &PathCache::new(),
+            Duration::from_secs(1),
+        )
+        .await;
         assert_eq!(
             text,
             "\n## Wallets\n\n- `alice` account `0` `0x1111111111111111111111111111111111111111` (policy `wallets/alice/policy.json`, balances `wallets/alice/0/holdings.json`):\n  \
@@ -7620,8 +7630,13 @@ mod tests {
             ..Default::default()
         };
         let started = std::time::Instant::now();
-        let text =
-            render_wallet_paths(&tree, &["alice".to_owned()], None, Duration::from_secs(10)).await;
+        let text = render_wallet_paths(
+            &tree,
+            &["alice".to_owned()],
+            &PathCache::new(),
+            Duration::from_secs(10),
+        )
+        .await;
         assert!(text.contains("`alice` account `3`"), "{text}");
         // One read at a time would take 2.4 s.
         assert!(
@@ -7888,7 +7903,7 @@ mod tests {
             &WalletTreeFixture::default(),
             None,
             &|_| None,
-            None,
+            &PathCache::new(),
         )
         .await;
 
@@ -7915,7 +7930,7 @@ mod tests {
             &WalletTreeFixture::default(),
             None,
             &|_| None,
-            None,
+            &PathCache::new(),
             Duration::from_millis(10),
         )
         .await;
@@ -7966,8 +7981,8 @@ mod tests {
             reads: std::sync::atomic::AtomicUsize::new(0),
         };
         let cache = PathCache::new();
-        let first = held_now(&handler, "main", "0", Some(&cache), Duration::from_secs(2)).await;
-        let second = held_now(&handler, "main", "0", Some(&cache), Duration::from_secs(2)).await;
+        let first = held_now(&handler, "main", "0", &cache, Duration::from_secs(2)).await;
+        let second = held_now(&handler, "main", "0", &cache, Duration::from_secs(2)).await;
         assert_eq!(first, Some(vec![("anvil".to_owned(), "1 ETH".to_owned())]));
         assert_eq!(second, first);
         assert_eq!(
