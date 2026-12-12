@@ -1584,14 +1584,14 @@ impl IpcServer {
             return Err(HandlerError::PermissionDenied.into());
         }
         let bytes = parse_write_bytes(params)?;
-        let no_browser = params
-            .get("no_browser")
+        let open_browser = params
+            .get("open_browser")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let opener = if no_browser {
-            None
-        } else {
+        let opener = if open_browser {
             self.browser_opener.as_ref()
+        } else {
+            None
         };
         owner_wait::write_with_opener(
             &self.vfs,
@@ -2496,15 +2496,8 @@ impl IpcClient {
     pub async fn call_with_protocol(
         &self,
         method: &str,
-        mut params: Value,
+        params: Value,
     ) -> Result<IpcCallResult, IpcClientError> {
-        if method == "write"
-            && let Some(obj) = params.as_object_mut()
-            && !obj.contains_key("no_browser")
-            && owner_wait::client_disables_browser_open()
-        {
-            obj.insert("no_browser".into(), Value::Bool(true));
-        }
         let mut streamed_data = Vec::new();
         let mut reply = self
             .call_streaming(method, params, |event| {
@@ -2540,12 +2533,19 @@ impl IpcClient {
     pub async fn call_streaming<F>(
         &self,
         method: &str,
-        params: Value,
+        mut params: Value,
         mut on_output: F,
     ) -> Result<IpcCallResult, IpcClientError>
     where
         F: FnMut(IpcOutputEvent) -> std::io::Result<()>,
     {
+        if method == "write"
+            && let Some(obj) = params.as_object_mut()
+            && !obj.contains_key("open_browser")
+            && !owner_wait::client_disables_browser_open()
+        {
+            obj.insert("open_browser".into(), Value::Bool(true));
+        }
         trace!(socket = %self.socket_path.display(), %method, "ipc.client.call");
         let client_protocol = IpcProtocolRange::supported();
         let req = json!({
@@ -5597,7 +5597,7 @@ summary = "Demo app used by IPC tests."
     }
 
     #[tokio::test]
-    async fn write_no_browser_param_skips_server_browser_opener() {
+    async fn write_open_browser_param_is_opt_in() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         struct PendingSendHandler;
@@ -5630,7 +5630,7 @@ summary = "Demo app used by IPC tests."
         }
 
         let dir = tempfile::tempdir().unwrap();
-        let sock = dir.path().join("no-browser.sock");
+        let sock = dir.path().join("open-browser.sock");
         let vfs = Vfs::builder()
             .mount("wallets", Arc::new(PendingSendHandler))
             .build();
@@ -5656,6 +5656,7 @@ summary = "Demo app used by IPC tests."
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
 
+        // Explicit open_browser: false skips the server opener.
         let client = IpcClient::new(&sock);
         let res = client
             .call(
@@ -5663,7 +5664,7 @@ summary = "Demo app used by IPC tests."
                 json!({
                     "path": "/wallets/w/0/chains/solana/outbox/send.tx",
                     "bytes_b64": B64.encode(b"{}"),
-                    "no_browser": true,
+                    "open_browser": false,
                 }),
             )
             .await
@@ -5673,6 +5674,37 @@ summary = "Demo app used by IPC tests."
             "http://127.0.0.1:18734/c/appr-1"
         );
         assert_eq!(opened.load(Ordering::SeqCst), 0);
+
+        // Omitting open_browser (e.g. an older 0.5.2 client) must NOT open a browser.
+        let legacy_res = server
+            .write_direct(
+                &json!({
+                    "path": "/wallets/w/0/chains/solana/outbox/send.tx",
+                    "bytes_b64": B64.encode(b"{}"),
+                }),
+                &IpcOperationContext::detached(),
+            )
+            .await;
+        assert!(matches!(legacy_res, Ok(Written::ApprovalPending { .. })));
+        assert_eq!(opened.load(Ordering::SeqCst), 0);
+
+        // Explicit open_browser: true opts in and invokes the server opener.
+        let opt_in = client
+            .call(
+                "write",
+                json!({
+                    "path": "/wallets/w/0/chains/solana/outbox/send.tx",
+                    "bytes_b64": B64.encode(b"{}"),
+                    "open_browser": true,
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            opt_in["approval_pending"]["ceremony_url"],
+            "http://127.0.0.1:18734/c/appr-1"
+        );
+        assert_eq!(opened.load(Ordering::SeqCst), 1);
 
         server.trigger_shutdown();
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), handle).await;

@@ -3245,9 +3245,14 @@ fn solana_sign_approval_error(
 ) -> Option<HandlerError> {
     use bloom_broker_api::ApprovalLifecycleState as S;
     match state {
-        S::Prepared | S::AwaitingCeremony => Some(approval_pending(outbox_path, id)),
+        // Active during a signer error can mean a concurrent confirm is
+        // signing or Broker state is settling; hand back ApprovalPending so
+        // owner_wait can re-check sent/ or retry once.
+        S::Prepared | S::AwaitingCeremony | S::Active => Some(approval_pending(outbox_path, id)),
         S::Cancelled => Some(HandlerError::Refused("owner approval was cancelled".into())),
-        S::Expired => Some(HandlerError::Refused("owner approval expired".into())),
+        S::Expired => Some(HandlerError::Denied(format!(
+            "owner approval expired; nothing was sent — write {outbox_path}/send.tx again to stage a fresh transaction"
+        ))),
         S::Revoked => Some(HandlerError::Refused("owner approval was revoked".into())),
         S::Failed => Some(HandlerError::Refused("owner approval failed".into())),
         S::Orphaned => Some(HandlerError::Refused("owner approval was orphaned".into())),
@@ -3257,7 +3262,6 @@ fn solana_sign_approval_error(
         S::Exhausted => Some(HandlerError::backend(format!(
             "owner approval was already used; transfer outcome is unknown — check {outbox_path}/sent/{id} and {outbox_path}/pending/{id} before retrying or restaging"
         ))),
-        S::Active => None,
     }
 }
 
@@ -14850,18 +14854,29 @@ value = "0""#,
         assert!(msg.contains(&format!("{outbox}/sent/{id}")), "{msg}");
         assert!(msg.contains(&format!("{outbox}/pending/{id}")), "{msg}");
 
-        for pending in [S::Prepared, S::AwaitingCeremony] {
+        for pending in [S::Prepared, S::AwaitingCeremony, S::Active] {
             assert!(matches!(
                 solana_sign_approval_error(pending, outbox, id),
                 Some(HandlerError::ApprovalPending(_))
             ));
         }
-        for refused in [S::Cancelled, S::Expired, S::Revoked, S::Failed, S::Orphaned] {
+        let expired = solana_sign_approval_error(S::Expired, outbox, id).unwrap();
+        assert!(
+            matches!(expired, HandlerError::Denied(_)),
+            "Expired must not map to final Refused: {expired:?}"
+        );
+        let expired_msg = expired.to_string();
+        assert!(expired_msg.contains("expired"), "{expired_msg}");
+        assert!(expired_msg.contains("nothing was sent"), "{expired_msg}");
+        assert!(
+            expired_msg.contains(&format!("{outbox}/send.tx")),
+            "{expired_msg}"
+        );
+        for refused in [S::Cancelled, S::Revoked, S::Failed, S::Orphaned] {
             assert!(matches!(
                 solana_sign_approval_error(refused, outbox, id),
                 Some(HandlerError::Refused(_))
             ));
         }
-        assert!(solana_sign_approval_error(S::Active, outbox, id).is_none());
     }
 }

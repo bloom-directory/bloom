@@ -47,76 +47,6 @@ pub const RECEIPT_POLLS: u32 = 10;
 /// wait. With [`APPROVAL_WAIT`] it stays under a 60 s request timeout.
 pub const REPORT_WAIT: Duration = Duration::from_secs(8);
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-static BROWSER_REAPER: std::sync::Mutex<(Vec<std::process::Child>, bool)> =
-    std::sync::Mutex::new((Vec::new(), false));
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn reap_in_background(child: std::process::Child) {
-    let mut guard = BROWSER_REAPER.lock().unwrap_or_else(|e| e.into_inner());
-    guard.0.push(child);
-    if guard.1 {
-        return;
-    }
-    guard.1 = true;
-    drop(guard);
-    if std::thread::Builder::new()
-        .name("bloom-browser-reaper".into())
-        .spawn(|| {
-            loop {
-                std::thread::sleep(Duration::from_millis(250));
-                let mut guard = BROWSER_REAPER.lock().unwrap_or_else(|e| e.into_inner());
-                guard
-                    .0
-                    .retain_mut(|c| !matches!(c.try_wait(), Ok(Some(_)) | Err(_)));
-                if guard.0.is_empty() {
-                    guard.1 = false;
-                    break;
-                }
-            }
-        })
-        .is_err()
-    {
-        BROWSER_REAPER.lock().unwrap_or_else(|e| e.into_inner()).1 = false;
-    }
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn spawn_browser_opener(cmd: &str, args: &[&str]) -> bool {
-    let Ok(mut child) = std::process::Command::new(cmd)
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-    else {
-        return false;
-    };
-    // Give the launcher a brief window to report an immediate failure (e.g.
-    // stale DISPLAY, missing systemd user bus, or headless macOS) so the
-    // ceremony link is not withheld for the full approval wait. Called via
-    // `spawn_blocking` so it never blocks a tokio worker thread.
-    for _ in 0..8 {
-        match child.try_wait() {
-            Ok(Some(status)) => return status.success(),
-            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
-            Err(_) => return false,
-        }
-    }
-    // Still running (e.g. cold-starting a browser): reap on one shared thread.
-    reap_in_background(child);
-    true
-}
-
-#[cfg(any(target_os = "linux", test))]
-fn spawn_linux_browser_with<P, F>(primary: P, fallback: F, url: &str) -> bool
-where
-    P: FnOnce(&str) -> bool,
-    F: FnOnce(&str) -> bool,
-{
-    primary(url) || fallback(url)
-}
-
 fn env_disables_browser_open(no_browser: Option<&str>, has_ssh: bool, has_display: bool) -> bool {
     if no_browser
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
@@ -170,11 +100,12 @@ fn server_disables_browser_open() -> bool {
 /// headless or SSH sessions, when `BLOOM_NO_BROWSER` (`1`/`true`/`yes`) is
 /// set, or when the launcher fails to start.
 ///
-/// On Linux, prefers `systemd-run --user --description=bloom-approval --quiet --
-/// xdg-open <url>` (without `--scope`) so the browser runs in a transient user
-/// service inheriting the user manager's desktop session environment and
-/// keeping the URL out of the journal description, falling back to plain
-/// `xdg-open` only when `DISPLAY` or `WAYLAND_DISPLAY` is present.
+/// On Linux, prefers `systemd-run --user --property=KillMode=process --collect
+/// --description=bloom-approval --quiet -- xdg-open <url>` so the browser runs
+/// in a transient user service inheriting the user manager's desktop session
+/// environment, keeps the URL out of the journal description, and is not killed
+/// when `xdg-open` exits. Falls back to plain `xdg-open` only when `DISPLAY` or
+/// `WAYLAND_DISPLAY` is present.
 pub fn open_in_default_browser(url: &str) -> bool {
     if !is_loopback_ceremony_url(url) {
         return false;
@@ -184,29 +115,45 @@ pub fn open_in_default_browser(url: &str) -> bool {
     }
     #[cfg(target_os = "linux")]
     {
+        let systemd_ok = std::process::Command::new("systemd-run")
+            .args([
+                "--user",
+                "--property=KillMode=process",
+                "--collect",
+                "--description=bloom-approval",
+                "--quiet",
+                "--",
+                "xdg-open",
+                url,
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if systemd_ok {
+            return true;
+        }
         let has_display = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
             || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
-        spawn_linux_browser_with(
-            |u| {
-                spawn_browser_opener(
-                    "systemd-run",
-                    &[
-                        "--user",
-                        "--description=bloom-approval",
-                        "--quiet",
-                        "--",
-                        "xdg-open",
-                        u,
-                    ],
-                )
-            },
-            |u| has_display && spawn_browser_opener("xdg-open", &[u]),
-            url,
-        )
+        has_display
+            && std::process::Command::new("xdg-open")
+                .arg(url)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .is_ok()
     }
     #[cfg(target_os = "macos")]
     {
-        spawn_browser_opener("open", &[url])
+        std::process::Command::new("open")
+            .arg(url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
@@ -223,31 +170,6 @@ pub enum WriteError {
 impl From<HandlerError> for WriteError {
     fn from(error: HandlerError) -> Self {
         WriteError::Handler(error)
-    }
-}
-
-enum AwaitApprovalError {
-    Handler(HandlerError),
-    /// Still awaiting the owner (new approval, cancelled, or timed out).
-    Pending(String),
-    /// Terminal approval outcome (denied, expired, exhausted, or Petal-owned).
-    Terminal(String),
-}
-
-impl From<HandlerError> for AwaitApprovalError {
-    fn from(error: HandlerError) -> Self {
-        Self::Handler(error)
-    }
-}
-
-impl From<AwaitApprovalError> for WriteError {
-    fn from(error: AwaitApprovalError) -> Self {
-        match error {
-            AwaitApprovalError::Handler(error) => Self::Handler(error),
-            AwaitApprovalError::Pending(message) | AwaitApprovalError::Terminal(message) => {
-                Self::Approval(message)
-            }
-        }
     }
 }
 
@@ -370,9 +292,9 @@ pub async fn write(
     write_with_opener(vfs, path, bytes, wait, cancelled, report, None).await
 }
 
-/// Like [`write`], but opens the ceremony URL in the owner's browser when
-/// `opener` is supplied and launches it, then waits immediately to sign and
-/// broadcast as soon as the owner approves.
+/// Like [`write`], but opens a loopback ceremony URL in the owner's browser
+/// when `opener` is supplied, while still returning the approval link
+/// immediately on `send.tx` and first `confirm` so the repeat `confirm` waits.
 pub async fn write_with_opener(
     vfs: &Vfs,
     path: &VfsPath,
@@ -550,39 +472,26 @@ pub async fn write_with_opener(
                 opener,
             )
             .await
-            .map_err(WriteError::from)
         }
         result => Ok(result?),
     };
     written?;
+    if !reports {
+        return Ok(Written::Done);
+    }
     // Balances are shown for the confirmed entry's chain, the one `before`
     // was read on, even when its batch spans chains.
     let chain = batch_ref.split_once(':').map_or("", |(chain, _)| chain);
-    Ok(finish_sent(vfs, path, &sending, chain, before, reports, report_by).await)
-}
-
-async fn finish_sent(
-    vfs: &Vfs,
-    path: &VfsPath,
-    entries: &[String],
-    chain: &str,
-    before: Option<Vec<Value>>,
-    report: bool,
-    report_by: tokio::time::Instant,
-) -> Written {
-    if !report {
-        return Written::Done;
-    }
-    sent_report(
+    Ok(sent_report(
         vfs,
         path,
-        entries,
+        &sending,
         chain,
         before.unwrap_or_default(),
         report_by,
     )
     .await
-    .map_or(Written::Done, Written::Sent)
+    .map_or(Written::Done, Written::Sent))
 }
 
 fn is_petal(path: &VfsPath) -> bool {
@@ -1130,16 +1039,15 @@ async fn await_approval(
     path: &VfsPath,
     bytes: &[u8],
     challenge_path: &VfsPath,
-    mut waiting_for: Option<String>,
+    waiting_for: Option<String>,
     denied: HandlerError,
     deadline: tokio::time::Instant,
     cancelled: Cancelled<'_>,
     opener: Option<&BrowserOpener>,
-) -> Result<(), AwaitApprovalError> {
+) -> Result<(), WriteError> {
     let challenge_file = challenge_path.to_string_path();
     let mut retried_active = false;
     let mut first = true;
-    let mut browser_opened = false;
     loop {
         let Ok(raw) = vfs.read(challenge_path).await else {
             // A denial with no challenge is not an approval wait. A
@@ -1164,21 +1072,14 @@ async fn await_approval(
             } else {
                 format!(" Ceremony link: {url}.")
             };
-            return Err(AwaitApprovalError::Terminal(format!(
+            return Err(WriteError::Approval(format!(
                 "permission denied: owner approval required.{link} {next} Details: {challenge_file}"
             )));
         }
         let state = challenge["state"].as_str().unwrap_or("unknown");
-        let mut new_approval = challenge["approval_id"].as_str() != waiting_for.as_deref();
-        if new_approval
-            && matches!(state, "awaiting_ceremony" | "unknown")
-            && !browser_opened
-            && !url.is_empty()
-            && try_open_browser(opener, url).await
-        {
-            browser_opened = true;
-            waiting_for = challenge["approval_id"].as_str().map(str::to_owned);
-            new_approval = false;
+        let new_approval = challenge["approval_id"].as_str() != waiting_for.as_deref();
+        if new_approval && matches!(state, "awaiting_ceremony" | "unknown") && !url.is_empty() {
+            let _ = try_open_browser(opener, url).await;
         }
         match state {
             "active" if retried_active => {
@@ -1207,7 +1108,7 @@ async fn await_approval(
                     Err(_) if sent_elsewhere(vfs, path).await => Ok(()),
                     Err(HandlerError::PermissionDenied | HandlerError::ApprovalPending(_)) => {
                         let next = challenge["next"].as_str().unwrap_or_default();
-                        Err(AwaitApprovalError::Terminal(format!(
+                        Err(WriteError::Approval(format!(
                             "permission denied: owner approval exhausted. {next} Details: {challenge_file}"
                         )))
                     }
@@ -1217,7 +1118,7 @@ async fn await_approval(
             "awaiting_ceremony" | "unknown" => retried_active = false,
             state => {
                 let next = challenge["next"].as_str().unwrap_or_default();
-                return Err(AwaitApprovalError::Terminal(format!(
+                return Err(WriteError::Approval(format!(
                     "permission denied: owner approval {state}. {next} Details: {challenge_file}"
                 )));
             }
@@ -1230,7 +1131,7 @@ async fn await_approval(
             } else {
                 url.to_owned()
             };
-            return Err(AwaitApprovalError::Pending(format!(
+            return Err(WriteError::Approval(format!(
                 "permission denied: owner approval required: {link} . Write confirm again: it waits for their approval, then sends."
             )));
         }
@@ -2260,7 +2161,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn evm_first_confirm_opens_loopback_browser_and_waits_for_approval() {
+    async fn evm_first_confirm_opens_loopback_browser_and_returns_link_immediately() {
         struct EvmFirstConfirmOutbox {
             challenged: std::sync::atomic::AtomicBool,
             approved: std::sync::atomic::AtomicBool,
@@ -2337,17 +2238,40 @@ mod tests {
             VfsPath::parse("/wallets/w/0/chains/base/outbox/pending/tx-1/confirm").unwrap();
         let opened = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let opener_ref = opened.clone();
-        let owner = outbox.clone();
         let opener: BrowserOpener = Arc::new(move |url: &str| {
             opener_ref.lock().unwrap().push(url.to_owned());
-            let owner = owner.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                owner.approved.store(true, Ordering::SeqCst);
-            });
             true
         });
 
+        let started = tokio::time::Instant::now();
+        let Err(WriteError::Approval(msg)) = write_with_opener(
+            &vfs,
+            &confirm_path,
+            b"y",
+            Duration::from_secs(5),
+            &|| false,
+            true,
+            Some(&opener),
+        )
+        .await
+        else {
+            panic!("first confirm must open loopback browser and return the link immediately");
+        };
+        assert!(started.elapsed() < APPROVAL_POLL);
+        assert!(
+            msg.contains("http://localhost:18734/ceremony/evm-1"),
+            "{msg}"
+        );
+        assert_eq!(
+            opened.lock().unwrap().as_slice(),
+            &["http://localhost:18734/ceremony/evm-1"]
+        );
+
+        let owner = outbox.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            owner.approved.store(true, Ordering::SeqCst);
+        });
         let Ok(Written::Sent(report)) = write_with_opener(
             &vfs,
             &confirm_path,
@@ -2359,11 +2283,12 @@ mod tests {
         )
         .await
         else {
-            panic!("EVM first confirm must open loopback browser, wait, and send");
+            panic!("repeat confirm must wait for approval and send");
         };
         assert_eq!(
-            opened.lock().unwrap().as_slice(),
-            &["http://localhost:18734/ceremony/evm-1"]
+            opened.lock().unwrap().len(),
+            1,
+            "repeat confirm must not re-open the same approval_id"
         );
         assert!(outbox.sent.load(Ordering::SeqCst));
         assert!(report.contains("0xevm1"), "{report}");
@@ -2560,7 +2485,7 @@ mod tests {
         };
 
         let solana_attempt = br#"{"schema":"bloom.solana-broadcast-attempt/1"}"#;
-        let evm_attempt = br#"{"schema":"bloom.evm-broadcast-attempt/1"}"#;
+        let evm_attempt = br#"{"schema":"bloom.broadcast_attempted.v1"}"#;
 
         assert!(
             check(
@@ -2613,44 +2538,6 @@ mod tests {
         assert!(!env_disables_browser_open(None, false, true));
         #[cfg(target_os = "linux")]
         assert!(env_disables_browser_open(None, false, false));
-    }
-
-    #[test]
-    fn spawn_linux_browser_with_falls_back_when_primary_fails() {
-        let mut fallback_called = false;
-        let ok = spawn_linux_browser_with(
-            |_| false,
-            |url| {
-                fallback_called = true;
-                url == "http://127.0.0.1:18734/c/1"
-            },
-            "http://127.0.0.1:18734/c/1",
-        );
-        assert!(ok);
-        assert!(fallback_called);
-
-        let mut fallback_called = false;
-        let ok = spawn_linux_browser_with(
-            |_| true,
-            |_| {
-                fallback_called = true;
-                true
-            },
-            "http://127.0.0.1:18734/c/1",
-        );
-        assert!(ok);
-        assert!(!fallback_called);
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    #[test]
-    fn spawn_browser_opener_reports_immediate_exit_status() {
-        assert!(spawn_browser_opener("true", &[]));
-        assert!(!spawn_browser_opener("false", &[]));
-        assert!(!spawn_browser_opener(
-            "definitely-nonexistent-bloom-opener-bin",
-            &["http://127.0.0.1:18734/c/1"]
-        ));
     }
 
     #[tokio::test]
