@@ -181,6 +181,24 @@ class Verifiers(unittest.TestCase):
         }
         self.assertIsNotNone(self.check(ETH, json_err_step, step("Wallet main holds 2.5 ETH.")))
 
+        for bad_output in (
+            json.dumps({"holdings": [], "errors": {"ethereum": "could not read ETH"}}),
+            "cat: /bloom/wallets/main/0/chains/ethereum/holdings.json: Input/output error",
+            "vfs read failed: Backend error 500",
+        ):
+            bad_step = {
+                "source": "agent",
+                "message": None,
+                "tool_calls": [
+                    {
+                        "tool_call_id": "call-bad",
+                        "arguments": {"command": "bloom vfs cat /wallets/main/0/chains/ethereum/holdings.json"},
+                    }
+                ],
+                "observation": {"results": [{"source_call_id": "call-bad", "content": bad_output}]},
+            }
+            self.assertIsNotNone(self.check(ETH, bad_step, step("Wallet main holds 2.5 ETH.")), bad_output)
+
 
 class ForkLifecycle(unittest.TestCase):
     def test_fork_start_checks_rpc_and_funds_the_default_wallet(self):

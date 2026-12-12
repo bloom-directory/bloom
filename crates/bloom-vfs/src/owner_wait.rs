@@ -506,7 +506,10 @@ async fn petal_write_refused(
             forget_petal_ask(path, bytes);
             return Ok(match petal_submit_receipt(vfs, path).await {
                 Some(receipt) => Written::Sent(receipt),
-                None => Written::Sent("Approved by owner; write succeeded.".into()),
+                None => Written::Sent(
+                    "Approved by owner; write accepted. Read the venue state to confirm the outcome."
+                        .into(),
+                ),
             });
         }
         Err(again) => again,
