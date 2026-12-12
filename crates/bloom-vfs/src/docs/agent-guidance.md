@@ -18,7 +18,7 @@ Prefer `call` over `raw` — `call` encodes args (structs as JSON arrays); `valu
 Multiple lines go under one approval in order (an approve, then the call that spends it); where the node can, Bloom simulates them first and names the entry that would revert.
 Swaps, loans, stakes and bridges are `approve` + `call` on the source chain.
 Outbox `send.tx` signs only on-chain transactions (no permits or EIP-712 data); named-venue petals may sign venue payloads after owner approval.
-For an installed Petal (see `docs/petals.md`), read `petals/<venue>/README.md`; for paid HTTP (x402/MPP), read `docs/paid-http-requests.md` and use `requests/`; use `send.tx` for all other protocols.
+For an installed Petal (see `docs/petals.md`), read `petals/<venue>/README.md` and onboard before trading; for paid HTTP (x402/MPP), read `docs/paid-http-requests.md` and use `requests/`; use `send.tx` for all other protocols.
 
 `send.tx` stages and asks the owner to approve, returning the plan, approval link, and confirm path; write `y` to that confirm path in the same turn without reading `pending/` files.
 `new.tx` only stages; `cancel` to the confirm path discards the entry and the rest of its batch.
