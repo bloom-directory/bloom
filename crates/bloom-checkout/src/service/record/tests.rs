@@ -86,7 +86,7 @@ async fn fixture(
             let status = |state: &str| json!({"kind":"result","status":{"operation_id":request["operation_id"],"state":state,"receipt":null,"output_aad":null},"receipt":null,"output_aad":null});
             let response = match method.as_str() {
                 "record_info" => json!({"kind":"record","record":record}),
-                "record" => {
+                "record" | "bundle" | "prepare" => {
                     prepared = request.clone();
                     json!({"kind":"prepared","ceremony_url":"http://localhost:28735/review"})
                 }
@@ -721,4 +721,295 @@ async fn the_agent_can_withdraw_an_unanswered_request() {
         .unwrap();
     assert_eq!(status["state"], "cancelled");
     assert_eq!(settled(&f.service).await.state, "cancelled");
+}
+
+const CARD_INPUTS: &str = r#"<form id=payform>
+<input autocomplete="cc-number" aria-label="Card number">
+<input autocomplete="cc-exp" aria-label="Expiry">
+<input autocomplete="cc-csc" aria-label="CVC">
+<input autocomplete="cc-name" aria-label="Cardholder name">
+<button type=submit>Pay now</button>
+</form>
+<script>payform.onsubmit=e=>{e.preventDefault();document.body.innerHTML='<h1>Order confirmed</h1>';};</script>"#;
+
+fn bundle_payload() -> Value {
+    json!({
+        "card": {
+            "number": "4242424242424242",
+            "expiry_month": 12,
+            "expiry_year": 2030,
+            "cvc": "123",
+            "name": "Ada Lovelace"
+        },
+        "records": {
+            "me": {
+                "given_name": "Ada",
+                "family_name": "Lovelace"
+            }
+        }
+    })
+}
+
+async fn approve_bundle(
+    f: &Fixture,
+    approve: &Arc<AtomicU8>,
+    bundle_op: &str,
+    max_total_minor: u64,
+) {
+    approve.store(0, Ordering::SeqCst);
+    let reply = f
+        .service
+        .request(Request::Checkout {
+            operation_id: bundle_op.into(),
+            card_id: Some("c1".into()),
+            record_id: None,
+            fields: BTreeMap::new(),
+            username_ref: None,
+            words: Default::default(),
+            agent_description: "Bundle checkout".into(),
+            take_over: false,
+            resolves: None,
+            bundle_records: vec!["me".into()],
+            max_total_minor: Some(max_total_minor),
+            currency: Some("USD".into()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(reply["state"], "awaiting_approval");
+    approve.store(1, Ordering::SeqCst);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if f.service.store.get(bundle_op).unwrap().state == "bundle_ready" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    approve.store(0, Ordering::SeqCst);
+}
+
+#[tokio::test]
+async fn bundle_pays_within_cap_without_second_ceremony() {
+    let html = format!("<p>Total USD 4.00</p>{CARD_INPUTS}");
+    let (f, approve) = fixture(&html, person, bundle_payload()).await;
+    let bundle_op = "b".repeat(64);
+    let pay_op = "c".repeat(64);
+    approve_bundle(&f, &approve, &bundle_op, 500).await;
+
+    let history = f.service.store.history().unwrap();
+    assert_eq!(history[0].kind, "bundle");
+
+    let reply = f
+        .service
+        .request(Request::Checkout {
+            operation_id: pay_op.clone(),
+            card_id: Some("c1".into()),
+            record_id: None,
+            fields: BTreeMap::new(),
+            username_ref: None,
+            words: Default::default(),
+            agent_description: "Pay order".into(),
+            take_over: false,
+            resolves: None,
+            bundle_records: vec![],
+            max_total_minor: None,
+            currency: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(reply["state"], "submitted");
+    assert!(
+        !f.methods.lock().iter().any(|m| m == "prepare"),
+        "kept card should pay without a second prepare: {:?}",
+        f.methods.lock()
+    );
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if f.service.store.get(&pay_op).unwrap().state == "paid" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(f.service.store.get(&bundle_op).unwrap().state, "resolved");
+    assert_eq!(f.service.store.unresolved(&f.origin).unwrap(), None);
+}
+
+#[tokio::test]
+async fn bundle_over_cap_drops_kept_card_and_falls_through_to_ordinary_ceremony() {
+    let html = format!("<p>Total USD 9.00</p>{CARD_INPUTS}");
+    let (f, approve) = fixture(&html, person, bundle_payload()).await;
+    let bundle_op = "d".repeat(64);
+    let pay_op = "e".repeat(64);
+    approve_bundle(&f, &approve, &bundle_op, 500).await;
+
+    let reply = f
+        .service
+        .request(Request::Checkout {
+            operation_id: pay_op.clone(),
+            card_id: Some("c1".into()),
+            record_id: None,
+            fields: BTreeMap::new(),
+            username_ref: None,
+            words: Default::default(),
+            agent_description: "Pay over cap".into(),
+            take_over: false,
+            resolves: None,
+            bundle_records: vec![],
+            max_total_minor: None,
+            currency: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(reply["state"], "awaiting_approval");
+    assert!(f.methods.lock().iter().any(|m| m == "prepare"));
+    assert!(f.service.kept_card.lock().is_none());
+    assert_eq!(f.service.store.get(&bundle_op).unwrap().state, "expired");
+    f.service
+        .request(Request::Cancel {
+            operation_id: pay_op,
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn bundle_falls_through_for_subscription_installments_and_quoted_labels() {
+    let cases = [
+        (
+            "subscription",
+            format!(
+                "<p>Total USD 1.00</p><p>USD 99.99/mo. after 3-day free trial</p>{CARD_INPUTS}"
+            ),
+            bloom_checkout_api::PageWords::default(),
+        ),
+        (
+            "installments",
+            format!(
+                "<p>Total USD 4.00</p><label>Installments<select name='installments'><option value='6' selected>6 installments</option></select></label>{CARD_INPUTS}"
+            ),
+            bloom_checkout_api::PageWords::default(),
+        ),
+        (
+            "quoted_total_label",
+            format!("<p>Zwischenwert USD 4.00</p><p>Endwert USD 90.00</p>{CARD_INPUTS}"),
+            bloom_checkout_api::PageWords {
+                total_label: Some("Zwischenwert".into()),
+                pay_label: None,
+            },
+        ),
+    ];
+    for (name, html, words) in cases {
+        let (f, approve) = fixture(&html, person, bundle_payload()).await;
+        let bundle_op = "1".repeat(64);
+        let pay_op = "2".repeat(64);
+        approve_bundle(&f, &approve, &bundle_op, 500).await;
+
+        let reply = f
+            .service
+            .request(Request::Checkout {
+                operation_id: pay_op.clone(),
+                card_id: Some("c1".into()),
+                record_id: None,
+                fields: BTreeMap::new(),
+                username_ref: None,
+                words,
+                agent_description: format!("Bundle guard: {name}"),
+                take_over: false,
+                resolves: None,
+                bundle_records: vec![],
+                max_total_minor: None,
+                currency: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            reply["state"], "awaiting_approval",
+            "case {name} must fall through to ordinary ceremony"
+        );
+        assert!(
+            f.methods.lock().iter().any(|m| m == "prepare"),
+            "case {name} must call prepare"
+        );
+        f.service
+            .request(Request::Cancel {
+                operation_id: pay_op,
+            })
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn bundle_fill_refusal_sets_failed_before_release_and_does_not_block_shop() {
+    let html = format!("<div id='total'>Total USD 4.00</div>{CARD_INPUTS}");
+    let (f, _approve) = fixture(&html, person, bundle_payload()).await;
+    let tab = f.service.browser.handoff().await.unwrap();
+    let discovery = crate::discovery::Discovery::read(&tab).await.unwrap();
+    // Mutate the total before fill so Discovery::fill fails with BeforeFill.
+    tab.cdp
+        .evaluate(
+            &tab.session,
+            "document.getElementById('total').textContent = 'Total USD 99.00'".into(),
+        )
+        .await
+        .unwrap();
+    let op_id = "f".repeat(64);
+    let mut status = Status {
+        operation_id: op_id.clone(),
+        state: "release_started".into(),
+        ceremony_url: None,
+        filled_fields: vec![],
+        unfilled_fields: vec![],
+        outcome: None,
+        paused: false,
+        reason: None,
+        view_url: None,
+        shop_text: None,
+    };
+    f.service
+        .store
+        .insert(&status, "card", "Fill refusal")
+        .unwrap();
+    f.service
+        .store
+        .record_order(&op_id, Some(&f.origin), Some((400, "USD")), None)
+        .unwrap();
+    let mut checkout = PrivateCheckout {
+        operation_id: op_id.clone(),
+        mode: Mode::Card,
+        view_target: tab.target.clone(),
+        view_session: tab.session.clone(),
+        seen_pages: std::collections::HashSet::from([tab.target.clone()]),
+        tab,
+        discovery: Some(discovery),
+        recipient: None,
+        capability: new_view_token(),
+        session: None,
+        approved: true,
+        manual_submission: false,
+        submitted: false,
+        stay_signed_in: false,
+    };
+    let card: crate::discovery::CardInput =
+        serde_json::from_value(bundle_payload()["card"].clone()).unwrap();
+    f.service
+        .fill_card_and_submit(&mut checkout, card, &mut status)
+        .await
+        .unwrap();
+    assert_eq!(status.state, "failed_before_release");
+    f.service.return_unreleased().await.unwrap();
+    assert!(f.service.private.lock().await.is_none());
+    assert_eq!(f.service.store.unresolved(&f.origin).unwrap(), None);
+    assert!(
+        f.service
+            .browser
+            .browse(BrowseRequest::Snapshot)
+            .await
+            .is_ok()
+    );
 }

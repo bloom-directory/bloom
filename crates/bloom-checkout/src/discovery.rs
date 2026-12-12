@@ -247,10 +247,6 @@ pub(crate) async fn hosted_stripe_facts(
 
 /// JPEG of the merchant's checkout page for the approval page, captured before
 /// any card field is filled. None when it cannot fit in 1 MiB.
-pub(crate) async fn order_preview(tab: &PrivateTab) -> Option<String> {
-    order_preview_session(&tab.cdp, &tab.session).await
-}
-
 pub(crate) async fn order_preview_session(cdp: &crate::cdp::Cdp, session: &str) -> Option<String> {
     use base64::Engine;
     let metrics = cdp
@@ -303,10 +299,6 @@ pub(crate) async fn order_preview_session(cdp: &crate::cdp::Cdp, session: &str) 
 
 /// Labels and values of every filled field on the merchant page, except
 /// card and password fields, for the human's review page only.
-pub(crate) async fn order_fields(tab: &PrivateTab) -> Value {
-    order_fields_session(&tab.cdp, &tab.session).await
-}
-
 pub(crate) async fn order_fields_session(cdp: &crate::cdp::Cdp, session: &str) -> Value {
     let fields = cdp
         .call(
@@ -664,6 +656,10 @@ impl Discovery {
         }
         for frame in &self.frames {
             check_frame_owners(tab, &frame.owners).await?;
+            let current = run(tab, &frame.session, frame.world, Script::Valid).await?;
+            if current["origin"] != frame.origin {
+                bail!("Payment frame origin changed");
+            }
         }
         Ok(())
     }
@@ -3186,10 +3182,14 @@ pub(crate) mod tests {
         let top = region["top"].as_f64().unwrap();
         assert!((2400.0..2500.0).contains(&top), "{region}");
         assert!(region["height"].as_f64().unwrap() < 200.0, "{region}");
-        assert!(order_preview(&tab).await.is_some());
+        assert!(
+            order_preview_session(&tab.cdp, &tab.session)
+                .await
+                .is_some()
+        );
         // The review lists what was entered, never the card number.
         assert_eq!(
-            order_fields(&tab).await,
+            order_fields_session(&tab.cdp, &tab.session).await,
             json!([
                 {"label":"Nombres *","value":"Synthetic"},
                 {"label":"Correo *","value":"fixture@example.com"},
@@ -3437,7 +3437,7 @@ pub(crate) mod tests {
         // The approval screenshot must not disturb the bound payment frames.
         use base64::Engine;
         let preview = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(order_preview(&tab).await.unwrap())
+            .decode(order_preview_session(&tab.cdp, &tab.session).await.unwrap())
             .unwrap();
         assert!(preview.starts_with(&[0xff, 0xd8, 0xff]) && preview.len() <= 1 << 20);
         discovery.recheck(&tab).await.unwrap();

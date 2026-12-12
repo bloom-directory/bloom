@@ -133,6 +133,7 @@ impl Store {
         // earlier request can have reached the person for approval.
         conn.execute("UPDATE operations SET state='failed_before_release',status=json_set(status,'$.state','failed_before_release','$.ceremony_url',NULL) WHERE state IN ('requested','preparing')",[])?;
         conn.execute("UPDATE operations SET state='restart_cancelling',status=json_set(status,'$.state','restart_cancelling','$.ceremony_url',NULL) WHERE state='awaiting_approval'",[])?;
+        conn.execute("UPDATE operations SET state='expired',status=json_set(status,'$.state','expired','$.ceremony_url',NULL) WHERE state='bundle_ready'",[])?;
         // This process owns a fresh browser; no earlier private view can pause it.
         conn.execute("UPDATE operations SET status=json_set(status,'$.paused',json('false')) WHERE json_extract(status,'$.paused')=1",[])?;
         conn.execute_batch("COMMIT")?;
@@ -210,9 +211,11 @@ impl Store {
     fn unresolved(&self, shop: &str) -> Result<Option<String>> {
         let conn = self.0.lock();
         match conn.query_row(
-            "SELECT id FROM operations WHERE shop=?1 AND kind IN ('card','site') AND state IN \
-             ('submitted','needs_input','uncertain','disclosure_unknown','partially_filled','filled','release_started','restart_cancelling') \
-             LIMIT 1",
+            "SELECT id FROM operations WHERE shop=?1 AND (\
+             (kind IN ('card','site') AND state IN \
+             ('submitted','needs_input','uncertain','disclosure_unknown','partially_filled','filled','release_started','restart_cancelling')) \
+             OR (kind='bundle' AND state='disclosure_unknown')\
+             ) LIMIT 1",
             [shop],
             |row| row.get(0),
         ) {
@@ -379,12 +382,14 @@ struct SignIn {
 /// A single-use card + CVC released by a one-passkey Checkout Bundle, scoped
 /// to one shop origin and hard-capped at `max_total_minor` in `currency`.
 struct KeptCard {
+    bundle_operation_id: String,
     card_id: String,
     origin: String,
     currency: String,
     max_total_minor: u64,
     card: crate::discovery::CardInput,
     until: tokio::time::Instant,
+    view: (String, Option<String>),
 }
 
 #[derive(Deserialize)]
@@ -413,8 +418,6 @@ pub struct CheckoutService {
     kept: Mutex<Vec<record::Kept>>,
     /// Single-use card released by a Checkout Bundle for one shop purchase.
     kept_card: Mutex<Option<KeptCard>>,
-    /// View capability and claimed session for an active Checkout Bundle.
-    bundle_view: Mutex<Option<(String, Option<String>)>>,
     broker_socket: PathBuf,
     broker_uid: u32,
     pub view_port: u16,
@@ -443,19 +446,7 @@ enum IntakeResponse {
 
 impl CheckoutService {
     async fn approval_order_details(&self, tab: &PrivateTab) -> (Option<String>, Value) {
-        if self.browser.has_private_traveler_data() || self.browser.has_hidden_values() {
-            return (None, json!([]));
-        }
-        // The agent can open the approval link. A value Bloom hides from the
-        // agent is replaced in the fields, and a page that may show one is
-        // not pictured.
-        let mut fields = crate::discovery::order_fields(tab).await;
-        let preview = if self.browser.hide_value(&mut fields) {
-            None
-        } else {
-            crate::discovery::order_preview(tab).await
-        };
-        (preview, fields)
+        self.browser.order_details_for_session(&tab.session).await
     }
     /// An earlier card or site checkout whose result the person must check.
     async fn resolvable(&self, operation_id: &str) -> Result<Status> {
@@ -539,7 +530,6 @@ impl CheckoutService {
             completed: Mutex::new(None),
             kept: Mutex::new(Vec::new()),
             kept_card: Mutex::new(None),
-            bundle_view: Mutex::new(None),
             broker_socket,
             broker_uid,
             view_port,
@@ -585,7 +575,7 @@ impl CheckoutService {
                 {
                     // A fill released before the restart was never written.
                     Some(CardOperationState::Succeeded)
-                        if matches!(kind.as_str(), "traveler" | "record" | "login") =>
+                        if matches!(kind.as_str(), "traveler" | "record" | "login" | "bundle") =>
                     {
                         Some("expired")
                     }
@@ -813,6 +803,12 @@ impl CheckoutService {
                         bail!("No site is open; open the site before requesting a take-over");
                     }
                 }
+                if matches!(mode, Mode::Card | Mode::Site)
+                    && let Ok((_, origin)) = self.browser.shopping_scope().await
+                    && let Some(operation_id) = self.store.unresolved(&origin)?
+                {
+                    return Err(Refusal::Blocked { operation_id }.into());
+                }
                 if self.store.get(&operation_id).is_ok() {
                     return Err(Refusal::IdUsed.into());
                 }
@@ -856,6 +852,27 @@ impl CheckoutService {
                             return Err(Refusal::Blocked { operation_id }.into());
                         }
                     }
+                    // If a one-passkey Checkout Bundle already authorized this card for this
+                    // shop up to this total, check eligibility and cap BEFORE inserting the
+                    // operation. Subscriptions, installments, agent-quoted labels, or totals
+                    // over the cap fall through to the ordinary approval ceremony.
+                    let kept_card = if mode == Mode::Card
+                        && words.total_label.is_none()
+                        && words.pay_label.is_none()
+                        && let (Some(cid), Some(disc)) = (&card_id, &discovery)
+                        && !disc.facts.recurring
+                        && disc.facts.renewal_minor.is_none()
+                        && disc.facts.installments == 1
+                    {
+                        self.take_kept_card(
+                            cid,
+                            &disc.facts.origin,
+                            disc.facts.total_minor,
+                            &disc.facts.currency,
+                        )
+                    } else {
+                        None
+                    };
                     self.store.insert(&status, kind, &agent_description)?;
                     status.state = "preparing".into();
                     self.store.update(&status)?;
@@ -867,22 +884,8 @@ impl CheckoutService {
                             .map(|d| (d.facts.total_minor, d.facts.currency.as_str())),
                         discovery.as_ref().and_then(|d| renewal_terms(&d.facts)),
                     )?;
-                    // If a one-passkey Checkout Bundle already authorized this card for this
-                    // shop up to this total, consume it immediately with zero extra ceremony.
-                    if mode == Mode::Card
-                        && let (Some(cid), Some(disc)) = (&card_id, &discovery)
-                        && let Some(kept_card) = self.take_kept_card(
-                            cid,
-                            &disc.facts.origin,
-                            disc.facts.total_minor,
-                            &disc.facts.currency,
-                        )?
-                    {
-                        let (capability, session) = self
-                            .bundle_view
-                            .lock()
-                            .take()
-                            .unwrap_or_else(|| (new_view_token(), None));
+                    if let Some(kept_card) = kept_card {
+                        let (capability, session) = kept_card.view;
                         let mut checkout = PrivateCheckout {
                             operation_id: operation_id.clone(),
                             mode,
@@ -902,9 +905,12 @@ impl CheckoutService {
                         status.state = "release_started".into();
                         status.ceremony_url = None;
                         self.store.update(&status)?;
-                        self.fill_card_and_submit(&mut checkout, kept_card, &mut status)
+                        self.fill_card_and_submit(&mut checkout, kept_card.card, &mut status)
                             .await?;
                         let value = serde_json::to_value(&status)?;
+                        if status.state == "failed_before_release" {
+                            return Ok((value, false));
+                        }
                         *private = Some(checkout);
                         let service = self.clone();
                         let op_id = operation_id.clone();
@@ -978,10 +984,8 @@ impl CheckoutService {
                                 approved: false,
                                 manual_submission: false,
                                 submitted: false,
-                                // Take-overs keep the session/page by default when no private
-                                // traveler data was filled, so CAPTCHA/early-Buy handoffs resume smoothly.
-                                stay_signed_in: mode == Mode::TakeOver
-                                    && !self.browser.has_private_traveler_data(),
+                                // Only the person keeps a session, by ticking the box.
+                                stay_signed_in: false,
                             });
                             if let Some(prior) = resolves.clone() {
                                 *self.resolving.lock() = Some((operation_id.clone(), prior));
@@ -1358,26 +1362,28 @@ impl CheckoutService {
         origin: &str,
         total_minor: u64,
         currency: &str,
-    ) -> Result<Option<crate::discovery::CardInput>> {
+    ) -> Option<KeptCard> {
         let mut slot = self.kept_card.lock();
-        let Some(kept) = slot.as_ref() else {
-            return Ok(None);
-        };
+        let kept = slot.as_ref()?;
         if kept.until <= tokio::time::Instant::now() {
-            *slot = None;
-            return Ok(None);
+            let expired = slot.take().unwrap();
+            drop(slot);
+            self.set_state(&expired.bundle_operation_id, "expired");
+            return None;
         }
         if kept.card_id != card_id || kept.origin != origin {
-            return Ok(None);
+            return None;
         }
         if kept.currency != currency || total_minor > kept.max_total_minor {
-            bail!(
-                "Payment total ({currency} {total_minor}) exceeds authorized bundle maximum ({} {})",
-                kept.currency,
-                kept.max_total_minor
-            );
+            let dropped = slot.take().unwrap();
+            drop(slot);
+            self.set_state(&dropped.bundle_operation_id, "expired");
+            return None;
         }
-        Ok(slot.take().map(|k| k.card))
+        let taken = slot.take().unwrap();
+        drop(slot);
+        self.set_state(&taken.bundle_operation_id, "resolved");
+        Some(taken)
     }
 
     async fn request_bundle(
@@ -1418,7 +1424,7 @@ impl CheckoutService {
             view_url: None,
             shop_text: None,
         };
-        self.store.insert(&status, "card", &agent_description)?;
+        self.store.insert(&status, "bundle", &agent_description)?;
         status.state = "preparing".into();
         self.store.update(&status)?;
         self.store.record_order(
@@ -1447,7 +1453,6 @@ impl CheckoutService {
         });
         match self.intake(req).await {
             Ok(IntakeResponse::Prepared { ceremony_url }) => {
-                *self.bundle_view.lock() = Some((capability, None));
                 status.state = "awaiting_approval".into();
                 status.ceremony_url = Some(ceremony_url);
                 self.store.update(&status)?;
@@ -1462,6 +1467,7 @@ impl CheckoutService {
                             max_total_minor,
                             currency,
                             recipient,
+                            capability,
                         )
                         .await;
                 });
@@ -1492,6 +1498,7 @@ impl CheckoutService {
         max_total_minor: u64,
         currency: String,
         recipient: Recipient,
+        capability: String,
     ) {
         let deadline = tokio::time::Instant::now() + APPROVAL_RESULT_WAIT;
         let mut delivered = (None, None);
@@ -1547,14 +1554,19 @@ impl CheckoutService {
                                     });
                                 }
                             }
-                            *self.kept_card.lock() = Some(KeptCard {
+                            let replaced = self.kept_card.lock().replace(KeptCard {
+                                bundle_operation_id: operation_id.clone(),
                                 card_id,
                                 origin: shop_origin,
                                 currency,
                                 max_total_minor,
                                 card: payload.card,
                                 until,
+                                view: (capability, None),
                             });
+                            if let Some(old) = replaced {
+                                self.set_state(&old.bundle_operation_id, "expired");
+                            }
                             Ok(())
                         })();
                         match res {
@@ -1889,40 +1901,7 @@ impl CheckoutService {
         verdict: Option<HumanVerdict>,
         order_id: Option<String>,
     ) -> Result<()> {
-        let keep_live_page = if stay_signed_in
-            && mode == Mode::TakeOver
-            && !self.browser.has_private_traveler_data()
-        {
-            let secret_seen = {
-                let sign_in = self.sign_in.lock();
-                sign_in.operation == operation_id && sign_in.secret_seen
-            };
-            if secret_seen {
-                false
-            } else {
-                let tab_info = {
-                    let private = self.private.lock().await;
-                    private
-                        .as_ref()
-                        .filter(|c| c.operation_id == operation_id)
-                        .map(|c| (c.tab.clone(), c.view_target.clone()))
-                };
-                match tab_info {
-                    Some((tab, target)) => {
-                        let (_, has_card) = Self::detect_private_fields(&tab, &target).await;
-                        !has_card
-                    }
-                    None => false,
-                }
-            }
-        } else {
-            false
-        };
-        if keep_live_page {
-            self.browser.resume().await;
-        } else {
-            self.return_with_consent(stay_signed_in).await?;
-        }
+        self.return_with_consent(stay_signed_in).await?;
         let prior = {
             let mut resolving = self.resolving.lock();
             if resolving.as_ref().is_some_and(|(op, _)| op == operation_id) {
@@ -2029,13 +2008,10 @@ impl CheckoutService {
         if page["challenge"] == true {
             sign_in.challenge_seen = true;
             sign_in.challenge_quiet = 0;
-        } else if sign_in.challenge_seen
-            && !sign_in.secret_seen
-            && (page["ready"] == true || page["interactive"] == true)
-        {
+        } else if sign_in.challenge_seen && !sign_in.secret_seen && page["ready"] == true {
             sign_in.challenge_quiet += 1;
         }
-        sign_in.quiet >= 6 || sign_in.challenge_quiet >= 1
+        sign_in.quiet >= 6 || sign_in.challenge_quiet >= 6
     }
 
     async fn watch_outcome(&self, id: String) {
@@ -2067,10 +2043,17 @@ impl CheckoutService {
                     checkout.submitted && !checkout.manual_submission,
                 )
             };
-            // After a saved traveler or card, only Done closes the view.
+            // After a saved traveler or card, or while resolving an earlier
+            // uncertain payment, only Done closes the view.
             let used_saved = self.saved.lock().as_ref().is_some_and(|s| s.parent == id);
+            let resolving = self
+                .resolving
+                .lock()
+                .as_ref()
+                .is_some_and(|(op, _)| op == &id);
             if mode == Mode::TakeOver
                 && !used_saved
+                && !resolving
                 && self.sign_in_finished(&id, &tab, &view_session).await
             {
                 let stay_signed_in = self
@@ -2194,6 +2177,7 @@ impl CheckoutService {
                     .map(|(_, before)| before.clone());
                 if matches!(mode, Mode::Card | Mode::Site)
                     && bloom_paid
+                    && !self.browser.has_private_traveler_data()
                     && let Some((text, url)) = top_page
                 {
                     let combined = if child_texts.is_empty() {
@@ -2390,10 +2374,22 @@ impl CheckoutService {
             {
                 let mut private = self.private.lock().await;
                 let Some(checkout) = private.as_mut() else {
-                    if let Some((cap, session)) = self.bundle_view.lock().as_mut()
-                        && same_token(cap, token)
                     {
-                        return claim_view_session(cap, session, token, previous);
+                        let mut kept_slot = self.kept_card.lock();
+                        if let Some(kept) = kept_slot.as_mut() {
+                            if kept.until <= tokio::time::Instant::now() {
+                                let expired = kept_slot.take().unwrap();
+                                drop(kept_slot);
+                                self.set_state(&expired.bundle_operation_id, "expired");
+                            } else if same_token(&kept.view.0, token) {
+                                return claim_view_session(
+                                    &kept.view.0,
+                                    &mut kept.view.1,
+                                    token,
+                                    previous,
+                                );
+                            }
+                        }
                     }
                     let mut completed = self.completed.lock();
                     let completed = completed.as_mut().context("No private checkout")?;
@@ -2453,17 +2449,24 @@ impl CheckoutService {
     }
 
     fn completed_private_state(&self, token: &str) -> Result<Value> {
-        if self
-            .bundle_view
-            .lock()
-            .as_ref()
-            .is_some_and(|(_, session)| {
-                session
+        {
+            let mut kept_slot = self.kept_card.lock();
+            if let Some(kept) = kept_slot.as_ref() {
+                if kept.until <= tokio::time::Instant::now() {
+                    let expired = kept_slot.take().unwrap();
+                    drop(kept_slot);
+                    self.set_state(&expired.bundle_operation_id, "expired");
+                } else if kept
+                    .view
+                    .1
                     .as_ref()
                     .is_some_and(|session| same_token(session, token))
-            })
-        {
-            return Ok(json!({"state":"bundle_ready","outcome":null,"closed":false,"pages":[]}));
+                {
+                    return Ok(
+                        json!({"state":"bundle_ready","outcome":null,"closed":false,"pages":[]}),
+                    );
+                }
+            }
         }
         let completed = self.completed.lock();
         let completed = completed
@@ -2517,7 +2520,7 @@ impl CheckoutService {
         } else {
             None
         };
-        let selected_page = {
+        let (selected_page, selected_session) = {
             let mut private = self.private.lock().await;
             let Some(checkout) = private
                 .as_mut()
@@ -2540,7 +2543,7 @@ impl CheckoutService {
                 checkout.view_target = target;
                 checkout.view_session = session;
             }
-            checkout.view_target.clone()
+            (checkout.view_target.clone(), checkout.view_session.clone())
         };
         let status = self.store.get(&operation_id)?;
         let saved = self.saved_status(&operation_id);
@@ -2563,7 +2566,7 @@ impl CheckoutService {
             .as_ref()
             .is_some_and(|(op, _)| op == &operation_id);
         let (has_form_fields, has_card_fields) = if can_use_saved {
-            Self::detect_private_fields(&tab, &selected_page).await
+            Self::detect_private_fields(&tab, &selected_session).await
         } else {
             (false, false)
         };
@@ -2577,7 +2580,8 @@ impl CheckoutService {
     /// Checks whether the active private page currently shows editable
     /// form fields or card fields, so the private view hides irrelevant
     /// saved-details and card-payment controls on search/selection pages.
-    async fn detect_private_fields(tab: &PrivateTab, target: &str) -> (bool, bool) {
+    /// Fails closed (card present) on timeout or probe error.
+    async fn detect_private_fields(tab: &PrivateTab, session: &str) -> (bool, bool) {
         let probe = r#"(() => {
             const vis = e => e && e.getClientRects().length > 0 && getComputedStyle(e).visibility === 'visible';
             const cardHint = /card|tarjeta|cvc|cvv|expir|vencimiento|cc-number|cc-exp|cc-csc|titular/i;
@@ -2604,26 +2608,13 @@ impl CheckoutService {
             }
             return { form, card };
         })()"#;
-        let session = if target == tab.target {
-            tab.session.clone()
-        } else {
-            match tokio::time::timeout(
-                Duration::from_millis(500),
-                Self::prepare_private_page(tab, target),
-            )
-            .await
-            {
-                Ok(Ok(s)) => s,
-                _ => return (false, false),
-            }
-        };
         let Ok(Ok(contexts)) = tokio::time::timeout(
             Duration::from_millis(500),
-            tab.cdp.contexts(&session, "bloom-outcome"),
+            tab.cdp.contexts(session, "bloom-outcome"),
         )
         .await
         else {
-            return (false, false);
+            return (false, true);
         };
         let mut has_form = false;
         let mut has_card = false;
@@ -2645,6 +2636,8 @@ impl CheckoutService {
                 if v["card"].as_bool() == Some(true) {
                     has_card = true;
                 }
+            } else {
+                has_card = true;
             }
             if has_form && has_card {
                 break;
@@ -3494,14 +3487,14 @@ mod tests {
                 approved: true,
                 manual_submission: false,
                 submitted: false,
-                stay_signed_in: mode == Mode::TakeOver,
+                stay_signed_in: false,
             });
             if traveler {
                 browser.remember_private_traveler_use();
             }
             let state = service.private_state(&token).await.unwrap();
             assert_eq!(state["can_stay_signed_in"], !traveler);
-            assert_eq!(state["stay_signed_in"], mode == Mode::TakeOver && !traveler);
+            assert_eq!(state["stay_signed_in"], false);
             // The view shows the person what the agent asked for.
             assert_eq!(state["agent_description"], "Fixture");
             let stay = |stay_signed_in| ViewAction::StaySignedIn { stay_signed_in };
@@ -5987,14 +5980,30 @@ mod tests {
     async fn bundle_view_claim_survives_into_bundled_checkout() {
         let (service, _browser, _url, server) = shopping_service("<h1>Bundle</h1>").await;
         let cap = new_view_token();
-        *service.bundle_view.lock() = Some((cap.clone(), None));
+        *service.kept_card.lock() = Some(KeptCard {
+            bundle_operation_id: "b".repeat(64),
+            card_id: "c1".into(),
+            origin: "https://shop.example".into(),
+            currency: "USD".into(),
+            max_total_minor: 5000,
+            card: serde_json::from_value(json!({
+                "number": "4242424242424242",
+                "cvc": "123",
+                "name": "Ada",
+                "expiry_month": 12,
+                "expiry_year": 2030,
+            }))
+            .unwrap(),
+            until: tokio::time::Instant::now() + Duration::from_secs(900),
+            view: (cap.clone(), None),
+        });
         let session = service.private_claim(&cap, None).await.unwrap();
         let state = service.private_state(&session).await.unwrap();
         assert_eq!(state["state"], "bundle_ready");
         assert_eq!(state["closed"], false);
-        let (taken_cap, taken_session) = service.bundle_view.lock().take().unwrap();
-        assert_eq!(taken_cap, cap);
-        assert_eq!(taken_session.as_deref(), Some(session.as_str()));
+        let taken = service.kept_card.lock().take().unwrap();
+        assert_eq!(taken.view.0, cap);
+        assert_eq!(taken.view.1.as_deref(), Some(session.as_str()));
         server.abort();
     }
 }

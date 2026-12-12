@@ -48,8 +48,6 @@ pub struct Browser {
     revoked: AtomicBool,
     unusable: AtomicBool,
     private_traveler_used: AtomicBool,
-    /// True once a signed-in session or cookies from a private take-over were kept.
-    may_charge: AtomicBool,
     hidden_values_filled: AtomicBool,
     /// Document numbers Bloom typed on the agent's page. Every reply to the
     /// agent has them replaced, until Checkout stops.
@@ -222,7 +220,6 @@ impl Browser {
             revoked: AtomicBool::new(false),
             unusable: AtomicBool::new(false),
             private_traveler_used: AtomicBool::new(false),
-            may_charge: AtomicBool::new(false),
             hidden_values_filled: AtomicBool::new(false),
             hidden: Default::default(),
         }))
@@ -504,15 +501,25 @@ impl Browser {
         Ok((journey_context(&tab), self.origin(&tab).await?))
     }
 
-    pub(crate) async fn shopping_order_details(&self) -> (Option<String>, Value) {
+    pub(crate) async fn order_details_for_session(&self, session: &str) -> (Option<String>, Value) {
         if self.has_private_traveler_data() || self.has_hidden_values() {
             return (None, json!([]));
         }
-        let tab = self.tab.lock().await;
-        (
-            crate::discovery::order_preview_session(&self.cdp, &tab.session).await,
-            crate::discovery::order_fields_session(&self.cdp, &tab.session).await,
-        )
+        // The agent can open the approval link. A value Bloom hides from the
+        // agent is replaced in the fields, and a page that may show one is
+        // not pictured.
+        let mut fields = crate::discovery::order_fields_session(&self.cdp, session).await;
+        let preview = if self.hide_value(&mut fields) {
+            None
+        } else {
+            crate::discovery::order_preview_session(&self.cdp, session).await
+        };
+        (preview, fields)
+    }
+
+    pub(crate) async fn shopping_order_details(&self) -> (Option<String>, Value) {
+        let session = self.tab.lock().await.session.clone();
+        self.order_details_for_session(&session).await
     }
 
     async fn origin(&self, tab: &Tab) -> Result<String> {
@@ -544,14 +551,7 @@ impl Browser {
         let world = binding.world;
         let expression = format!(
             "({})({index},{},{})",
-            crate::scripts::prepare(include_str!("act.js")).replace(
-                "BLOOM_MAY_CHARGE",
-                if self.may_charge.load(Ordering::SeqCst) {
-                    "true"
-                } else {
-                    "false"
-                }
-            ),
+            crate::scripts::prepare(include_str!("act.js")),
             serde_json::to_string(kind)?,
             serde_json::to_string(value)?
         );
@@ -605,14 +605,7 @@ impl Browser {
             let point_arg = serde_json::to_string(&json!({"x": x, "y": y}).to_string())?;
             let guard_expr = format!(
                 "({})({index},\"guard_click\",{point_arg})",
-                crate::scripts::prepare(include_str!("act.js")).replace(
-                    "BLOOM_MAY_CHARGE",
-                    if self.may_charge.load(Ordering::SeqCst) {
-                        "true"
-                    } else {
-                        "false"
-                    }
-                )
+                crate::scripts::prepare(include_str!("act.js"))
             );
             // Re-run payment and hit-target guard right before mousePressed in
             // case layout shifted or hover mutated the element under (x, y).
@@ -893,16 +886,12 @@ impl Browser {
         if self.has_private_traveler_data() {
             bail!("Saved traveler details were used here; this session cannot be kept");
         }
-        self.may_charge.store(true, Ordering::SeqCst);
         self.reset_shopping(true).await.inspect_err(|_| {
             self.unusable.store(true, Ordering::SeqCst);
         })
     }
 
     async fn reset_shopping(&self, keep_session: bool) -> Result<()> {
-        if !keep_session {
-            self.may_charge.store(false, Ordering::SeqCst);
-        }
         let mut tab = self.tab.lock().await;
         // A headed browser quits when its last window closes, so open the
         // replacement page before closing the private ones.
@@ -2692,6 +2681,27 @@ mod tests {
 
         browser.return_control().await.unwrap();
         assert!(!browser.has_hidden_values());
+
+        // Even after hidden_values_filled is cleared, a non-empty hidden list
+        // must still hide values in fields and drop the screenshot.
+        browser.hide_from_agent("44556677").unwrap();
+        let (url2, server2) = crate::discovery::tests::fixture(
+            "<label>Tax ID <input value='44.556.677'></label>".into(),
+        )
+        .await;
+        browser
+            .browse(BrowseRequest::Open { url: url2 })
+            .await
+            .unwrap();
+        let (preview, fields) = browser.shopping_order_details().await;
+        assert!(
+            preview.is_none(),
+            "preview must be dropped when hidden list is non-empty"
+        );
+        assert!(fields.to_string().contains("[hidden]"), "{fields}");
+        assert!(!fields.to_string().contains("44556677"), "{fields}");
+        assert!(!fields.to_string().contains("44.556.677"), "{fields}");
+        server2.abort();
         server.abort();
     }
 

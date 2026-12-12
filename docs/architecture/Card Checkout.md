@@ -129,6 +129,17 @@ No raw saved values are accepted from Machine. In the private view, duplicate
 passenger forms are not filled by guessing DOM order: discovery refuses them
 and the person types privately.
 
+A one-passkey Checkout Bundle (`bundle_records`, `max_total_minor`, `currency`)
+releases a single-use card alongside non-login saved records for one origin for
+15 minutes (`bundle_ready`, recorded with kind `bundle`). The kept card is used
+only when the payment page has one-time terms (`!recurring`, no renewal price,
+`installments == 1`), no agent-quoted `total_label` or `pay_label`, and a total
+matching `currency` at or below `max_total_minor`; otherwise Checkout drops the
+kept card (when over cap or in another currency) and falls through to the
+ordinary approval ceremony. Take-overs start with "Keep me signed in" unticked
+and always close their pages on hand-back; cookies stay only when the person
+explicitly ticks the box.
+
 Phone fill derives a country and calling code from the approved international
 number. Area/local derivation accepts the library's hyphenated groups as well
 as spaces; it refuses a number without both parts. A neighboring country

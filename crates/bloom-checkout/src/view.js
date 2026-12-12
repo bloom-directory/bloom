@@ -209,13 +209,10 @@ async function refresh() {
     const stayNote = document.getElementById('stay-note');
     stayNote.hidden = !canStay;
     if (canStay) {
-      const keepPage = state.human_control && !state.signing_in && !state.has_card_fields;
-      stayCheckbox.nextSibling.textContent = keepPage
-        ? ' Let the agent continue on this page'
-        : ' Keep me signed in after closing';
-      stayNote.textContent = keepPage
-        ? 'When you click Done, the agent continues right from this page.'
-        : 'Keeps cookies for this site after closing. Only enable if no payment method is saved in this account.';
+      stayCheckbox.nextSibling.textContent = ' Keep me signed in after closing';
+      stayNote.textContent = state.human_control
+        ? 'When you finish signing in, this view closes by itself. Check this first to stay signed in: the agent can then read and click account pages. Bloom blocks card and password fields and only the order buttons it recognises, so a payment method saved at this shop can still be charged.'
+        : 'Do not save your card in the merchant app. Keeping the session signed in lets the agent act in your account, so only enable this if no payment method is saved there.';
     }
     document.getElementById('task').hidden = !state.agent_description;
     document.getElementById('task-text').textContent = state.agent_description || '';
