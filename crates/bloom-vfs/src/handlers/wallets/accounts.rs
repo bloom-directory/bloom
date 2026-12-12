@@ -1282,6 +1282,13 @@ impl WalletsHandler {
                 )
                 .await?;
             }
+            let batch_refs: Vec<(&str, &str)> =
+                refs.iter().filter_map(|r| r.split_once(':')).collect();
+            if !batch_refs.is_empty() {
+                self.tx_engine
+                    .cancel_batch_ceremony(wallet, &batch_refs)
+                    .await;
+            }
             if !left.is_empty() {
                 return Err(HandlerError::invalid(format!(
                     "the rest of this batch was cancelled; {} are not on an EVM chain here: cancel each at its own outbox",

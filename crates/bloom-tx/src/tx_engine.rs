@@ -756,6 +756,30 @@ impl TxEngine {
         }
     }
 
+    /// Cancel the owner's ceremony for a staged batch Bloom has discarded, so
+    /// Broker stops holding the wallet's ceremony slot open until expiry.
+    pub async fn cancel_batch_ceremony(&self, wallet: &str, refs: &[(&str, &str)]) {
+        let ordered_refs: Vec<TriadBatchRef> = refs
+            .iter()
+            .map(|(chain, id)| TriadBatchRef {
+                chain: (*chain).to_owned(),
+                id: (*id).to_owned(),
+            })
+            .collect();
+        let Ok(state_path) = batch_signing_state_path(self.outbox.root(), wallet, &ordered_refs)
+        else {
+            return;
+        };
+        let ceremony = read_triad_batch_signing_state(&state_path)
+            .ok()
+            .flatten()
+            .and_then(|state| {
+                (state.approval_id.is_some() && !state.sign_dispatched)
+                    .then_some(state.approval_operation_id)
+            });
+        self.end_ceremony(ceremony).await;
+    }
+
     /// [`Outbox::cancel`] off the async worker (see [`Self::off_worker`]).
     async fn outbox_cancel(
         &self,
