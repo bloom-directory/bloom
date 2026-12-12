@@ -71,9 +71,6 @@ fn sent_entry_path(confirm: &VfsPath) -> Option<VfsPath> {
 /// The schema of a Solana `broadcast_attempted.json`, which tells it apart
 /// from the EVM file of the same name.
 const SOLANA_BROADCAST_SCHEMA: &str = "bloom.solana-broadcast-attempt/1";
-/// Written beside a Solana `sent/` entry once the RPC accepted its
-/// transaction.
-const SOLANA_SUBMISSION_FILE: &str = "submitted.json";
 
 /// Whether another confirm already signed this entry and moved it to
 /// `sent/`.
@@ -114,7 +111,7 @@ async fn sent_elsewhere(vfs: &Vfs, confirm: &VfsPath) -> bool {
     if attempt["schema"] != SOLANA_BROADCAST_SCHEMA {
         return true;
     }
-    has(SOLANA_SUBMISSION_FILE).await || has("receipt.json").await
+    has("receipt.json").await
 }
 
 /// Repeat the confirm; an entry that reached `sent/` meanwhile is the send.
@@ -2107,16 +2104,6 @@ mod tests {
             .await
         );
         assert!(!check("solana", vec![("broadcast_attempted.json", solana_attempt)]).await);
-        assert!(
-            check(
-                "solana",
-                vec![
-                    ("broadcast_attempted.json", solana_attempt),
-                    ("submitted.json", b"{}"),
-                ]
-            )
-            .await
-        );
         assert!(
             check(
                 "solana",
