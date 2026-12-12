@@ -207,6 +207,7 @@ impl PetalRouter {
         let message = cap_message(message.to_owned());
         let record = serde_json::json!({
             "schema": "bloom.petal-write-error/1",
+            "petal": mount,
             "path": rest,
             "at_ms": now_ms(),
             "error": message,
@@ -2544,6 +2545,7 @@ name = "example"
         );
         let record: serde_json::Value =
             serde_json::from_slice(&vfs.read(&last_error).await.unwrap()).unwrap();
+        assert_eq!(record["petal"], "example");
         assert_eq!(record["path"], "operations/alice/0/submit");
         assert_eq!(record["error"], cleaned);
         assert_eq!(record["schema"], "bloom.petal-write-error/1");
@@ -2584,6 +2586,7 @@ name = "example"
         let error = vfs.write(&failing, b"payload").await.unwrap_err();
         let record: serde_json::Value =
             serde_json::from_slice(&vfs.read(&last_error).await.unwrap()).unwrap();
+        assert_eq!(record["petal"], "example");
         assert_eq!(record["path"], "operations/alice/0/submit");
         assert_eq!(record["error"], error.to_string());
         assert!(!record["error"].as_str().unwrap().is_empty());
