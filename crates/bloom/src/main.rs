@@ -5615,6 +5615,22 @@ async fn policy_update(endpoint: &ResolvedEndpoint, wallet: &str) -> Option<serd
 /// Write a wallet policy. A policy change needs the owner's approval: print
 /// the ceremony link the Machine answers with. A repeat of the same write
 /// waits there for the owner and installs the policy only if they approved.
+fn matching_awaiting_policy_update(
+    code: i32,
+    error_message: &str,
+    update: Option<serde_json::Value>,
+) -> Option<serde_json::Value> {
+    update.filter(|update| {
+        if code != IPC_ERR_PERMISSION_DENIED || update["status"] != "awaiting_custody" {
+            return false;
+        }
+        let Some(url) = update["ceremony_url"].as_str().filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        error_message.contains(url)
+    })
+}
+
 async fn write_policy(
     endpoint: &ResolvedEndpoint,
     wallet: &str,
@@ -5655,9 +5671,12 @@ async fn write_policy(
         }
         Err(denied) => denied,
     };
-    let update = policy_update(endpoint, wallet).await.filter(|update| {
-        code == IPC_ERR_PERMISSION_DENIED && update["status"] == "awaiting_custody"
-    });
+    let error_message = error.to_string();
+    let update = if code == IPC_ERR_PERMISSION_DENIED {
+        matching_awaiting_policy_update(code, &error_message, policy_update(endpoint, wallet).await)
+    } else {
+        None
+    };
     let Some(update) = update else {
         return Err(
             anyhow::Error::new(error).context(format!("ipc write via {}", endpoint.display))
@@ -7120,6 +7139,58 @@ mod tests {
             PendingCancelStep::Fail
         );
         assert_eq!(pending_cancel_step(None), PendingCancelStep::Fail);
+    }
+
+    #[test]
+    fn write_policy_rewords_only_when_error_names_matching_ceremony_url() {
+        use super::{IPC_ERR_PERMISSION_DENIED, matching_awaiting_policy_update};
+
+        let pending = serde_json::json!({
+            "status": "awaiting_custody",
+            "ceremony_url": "http://localhost:18734/c/other-update",
+            "expiry_ms": 9_999_999_999u64
+        });
+
+        // A policy decline (-32007) does not contain another pending update's
+        // ceremony URL, so the CLI must surface the decline instead of
+        // rewording it into the other update's approval prompt.
+        let decline_msg = "policy not changed: the update is cancelled; see wallets/w/policy-updates/failed/a1/status.json";
+        assert!(
+            matching_awaiting_policy_update(
+                IPC_ERR_PERMISSION_DENIED,
+                decline_msg,
+                Some(pending.clone()),
+            )
+            .is_none()
+        );
+
+        // When the error names the pending update's ceremony URL, reword it.
+        let approval_msg = "permission denied: owner approval required: http://localhost:18734/c/other-update . Write the same policy again.";
+        assert!(
+            matching_awaiting_policy_update(
+                IPC_ERR_PERMISSION_DENIED,
+                approval_msg,
+                Some(pending.clone()),
+            )
+            .is_some()
+        );
+
+        // Empty or missing ceremony_url never matches.
+        let missing_url = serde_json::json!({
+            "status": "awaiting_custody",
+            "ceremony_url": ""
+        });
+        assert!(
+            matching_awaiting_policy_update(
+                IPC_ERR_PERMISSION_DENIED,
+                approval_msg,
+                Some(missing_url),
+            )
+            .is_none()
+        );
+
+        // Non-permission-denied codes never match.
+        assert!(matching_awaiting_policy_update(-32000, approval_msg, Some(pending)).is_none());
     }
 }
 
