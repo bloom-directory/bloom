@@ -5,6 +5,9 @@
     "name": "Bloom Directory",
     "url": "https://bloom.directory"
   },
+  "renames": {
+    "bloom": "bloom-wallet"
+  },
   "plugins": [
     {
       "name": "bloom-wallet",

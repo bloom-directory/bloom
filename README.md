@@ -43,7 +43,7 @@ The shortest agent setup path is:
 To install the agent skill from this repository, use
 `npx skills add bloom-directory/bloom --skill bloom`, on ClawHub
 `clawhub install @bloom-directory/bloom`, or in Claude Code
-`/plugin install bloom --marketplace bloom-directory/bloom`. This installs
+`/plugin install bloom-wallet --marketplace bloom-directory/bloom`. This installs
 guidance, not the Bloom software. The [skill](./plugins/bloom/skills/bloom/SKILL.md) connects an existing
 session first and hands operation over to Bloom's filesystem. See
 [skill distribution](./docs/agent-skill.md) for publishing and website updates.
@@ -70,8 +70,7 @@ Bloom gives an agent a safe wallet workspace:
 - inspect a generated `plan.md` before anything is signed;
 - confirm a staged transaction only after user approval;
 - enforce policy: destination and Petal allow lists, spending limits on signed
-  approvals, contract-call gates, private orderflow settings, and hash-chained
-  audit logging.
+  approvals, contract-call gates, and hash-chained audit logging.
 
 Bloom ships read-ready RPC defaults for major EVM networks — Ethereum,
 Base, Tempo, Robinhood Chain, Arbitrum, Optimism, Polygon, BNB Smart Chain,
