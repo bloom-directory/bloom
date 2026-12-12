@@ -83,6 +83,11 @@ pub(super) fn holdings_tokens(chain_id: u64) -> Vec<(alloy::primitives::Address,
     rows
 }
 
+/// Whether `chains/<chain>/holdings.json` has anything to read on an EVM chain.
+fn has_evm_chain_holdings(spec: &bloom_proto::ChainSpec) -> bool {
+    spec.has_native_asset() || !holdings_tokens(spec.chain_id).is_empty()
+}
+
 /// One chain's part of `holdings.json`.
 #[derive(Default)]
 struct ChainHoldings {
@@ -1502,8 +1507,9 @@ impl WalletsHandler {
             [leaf]
                 if matches!(
                     leaf.as_str(),
-                    "balance" | "balance.raw" | "balance.json" | "holdings.json" | "nonce"
-                ) || EVM_MEMPOOL_LEAVES.contains(&leaf.as_str()) =>
+                    "balance" | "balance.raw" | "balance.json" | "nonce"
+                ) || (leaf == "holdings.json" && has_evm_chain_holdings(client.spec()))
+                    || EVM_MEMPOOL_LEAVES.contains(&leaf.as_str()) =>
             {
                 Ok(Entry::file(leaf))
             }
@@ -1588,19 +1594,23 @@ impl WalletsHandler {
             .get(chain)
             .ok_or_else(|| HandlerError::not_found(format!("chain '{chain}'")))?;
         match rest {
-            [] => Ok(
-                crate::handlers::balances::native_balance_leaves(client.spec())
-                    .iter()
-                    .chain(&[
-                        "holdings.json",
-                        "nonce",
-                        "pending_external.jsonl",
-                        "nonce_conflicts.json",
-                    ])
-                    .map(|leaf| Entry::file(leaf))
-                    .chain([Entry::dir("outbox")])
-                    .collect(),
-            ),
+            [] => {
+                let mut entries: Vec<Entry> =
+                    crate::handlers::balances::native_balance_leaves(client.spec())
+                        .iter()
+                        .map(|leaf| Entry::file(leaf))
+                        .collect();
+                if has_evm_chain_holdings(client.spec()) {
+                    entries.push(Entry::file("holdings.json"));
+                }
+                entries.extend(
+                    ["nonce", "pending_external.jsonl", "nonce_conflicts.json"]
+                        .into_iter()
+                        .map(Entry::file),
+                );
+                entries.push(Entry::dir("outbox"));
+                Ok(entries)
+            }
             [dir] if dir == "outbox" => self.evm_outbox_list(wallet, family, chain, &[]).await,
             [dir, outbox_rest @ ..] if dir == "outbox" => {
                 self.evm_outbox_list(wallet, family, chain, outbox_rest)

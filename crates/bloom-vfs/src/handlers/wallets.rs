@@ -13865,6 +13865,33 @@ value = "0""#,
                 .contains("no balances checked"),
             "{v}"
         );
+        let listed = f
+            .handler
+            .list(&vfs(format!("/{}/0/chains/tempo-testnet", f.wallet_name)))
+            .await
+            .unwrap();
+        assert!(
+            !listed.iter().any(|entry| entry.name == "holdings.json"),
+            "chain with nothing to read must not list holdings.json: {listed:?}"
+        );
+        assert!(matches!(
+            f.handler
+                .lookup(&vfs(format!(
+                    "/{}/0/chains/tempo-testnet/holdings.json",
+                    f.wallet_name
+                )))
+                .await,
+            Err(HandlerError::NotFound(_))
+        ));
+        assert!(matches!(
+            f.handler
+                .read(&vfs(format!(
+                    "/{}/0/chains/tempo-testnet/holdings.json",
+                    f.wallet_name
+                )))
+                .await,
+            Err(HandlerError::NotFound(_))
+        ));
     }
 
     // ---- errno semantics -------------------------------------------------

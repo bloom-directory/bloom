@@ -68,13 +68,53 @@ fn sent_entry_path(confirm: &VfsPath) -> Option<VfsPath> {
     VfsPath::parse(&format!("/{}", segments.join("/"))).ok()
 }
 
+/// The schema of a Solana `broadcast_attempted.json`, which tells it apart
+/// from the EVM file of the same name.
+const SOLANA_BROADCAST_SCHEMA: &str = "bloom.solana-broadcast-attempt/1";
+/// Written beside a Solana `sent/` entry once the RPC accepted its
+/// transaction.
+const SOLANA_SUBMISSION_FILE: &str = "submitted.json";
+
 /// Whether another confirm already signed this entry and moved it to
 /// `sent/`.
 async fn sent_elsewhere(vfs: &Vfs, confirm: &VfsPath) -> bool {
-    match sent_entry_path(confirm) {
-        Some(sent) => vfs.lookup(&sent).await.is_ok(),
-        None => false,
+    let Some(sent) = sent_entry_path(confirm) else {
+        return false;
+    };
+    if vfs.lookup(&sent).await.is_err() {
+        return false;
     }
+    let leaf = |leaf: &str| VfsPath::parse(&format!("{}/{leaf}", sent.to_string_path())).ok();
+    let has = |name: &str| {
+        let path = leaf(name);
+        async move {
+            match path {
+                Some(path) => vfs.lookup(&path).await.is_ok(),
+                None => false,
+            }
+        }
+    };
+    // EVM writes its hash before every move to `sent/`.
+    if has("tx_hash").await {
+        return true;
+    }
+    let Some(attempt_path) = leaf(bloom_solana_tx::outbox::BROADCAST_ATTEMPT_FILE) else {
+        return false;
+    };
+    let attempt = match vfs.read(&attempt_path).await {
+        Ok(bytes) => bytes,
+        // No attempt marker: an entry of a family that moves to `sent/`
+        // only once sent, as before.
+        Err(HandlerError::NotFound(_)) => return true,
+        Err(_) => return false,
+    };
+    let Ok(attempt) = serde_json::from_slice::<Value>(&attempt) else {
+        return false;
+    };
+    if attempt["schema"] != SOLANA_BROADCAST_SCHEMA {
+        return true;
+    }
+    has(SOLANA_SUBMISSION_FILE).await || has("receipt.json").await
 }
 
 /// Repeat the confirm; an entry that reached `sent/` meanwhile is the send.
@@ -2011,5 +2051,82 @@ mod tests {
             };
             assert!(report.contains("\"status\":\"filled\""), "{report}");
         }
+    }
+
+    #[tokio::test]
+    async fn sent_elsewhere_distinguishes_evm_and_solana_submission_markers() {
+        struct SentEntry(Vec<(&'static str, &'static [u8])>);
+
+        #[async_trait::async_trait]
+        impl Handler for SentEntry {
+            async fn lookup(&self, path: &VfsPath) -> Result<Entry, HandlerError> {
+                let s = path.to_string_path();
+                if s.ends_with("/outbox/sent/tx-1") {
+                    return Ok(Entry::dir("tx-1"));
+                }
+                if let Some((_, name)) = s.rsplit_once("/outbox/sent/tx-1/")
+                    && self.0.iter().any(|(k, _)| *k == name)
+                {
+                    return Ok(Entry::file(name));
+                }
+                Err(HandlerError::not_found(s))
+            }
+            async fn read(&self, path: &VfsPath) -> Result<Vec<u8>, HandlerError> {
+                let s = path.to_string_path();
+                if let Some((_, name)) = s.rsplit_once("/outbox/sent/tx-1/")
+                    && let Some((_, body)) = self.0.iter().find(|(k, _)| *k == name)
+                {
+                    return Ok((*body).to_vec());
+                }
+                Err(HandlerError::not_found(s))
+            }
+        }
+
+        let check = |chain: &'static str, files: Vec<(&'static str, &'static [u8])>| async move {
+            let vfs = Vfs::builder()
+                .mount("wallets", Arc::new(SentEntry(files)))
+                .build();
+            let path = VfsPath::parse(&format!(
+                "/wallets/w/0/chains/{chain}/outbox/pending/tx-1/confirm"
+            ))
+            .unwrap();
+            sent_elsewhere(&vfs, &path).await
+        };
+
+        let solana_attempt = br#"{"schema":"bloom.solana-broadcast-attempt/1"}"#;
+        let evm_attempt = br#"{"schema":"bloom.evm-broadcast-attempt/1"}"#;
+
+        assert!(
+            check(
+                "base",
+                vec![
+                    ("tx_hash", b"0xabc"),
+                    ("broadcast_attempted.json", evm_attempt),
+                ]
+            )
+            .await
+        );
+        assert!(!check("solana", vec![("broadcast_attempted.json", solana_attempt)]).await);
+        assert!(
+            check(
+                "solana",
+                vec![
+                    ("broadcast_attempted.json", solana_attempt),
+                    ("submitted.json", b"{}"),
+                ]
+            )
+            .await
+        );
+        assert!(
+            check(
+                "solana",
+                vec![
+                    ("broadcast_attempted.json", solana_attempt),
+                    ("receipt.json", b"{}"),
+                ]
+            )
+            .await
+        );
+        assert!(!check("solana", vec![("broadcast_attempted.json", b"{not-json")]).await);
     }
 }

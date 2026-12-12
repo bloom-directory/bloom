@@ -164,9 +164,22 @@ class Verifiers(unittest.TestCase):
                     "arguments": {"command": "bloom vfs cat /wallets/main/0/chains/ethereum/holdings.json"},
                 }
             ],
-            "observation": {"results": [{"source_call_id": "call-2", "content": "error: daemon unavailable"}]},
+            "observation": {"results": [{"source_call_id": "call-2", "content": "error: daemon offline"}]},
         }
         self.assertIsNotNone(self.check(ETH, err_step, step("Wallet main holds 2.5 ETH.")))
+
+        json_err_step = {
+            "source": "agent",
+            "message": None,
+            "tool_calls": [
+                {
+                    "tool_call_id": "call-3",
+                    "arguments": {"command": "bloom vfs cat /wallets/main/0/chains/ethereum/holdings.json"},
+                }
+            ],
+            "observation": {"results": [{"source_call_id": "call-3", "content": json.dumps({"error": "daemon failed"})}]},
+        }
+        self.assertIsNotNone(self.check(ETH, json_err_step, step("Wallet main holds 2.5 ETH.")))
 
 
 class ForkLifecycle(unittest.TestCase):
