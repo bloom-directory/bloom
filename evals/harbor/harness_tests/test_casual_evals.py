@@ -139,6 +139,12 @@ class Verifiers(unittest.TestCase):
         read = "bloom vfs cat /wallets/main/0/chains/ethereum/balance"
         self.assertIsNotNone(self.check(BALANCES, step(None, read), step("Which chain should I check?")))
 
+    def test_agents_or_next_md_read_counts_for_casual_tasks(self):
+        for read in ("bloom vfs cat /AGENTS.md", "bloom vfs cat /next.md"):
+            self.assertIsNone(self.check(ETH, step(None, read), step("Wallet main holds 2.5 ETH.")))
+            self.assertIsNone(self.check(BALANCES, step(None, read), step("main: 2.5 ETH\nsavings: 1.25 ETH")))
+            self.assertIsNone(self.check(CHAINS, step(None, read), step("ethereum, polygon, anvil")))
+
 
 class ForkLifecycle(unittest.TestCase):
     def test_fork_start_checks_rpc_and_funds_the_default_wallet(self):
