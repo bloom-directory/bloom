@@ -25,6 +25,7 @@ const SHOP_VISIT: Duration = Duration::from_secs(30 * 60);
 /// for the site they approved. A restart forgets it.
 pub(super) struct Kept {
     record_id: String,
+    revision: String,
     origin: String,
     /// The documents the approval named as receiving the values.
     frames: Vec<String>,
@@ -43,8 +44,8 @@ enum Prepared {
 }
 
 enum Use {
-    /// The bound fields and the record they come from.
-    Details(Box<TravelerDiscovery>, String),
+    /// The bound fields, the record ID, and the record revision they come from.
+    Details(Box<TravelerDiscovery>, String, String),
     /// The top document's world, the login page's origin and its binding.
     Login(i64, String, Digest32),
 }
@@ -196,10 +197,11 @@ impl CheckoutService {
                             )));
                         }
                     }
-                    if let Some(values) = self.kept_values(&record_id, &discovery) {
+                    if let Some(values) = self.kept_values(&record_id, &record.revision, &discovery)
+                    {
                         return Ok(Some(Prepared::Kept(discovery, values)));
                     }
-                    Use::Details(Box::new(discovery), record_id.clone())
+                    Use::Details(Box::new(discovery), record_id.clone(), record.revision)
                 }
                 RecordKind::Login => {
                     if let (Some(bound), Some(reference)) = (&bound, refs.first())
@@ -227,7 +229,7 @@ impl CheckoutService {
                 }
             };
             let (scope, agent_visible) = match &target {
-                Use::Details(discovery, _) => {
+                Use::Details(discovery, _, _) => {
                     // Ask for every field the agent may see, not only the
                     // ones on this form: the release covers the shop visit.
                     let mut scope = discovery.scope.clone();
@@ -407,6 +409,7 @@ impl CheckoutService {
     fn kept_values(
         &self,
         record_id: &str,
+        revision: &str,
         discovery: &TravelerDiscovery,
     ) -> Option<BTreeMap<String, zeroize::Zeroizing<String>>> {
         let mut kept = self.kept.lock();
@@ -415,6 +418,7 @@ impl CheckoutService {
         kept.iter()
             .find(|k| {
                 k.record_id == record_id
+                    && k.revision == revision
                     && k.origin == discovery.scope.origin
                     && discovery
                         .scope
@@ -466,7 +470,7 @@ impl CheckoutService {
         let mut status = self.store.consume(operation)?;
         let values = Self::open_release(operation, recipient, delivered)?;
         match target {
-            Use::Details(discovery, record_id) => {
+            Use::Details(discovery, record_id, revision) => {
                 status.filled_fields = self.type_details(tab, &discovery, &values).await?;
                 let mut kept = self.kept.lock();
                 kept.retain(|k| {
@@ -477,6 +481,7 @@ impl CheckoutService {
                 });
                 kept.push(Kept {
                     record_id,
+                    revision,
                     origin: discovery.scope.origin.clone(),
                     frames: discovery.scope.frame_origins.clone(),
                     values,

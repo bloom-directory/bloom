@@ -27,6 +27,8 @@ const TWO_STEP: &str = r#"<form id=f><label>Tunnus <input id=u></label><button>J
 struct Fixture {
     service: Arc<CheckoutService>,
     origin: String,
+    /// Record returned by mock `record_info`; tests may mutate `revision`.
+    record: Arc<parking_lot::Mutex<Value>>,
     /// Methods the fake Broker received, in order.
     methods: Arc<parking_lot::Mutex<Vec<String>>>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
@@ -47,7 +49,11 @@ async fn fixture(
 ) -> (Fixture, Arc<AtomicU8>) {
     let (url, server) = crate::discovery::tests::fixture(html.into()).await;
     let origin = url.trim_end_matches('/').to_owned();
-    let record = record(&origin);
+    let mut record_val = record(&origin);
+    if record_val.get("revision").is_none() {
+        record_val["revision"] = json!("rev-1");
+    }
+    let record = Arc::new(parking_lot::Mutex::new(record_val));
     let root = tempfile::tempdir().unwrap().keep();
     let browser = Browser::launch(
         &crate::test_chromium(),
@@ -72,7 +78,7 @@ async fn fixture(
     let listener = tokio::net::UnixListener::bind(&socket).unwrap();
     let approve = Arc::new(AtomicU8::new(0));
     let methods = Arc::new(parking_lot::Mutex::new(vec![]));
-    let (signal, seen) = (approve.clone(), methods.clone());
+    let (signal, seen, rec) = (approve.clone(), methods.clone(), record.clone());
     let broker = tokio::spawn(async move {
         let mut prepared = Value::Null;
         loop {
@@ -85,7 +91,7 @@ async fn fixture(
             seen.lock().push(method.clone());
             let status = |state: &str| json!({"kind":"result","status":{"operation_id":request["operation_id"],"state":state,"receipt":null,"output_aad":null},"receipt":null,"output_aad":null});
             let response = match method.as_str() {
-                "record_info" => json!({"kind":"record","record":record}),
+                "record_info" => json!({"kind":"record","record":rec.lock().clone()}),
                 "record" => {
                     prepared = request.clone();
                     json!({"kind":"prepared","ceremony_url":"http://localhost:28735/review"})
@@ -109,6 +115,7 @@ async fn fixture(
     let fixture = Fixture {
         service,
         origin,
+        record,
         methods,
         tasks: vec![server, broker],
     };
@@ -715,4 +722,60 @@ async fn the_agent_can_withdraw_an_unanswered_request() {
         .unwrap();
     assert_eq!(status["state"], "cancelled");
     assert_eq!(settled(&f.service).await.state, "cancelled");
+}
+
+#[tokio::test]
+async fn a_replaced_record_requires_a_new_approval() {
+    let values = json!({"given_name":"Ada"});
+    let (f, approve) = fixture(FORM, person, values).await;
+    let fields = refs(&f.service, &[("given_name", "Etunimi")]).await;
+    let first = request(&f.service, fields, None).await.unwrap();
+    assert_eq!(first["state"], "awaiting_approval");
+    approve.store(1, Ordering::SeqCst);
+    assert_eq!(settled(&f.service).await.state, "details_filled");
+
+    // Same revision reuses kept values without asking again.
+    let fields = refs(&f.service, &[("given_name", "Etunimi")]).await;
+    let second = f
+        .service
+        .request(Request::Checkout {
+            operation_id: "8".repeat(64),
+            card_id: None,
+            record_id: Some("me".into()),
+            fields,
+            username_ref: None,
+            words: Default::default(),
+            agent_description: "Same revision".into(),
+            take_over: false,
+            resolves: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(second["state"], "details_filled");
+
+    // After the record is replaced, its revision changes and Bloom asks again.
+    f.record.lock()["revision"] = json!("rev-2");
+    let fields = refs(&f.service, &[("given_name", "Etunimi")]).await;
+    let third = f
+        .service
+        .request(Request::Checkout {
+            operation_id: "9".repeat(64),
+            card_id: None,
+            record_id: Some("me".into()),
+            fields,
+            username_ref: None,
+            words: Default::default(),
+            agent_description: "Updated revision".into(),
+            take_over: false,
+            resolves: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(third["state"], "awaiting_approval");
+    f.service
+        .request(Request::Cancel {
+            operation_id: "9".repeat(64),
+        })
+        .await
+        .unwrap();
 }
