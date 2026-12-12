@@ -4262,9 +4262,7 @@ impl TxEngine {
         let sender = staged_plans
             .first()
             .map(|staged| staged.from.as_str())
-            .ok_or_else(|| {
-                TxEngineError::ApprovalConstruction("empty transaction batch".into())
-            })?;
+            .ok_or_else(|| TxEngineError::ApprovalConstruction("empty transaction batch".into()))?;
         if let Some(other) = staged_plans
             .iter()
             .find(|staged| !staged.from.eq_ignore_ascii_case(sender))
