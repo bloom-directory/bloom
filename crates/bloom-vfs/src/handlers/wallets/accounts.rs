@@ -655,6 +655,7 @@ impl WalletsHandler {
                     "intent.json",
                     "status.json",
                     "tx_hash",
+                    "broadcast_attempted.json",
                     "receipt.json",
                     "unresolved.md",
                     "approval_challenge.json",

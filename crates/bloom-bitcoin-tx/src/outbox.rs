@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 use crate::types::{
-    BitcoinReceipt, BitcoinTxStatus, INTENT_FILE, PLAN_FILE, RECEIPT_FILE, STATUS_FILE,
-    StagedBitcoinTransfer, TX_HASH_FILE, UNRESOLVED_FILE,
+    BROADCAST_ATTEMPTED_FILE, BitcoinReceipt, BitcoinTxStatus, INTENT_FILE, PLAN_FILE,
+    RECEIPT_FILE, STATUS_FILE, StagedBitcoinTransfer, TX_HASH_FILE, UNRESOLVED_FILE,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,13 +101,18 @@ impl BitcoinOutbox {
 
     fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), OutboxError> {
         use std::io::Write as _;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|source| OutboxError::Io {
                 path: parent.to_path_buf(),
                 source,
             })?;
         }
-        let tmp = path.with_extension("tmp");
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("entry");
+        let tmp = path.with_file_name(format!(".{file_name}.{pid}.{seq}.tmp"));
         let mut file = fs::File::create(&tmp).map_err(|source| OutboxError::Io {
             path: tmp.clone(),
             source,
@@ -151,11 +156,21 @@ impl BitcoinOutbox {
             "fee_rate_sat_vb": staged.fee_rate_sat_vb,
             "replaces_unresolved_id": staged.replaces_unresolved_id,
         });
-        if let Some(ref txid) = staged.txid
-            && staged.error.is_none()
-        {
-            intent_json["tx_hash"] = serde_json::Value::String(txid.clone());
-            Self::write_atomic(&dir.join(TX_HASH_FILE), format!("{txid}\n").as_bytes())?;
+        if let Some(ref txid) = staged.txid {
+            if staged.error.is_none() {
+                intent_json["tx_hash"] = serde_json::Value::String(txid.clone());
+                Self::write_atomic(&dir.join(TX_HASH_FILE), format!("{txid}\n").as_bytes())?;
+                let _ = fs::remove_file(dir.join(BROADCAST_ATTEMPTED_FILE));
+            } else {
+                let marker = serde_json::json!({
+                    "txid": txid,
+                    "error": staged.error,
+                });
+                Self::write_atomic(
+                    &dir.join(BROADCAST_ATTEMPTED_FILE),
+                    &serde_json::to_vec_pretty(&marker)?,
+                )?;
+            }
         }
         Self::write_atomic(
             &dir.join(INTENT_FILE),

@@ -70,26 +70,29 @@ pub fn parse_amount(raw: &str) -> Result<BitcoinAmount, String> {
 }
 
 fn parse_btc_decimal_to_sats(s: &str) -> Result<u64, String> {
-    if s.is_empty() || s.starts_with('-') || s.starts_with('+') {
+    if s.is_empty() {
         return Err(format!("invalid BTC amount '{s}'"));
     }
     let (whole_str, frac_str) = match s.split_once('.') {
-        Some((w, f)) => (w, f),
+        Some((w, f)) => {
+            if w.is_empty() || f.is_empty() {
+                return Err(format!("invalid BTC amount '{s}'"));
+            }
+            (w, f)
+        }
         None => (s, ""),
     };
+    if !whole_str.bytes().all(|b| b.is_ascii_digit())
+        || !frac_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(format!("invalid BTC amount '{s}'"));
+    }
     if frac_str.len() > 8 {
         return Err(format!("BTC amount '{s}' has more than 8 decimal places"));
     }
-    if whole_str.is_empty() && frac_str.is_empty() {
-        return Err(format!("invalid BTC amount '{s}'"));
-    }
-    let whole: u64 = if whole_str.is_empty() {
-        0
-    } else {
-        whole_str
-            .parse()
-            .map_err(|_| format!("invalid BTC amount '{s}'"))?
-    };
+    let whole: u64 = whole_str
+        .parse()
+        .map_err(|_| format!("invalid BTC amount '{s}'"))?;
     let frac: u64 = if frac_str.is_empty() {
         0
     } else {

@@ -626,9 +626,13 @@ async fn sent_report(
         lines.push(match receipt {
             Some(receipt) => format!("{id}: {receipt}"),
             None => match broadcast_hash(vfs, &sent).await {
-                Some(hash) => format!(
+                Some(BroadcastHash::Broadcast(hash)) => format!(
                     "{id}: broadcast tx {hash}; receipt not recorded yet: {sent}/receipt.json"
                 ),
+                Some(BroadcastHash::Unconfirmed { txid, error }) => match error {
+                    Some(err) => format!("{id}: signed, broadcast not confirmed: {txid} ({err})"),
+                    None => format!("{id}: signed, broadcast not confirmed: {txid}"),
+                },
                 None => format!("{id}: not in sent/; read its entry for the outcome"),
             },
         });
@@ -904,23 +908,40 @@ async fn await_approval(
     }
 }
 
-/// The hash of a sent entry's broadcast: an EVM entry's `tx_hash`, or the
-/// `signature` in a Solana entry's `broadcast_attempted.json`.
-async fn broadcast_hash(vfs: &Vfs, sent: &str) -> Option<String> {
+enum BroadcastHash {
+    Broadcast(String),
+    Unconfirmed { txid: String, error: Option<String> },
+}
+
+/// The hash of a sent entry's broadcast: an EVM/Bitcoin entry's `tx_hash`, a
+/// Solana entry's `signature` in `broadcast_attempted.json`, or a Bitcoin
+/// entry's `txid` (and saved error) in `broadcast_attempted.json` when
+/// broadcast has not been confirmed.
+async fn broadcast_hash(vfs: &Vfs, sent: &str) -> Option<BroadcastHash> {
     let read = |leaf: &str| {
         let path = VfsPath::parse(&format!("/{sent}/{leaf}"));
         async move { vfs.read(&path.ok()?).await.ok() }
     };
     if let Some(hash) = read("tx_hash").await {
-        return Some(String::from_utf8_lossy(&hash).trim().to_owned());
+        return Some(BroadcastHash::Broadcast(
+            String::from_utf8_lossy(&hash).trim().to_owned(),
+        ));
     }
     let attempt: Value = serde_json::from_slice(&read("broadcast_attempted.json").await?).ok()?;
-    Some(attempt.get("signature")?.as_str()?.to_owned())
+    if let Some(signature) = attempt.get("signature").and_then(Value::as_str) {
+        return Some(BroadcastHash::Broadcast(signature.to_owned()));
+    }
+    let txid = attempt.get("txid")?.as_str()?.to_owned();
+    let error = attempt
+        .get("error")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    Some(BroadcastHash::Unconfirmed { txid, error })
 }
 
 /// Whether `path` names the receipt of an outbox entry that was broadcast
-/// (it has an EVM `tx_hash` or a Solana `broadcast_attempted.json`) but has
-/// no receipt recorded yet.
+/// (it has an EVM/Bitcoin `tx_hash` or a Solana `broadcast_attempted.json`)
+/// but has no receipt recorded yet.
 pub async fn receipt_is_due(vfs: &Vfs, path: &VfsPath, error: &HandlerError) -> bool {
     let segments = path.segments();
     let [.., outbox, sent, _, leaf] = segments else {
@@ -934,12 +955,25 @@ pub async fn receipt_is_due(vfs: &Vfs, path: &VfsPath, error: &HandlerError) -> 
         return false;
     }
     let entry = segments[..segments.len() - 1].join("/");
-    for marker in ["tx_hash", "broadcast_attempted.json"] {
-        if let Ok(marker) = VfsPath::parse(&format!("/{entry}/{marker}"))
-            && vfs.lookup(&marker).await.is_ok()
+    if let Ok(marker) = VfsPath::parse(&format!("/{entry}/tx_hash"))
+        && vfs.lookup(&marker).await.is_ok()
+    {
+        return true;
+    }
+    if let Ok(marker) = VfsPath::parse(&format!("/{entry}/broadcast_attempted.json"))
+        && vfs.lookup(&marker).await.is_ok()
+    {
+        // A Bitcoin entry whose broadcast failed records `txid` + `error` in
+        // `broadcast_attempted.json`; do not block waiting for a receipt that
+        // was never broadcast.
+        if let Ok(raw) = vfs.read(&marker).await
+            && let Ok(attempt) = serde_json::from_slice::<Value>(&raw)
+            && attempt.get("txid").is_some()
+            && attempt.get("error").and_then(Value::as_str).is_some()
         {
-            return true;
+            return false;
         }
+        return true;
     }
     false
 }
@@ -1686,5 +1720,120 @@ mod tests {
         );
         assert!(started.elapsed() >= APPROVAL_POLL);
         assert_eq!(wallet.installed.load(Ordering::SeqCst), 1);
+    }
+
+    /// When a Bitcoin transfer is signed and moved to `sent/` before Esplora
+    /// rejects the broadcast, `owner_wait::write` reports the txid and saved
+    /// broadcast error rather than claiming the entry is not in `sent/`.
+    #[tokio::test]
+    async fn bitcoin_failed_broadcast_reports_unconfirmed_txid_and_error() {
+        struct BitcoinFailedBroadcast {
+            approved: std::sync::atomic::AtomicBool,
+            sent: std::sync::atomic::AtomicBool,
+            txid: &'static str,
+            err: &'static str,
+        }
+
+        #[async_trait::async_trait]
+        impl Handler for BitcoinFailedBroadcast {
+            async fn lookup(&self, path: &VfsPath) -> Result<Entry, HandlerError> {
+                let s = path.to_string();
+                if s.ends_with("/pending/btc-1/approval_challenge.json")
+                    && !self.sent.load(Ordering::SeqCst)
+                {
+                    return Ok(Entry::file("approval_challenge.json"));
+                }
+                if self.sent.load(Ordering::SeqCst)
+                    && (s.ends_with("/sent/btc-1")
+                        || s.ends_with("/sent/btc-1/broadcast_attempted.json"))
+                {
+                    return Ok(Entry::file("broadcast_attempted.json"));
+                }
+                Err(HandlerError::not_found(s))
+            }
+
+            async fn read(&self, path: &VfsPath) -> Result<Vec<u8>, HandlerError> {
+                let s = path.to_string();
+                if s.ends_with("/pending/btc-1/approval_challenge.json") {
+                    let state = if self.approved.load(Ordering::SeqCst) {
+                        "active"
+                    } else {
+                        "awaiting_ceremony"
+                    };
+                    return Ok(serde_json::to_vec(&serde_json::json!({
+                        "schema": "bloom.bitcoin-approval-challenge/1",
+                        "approval_id": "a1",
+                        "ceremony_url": "http://localhost/c/btc1",
+                        "state": state,
+                        "next": "Write confirm again.",
+                    }))
+                    .unwrap());
+                }
+                if self.sent.load(Ordering::SeqCst)
+                    && s.ends_with("/sent/btc-1/broadcast_attempted.json")
+                {
+                    return Ok(serde_json::to_vec(&serde_json::json!({
+                        "txid": self.txid,
+                        "error": self.err,
+                    }))
+                    .unwrap());
+                }
+                Err(HandlerError::not_found(s))
+            }
+
+            async fn write(&self, _path: &VfsPath, _data: &[u8]) -> Result<(), HandlerError> {
+                if !self.approved.load(Ordering::SeqCst) {
+                    return Err(HandlerError::ApprovalPending(
+                        "wallets/main/0/chains/bitcoin/outbox/pending/btc-1/approval_challenge.json"
+                            .into(),
+                    ));
+                }
+                self.sent.store(true, Ordering::SeqCst);
+                Err(HandlerError::backend(self.err))
+            }
+        }
+
+        let handler = Arc::new(BitcoinFailedBroadcast {
+            approved: std::sync::atomic::AtomicBool::new(false),
+            sent: std::sync::atomic::AtomicBool::new(false),
+            txid: "deadbeef00112233445566778899aabbccddeeff00112233445566778899aabb",
+            err: "signed transaction deadbeef... broadcast failed (min relay fee not met)",
+        });
+        let vfs = Vfs::builder().mount("wallets", handler.clone()).build();
+        let path =
+            VfsPath::parse("/wallets/main/0/chains/bitcoin/outbox/pending/btc-1/confirm").unwrap();
+        let wait = Duration::from_secs(5);
+
+        // First confirm asks for approval.
+        assert!(matches!(
+            write(&vfs, &path, b"y", wait, &|| false, true).await,
+            Err(WriteError::Approval(_))
+        ));
+
+        // Owner approves while owner_wait is polling; Esplora rejects broadcast
+        // after the engine moves the entry to sent/.
+        let owner = handler.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(APPROVAL_POLL).await;
+            owner.approved.store(true, Ordering::SeqCst);
+        });
+        let Ok(Written::Sent(report)) = write(&vfs, &path, b"y", wait, &|| false, true).await
+        else {
+            panic!("owner_wait should report Written::Sent for unconfirmed broadcast");
+        };
+        assert!(
+            report.contains(
+                "signed, broadcast not confirmed: deadbeef00112233445566778899aabbccddeeff00112233445566778899aabb"
+            ),
+            "unexpected report: {report}"
+        );
+        assert!(
+            report.contains("min relay fee not met"),
+            "saved error missing from report: {report}"
+        );
+        assert!(
+            !report.contains("not in sent/"),
+            "must not claim entry is not in sent/: {report}"
+        );
     }
 }

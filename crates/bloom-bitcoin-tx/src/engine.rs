@@ -394,6 +394,20 @@ impl BitcoinTransferEngine {
         chain: &str,
         id: &str,
     ) -> Result<BitcoinSignOutcome, String> {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        self.confirm_at(wallet, chain, id, now_ms).await
+    }
+
+    pub async fn confirm_at(
+        &self,
+        wallet: &str,
+        chain: &str,
+        id: &str,
+        now_ms: u64,
+    ) -> Result<BitcoinSignOutcome, String> {
         let _guard = self.lock.lock().await;
         validate_entry_id(id)?;
         let signer = self
@@ -452,10 +466,6 @@ impl BitcoinTransferEngine {
 
         let plan_md = render_plan_md(&staged);
         let plan_digest = Digest32::from_bytes(Sha256::digest(plan_md.as_bytes()).into());
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64;
 
         // Ask Broker for the live approval status instead of guessing from
         // local timestamps or Broker error text.
@@ -480,6 +490,21 @@ impl BitcoinTransferEngine {
                 BitcoinApprovalStatus::Active => {
                     // Owner approved; proceed to sign with existing approval_id.
                 }
+                BitcoinApprovalStatus::Cancelled => {
+                    let msg = "owner declined the approval; transfer cancelled".to_owned();
+                    staged.status = BitcoinTxStatus::Cancelled;
+                    staged.error = Some(msg.clone());
+                    self.outbox
+                        .transition(
+                            wallet,
+                            chain,
+                            BitcoinOutboxState::Pending,
+                            BitcoinOutboxState::Failed,
+                            &staged,
+                        )
+                        .map_err(|e| e.to_string())?;
+                    return Err(msg);
+                }
                 BitcoinApprovalStatus::Terminal => {
                     staged.approval_id = None;
                     staged.approval_ceremony_url = None;
@@ -491,6 +516,22 @@ impl BitcoinTransferEngine {
                         .map_err(|e| e.to_string())?;
                 }
             }
+        }
+
+        // If no approval_id was recorded yet and the stored prepare window has
+        // already passed, clear the stale timestamps and raise approval_attempt
+        // so Broker does not reject the retry with SelectorMismatch.
+        if staged.approval_id.is_none()
+            && staged
+                .approval_expires_at_ms
+                .is_some_and(|exp| now_ms >= exp)
+        {
+            staged.approval_issued_at_ms = None;
+            staged.approval_expires_at_ms = None;
+            staged.approval_attempt = staged.approval_attempt.saturating_add(1);
+            self.outbox
+                .save(BitcoinOutboxState::Pending, &staged, None)
+                .map_err(|e| e.to_string())?;
         }
 
         // Persist approval timestamps before calling prepare so retries after a
@@ -535,6 +576,11 @@ impl BitcoinTransferEngine {
                 if err.contains("OPERATION_ID_CONFLICT") {
                     staged.approval_id = None;
                     staged.approval_ceremony_url = None;
+                    staged.approval_issued_at_ms = None;
+                    staged.approval_expires_at_ms = None;
+                    staged.approval_attempt = staged.approval_attempt.saturating_add(1);
+                    let _ = self.outbox.save(BitcoinOutboxState::Pending, &staged, None);
+                } else if staged.approval_id.is_none() && is_definite_prepare_refusal(&err) {
                     staged.approval_issued_at_ms = None;
                     staged.approval_expires_at_ms = None;
                     staged.approval_attempt = staged.approval_attempt.saturating_add(1);
@@ -625,6 +671,15 @@ impl BitcoinTransferEngine {
                 "transfer '{id}' is already signed and cannot be cancelled"
             ));
         }
+        let open_ceremony = staged.approval_id.as_ref().and_then(|_| {
+            crate::signing::bitcoin_approval_operation_id(
+                &staged.id,
+                &staged.unsigned_tx_hex,
+                &staged.prev_txs_hex,
+                staged.approval_attempt,
+            )
+            .ok()
+        });
         staged.status = BitcoinTxStatus::Cancelled;
         self.outbox
             .transition(
@@ -635,6 +690,11 @@ impl BitcoinTransferEngine {
                 &staged,
             )
             .map_err(|e| e.to_string())?;
+        if let (Some(op_id), Some(signer)) = (open_ceremony, self.signer.as_ref())
+            && let Err(error) = signer.cancel_ceremony(op_id).await
+        {
+            tracing::debug!(%error, "bitcoin.outbox.discard.ceremony_cancel_failed");
+        }
         Ok(())
     }
 
@@ -652,6 +712,16 @@ impl BitcoinTransferEngine {
 }
 
 pub fn render_plan_md(staged: &StagedBitcoinTransfer) -> String {
+    let effective_fee_rate = if staged.estimated_vbytes > 0 {
+        staged.fee_sats as f64 / staged.estimated_vbytes as f64
+    } else {
+        staged.fee_rate_sat_vb as f64
+    };
+    let effective_fee_rate_str = if (effective_fee_rate - effective_fee_rate.round()).abs() < 0.05 {
+        format!("{:.0}", effective_fee_rate.round())
+    } else {
+        format!("{effective_fee_rate:.1}")
+    };
     let mut out = format!(
         "# Bitcoin Transfer Plan `{}`\n\n\
          - **Chain:** `{}`\n\
@@ -669,15 +739,23 @@ pub fn render_plan_md(staged: &StagedBitcoinTransfer) -> String {
         staged.amount_sats,
         format_btc(staged.fee_sats),
         staged.fee_sats,
-        staged.fee_rate_sat_vb,
+        effective_fee_rate_str,
         staged.estimated_vbytes,
         format_btc(staged.change_sats),
         staged.change_sats,
         staged.inputs.len(),
     );
     if staged.remaining_utxos > 0 {
+        let cap_reason = if staged.inputs.len() >= crate::tx::MAX_INPUTS {
+            format!("Sweep capped at {} inputs", crate::tx::MAX_INPUTS)
+        } else {
+            format!(
+                "Sweep capped at {} inputs by approval evidence size",
+                staged.inputs.len()
+            )
+        };
         out.push_str(&format!(
-            "- **Note:** Sweep capped at 32 inputs; **{}** smaller spendable UTXO(s) remain unspent.\n",
+            "- **Note:** {cap_reason}; **{}** smaller spendable UTXO(s) remain unspent.\n",
             staged.remaining_utxos
         ));
     }
@@ -687,4 +765,21 @@ pub fn render_plan_md(staged: &StagedBitcoinTransfer) -> String {
         ));
     }
     out
+}
+
+fn is_definite_prepare_refusal(err: &str) -> bool {
+    const DEFINITE_MARKERS: &[&str] = &[
+        "POLICY_DENIED",
+        "CLAIM_INVALID",
+        "SELECTOR_MISMATCH",
+        "MALFORMED_FRAME",
+        "BACKEND_UNSUPPORTED",
+        "APPROVAL_DENIED",
+        "LIMIT_EXCEEDED",
+        "outside wallet policy",
+        "refused",
+        "rejected",
+        "denied",
+    ];
+    DEFINITE_MARKERS.iter().any(|marker| err.contains(marker))
 }

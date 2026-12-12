@@ -14,7 +14,7 @@ pub use outbox::{BitcoinOutbox, BitcoinOutboxState, OutboxError};
 pub use reconcile::BitcoinReconciler;
 pub use signing::{
     BITCOIN_CONFIRM_ACTION_CLASS, BitcoinApprovalStatus, BitcoinSignOutcome, BitcoinSigningBackend,
-    BitcoinTransferSigner, SignBitcoinTransferRequest,
+    BitcoinTransferSigner, SignBitcoinTransferRequest, bitcoin_approval_operation_id,
 };
 pub use tx::{
     MAX_ANCESTOR_DEPTH, MAX_FEE_RATE_SAT_VB, MAX_FEE_SATS, MAX_INPUTS, MIN_FEE_RATE_SAT_VB,
@@ -22,9 +22,10 @@ pub use tx::{
     resolve_fee_rate_sat_vb, secp256k1_compressed_from_spki, select_and_build_unsigned_tx,
 };
 pub use types::{
-    APPROVAL_CHALLENGE_FILE, BitcoinAmount, BitcoinBalanceBreakdown, BitcoinFeeRate,
-    BitcoinOutpoint, BitcoinReceipt, BitcoinTransferIntent, BitcoinTxStatus, INTENT_FILE,
-    PLAN_FILE, RECEIPT_FILE, STATUS_FILE, StagedBitcoinTransfer, TX_HASH_FILE, UNRESOLVED_FILE,
+    APPROVAL_CHALLENGE_FILE, BROADCAST_ATTEMPTED_FILE, BitcoinAmount, BitcoinBalanceBreakdown,
+    BitcoinFeeRate, BitcoinOutpoint, BitcoinReceipt, BitcoinTransferIntent, BitcoinTxStatus,
+    INTENT_FILE, PLAN_FILE, RECEIPT_FILE, STATUS_FILE, StagedBitcoinTransfer, TX_HASH_FILE,
+    UNRESOLVED_FILE,
 };
 
 #[cfg(test)]
@@ -69,6 +70,10 @@ mod tests {
         assert_eq!(format_btc(120_000), "0.00120000");
         assert!(parse_amount("0").is_err());
         assert!(parse_amount("-1").is_err());
+        assert!(parse_amount("0.+5").is_err());
+        assert!(parse_amount("+0.5").is_err());
+        assert!(parse_amount(".5").is_err());
+        assert!(parse_amount("1.").is_err());
     }
 
     #[test]

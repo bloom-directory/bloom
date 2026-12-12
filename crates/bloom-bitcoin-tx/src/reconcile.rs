@@ -53,6 +53,11 @@ impl BitcoinReconciler {
             .as_millis() as u64;
 
         let mut newly_unresolved_txids: HashSet<String> = HashSet::new();
+        let mut superseded_txids: HashSet<String> = entries
+            .iter()
+            .filter(|e| e.status == BitcoinTxStatus::Superseded)
+            .filter_map(|e| e.txid.clone())
+            .collect();
         let mut updated = 0usize;
 
         // Pass 0: supersede any unsettled sent entry that shares an input with
@@ -85,6 +90,9 @@ impl BitcoinReconciler {
                     );
                     let _ = self.outbox.remove_unresolved(wallet, chain, &other.id);
                     let _ = self.outbox.save(BitcoinOutboxState::Sent, &other, None);
+                    if let Some(other_txid) = &other.txid {
+                        superseded_txids.insert(other_txid.clone());
+                    }
                     updated += 1;
                 }
             }
@@ -173,6 +181,9 @@ impl BitcoinReconciler {
                                 ));
                                 let _ = self.outbox.remove_unresolved(wallet, chain, &other.id);
                                 let _ = self.outbox.save(BitcoinOutboxState::Sent, &other, None);
+                                if let Some(other_txid) = &other.txid {
+                                    superseded_txids.insert(other_txid.clone());
+                                }
                             }
                         }
                     }
@@ -235,6 +246,47 @@ impl BitcoinReconciler {
                         newly_unresolved_txids.insert(txid.clone());
                     }
                     tracing::warn!(%txid, error = %err, "Bitcoin reconciler Esplora poll failed");
+                }
+            }
+        }
+
+        // Cascade Superseded status to any descendant entries spending a
+        // superseded parent's change output (fixed-point loop for chains up to 25).
+        if !superseded_txids.is_empty() {
+            let mut changed = true;
+            while changed {
+                changed = false;
+                let current = self
+                    .outbox
+                    .list_entries(wallet, chain, BitcoinOutboxState::Sent)
+                    .map_err(|e| e.to_string())?;
+                for mut child in current {
+                    if matches!(
+                        child.status,
+                        BitcoinTxStatus::Confirmed | BitcoinTxStatus::Superseded
+                    ) {
+                        continue;
+                    }
+                    if let Some(superseded_parent) = child
+                        .parent_txids
+                        .iter()
+                        .find(|p| superseded_txids.contains(*p))
+                        .cloned()
+                    {
+                        child.status = BitcoinTxStatus::Superseded;
+                        child.error = Some(format!(
+                            "Superseded because parent transaction `{superseded_parent}` was superseded"
+                        ));
+                        let _ = self.outbox.remove_unresolved(wallet, chain, &child.id);
+                        self.outbox
+                            .save(BitcoinOutboxState::Sent, &child, None)
+                            .map_err(|e| e.to_string())?;
+                        if let Some(child_txid) = &child.txid {
+                            superseded_txids.insert(child_txid.clone());
+                        }
+                        changed = true;
+                        updated += 1;
+                    }
                 }
             }
         }

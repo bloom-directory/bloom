@@ -3,8 +3,8 @@
 ![Bloom](logo.svg)
 
 Bloom is the programmable financial harness for AI agents. It mounts balances,
-payments, trades, lending, prediction markets, and wallets on EVM chains and
-Solana as a directory. Reads query state; writes stage actions. Policy, human
+payments, trades, lending, prediction markets, and wallets on EVM chains,
+Solana, and Bitcoin as a directory. Reads query state; writes stage actions. Policy, human
 approval, and key custody are enforced outside the agent: every transaction
 waits for the user's passkey in a browser ceremony, or for a Sealed Approval
 the user signed in advance.

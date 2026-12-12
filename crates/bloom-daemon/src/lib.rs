@@ -6088,8 +6088,9 @@ async fn held_now(
     )
 }
 
-/// The account's EVM and/or Solana addresses, read from `address.evm` and
-/// `address.sol` so a reader of `next.md` never needs a separate read.
+/// The account's EVM, Solana, and/or Bitcoin addresses, read from
+/// `address.evm`, `address.sol`, and `address.btc` so a reader of `next.md`
+/// never needs a separate read.
 async fn account_addresses(
     tree: &dyn Handler,
     wallet: &str,
@@ -6098,7 +6099,7 @@ async fn account_addresses(
 ) -> Vec<String> {
     let cap = limit.min(Duration::from_secs(2));
     let mut out = Vec::new();
-    for file in ["address.evm", "address.sol"] {
+    for file in ["address.evm", "address.sol", "address.btc"] {
         if let Ok(path) = VfsPath::parse(&format!("/{wallet}/{account}/{file}"))
             && let Ok(Ok(bytes)) = tokio::time::timeout(cap, tree.read(&path)).await
             && let Ok(text) = std::str::from_utf8(&bytes)

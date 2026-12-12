@@ -62,6 +62,7 @@ pub enum BitcoinApprovalStatus {
         ceremony_expires_at_ms: Option<u64>,
     },
     Active,
+    Cancelled,
     Terminal,
 }
 
@@ -75,6 +76,35 @@ pub trait BitcoinSigningBackend: Send + Sync {
         &'a self,
         approval_id: Digest32,
     ) -> Pin<Box<dyn Future<Output = Result<BitcoinApprovalStatus, String>> + Send + 'a>>;
+
+    /// Best-effort cancellation of an open owner approval ceremony when a
+    /// pending transfer is discarded.
+    fn cancel_ceremony<'a>(
+        &'a self,
+        _operation_id: OperationId,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+pub fn bitcoin_approval_operation_id(
+    entry_id: &str,
+    unsigned_tx_hex: &str,
+    prev_txs_hex: &[String],
+    approval_attempt: u32,
+) -> Result<OperationId, String> {
+    let evidence = BitcoinTransferEvidence {
+        unsigned_tx_hex,
+        prev_txs_hex,
+    };
+    let evidence_bytes = serde_json::to_vec(&evidence).map_err(|e| e.to_string())?;
+    let attempt_bytes = approval_attempt.to_le_bytes();
+    Ok(deterministic_op_id(
+        BITCOIN_APPROVAL_OPERATION_DOMAIN,
+        entry_id.as_bytes(),
+        &evidence_bytes,
+        &attempt_bytes,
+    ))
 }
 
 pub struct BitcoinTransferSigner {
@@ -276,15 +306,23 @@ impl BitcoinTransferSigner {
                     })
                 }
                 ApprovalLifecycleState::Active => Ok(BitcoinApprovalStatus::Active),
+                ApprovalLifecycleState::Cancelled => Ok(BitcoinApprovalStatus::Cancelled),
                 ApprovalLifecycleState::Orphaned
                 | ApprovalLifecycleState::Exhausted
                 | ApprovalLifecycleState::Expired
                 | ApprovalLifecycleState::Revoked
-                | ApprovalLifecycleState::Cancelled
                 | ApprovalLifecycleState::Failed => Ok(BitcoinApprovalStatus::Terminal),
             },
             Err(err) => Err(format!("Broker approval_status failed: {err}")),
         }
+    }
+
+    pub async fn cancel_ceremony(&self, operation_id: OperationId) -> Result<(), String> {
+        self.broker
+            .cancel_ceremony(operation_id)
+            .await
+            .map(|_| ())
+            .map_err(|err| format!("Broker cancel_ceremony failed: {err}"))
     }
 }
 
@@ -301,6 +339,13 @@ impl BitcoinSigningBackend for BitcoinTransferSigner {
         approval_id: Digest32,
     ) -> Pin<Box<dyn Future<Output = Result<BitcoinApprovalStatus, String>> + Send + 'a>> {
         Box::pin(BitcoinTransferSigner::approval_status(self, approval_id))
+    }
+
+    fn cancel_ceremony<'a>(
+        &'a self,
+        operation_id: OperationId,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(BitcoinTransferSigner::cancel_ceremony(self, operation_id))
     }
 }
 

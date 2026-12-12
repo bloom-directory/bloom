@@ -8,6 +8,7 @@ pub const RECEIPT_FILE: &str = "receipt.json";
 pub const UNRESOLVED_FILE: &str = "unresolved.md";
 pub const APPROVAL_CHALLENGE_FILE: &str = "approval_challenge.json";
 pub const TX_HASH_FILE: &str = "tx_hash";
+pub const BROADCAST_ATTEMPTED_FILE: &str = "broadcast_attempted.json";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BitcoinAmount {
