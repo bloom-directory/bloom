@@ -17,7 +17,16 @@ pub type Cancelled<'a> = &'a (dyn Fn() -> bool + Send + Sync);
 /// Opens a ceremony URL in the owner's browser; returns `true` when launched.
 pub type BrowserOpener = std::sync::Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
+fn is_loopback_ceremony_url(url: &str) -> bool {
+    url.starts_with("http://127.0.0.1:")
+        || url.starts_with("http://localhost:")
+        || url.starts_with("http://[::1]:")
+}
+
 async fn try_open_browser(opener: Option<&BrowserOpener>, url: &str) -> bool {
+    if !is_loopback_ceremony_url(url) {
+        return false;
+    }
     let Some(open) = opener.cloned() else {
         return false;
     };
@@ -145,31 +154,53 @@ pub fn client_disables_browser_open() -> bool {
     env_disables_browser_open(no_browser.as_deref(), has_ssh, has_display)
 }
 
-/// Open a ceremony URL in the user's default browser when a local desktop
-/// session is available. Returns `false` in headless or SSH sessions, when
-/// `BLOOM_NO_BROWSER` (`1`/`true`/`yes`) is set, or when the launcher fails to
-/// start.
+fn server_disables_browser_open() -> bool {
+    let no_browser = std::env::var("BLOOM_NO_BROWSER").ok();
+    let has_ssh = std::env::var_os("SSH_CONNECTION").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("SSH_TTY").is_some_and(|v| !v.is_empty());
+    // Do not pre-check DISPLAY/WAYLAND_DISPLAY here: on Linux, Machine may run
+    // as a systemd user service without desktop env vars while `systemd-run
+    // --user` inherits them from the user manager.
+    env_disables_browser_open(no_browser.as_deref(), has_ssh, true)
+}
+
+/// Open a loopback ceremony URL in the user's default browser when a local
+/// desktop session is available. Never opens `https://` hosted relay links
+/// (opening one consumes its one-use capability token). Returns `false` in
+/// headless or SSH sessions, when `BLOOM_NO_BROWSER` (`1`/`true`/`yes`) is
+/// set, or when the launcher fails to start.
 ///
-/// On Linux, prefers `systemd-run --user --scope -- xdg-open <url>` so a
-/// cold-started browser runs in its own transient user scope instead of
-/// `bloom-machine.service`'s cgroup, falling back to plain `xdg-open` if
-/// `systemd-run` is unavailable or fails.
+/// On Linux, prefers `systemd-run --user --description=bloom-approval --quiet --
+/// xdg-open <url>` (without `--scope`) so the browser runs in a transient user
+/// service inheriting the user manager's desktop session environment and
+/// keeping the URL out of the journal description, falling back to plain
+/// `xdg-open` only when `DISPLAY` or `WAYLAND_DISPLAY` is present.
 pub fn open_in_default_browser(url: &str) -> bool {
-    if !(url.starts_with("http://127.0.0.1:")
-        || url.starts_with("http://localhost:")
-        || url.starts_with("http://[::1]:")
-        || url.starts_with("https://"))
-    {
+    if !is_loopback_ceremony_url(url) {
         return false;
     }
-    if client_disables_browser_open() {
+    if server_disables_browser_open() {
         return false;
     }
     #[cfg(target_os = "linux")]
     {
+        let has_display = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+            || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
         spawn_linux_browser_with(
-            |u| spawn_browser_opener("systemd-run", &["--user", "--scope", "--", "xdg-open", u]),
-            |u| spawn_browser_opener("xdg-open", &[u]),
+            |u| {
+                spawn_browser_opener(
+                    "systemd-run",
+                    &[
+                        "--user",
+                        "--description=bloom-approval",
+                        "--quiet",
+                        "--",
+                        "xdg-open",
+                        u,
+                    ],
+                )
+            },
+            |u| has_display && spawn_browser_opener("xdg-open", &[u]),
             url,
         )
     }
@@ -289,19 +320,6 @@ async fn sent_elsewhere(vfs: &Vfs, confirm: &VfsPath) -> bool {
     has(bloom_solana_tx::outbox::SUBMISSION_FILE).await || has("receipt.json").await
 }
 
-fn append_handler_context(error: HandlerError, suffix: &str) -> HandlerError {
-    match error {
-        HandlerError::Invalid(msg) => HandlerError::Invalid(format!("{msg}{suffix}")),
-        HandlerError::Backend(msg) => HandlerError::Backend(format!("{msg}{suffix}")),
-        HandlerError::Denied(msg) => HandlerError::Denied(format!("{msg}{suffix}")),
-        HandlerError::Refused(msg) => HandlerError::Refused(format!("{msg}{suffix}")),
-        HandlerError::NotFound(msg) => HandlerError::NotFound(format!("{msg}{suffix}")),
-        HandlerError::Unsupported(msg) => HandlerError::Unsupported(format!("{msg}{suffix}")),
-        HandlerError::PermissionDenied => HandlerError::PermissionDenied,
-        other => HandlerError::Backend(format!("{other}{suffix}")),
-    }
-}
-
 /// Repeat the confirm; an entry that reached `sent/` meanwhile is the send.
 async fn write_or_sent(vfs: &Vfs, path: &VfsPath, bytes: &[u8]) -> Result<(), HandlerError> {
     match vfs.write(path, bytes).await {
@@ -386,8 +404,9 @@ pub async fn write_with_opener(
         }
         return match vfs.write(path, bytes).await {
             // `outbox/send.tx` stages and asks the owner in one write:
-            // open the browser immediately when available and wait to send as
-            // soon as the owner approves; otherwise answer with the link.
+            // open the loopback approval page when available and return the
+            // live link in the same answer, letting the follow-up `confirm`
+            // do the waiting.
             Err(HandlerError::ApprovalPending(challenge))
                 if path.segments().last().is_some_and(|leaf| leaf == "send.tx") =>
             {
@@ -426,98 +445,12 @@ pub async fn write_with_opener(
                 if let ([.., chain, _, _], true) = (path.segments(), entries.is_empty()) {
                     entries.push(format!("{chain}:{id}"));
                 }
-                let approved_id = doc
-                    .as_ref()
-                    .and_then(|doc| doc["approval_id"].as_str())
-                    .map(str::to_owned);
                 let outbox = outbox_dir(path);
                 let url = doc.and_then(|doc| doc["ceremony_url"].as_str().map(str::to_owned));
                 if let Some(open_url) = url.as_deref()
                     && entries.len() == 1
-                    && opener.is_some()
                 {
-                    if let [root, wallet, number, chains, chain, outbox_seg, _] = path.segments() {
-                        if let (Ok(confirm_path), Ok(challenge_path)) = (
-                            VfsPath::parse(&format!(
-                                "/{root}/{wallet}/{number}/{chains}/{chain}/{outbox_seg}/pending/{id}/confirm"
-                            )),
-                            VfsPath::parse(&format!("/{challenge}")),
-                        ) && try_open_browser(opener, open_url).await
-                        {
-                            let before = if report {
-                                tokio::time::timeout(
-                                    Duration::from_millis(500),
-                                    holdings(vfs, &confirm_path, chain),
-                                )
-                                .await
-                                .ok()
-                                .flatten()
-                            } else {
-                                None
-                            };
-                            let awaited = await_approval(
-                                vfs,
-                                &confirm_path,
-                                b"y",
-                                &challenge_path,
-                                approved_id,
-                                HandlerError::ApprovalPending(challenge.clone()),
-                                deadline,
-                                cancelled,
-                                None,
-                            )
-                            .await;
-                            match awaited {
-                                Ok(()) => {
-                                    return Ok(finish_sent(
-                                        vfs,
-                                        &confirm_path,
-                                        &entries,
-                                        chain,
-                                        before,
-                                        report,
-                                        report_by,
-                                    )
-                                    .await);
-                                }
-                                Err(AwaitApprovalError::Handler(error)) => {
-                                    if matches!(error, HandlerError::Refused(_)) {
-                                        return Err(WriteError::Handler(error));
-                                    }
-                                    let sent_exists = match sent_entry_path(&confirm_path) {
-                                        Some(sent) => vfs.lookup(&sent).await.is_ok(),
-                                        None => false,
-                                    };
-                                    let suffix = if sent_exists {
-                                        format!(
-                                            " (staged {}; path {outbox}/pending/{id}; outcome is unknown — check {outbox}/sent/{id} before retrying)",
-                                            entries.join(", ")
-                                        )
-                                    } else {
-                                        format!(
-                                            " (staged {}; path {outbox}/pending/{id})",
-                                            entries.join(", ")
-                                        )
-                                    };
-                                    return Err(WriteError::Handler(append_handler_context(
-                                        error, &suffix,
-                                    )));
-                                }
-                                Err(AwaitApprovalError::Terminal(message)) => {
-                                    return Err(WriteError::Approval(format!(
-                                        "{message} (staged {}; path {outbox}/pending/{id})",
-                                        entries.join(", ")
-                                    )));
-                                }
-                                Err(AwaitApprovalError::Pending(_)) => {}
-                            }
-                        }
-                    } else {
-                        tracing::debug!(
-                            path = %path.to_string_path(),
-                            "skipping auto-open approval wait: unexpected send.tx path shape"
-                        );
-                    }
+                    let _ = try_open_browser(opener, open_url).await;
                 }
                 // Staging is not a failure: answer with what will be signed,
                 // so the caller need not read each plan before confirming.
@@ -2090,10 +2023,11 @@ mod tests {
         assert!(started.elapsed() >= APPROVAL_POLL);
         assert_eq!(wallet.installed.load(Ordering::SeqCst), 1);
     }
-    /// When a browser opener launches the ceremony for `send.tx`, `write_with_opener`
-    /// waits in the same call and broadcasts immediately once the owner approves.
+    /// `send.tx` opens the loopback approval page and returns the live link in
+    /// the same answer; the follow-up `confirm` waits for approval and sends
+    /// without re-opening the browser.
     #[tokio::test]
-    async fn send_tx_opens_browser_and_sends_immediately_on_approval() {
+    async fn send_tx_opens_loopback_browser_and_returns_link_for_confirm_wait() {
         struct AutoOpenOutbox {
             approved: std::sync::atomic::AtomicBool,
             sent: std::sync::atomic::AtomicBool,
@@ -2161,7 +2095,246 @@ mod tests {
             sent: std::sync::atomic::AtomicBool::new(false),
         });
         let vfs = Vfs::builder().mount("wallets", outbox.clone()).build();
-        let path = VfsPath::parse("/wallets/w/0/chains/solana/outbox/send.tx").unwrap();
+        let send_path = VfsPath::parse("/wallets/w/0/chains/solana/outbox/send.tx").unwrap();
+        let opened = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let opener_ref = opened.clone();
+        let opener: BrowserOpener = Arc::new(move |url: &str| {
+            opener_ref.lock().unwrap().push(url.to_owned());
+            true
+        });
+
+        let started = tokio::time::Instant::now();
+        let Ok(Written::ApprovalPending {
+            id, ceremony_url, ..
+        }) = write_with_opener(
+            &vfs,
+            &send_path,
+            b"{}",
+            Duration::from_secs(5),
+            &|| false,
+            true,
+            Some(&opener),
+        )
+        .await
+        else {
+            panic!("send.tx must return ApprovalPending immediately with the live link");
+        };
+        assert_eq!(id, "tx-1");
+        assert_eq!(ceremony_url, "http://127.0.0.1:18734/ceremony/abc");
+        assert!(started.elapsed() < APPROVAL_POLL);
+        assert_eq!(
+            opened.lock().unwrap().as_slice(),
+            &["http://127.0.0.1:18734/ceremony/abc"]
+        );
+
+        let owner = outbox.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            owner.approved.store(true, Ordering::SeqCst);
+        });
+        let confirm_path =
+            VfsPath::parse("/wallets/w/0/chains/solana/outbox/pending/tx-1/confirm").unwrap();
+        let Ok(Written::Sent(report)) = write_with_opener(
+            &vfs,
+            &confirm_path,
+            b"y",
+            Duration::from_secs(5),
+            &|| false,
+            true,
+            Some(&opener),
+        )
+        .await
+        else {
+            panic!("follow-up confirm must wait and broadcast once approved");
+        };
+
+        assert_eq!(
+            opened.lock().unwrap().len(),
+            1,
+            "confirm must not re-open the same approval_id"
+        );
+        assert!(outbox.sent.load(Ordering::SeqCst));
+        assert!(report.contains("sig-1"), "{report}");
+    }
+
+    #[tokio::test]
+    async fn hosted_https_ceremony_link_is_never_auto_opened() {
+        struct HostedOutbox {
+            staged: std::sync::atomic::AtomicBool,
+        }
+
+        #[async_trait::async_trait]
+        impl Handler for HostedOutbox {
+            async fn lookup(&self, path: &VfsPath) -> Result<Entry, HandlerError> {
+                Err(HandlerError::not_found(path.to_string_path()))
+            }
+            async fn read(&self, path: &VfsPath) -> Result<Vec<u8>, HandlerError> {
+                if path.to_string_path()
+                    == "/w/0/chains/solana/outbox/pending/tx-1/approval_challenge.json"
+                    && self.staged.load(Ordering::SeqCst)
+                {
+                    return Ok(serde_json::to_vec(&serde_json::json!({
+                        "schema": "bloom.solana-approval-challenge/1",
+                        "approval_id": "ap-hosted",
+                        "ceremony_url": "https://ceremony.bloom.example/c/one-time-token",
+                        "state": "awaiting_ceremony",
+                    }))
+                    .unwrap());
+                }
+                Err(HandlerError::not_found(path.to_string_path()))
+            }
+            async fn write(&self, path: &VfsPath, _data: &[u8]) -> Result<(), HandlerError> {
+                match path.to_string_path().as_str() {
+                    "/w/0/chains/solana/outbox/send.tx"
+                    | "/w/0/chains/solana/outbox/pending/tx-1/confirm" => {
+                        self.staged.store(true, Ordering::SeqCst);
+                        Err(HandlerError::ApprovalPending(
+                            "wallets/w/0/chains/solana/outbox/pending/tx-1/approval_challenge.json"
+                                .into(),
+                        ))
+                    }
+                    other => Err(HandlerError::not_found(other)),
+                }
+            }
+        }
+
+        let opened = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let opener_ref = opened.clone();
+        let opener: BrowserOpener = Arc::new(move |url: &str| {
+            opener_ref.lock().unwrap().push(url.to_owned());
+            true
+        });
+
+        // 1) send.tx must NOT open an https:// hosted link and must return it.
+        let outbox = Arc::new(HostedOutbox {
+            staged: std::sync::atomic::AtomicBool::new(false),
+        });
+        let vfs = Vfs::builder().mount("wallets", outbox).build();
+        let send_path = VfsPath::parse("/wallets/w/0/chains/solana/outbox/send.tx").unwrap();
+        let Ok(Written::ApprovalPending { ceremony_url, .. }) = write_with_opener(
+            &vfs,
+            &send_path,
+            b"{}",
+            Duration::from_secs(5),
+            &|| false,
+            true,
+            Some(&opener),
+        )
+        .await
+        else {
+            panic!("send.tx must return ApprovalPending for hosted link");
+        };
+        assert_eq!(
+            ceremony_url,
+            "https://ceremony.bloom.example/c/one-time-token"
+        );
+        assert!(opened.lock().unwrap().is_empty());
+
+        // 2) First confirm must NOT open an https:// hosted link and must return it at once.
+        let outbox = Arc::new(HostedOutbox {
+            staged: std::sync::atomic::AtomicBool::new(false),
+        });
+        let vfs = Vfs::builder().mount("wallets", outbox).build();
+        let confirm_path =
+            VfsPath::parse("/wallets/w/0/chains/solana/outbox/pending/tx-1/confirm").unwrap();
+        let started = tokio::time::Instant::now();
+        let Err(WriteError::Approval(msg)) = write_with_opener(
+            &vfs,
+            &confirm_path,
+            b"y",
+            Duration::from_secs(5),
+            &|| false,
+            true,
+            Some(&opener),
+        )
+        .await
+        else {
+            panic!("first confirm with hosted link must return Approval error immediately");
+        };
+        assert!(started.elapsed() < APPROVAL_POLL);
+        assert!(
+            msg.contains("https://ceremony.bloom.example/c/one-time-token"),
+            "{msg}"
+        );
+        assert!(opened.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn evm_first_confirm_opens_loopback_browser_and_waits_for_approval() {
+        struct EvmFirstConfirmOutbox {
+            challenged: std::sync::atomic::AtomicBool,
+            approved: std::sync::atomic::AtomicBool,
+            sent: std::sync::atomic::AtomicBool,
+        }
+
+        #[async_trait::async_trait]
+        impl Handler for EvmFirstConfirmOutbox {
+            async fn lookup(&self, path: &VfsPath) -> Result<Entry, HandlerError> {
+                if self.sent.load(Ordering::SeqCst) {
+                    match path.to_string_path().as_str() {
+                        "/w/0/chains/base/outbox/sent/tx-1" => return Ok(Entry::dir("tx-1")),
+                        "/w/0/chains/base/outbox/sent/tx-1/tx_hash" => {
+                            return Ok(Entry::file("tx_hash"));
+                        }
+                        _ => {}
+                    }
+                }
+                Err(HandlerError::not_found(path.to_string_path()))
+            }
+
+            async fn read(&self, path: &VfsPath) -> Result<Vec<u8>, HandlerError> {
+                match path.to_string_path().as_str() {
+                    "/w/0/chains/base/outbox/pending/tx-1/approval_challenge.json"
+                        if self.challenged.load(Ordering::SeqCst) =>
+                    {
+                        let state = if self.approved.load(Ordering::SeqCst) {
+                            "active"
+                        } else {
+                            "awaiting_ceremony"
+                        };
+                        Ok(serde_json::to_vec(&serde_json::json!({
+                            "approval_id": "ap-evm-1",
+                            "ceremony_url": "http://localhost:18734/ceremony/evm-1",
+                            "state": state,
+                        }))
+                        .unwrap())
+                    }
+                    "/w/0/chains/base/outbox/sent/tx-1/receipt.json"
+                        if self.sent.load(Ordering::SeqCst) =>
+                    {
+                        Ok(br#"{"tx_hash":"0xevm1","status":"confirmed"}"#.to_vec())
+                    }
+                    other => Err(HandlerError::not_found(other)),
+                }
+            }
+
+            async fn write(&self, path: &VfsPath, _data: &[u8]) -> Result<(), HandlerError> {
+                match path.to_string_path().as_str() {
+                    "/w/0/chains/base/outbox/pending/tx-1/confirm" => {
+                        self.challenged.store(true, Ordering::SeqCst);
+                        if self.approved.load(Ordering::SeqCst) {
+                            self.sent.store(true, Ordering::SeqCst);
+                            Ok(())
+                        } else {
+                            Err(HandlerError::ApprovalPending(
+                                "wallets/w/0/chains/base/outbox/pending/tx-1/approval_challenge.json"
+                                    .into(),
+                            ))
+                        }
+                    }
+                    other => Err(HandlerError::not_found(other)),
+                }
+            }
+        }
+
+        let outbox = Arc::new(EvmFirstConfirmOutbox {
+            challenged: std::sync::atomic::AtomicBool::new(false),
+            approved: std::sync::atomic::AtomicBool::new(false),
+            sent: std::sync::atomic::AtomicBool::new(false),
+        });
+        let vfs = Vfs::builder().mount("wallets", outbox.clone()).build();
+        let confirm_path =
+            VfsPath::parse("/wallets/w/0/chains/base/outbox/pending/tx-1/confirm").unwrap();
         let opened = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let opener_ref = opened.clone();
         let owner = outbox.clone();
@@ -2177,8 +2350,8 @@ mod tests {
 
         let Ok(Written::Sent(report)) = write_with_opener(
             &vfs,
-            &path,
-            b"{}",
+            &confirm_path,
+            b"y",
             Duration::from_secs(5),
             &|| false,
             true,
@@ -2186,19 +2359,18 @@ mod tests {
         )
         .await
         else {
-            panic!("send.tx must wait and broadcast once approved");
+            panic!("EVM first confirm must open loopback browser, wait, and send");
         };
-
         assert_eq!(
             opened.lock().unwrap().as_slice(),
-            &["http://127.0.0.1:18734/ceremony/abc"]
+            &["http://localhost:18734/ceremony/evm-1"]
         );
         assert!(outbox.sent.load(Ordering::SeqCst));
-        assert!(report.contains("sig-1"), "{report}");
+        assert!(report.contains("0xevm1"), "{report}");
     }
 
     #[tokio::test]
-    async fn send_tx_surfaces_denied_approval_instead_of_approval_pending() {
+    async fn confirm_surfaces_denied_approval_as_terminal_error() {
         struct DeniedOutbox {
             denied: std::sync::atomic::AtomicBool,
         }
@@ -2229,82 +2401,7 @@ mod tests {
             }
             async fn write(&self, path: &VfsPath, _data: &[u8]) -> Result<(), HandlerError> {
                 match path.to_string_path().as_str() {
-                    "/w/0/chains/solana/outbox/send.tx" => Err(HandlerError::ApprovalPending(
-                        "wallets/w/0/chains/solana/outbox/pending/tx-1/approval_challenge.json"
-                            .into(),
-                    )),
-                    other => Err(HandlerError::not_found(other)),
-                }
-            }
-        }
-
-        let outbox = Arc::new(DeniedOutbox {
-            denied: std::sync::atomic::AtomicBool::new(false),
-        });
-        let vfs = Vfs::builder().mount("wallets", outbox.clone()).build();
-        let path = VfsPath::parse("/wallets/w/0/chains/solana/outbox/send.tx").unwrap();
-        let owner = outbox.clone();
-        let opener: BrowserOpener = Arc::new(move |_url: &str| {
-            let owner = owner.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(25)).await;
-                owner.denied.store(true, Ordering::SeqCst);
-            });
-            true
-        });
-
-        let Err(WriteError::Approval(message)) = write_with_opener(
-            &vfs,
-            &path,
-            b"{}",
-            Duration::from_secs(5),
-            &|| false,
-            true,
-            Some(&opener),
-        )
-        .await
-        else {
-            panic!("a cancelled approval must return an error, not ApprovalPending");
-        };
-        assert!(message.contains("owner approval cancelled"), "{message}");
-        assert!(message.contains("solana:tx-1"), "{message}");
-        assert!(
-            message.contains("wallets/w/0/chains/solana/outbox/pending/tx-1"),
-            "{message}"
-        );
-        assert!(
-            !message.contains("may already be signed"),
-            "terminal decline must not claim unknown/sent outcome: {message}"
-        );
-    }
-
-    #[tokio::test]
-    async fn send_tx_wait_budget_includes_staging_time() {
-        struct SlowStaging;
-
-        #[async_trait::async_trait]
-        impl Handler for SlowStaging {
-            async fn lookup(&self, path: &VfsPath) -> Result<Entry, HandlerError> {
-                Err(HandlerError::not_found(path.to_string_path()))
-            }
-            async fn read(&self, path: &VfsPath) -> Result<Vec<u8>, HandlerError> {
-                match path.to_string_path().as_str() {
-                    "/w/0/chains/solana/outbox/pending/tx-1/approval_challenge.json" => {
-                        Ok(serde_json::to_vec(&serde_json::json!({
-                            "schema": "bloom.solana-approval-challenge/1",
-                            "approval_id": "ap-1",
-                            "ceremony_url": "http://127.0.0.1:18734/ceremony/abc",
-                            "state": "awaiting_ceremony",
-                        }))
-                        .unwrap())
-                    }
-                    other => Err(HandlerError::not_found(other)),
-                }
-            }
-            async fn write(&self, path: &VfsPath, _data: &[u8]) -> Result<(), HandlerError> {
-                match path.to_string_path().as_str() {
-                    "/w/0/chains/solana/outbox/send.tx" => {
-                        tokio::time::sleep(Duration::from_millis(120)).await;
+                    "/w/0/chains/solana/outbox/pending/tx-1/confirm" => {
                         Err(HandlerError::ApprovalPending(
                             "wallets/w/0/chains/solana/outbox/pending/tx-1/approval_challenge.json"
                                 .into(),
@@ -2315,31 +2412,24 @@ mod tests {
             }
         }
 
-        let vfs = Vfs::builder()
-            .mount("wallets", Arc::new(SlowStaging))
-            .build();
-        let path = VfsPath::parse("/wallets/w/0/chains/solana/outbox/send.tx").unwrap();
-        let started = tokio::time::Instant::now();
-        let opener: BrowserOpener = Arc::new(|_url: &str| true);
-        let Ok(Written::ApprovalPending { id, .. }) = write_with_opener(
-            &vfs,
-            &path,
-            b"{}",
-            Duration::from_millis(150),
-            &|| false,
-            true,
-            Some(&opener),
-        )
-        .await
+        let outbox = Arc::new(DeniedOutbox {
+            denied: std::sync::atomic::AtomicBool::new(false),
+        });
+        let vfs = Vfs::builder().mount("wallets", outbox.clone()).build();
+        let path =
+            VfsPath::parse("/wallets/w/0/chains/solana/outbox/pending/tx-1/confirm").unwrap();
+        let owner = outbox.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            owner.denied.store(true, Ordering::SeqCst);
+        });
+
+        let Err(WriteError::Approval(message)) =
+            write(&vfs, &path, b"y", Duration::from_secs(5), &|| false, true).await
         else {
-            panic!("timed-out send.tx must return ApprovalPending with entry id and link");
+            panic!("a cancelled approval must return WriteError::Approval");
         };
-        assert_eq!(id, "tx-1");
-        assert!(
-            started.elapsed() < Duration::from_millis(240),
-            "staging + wait exceeded shared budget: {:?}",
-            started.elapsed()
-        );
+        assert!(message.contains("owner approval cancelled"), "{message}");
     }
 
     #[tokio::test]
@@ -2387,15 +2477,18 @@ mod tests {
             }
             async fn write(&self, path: &VfsPath, _data: &[u8]) -> Result<(), HandlerError> {
                 match path.to_string_path().as_str() {
-                    "/w/0/chains/solana/outbox/send.tx" => Err(HandlerError::ApprovalPending(
-                        "wallets/w/0/chains/solana/outbox/pending/tx-1/approval_challenge.json"
-                            .into(),
-                    )),
                     "/w/0/chains/solana/outbox/pending/tx-1/confirm" => {
-                        self.moved_to_sent.store(true, Ordering::SeqCst);
-                        Err(HandlerError::invalid(
-                            "simulation failed: insufficient funds",
-                        ))
+                        if self.approved.load(Ordering::SeqCst) {
+                            self.moved_to_sent.store(true, Ordering::SeqCst);
+                            Err(HandlerError::invalid(
+                                "simulation failed: insufficient funds",
+                            ))
+                        } else {
+                            Err(HandlerError::ApprovalPending(
+                                "wallets/w/0/chains/solana/outbox/pending/tx-1/approval_challenge.json"
+                                    .into(),
+                            ))
+                        }
                     }
                     other => Err(HandlerError::not_found(other)),
                 }
@@ -2407,37 +2500,20 @@ mod tests {
             moved_to_sent: std::sync::atomic::AtomicBool::new(false),
         });
         let vfs = Vfs::builder().mount("wallets", outbox.clone()).build();
-        let path = VfsPath::parse("/wallets/w/0/chains/solana/outbox/send.tx").unwrap();
+        let path =
+            VfsPath::parse("/wallets/w/0/chains/solana/outbox/pending/tx-1/confirm").unwrap();
         let owner = outbox.clone();
-        let opener: BrowserOpener = Arc::new(move |_url: &str| {
-            let owner = owner.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(25)).await;
-                owner.approved.store(true, Ordering::SeqCst);
-            });
-            true
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            owner.approved.store(true, Ordering::SeqCst);
         });
 
-        let err = write_with_opener(
-            &vfs,
-            &path,
-            b"{}",
-            Duration::from_secs(5),
-            &|| false,
-            true,
-            Some(&opener),
-        )
-        .await
-        .expect_err("failed confirm during auto-open must return the error");
+        let err = write(&vfs, &path, b"y", Duration::from_secs(5), &|| false, true)
+            .await
+            .expect_err("failed confirm must return the error");
         match err {
             WriteError::Handler(HandlerError::Invalid(msg)) => {
                 assert!(msg.contains("insufficient funds"), "{msg}");
-                assert!(msg.contains("solana:tx-1"), "{msg}");
-                assert!(msg.contains("outcome is unknown"), "{msg}");
-                assert!(
-                    msg.contains("wallets/w/0/chains/solana/outbox/sent/tx-1"),
-                    "{msg}"
-                );
             }
             _ => panic!("expected HandlerError::Invalid from failed confirm"),
         }
@@ -2511,9 +2587,20 @@ mod tests {
     }
 
     #[test]
-    fn open_in_default_browser_rejects_non_http_schemes() {
+    fn open_in_default_browser_rejects_non_loopback_and_https_urls() {
+        assert!(is_loopback_ceremony_url("http://127.0.0.1:18734/c/1"));
+        assert!(is_loopback_ceremony_url("http://localhost:18734/c/1"));
+        assert!(is_loopback_ceremony_url("http://[::1]:18734/c/1"));
+        assert!(!is_loopback_ceremony_url(
+            "https://ceremony.bloom.example/c/1"
+        ));
+        assert!(!is_loopback_ceremony_url("https://127.0.0.1:18734/c/1"));
+        assert!(!is_loopback_ceremony_url("http://127.0.0.1.evil.com/c/1"));
         assert!(!open_in_default_browser("javascript:alert(1)"));
         assert!(!open_in_default_browser("file:///etc/passwd"));
+        assert!(!open_in_default_browser(
+            "https://ceremony.bloom.example/c/one-time"
+        ));
     }
 
     #[test]
