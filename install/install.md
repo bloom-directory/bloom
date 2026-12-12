@@ -275,16 +275,12 @@ sudo /usr/local/libexec/bloom/current/bloom-signer-migrate stage \
 /usr/local/bin/bloom wallet migrate-passkey "$HOME/.bloom/<wallet>.triad-migration-receipt.json"
 ```
 
-If you no longer need the legacy v1 wallets, move the old keystore directory
-aside instead (for example `mv ~/.bloom/keystore ~/.bloom/keystore.v1.bak`).
-To proceed without migrating or moving the keystore, pass
-`--allow-unmigrated-v1-passkey` immediately after `install` (or `restore` on
-macOS):
-
-```sh
-"$p/installer/release/install-linux.sh" install --allow-unmigrated-v1-passkey / LOGIN_UID LOGIN_USER "$p"
-"$p/installer/release/install-macos.sh" install --allow-unmigrated-v1-passkey / LOGIN_UID LOGIN_USER "$p"
-```
+If the installer exits with status `65` because of unmigrated v1 passkey
+wallets and you no longer need them, move the old keystore directory aside
+instead (`mv ~/.bloom/keystore ~/.bloom/keystore.v1.bak`) and rerun the
+installer. Alternatively, pass `--allow-unmigrated-v1-passkey` immediately
+after `install` (or `restore` on macOS) inside the privileged install command
+above before its temporary directory is cleaned up.
 
 The privileged step can run for several minutes. Besides installing the
 services, it prepares Bloom's hosted ceremony relay, which lets the human

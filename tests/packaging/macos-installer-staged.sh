@@ -99,7 +99,8 @@ if refused_output="$(run_installer "$digest_a" install "$root" 501 releaseuser "
   echo "installer accepted an unmigrated v1 passkey wallet without override" >&2
   exit 1
 fi
-grep -F "Migrate legacy v1 passkey wallets with Bloom v0.5.x before upgrading to v0.6.0, or pass --allow-unmigrated-v1-passkey to proceed anyway." <<<"$refused_output" >/dev/null
+grep -F "Unmigrated legacy v1 passkey wallet(s) found" <<<"$refused_output" >/dev/null
+grep -F -- "--allow-unmigrated-v1-passkey" <<<"$refused_output" >/dev/null
 [[ ! -e "$root/usr/local/bin/bloom" && ! -L "$root/usr/local/bin/bloom" ]]
 [[ -f "$legacy" ]]
 

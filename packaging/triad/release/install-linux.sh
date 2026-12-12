@@ -1441,13 +1441,18 @@ verify_release_payload() {
 linux_current_bloom_address() {
   local user_home="$1" wallet_name="$2" uid="$3" user="$4" install_root="$5"
   [[ "$install_root" == "/" && -x /usr/libexec/bloom/current/bloom ]] || return 1
-  runuser -u "$user" -- env XDG_RUNTIME_DIR="/run/user/$uid" \
-    /usr/libexec/bloom/current/bloom --home "$user_home/.bloom" -q wallet address "$wallet_name" 2>/dev/null
+  if command -v timeout >/dev/null 2>&1; then
+    timeout 5 runuser -u "$user" -- env XDG_RUNTIME_DIR="/run/user/$uid" \
+      /usr/libexec/bloom/current/bloom --home "$user_home/.bloom" -q wallet address "$wallet_name" 2>/dev/null
+  else
+    runuser -u "$user" -- env XDG_RUNTIME_DIR="/run/user/$uid" \
+      /usr/libexec/bloom/current/bloom --home "$user_home/.bloom" -q wallet address "$wallet_name" 2>/dev/null
+  fi
 }
 
 linux_legacy_wallet_migrated() {
   local user_home="$1" wallet_name="$2" wallet_dir="$3" uid="$4" user="$5" install_root="$6"
-  local staged staged_lower current
+  local staged staged_lower current projections
   [[ -f "$wallet_dir/address" && ! -L "$wallet_dir/address" ]] || return 1
   staged="$(tr -d '[:space:]' <"$wallet_dir/address" 2>/dev/null || true)"
   [[ "$staged" =~ ^0x[0-9a-fA-F]{40}$ ]] || return 1
@@ -1455,6 +1460,13 @@ linux_legacy_wallet_migrated() {
   current="$(linux_current_bloom_address "$user_home" "$wallet_name" "$uid" "$user" "$install_root" || true)"
   if [[ "$(printf '%s' "$current" | tr 'A-F' 'a-f')" == "$staged_lower" ]]; then
     return 0
+  fi
+  projections="$user_home/.bloom/cache/wallet-projections.json"
+  if [[ -f "$projections" && ! -L "$projections" ]]; then
+    if tr -d '[:space:]' <"$projections" 2>/dev/null | grep -qiF "\"$staged_lower\"" && \
+       tr -d '[:space:]' <"$projections" 2>/dev/null | grep -qF "\"$wallet_name\":{\"state\":\"live\""; then
+      return 0
+    fi
   fi
   return 1
 }
