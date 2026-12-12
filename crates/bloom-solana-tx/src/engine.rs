@@ -224,16 +224,15 @@ impl SolanaTransferEngine {
             lamports,
             now_ms,
         } = request;
-        // Fetch cluster genesis, latest blockhash, and current block height in
-        // parallel, then check genesis first so a wrong-cluster error is never
-        // masked by a blockhash or height error. Every configured endpoint must
-        // still identify as the configured cluster before any transfer is staged.
-        let (genesis_res, blockhash_res, height_res) = tokio::join!(
-            self.client.verify_genesis(),
+        // Verify cluster genesis first so a slow genesis probe cannot age the
+        // fetched blockhash and a wrong-cluster error is never masked by a
+        // blockhash or height error. Every configured endpoint must still
+        // identify as the configured cluster before any transfer is staged.
+        let genesis_hash = self.client.verify_genesis().await?;
+        let (blockhash_res, height_res) = tokio::join!(
             self.client.get_latest_blockhash(),
             self.client.get_block_height(),
         );
-        let genesis_hash = genesis_res?;
         let blockhash = blockhash_res?;
         let current_height = height_res?;
         if current_height > blockhash.last_valid_block_height {

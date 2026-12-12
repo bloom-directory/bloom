@@ -909,7 +909,7 @@ pub struct IpcServer {
 }
 
 /// Callback that opens a ceremony URL in the owner's browser.
-pub type BrowserOpener = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+pub use bloom_vfs::owner_wait::BrowserOpener;
 
 impl IpcServer {
     pub fn new(vfs: Vfs, version: impl Into<String>, chains: Vec<String>) -> Self {

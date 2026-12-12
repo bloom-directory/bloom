@@ -445,7 +445,13 @@ pub async fn write_with_opener(
                         ) && try_open_browser(opener, open_url).await
                         {
                             let before = if report {
-                                holdings(vfs, &confirm_path, chain).await
+                                tokio::time::timeout(
+                                    Duration::from_millis(500),
+                                    holdings(vfs, &confirm_path, chain),
+                                )
+                                .await
+                                .ok()
+                                .flatten()
                             } else {
                                 None
                             };
