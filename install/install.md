@@ -239,6 +239,53 @@ Never add a `user name` or `password` parameter to `do shell script`.
 Require a successful privileged installer exit on either target. Keep the signed
 staging directory available for reinstall or diagnosis.
 
+### Upgrading from v0.5.x with legacy v1 passkey wallets
+
+Bloom v0.6.0 removes legacy v1 passkey migration. Before changing installed
+state, `install-linux.sh` and `install-macos.sh` check `~/.bloom/keystore` for
+every enrolled login and refuse to proceed (exit `65`) if any unmigrated v1
+passkey wallet is found or if `~/.bloom/keystore` is a symlink.
+
+To migrate each unmigrated v1 passkey wallet while still on Bloom v0.5.x, run
+two commands (only the staging command uses `sudo`):
+
+Linux:
+
+```sh
+sudo /usr/libexec/bloom/current/bloom-signer-migrate stage \
+  --source "$HOME/.bloom/keystore/<wallet>" \
+  --config "/etc/bloom/<LOGIN_UID>/signer/config.json" \
+  --source-uid "<LOGIN_UID>" \
+  --signer-uid "$(id -u "bloom-signer-<LOGIN_UID>")" \
+  --signer-gid "$(id -g "bloom-signer-<LOGIN_UID>")" \
+  --receipt "$HOME/.bloom/<wallet>.triad-migration-receipt.json"
+bloom wallet migrate-passkey "$HOME/.bloom/<wallet>.triad-migration-receipt.json"
+```
+
+macOS:
+
+```sh
+sudo /usr/local/libexec/bloom/current/bloom-signer-migrate stage \
+  --source "$HOME/.bloom/keystore/<wallet>" \
+  --config "/Library/Application Support/BloomTriad/config/<LOGIN_UID>/signer/config.json" \
+  --source-uid "<LOGIN_UID>" \
+  --signer-uid "$(id -u "bloom-signer-<LOGIN_UID>")" \
+  --signer-gid "$(id -g "bloom-signer-<LOGIN_UID>")" \
+  --receipt "$HOME/.bloom/<wallet>.triad-migration-receipt.json"
+/usr/local/bin/bloom wallet migrate-passkey "$HOME/.bloom/<wallet>.triad-migration-receipt.json"
+```
+
+If you no longer need the legacy v1 wallets, move the old keystore directory
+aside instead (for example `mv ~/.bloom/keystore ~/.bloom/keystore.v1.bak`).
+To proceed without migrating or moving the keystore, pass
+`--allow-unmigrated-v1-passkey` immediately after `install` (or `restore` on
+macOS):
+
+```sh
+"$p/installer/release/install-linux.sh" install --allow-unmigrated-v1-passkey / LOGIN_UID LOGIN_USER "$p"
+"$p/installer/release/install-macos.sh" install --allow-unmigrated-v1-passkey / LOGIN_UID LOGIN_USER "$p"
+```
+
 The privileged step can run for several minutes. Besides installing the
 services, it prepares Bloom's hosted ceremony relay, which lets the human
 approve from another device such as a phone; DNS and certificate issuance can

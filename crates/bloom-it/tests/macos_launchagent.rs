@@ -772,7 +772,8 @@ fn macos_installer_preflight_refuses_unmigrated_v1_passkey_and_skips_migrated() 
         fs::write(keystore.join(name).join("kind"), "passkey\n").unwrap();
     }
     fs::write(
-        home.path().join(".bloom/done-live.triad-migration-receipt.json"),
+        home.path()
+            .join(".bloom/done-live.triad-migration-receipt.json"),
         r#"{"address":"0x62D236408548f0F4694Acc9CcD2B1CB6a9551154"}"#,
     )
     .unwrap();
@@ -782,7 +783,8 @@ fn macos_installer_preflight_refuses_unmigrated_v1_passkey_and_skips_migrated() 
     )
     .unwrap();
     fs::write(
-        home.path().join(".bloom/differs.triad-migration-receipt.json"),
+        home.path()
+            .join(".bloom/differs.triad-migration-receipt.json"),
         r#"{"address":"0x10ad25D496aFeD7e172bF7b79F1CD786CFE30722"}"#,
     )
     .unwrap();
@@ -826,7 +828,11 @@ launchctl() {{
 "#,
             home = home.path().display(),
         );
-        Command::new("bash").arg("-c").arg(harness).output().unwrap()
+        Command::new("bash")
+            .arg("-c")
+            .arg(harness)
+            .output()
+            .unwrap()
     };
 
     // Unmigrated wallets (differs, pending) are refused; migrated ones are not listed.
@@ -838,7 +844,7 @@ launchctl() {{
     assert!(!stderr.contains("done-live"), "{stderr}");
     assert!(!stderr.contains("done-cached"), "{stderr}");
     assert!(
-        stderr.contains("Migrate legacy v1 passkey wallets with Bloom v0.5.x before upgrading to v0.6.0, or pass --allow-unmigrated-v1-passkey to proceed anyway."),
+        stderr.contains("Upgrading from v0.5.x with legacy v1 passkey wallets"),
         "{stderr}"
     );
 
@@ -856,5 +862,56 @@ launchctl() {{
         migrated_only.stdout.is_empty(),
         "already-migrated wallets must not trigger legacy notice: {}",
         String::from_utf8_lossy(&migrated_only.stdout)
+    );
+
+    // Another enrolled login's unmigrated v1 passkey wallet is also refused (R41).
+    let second_home = tempfile::tempdir().unwrap();
+    let second_ks = second_home.path().join(".bloom/keystore/bob-pending");
+    fs::create_dir_all(&second_ks).unwrap();
+    fs::write(second_ks.join("kind"), "passkey\n").unwrap();
+    let enrollments_dir = tempfile::tempdir().unwrap();
+    fs::write(
+        enrollments_dir.path().join("502.json"),
+        r#"{"schema":"bloom.macos-enrollment.1","login_user":"bob"}"#,
+    )
+    .unwrap();
+    let multi_refused = run(&format!(
+        r#"enrollments='{enrollments}'
+field() {{ python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$1" "$2"; }}
+resolve_login_home() {{
+  case "$login_user" in
+    alice) login_home='{alice}' ;;
+    bob) login_home='{bob}' ;;
+  esac
+}}
+preflight_legacy_wallets"#,
+        enrollments = enrollments_dir.path().display(),
+        alice = home.path().display(),
+        bob = second_home.path().display(),
+    ));
+    assert_eq!(multi_refused.status.code(), Some(65), "{multi_refused:?}");
+    let multi_stderr = String::from_utf8_lossy(&multi_refused.stderr);
+    assert!(multi_stderr.contains("bob-pending"), "{multi_stderr}");
+
+    // Symlink keystore path is refused (R55).
+    let symlink_home = tempfile::tempdir().unwrap();
+    let symlink_bloom = symlink_home.path().join(".bloom");
+    let symlink_target = symlink_home.path().join("real-keystore");
+    fs::create_dir_all(&symlink_bloom).unwrap();
+    fs::create_dir_all(&symlink_target).unwrap();
+    std::os::unix::fs::symlink(&symlink_target, symlink_bloom.join("keystore")).unwrap();
+    let symlink_refused = run(&format!(
+        "resolve_login_home() {{ login_home='{}'; }}; preflight_legacy_wallets",
+        symlink_home.path().display(),
+    ));
+    assert_eq!(
+        symlink_refused.status.code(),
+        Some(65),
+        "{symlink_refused:?}"
+    );
+    let symlink_stderr = String::from_utf8_lossy(&symlink_refused.stderr);
+    assert!(
+        symlink_stderr.contains("keystore path is a symlink"),
+        "{symlink_stderr}"
     );
 }

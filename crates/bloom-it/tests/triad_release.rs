@@ -2258,6 +2258,30 @@ fn linux_installer_authenticates_payload_before_mutating_existing_files() {
             .contains("payload release signature is invalid")
     );
     assert_eq!(fs::read(&installed_binary).unwrap(), b"existing-install");
+
+    authenticate_installer_payload(&payload, &private_key);
+    fs::write(payload.join("extra-unlisted.txt"), b"unlisted").unwrap();
+    let extra_file = Command::new(&installer)
+        .args(["install"])
+        .arg(&root)
+        .args(["1000", "alice"])
+        .arg(&payload)
+        .env("BLOOM_ALLOW_TEST_UNCLAIMED", "true")
+        .env("BLOOM_TEST_VERIFY_RELEASE_PAYLOAD", "true")
+        .env("BLOOM_RELEASE_PUBLIC_KEY", &pinned_key)
+        .output()
+        .unwrap();
+    assert!(!extra_file.status.success());
+    let extra_stderr = String::from_utf8_lossy(&extra_file.stderr);
+    assert!(
+        extra_stderr.contains("payload contains files not listed in SHA256SUMS"),
+        "{extra_stderr}"
+    );
+    assert!(
+        extra_stderr.contains("payload file authentication failed"),
+        "{extra_stderr}"
+    );
+    assert_eq!(fs::read(&installed_binary).unwrap(), b"existing-install");
 }
 
 /// The released Signer is built without AWS KMS support and refuses KMS
@@ -5664,7 +5688,7 @@ fn linux_installer_preflight_refuses_unmigrated_v1_passkey_and_skips_migrated() 
     let stderr = String::from_utf8_lossy(&refused.stderr);
     assert!(stderr.contains("pending"), "{stderr}");
     assert!(
-        stderr.contains("Migrate legacy v1 passkey wallets with Bloom v0.5.x before upgrading to v0.6.0, or pass --allow-unmigrated-v1-passkey to proceed anyway."),
+        stderr.contains("Upgrading from v0.5.x with legacy v1 passkey wallets"),
         "{stderr}"
     );
     assert!(
@@ -5687,10 +5711,82 @@ fn linux_installer_preflight_refuses_unmigrated_v1_passkey_and_skips_migrated() 
         String::from_utf8_lossy(&allowed.stderr)
     );
 
-    // 3. Already-migrated v1 passkey wallet (matching live projection cache)
-    // is NOT refused even without --allow-unmigrated-v1-passkey (I46).
-    let root_migrated = directory.path().join("root-migrated");
-    let migrated_ks = root_migrated.join("home/alice/.bloom/keystore/migrated");
+    // 3. Another enrolled login's unmigrated v1 passkey wallet is also refused
+    // before any state changes (R41).
+    let root_multi = directory.path().join("root-multi-login");
+    fs::create_dir_all(&root_multi).unwrap();
+    let first_install = Command::new(release_script("install-linux.sh"))
+        .args(["install"])
+        .arg(&root_multi)
+        .args(["1001", "bob"])
+        .arg(&payload)
+        .env("BLOOM_ALLOW_TEST_UNCLAIMED", "true")
+        .output()
+        .unwrap();
+    assert!(
+        first_install.status.success(),
+        "initial bob enrollment must succeed: {}",
+        String::from_utf8_lossy(&first_install.stderr)
+    );
+    let bob_ks = root_multi.join("home/bob/.bloom/keystore/bob-pending");
+    fs::create_dir_all(&bob_ks).unwrap();
+    fs::write(bob_ks.join("kind"), "passkey\n").unwrap();
+    fs::write(
+        bob_ks.join("address"),
+        "0x3333333333333333333333333333333333333333\n",
+    )
+    .unwrap();
+    let multi_refused = Command::new(release_script("install-linux.sh"))
+        .args(["install"])
+        .arg(&root_multi)
+        .args(["1000", "alice"])
+        .arg(&payload)
+        .env("BLOOM_ALLOW_TEST_UNCLAIMED", "true")
+        .output()
+        .unwrap();
+    assert_eq!(multi_refused.status.code(), Some(65), "{multi_refused:?}");
+    let multi_stderr = String::from_utf8_lossy(&multi_refused.stderr);
+    assert!(multi_stderr.contains("bob-pending"), "{multi_stderr}");
+
+    // 4. Symlink keystore path is refused in preflight (R55).
+    let root_symlink = directory.path().join("root-symlink");
+    let symlink_bloom = root_symlink.join("home/alice/.bloom");
+    let symlink_target = root_symlink.join("tmp/real-keystore");
+    fs::create_dir_all(&symlink_bloom).unwrap();
+    fs::create_dir_all(&symlink_target).unwrap();
+    std::os::unix::fs::symlink(&symlink_target, symlink_bloom.join("keystore")).unwrap();
+    let symlink_refused = Command::new(release_script("install-linux.sh"))
+        .args(["install"])
+        .arg(&root_symlink)
+        .args(["1000", "alice"])
+        .arg(&payload)
+        .env("BLOOM_ALLOW_TEST_UNCLAIMED", "true")
+        .output()
+        .unwrap();
+    assert_eq!(
+        symlink_refused.status.code(),
+        Some(65),
+        "{symlink_refused:?}"
+    );
+    let symlink_stderr = String::from_utf8_lossy(&symlink_refused.stderr);
+    assert!(
+        symlink_stderr.contains("keystore path is a symlink"),
+        "{symlink_stderr}"
+    );
+
+    // 5. Already-migrated v1 passkey wallet (matching live Machine address)
+    // is NOT refused even without --allow-unmigrated-v1-passkey.
+    let source = fs::read_to_string(release_script("install-linux.sh")).unwrap();
+    let start = source
+        .find("# A legacy v1 passkey wallet has finished migrating")
+        .unwrap();
+    let end = source[start..]
+        .find("\ncase \"$action\" in\n")
+        .map(|offset| start + offset)
+        .unwrap();
+    let functions = &source[start..end];
+    let migrated_home = directory.path().join("migrated-home");
+    let migrated_ks = migrated_home.join(".bloom/keystore/migrated");
     fs::create_dir_all(&migrated_ks).unwrap();
     fs::write(migrated_ks.join("kind"), "passkey\n").unwrap();
     fs::write(
@@ -5698,19 +5794,19 @@ fn linux_installer_preflight_refuses_unmigrated_v1_passkey_and_skips_migrated() 
         "0x2222222222222222222222222222222222222222\n",
     )
     .unwrap();
-    fs::create_dir_all(root_migrated.join("home/alice/.bloom/cache")).unwrap();
-    fs::write(
-        root_migrated.join("home/alice/.bloom/cache/wallet-projections.json"),
-        r#"{"wallets":{"migrated":{"state":"live","projection":{"keys":[{"addresses":["0x2222222222222222222222222222222222222222"]}]}}}}"#,
-    )
-    .unwrap();
-
-    let migrated = Command::new(release_script("install-linux.sh"))
-        .args(["install"])
-        .arg(&root_migrated)
-        .args(["1000", "alice"])
-        .arg(&payload)
-        .env("BLOOM_ALLOW_TEST_UNCLAIMED", "true")
+    let harness = format!(
+        r#"set -Eeuo pipefail
+{functions}
+linux_current_bloom_address() {{
+  [[ "$2" == "migrated" ]] && echo "0x2222222222222222222222222222222222222222"
+}}
+preflight_linux_legacy_wallets '{home}' 1000 alice / false
+"#,
+        home = migrated_home.display(),
+    );
+    let migrated = Command::new("bash")
+        .arg("-c")
+        .arg(harness)
         .output()
         .unwrap();
     assert!(

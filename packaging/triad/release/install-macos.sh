@@ -463,12 +463,14 @@ legacy_wallet_migrated() {
   return 1
 }
 
-preflight_legacy_wallets() {
+preflight_legacy_wallets_for_login() {
   local wallet_root wallet_dir kind_file kind wallet_name unmigrated=""
-  $allow_unmigrated_v1_passkey && return 0
   resolve_login_home
   wallet_root="$login_home/.bloom/keystore"
-  [[ -d "$wallet_root" && ! -L "$wallet_root" ]] || return 0
+  if [[ -L "$wallet_root" ]]; then
+    die "Legacy v1 keystore path is a symlink and cannot be verified safely: $wallet_root. Inspect or move it aside, or pass --allow-unmigrated-v1-passkey immediately after install or restore. See install/install.md and packaging/triad/macos/README.md (Upgrading from v0.5.x with legacy v1 passkey wallets)."
+  fi
+  [[ -d "$wallet_root" ]] || return 0
   for wallet_dir in "$wallet_root"/*; do
     [[ -e "$wallet_dir" || -L "$wallet_dir" ]] || continue
     [[ -d "$wallet_dir" && ! -L "$wallet_dir" ]] || continue
@@ -483,8 +485,30 @@ preflight_legacy_wallets() {
     unmigrated="${unmigrated:+$unmigrated, }$wallet_name"
   done
   if [[ -n "$unmigrated" ]]; then
-    die "Unmigrated legacy v1 passkey wallet(s) found under $wallet_root: $unmigrated. Migrate legacy v1 passkey wallets with Bloom v0.5.x before upgrading to v0.6.0, or pass --allow-unmigrated-v1-passkey to proceed anyway."
+    die "Unmigrated legacy v1 passkey wallet(s) found under $wallet_root: $unmigrated. Migrate legacy v1 passkey wallets with Bloom v0.5.x before upgrading to v0.6.0, move the old keystore aside, or pass --allow-unmigrated-v1-passkey immediately after install or restore. See install/install.md and packaging/triad/macos/README.md (Upgrading from v0.5.x with legacy v1 passkey wallets)."
   fi
+}
+
+preflight_legacy_wallets() {
+  local orig_uid="$login_uid" orig_user="$login_user" orig_home="${login_home:-}"
+  local record enrolled_uid enrolled_user
+  $allow_unmigrated_v1_passkey && return 0
+  preflight_legacy_wallets_for_login
+  if [[ -n "${enrollments:-}" && -d "$enrollments" ]]; then
+    for record in "$enrollments"/*.json; do
+      [[ -f "$record" && ! -L "$record" ]] || continue
+      enrolled_uid="${record##*/}"; enrolled_uid="${enrolled_uid%.json}"
+      [[ "$enrolled_uid" == "$orig_uid" ]] && continue
+      enrolled_user="$(field "$record" login_user)"
+      [[ "$enrolled_uid" =~ ^[1-9][0-9]*$ && "$enrolled_user" =~ ^[a-z_][a-z0-9_-]*$ ]] || continue
+      login_uid="$enrolled_uid"
+      login_user="$enrolled_user"
+      preflight_legacy_wallets_for_login
+    done
+  fi
+  login_uid="$orig_uid"
+  login_user="$orig_user"
+  login_home="$orig_home"
 }
 
 report_legacy_wallets() {

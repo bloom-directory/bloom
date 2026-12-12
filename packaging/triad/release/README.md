@@ -299,6 +299,47 @@ cached command location.
 Legacy v1 wallets in `~/.bloom/keystore` are not supported; the installer
 reports that location and never modifies it.
 
+### Upgrading from v0.5.x with legacy v1 passkey wallets
+
+Before mutating installed state, both `install-linux.sh` and `install-macos.sh`
+inspect `~/.bloom/keystore` for the target login and every other active
+enrolled login. If any unmigrated v1 passkey wallet is present, or if
+`~/.bloom/keystore` is a symlink, preflight exits `65`.
+
+To migrate a v1 passkey wallet while running Bloom v0.5.x, stage it with
+`sudo` and then complete the passkey ceremony as the login user:
+
+```sh
+# Linux
+sudo /usr/libexec/bloom/current/bloom-signer-migrate stage \
+  --source "$HOME/.bloom/keystore/<wallet>" \
+  --config "/etc/bloom/<LOGIN_UID>/signer/config.json" \
+  --source-uid "<LOGIN_UID>" \
+  --signer-uid "$(id -u "bloom-signer-<LOGIN_UID>")" \
+  --signer-gid "$(id -g "bloom-signer-<LOGIN_UID>")" \
+  --receipt "$HOME/.bloom/<wallet>.triad-migration-receipt.json"
+bloom wallet migrate-passkey "$HOME/.bloom/<wallet>.triad-migration-receipt.json"
+
+# macOS
+sudo /usr/local/libexec/bloom/current/bloom-signer-migrate stage \
+  --source "$HOME/.bloom/keystore/<wallet>" \
+  --config "/Library/Application Support/BloomTriad/config/<LOGIN_UID>/signer/config.json" \
+  --source-uid "<LOGIN_UID>" \
+  --signer-uid "$(id -u "bloom-signer-<LOGIN_UID>")" \
+  --signer-gid "$(id -g "bloom-signer-<LOGIN_UID>")" \
+  --receipt "$HOME/.bloom/<wallet>.triad-migration-receipt.json"
+/usr/local/bin/bloom wallet migrate-passkey "$HOME/.bloom/<wallet>.triad-migration-receipt.json"
+```
+
+Alternatively, move the old keystore aside (`mv ~/.bloom/keystore ~/.bloom/keystore.v1.bak`),
+or bypass the preflight check by placing `--allow-unmigrated-v1-passkey`
+immediately after `install` (or `restore` on macOS):
+
+```sh
+install-linux.sh install --allow-unmigrated-v1-passkey / LOGIN_UID LOGIN_USER PAYLOAD_DIR
+install-macos.sh install --allow-unmigrated-v1-passkey / LOGIN_UID LOGIN_USER PAYLOAD_DIR
+```
+
 `uninstall --retain-custody` removes runtime integration while preserving the
 exact service principals, private configuration, and custody state. `restore`
 requires the exact signed retained release and publishes Machine access only
