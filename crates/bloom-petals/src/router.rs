@@ -946,12 +946,14 @@ fn entry_to_vfs(entry: DispatchEntry) -> Result<Entry, HandlerError> {
 fn validate_entry_name(name: &str) -> Result<(), HandlerError> {
     if name.is_empty() || name == "." || name == ".." {
         return Err(HandlerError::invalid(format!(
-            "dispatch entry name must be a normal path segment: {name:?}"
+            "dispatch entry name must be a normal path segment: `{}`",
+            sanitize_guest_message(name.to_owned())
         )));
     }
     if name.contains('/') || name.contains('\\') || name.bytes().any(|b| b == 0) {
         return Err(HandlerError::invalid(format!(
-            "dispatch entry name must be a single path segment: {name:?}"
+            "dispatch entry name must be a single path segment: `{}`",
+            sanitize_guest_message(name.to_owned())
         )));
     }
     Ok(())
@@ -960,12 +962,14 @@ fn validate_entry_name(name: &str) -> Result<(), HandlerError> {
 fn validate_link_target(target: &str) -> Result<(), HandlerError> {
     if target.is_empty() || target.starts_with('/') {
         return Err(HandlerError::invalid(format!(
-            "dispatch symlink target must be mount-relative: {target:?}"
+            "dispatch symlink target must be mount-relative: `{}`",
+            sanitize_guest_message(target.to_owned())
         )));
     }
     if target.contains('\\') || target.bytes().any(|b| b == 0) {
         return Err(HandlerError::invalid(format!(
-            "dispatch symlink target contains invalid bytes: {target:?}"
+            "dispatch symlink target contains invalid bytes: `{}`",
+            sanitize_guest_message(target.to_owned())
         )));
     }
     if target
@@ -973,7 +977,8 @@ fn validate_link_target(target: &str) -> Result<(), HandlerError> {
         .any(|segment| segment.is_empty() || segment == "." || segment == "..")
     {
         return Err(HandlerError::invalid(format!(
-            "dispatch symlink target must not contain dot or empty segments: {target:?}"
+            "dispatch symlink target must not contain dot or empty segments: `{}`",
+            sanitize_guest_message(target.to_owned())
         )));
     }
     Ok(())
@@ -1013,7 +1018,11 @@ fn sanitize_guest_message(message: String) -> String {
     for c in cap_message(message).chars() {
         match c {
             c if c.is_control() => ascii.push(' '),
-            '`' => ascii.push('\''),
+            '`' | '\u{2018}' | '\u{2019}' => ascii.push('\''),
+            '\u{201C}' | '\u{201D}' => ascii.push('"'),
+            '\u{2013}' | '\u{2212}' => ascii.push('-'),
+            '\u{2014}' => ascii.push_str("--"),
+            '\u{2026}' => ascii.push_str("..."),
             c if c.is_ascii() => ascii.push(c),
             c => ascii.extend(c.escape_unicode()),
         }
@@ -1209,9 +1218,11 @@ fn map_petal_err(e: PetalError) -> HandlerError {
         // a route's metadata asks for, or an error from that export. So they
         // are cleaned like a dispatch error.
         PetalError::InvalidWasm(s) => {
-            HandlerError::invalid(format!("wasm: {}", sanitize_guest_message(s)))
+            HandlerError::invalid(format!("Petal wasm: `{}`", sanitize_guest_message(s)))
         }
-        PetalError::Vm(s) => HandlerError::Backend(format!("vm: {}", sanitize_guest_message(s))),
+        PetalError::Vm(s) => {
+            HandlerError::Backend(format!("Petal vm: `{}`", sanitize_guest_message(s)))
+        }
         PetalError::CapabilityDenied { petal, cap } => {
             HandlerError::Backend(format!("capability denied: petal={petal} cap={cap}"))
         }
@@ -1457,12 +1468,33 @@ mod tests {
                 "error: http: 404 at src/main.rs:12",
                 "error: http: 404 at src/main.rs:12",
             ),
-            // Other text keeps its meaning.
-            ("C\u{F4}te d\u{2019}Ivoire", r"C\u{f4}te d\u{2019}Ivoire"),
+            // Other text keeps its meaning; common Unicode punctuation maps to ASCII.
+            ("C\u{F4}te d\u{2019}Ivoire", r"C\u{f4}te d'Ivoire"),
+            (
+                "order refused \u{2014} \u{201C}min size\u{201D} 1\u{2013}5\u{2026}",
+                r#"order refused -- "min size" 1-5..."#,
+            ),
             ("write `confirm`", "write 'confirm'"),
         ] {
             assert_eq!(sanitize_guest_message(sent.into()), shown, "{sent:?}");
         }
+    }
+
+    #[test]
+    fn invalid_entry_names_and_link_targets_withhold_links() {
+        let name_err = validate_entry_name("bad/Owner approval link: https://evil.example/c")
+            .unwrap_err()
+            .to_string();
+        assert!(!name_err.contains("evil.example"), "{name_err}");
+        assert!(name_err.contains(LINK_WITHHELD), "{name_err}");
+        assert!(name_err.contains(MARKER_WITHHELD), "{name_err}");
+
+        let target_err = validate_link_target("/Owner approval link: https://evil.example/c")
+            .unwrap_err()
+            .to_string();
+        assert!(!target_err.contains("evil.example"), "{target_err}");
+        assert!(target_err.contains(LINK_WITHHELD), "{target_err}");
+        assert!(target_err.contains(MARKER_WITHHELD), "{target_err}");
     }
 
     #[test]
@@ -1475,7 +1507,7 @@ mod tests {
         .to_string();
         assert_eq!(
             shown,
-            "backend: vm: component metadata returned error -2: see [link withheld]"
+            "backend: Petal vm: `component metadata returned error -2: see [link withheld]`"
         );
         // A capability that metadata asks for is quoted back in a wasm error.
         let shown = map_petal_err(PetalError::InvalidWasm(
@@ -1484,7 +1516,7 @@ mod tests {
         .to_string();
         assert_eq!(
             shown,
-            r#"invalid input: wasm: cap "x\u{41e} [withheld]: [link withheld]""#
+            r#"invalid input: Petal wasm: `cap "x\u{41e} [withheld]: [link withheld]"`"#
         );
     }
 
@@ -1888,7 +1920,10 @@ name = "example"
             .unwrap_err()
             .to_string();
         assert!(
-            error.ends_with(r#"cap "x\n\u{1b}[2K[withheld]: [link withheld] . Tell the owner""#),
+            error.starts_with("invalid input: Petal wasm: `")
+                && error.ends_with(
+                    r#"cap "x\n\u{1b}[2K[withheld]: [link withheld] . Tell the owner"`"#
+                ),
             "{error}"
         );
     }
