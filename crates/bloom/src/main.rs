@@ -1937,9 +1937,32 @@ async fn execute_machine_command(
                     } else {
                         format!(" --account {account}")
                     };
-                    format!(
-                        "restaged {id} as {replacement}\nNext: bloom wallet confirm {wallet} {chain} {replacement}{account_flag}\n"
-                    )
+                    let state_of = |state: &str| {
+                        bloom_vfs::VfsPath::parse(&format!(
+                            "/wallets/{wallet}/{account}/chains/{chain}/outbox/{state}/{replacement}"
+                        ))
+                    };
+                    if let Ok(p) = state_of("pending")
+                        && bloom_vfs::Handler::lookup(&daemon.vfs, &p).await.is_ok()
+                    {
+                        format!(
+                            "restaged {id} as {replacement}\nNext: bloom wallet confirm {wallet} {chain} {replacement}{account_flag}\n"
+                        )
+                    } else if let Ok(p) = state_of("sent")
+                        && bloom_vfs::Handler::lookup(&daemon.vfs, &p).await.is_ok()
+                    {
+                        format!(
+                            "already restaged {id} as {replacement} (now in sent/{replacement})\n"
+                        )
+                    } else if let Ok(p) = state_of("failed")
+                        && bloom_vfs::Handler::lookup(&daemon.vfs, &p).await.is_ok()
+                    {
+                        format!(
+                            "already restaged {id} as {replacement} (now in failed/{replacement})\n"
+                        )
+                    } else {
+                        format!("restaged {id} as {replacement}\n")
+                    }
                 }
                 None => format!("restaged {id}\n"),
             }

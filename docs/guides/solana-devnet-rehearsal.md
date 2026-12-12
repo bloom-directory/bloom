@@ -14,7 +14,6 @@ A fresh or migrated config carries `solana-devnet`, pinned to devnet's genesis
 unpinned Solana chain, so check the pin and the live view of the cluster:
 
 ```sh
-grep -A4 'solana_chains.solana-devnet' <home>/config.toml
 cat $BLOOM/status/chains/solana-devnet/status.json
 ```
 
