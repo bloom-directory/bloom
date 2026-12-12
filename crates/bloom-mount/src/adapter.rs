@@ -1219,18 +1219,19 @@ impl FileSystem for BloomFs {
                                     // an explicit READ can retry the backend.
                                     warn!(path = %path, ?error, "mount.adapter.getattr.using_size_hint_after_render_failure");
                                     e.size
-                                } else if e.mode & 0o200 != 0 {
-                                    // A writable file the backend cannot
-                                    // render yet, e.g. a Petal record whose
+                                } else if e.mode & 0o200 != 0 && matches!(error, FsError::NotFound) {
+                                    // A writable file whose record does not
+                                    // exist yet, e.g. a Petal record whose
                                     // parameterized route LOOKUP matches but
                                     // which no WRITE has created. NFS OPEN
                                     // finds such a name via LOOKUP, skips
-                                    // CREATE, and fails with EIO if its attrs
-                                    // fail, so the write that would create
-                                    // it can never be issued. Report the
-                                    // entry's size and leave the error
-                                    // uncached so READ still surfaces it.
-                                    debug!(path = %path, ?error, "mount.adapter.getattr.writable_render_failed");
+                                    // CREATE, and fails if its attrs fail, so
+                                    // the write that would create it can never
+                                    // be issued. Report the entry's size only
+                                    // for NotFound and leave the error
+                                    // uncached so READ still surfaces it; real
+                                    // backend or IO errors still fail GETATTR.
+                                    debug!(path = %path, ?error, "mount.adapter.getattr.writable_render_not_found");
                                     e.size
                                 } else {
                                     self.render_cache.put_error(path, error, RENDER_CACHE_TTL);
@@ -3837,7 +3838,7 @@ mod tests {
     /// Models a Petal parameterized writable route such as
     /// `deployments/<wallet>/<index>/<id>.json`: LOOKUP reports every name
     /// as an existing writable file (the route matches it), but READ fails
-    /// with a backend error until a WRITE has created the record.
+    /// with NotFound until a WRITE has created the record.
     #[derive(Default)]
     struct UnwrittenRecordHandler {
         records: parking_lot::Mutex<std::collections::HashMap<String, Vec<u8>>>,
@@ -3856,7 +3857,7 @@ mod tests {
                 .lock()
                 .get(&p.to_string_path())
                 .cloned()
-                .ok_or_else(|| HandlerError::Backend("record not found".into()))
+                .ok_or_else(|| HandlerError::NotFound(p.to_string_path()))
         }
         async fn write(&self, p: &VfsPath, data: &[u8]) -> Result<(), HandlerError> {
             self.records
@@ -3924,8 +3925,8 @@ mod tests {
         );
     }
 
-    /// A READ of an unwritten writable record still surfaces the backend
-    /// error; only GETATTR falls back to the entry's size.
+    /// A READ of an unwritten writable record still surfaces NotFound; only
+    /// GETATTR falls back to the entry's size.
     #[tokio::test]
     async fn unwritten_writable_record_read_still_reports_render_error() {
         let vfs = Vfs::builder()
@@ -3937,6 +3938,43 @@ mod tests {
         let record = fs.lookup(&ctx, &dir, "new.json").await.unwrap();
         assert_eq!(fs.getattr(&ctx, &record).await.unwrap().size, 0);
         let error = fs.read(&ctx, &record, 0, 4096).await.unwrap_err();
+        assert_eq!(error, FsError::NotFound);
+    }
+
+    /// A transient backend/RPC error on a writable file must still fail
+    /// GETATTR instead of being swallowed as size = 0.
+    #[tokio::test]
+    async fn writable_file_backend_render_error_still_fails_getattr() {
+        struct FailingWritableHandler;
+        #[async_trait]
+        impl Handler for FailingWritableHandler {
+            async fn lookup(&self, p: &VfsPath) -> Result<Entry, HandlerError> {
+                match p.segments() {
+                    [] => Ok(Entry::dir("")),
+                    [name] => Ok(Entry::writable_file(name)),
+                    _ => Err(HandlerError::NotFound(p.to_string_path())),
+                }
+            }
+            async fn read(&self, _p: &VfsPath) -> Result<Vec<u8>, HandlerError> {
+                Err(HandlerError::Backend("rpc timeout".into()))
+            }
+            async fn list(&self, p: &VfsPath) -> Result<Vec<Entry>, HandlerError> {
+                if p.is_root() {
+                    Ok(Vec::new())
+                } else {
+                    Err(HandlerError::NotADir(p.to_string_path()))
+                }
+            }
+        }
+
+        let vfs = Vfs::builder()
+            .mount("box", Arc::new(FailingWritableHandler))
+            .build();
+        let fs = BloomFs::new(vfs);
+        let ctx = fake_ctx();
+        let dir = fs.lookup(&ctx, &BloomHandle::Root, "box").await.unwrap();
+        let record = fs.lookup(&ctx, &dir, "state.json").await.unwrap();
+        let error = fs.getattr(&ctx, &record).await.unwrap_err();
         assert_eq!(error, FsError::Io);
     }
 
