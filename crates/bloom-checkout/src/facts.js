@@ -26,6 +26,10 @@
     // Conflicting or invalid declarations must not fall back to language.
     if (codes.size) return codes.size === 1 && dollars.has([...codes][0]) ? [...codes][0] : null;
     // A bare "$" otherwise follows the page language's region (es-AR, en-US, ...).
+    // Trade-off (R32): this keeps US shops with bare "$" working without
+    // changing the Broker/Signer wire format in #346; surfacing that the
+    // currency was inferred from <html lang> in the approval UI requires a
+    // coordinated Broker/Signer wire field in a follow-up.
     const region = (document.documentElement.lang || '').split('-')[1]?.toUpperCase();
     return {US:'USD',CA:'CAD',MX:'MXN',AR:'ARS',CL:'CLP',CO:'COP',UY:'UYU'}[region] || null;
   };
@@ -271,7 +275,7 @@
   // The words a checkout uses to say it recurs, in the languages the rest of
   // this reader already covers. A German page saying "Abonnement" is as plain
   // as an English one saying "subscription".
-  const recurringWords = /\b(subscriptions?|recurring|auto(?:matic(?:ally)?)?[\s-]*renew(?:s|al|ing)?|renews|monthly|annually|suscripci[oó]n|abonnements?|abonament|abbonamento|assinatura|mensual(?:idad)?|mensuel(?:le)?|mensile|monatlich|j[äa]hrlich|anual|annuel(?:le)?|annuale)\b/iu.test(text) || /verl[äa]ngert sich automatisch/iu.test(text);
+  const recurringWords = /\b(subscriptions?|recurring|auto(?:matic(?:ally)?)?[\s-]*renew(?:s|al|ing)?|renews|monthly|annually|yearly|weekly|memberships?|billed\s+every|suscripci[oó]n|abonnements?|abonament|abbonamento|assinatura|mensual(?:idad)?|mensuel(?:le)?|mensile|monatlich|j[äa]hrlich|anual|annuel(?:le)?|annuale)\b/iu.test(text) || /verl[äa]ngert sich automatisch/iu.test(text);
   // A trial price hides what a subscription really costs. Read the ongoing
   // price the page prints as "<amount> per <period>", and the day it starts
   // when the page writes a date no reader could take two ways. Anything less
@@ -296,15 +300,15 @@
     // Two different ongoing prices on one page is a plan chooser, not a fact.
     return found.size === 1 ? [...found.values()][0] : null;
   };
-  // Trial wording near a periodic price is recurring even without the word
-  // "subscription". Do not treat an installment offer as a trial.
-  const trialPrice = [...text.matchAll(money)].some(match => {
+  // Any price followed by a billing period, or a "Subscribe" payment button,
+  // marks the charge as recurring so it is never approved as one-time.
+  const periodicPrice = [...text.matchAll(money)].some(match => {
     const after = text.slice(match.index + match[0].length, match.index + match[0].length + 24);
-    if (!period.test(after)) return false;
-    const context = text.slice(Math.max(0, match.index - 80), match.index + match[0].length + 80);
-    return /\b(then|trial|thereafter|danach|puis|despu[ée]s)\b/iu.test(context);
+    return period.test(after);
   });
-  const recurring = processorRecurring === true || recurringWords || trialPrice;
+  const payLabel = (pay[0].innerText || pay[0].value || '').replace(/\s+/g, ' ').trim();
+  const subscribePay = /\b(subscribe|suscrib(?:irse|ete|e)|s'abonner|abonnieren|abbonati|assinar)\b/iu.test(payLabel);
+  const recurring = processorRecurring ?? (recurringWords || periodicPrice || subscribePay);
   const months = ['january','february','march','april','may','june','july','august','september','october','november','december'];
   const iso = (year, month, day) =>
     `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;

@@ -146,8 +146,9 @@ take-over/handback and a shop-saved payment through
 VFS and the real Broker ceremony UI, Signer and checkout services. Its saved-card
 payment uses Stripe's public **test** checkout with a synthetic card. It does
 not submit a live purchase. It requires a fresh developer Triad launched with
-`--checkout-fixture-tls` for its local manual/site fixtures, Chromium and
-`playwright-core` (set `BLOOM_CHECKOUT_PLAYWRIGHT_ROOT` to its package directory).
+`--with-checkout --checkout-fixture-tls --checkout-view-port 28821` for its
+local manual/site fixtures, Chromium and `playwright-core` (set
+`BLOOM_CHECKOUT_PLAYWRIGHT_ROOT` to its package directory).
 An installed custody origin, existing saved cards or shopping history are
 refused. Broker's four-ceremony/five-minute admission limit stays enabled.
 
@@ -164,6 +165,7 @@ BLOOM_HOME=/tmp/shopping-test/root/home \
 BLOOM_RPC_ENDPOINT=unix:/tmp/shopping-test/m.sock \
 BLOOM_CHECKOUT_CEREMONY_ORIGIN=http://localhost:28820 \
 BLOOM_CHECKOUT_VIEW_ORIGIN=http://127.0.0.1:28821 \
+BLOOM_CHECKOUT_STRIPE_URL=https://buy.stripe.com/test_... \
 BLOOM_CHECKOUT_PLAYWRIGHT_ROOT=/path/to/playwright-package \
 node scripts/test-card-checkout.mjs /tmp/shopping-test/result.json
 ```
