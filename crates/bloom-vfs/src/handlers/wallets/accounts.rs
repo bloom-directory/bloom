@@ -44,10 +44,8 @@ const EVM_MEMPOOL_LEAVES: [&str; 2] = ["pending_external.jsonl", "nonce_conflict
 
 /// How long `holdings.json` waits for each chain. Chains are read
 /// concurrently, so this bounds the whole read; reads finished by then are
-/// kept and the rest are named under `errors`. Kept shorter than `next.md`'s
-/// 3 s read cap so one slow chain lands in `errors` instead of hiding all
-/// other balances.
-const HOLDINGS_CHAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+/// kept and the rest are named under `errors`.
+const HOLDINGS_CHAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The token symbols `holdings.json` checks on each EVM chain. The token
 /// catalog lists hundreds of tokens on major chains, far too many reads for

@@ -5979,7 +5979,9 @@ async fn held_now(
     limit: Duration,
 ) -> Option<HeldNow> {
     let path = VfsPath::parse(&format!("/{wallet}/{account}/holdings.json")).ok()?;
-    let read = tokio::time::timeout(limit.min(Duration::from_secs(3)), tree.read(&path)).await;
+    // Kept just above `holdings.json`'s 5 s per-chain cap so one slow chain
+    // lands in `errors` instead of aborting the whole read.
+    let read = tokio::time::timeout(limit.min(Duration::from_secs(6)), tree.read(&path)).await;
     let holdings: serde_json::Value = serde_json::from_slice(&read.ok()?.ok()?).ok()?;
     let balances = holdings["holdings"]
         .as_array()?
