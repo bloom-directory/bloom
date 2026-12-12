@@ -10627,7 +10627,8 @@ ws_url = "wss://example.invalid"
                 })
                 .unwrap(),
             );
-            let heights = solana_sweep_heights(&registry).await;
+            let due = std::collections::HashSet::from(["solana-devnet".to_string()]);
+            let heights = solana_sweep_heights(&registry, &due).await;
             assert!(heights.get("solana-devnet").is_none_or(|h| *h <= 50));
         }
     }
