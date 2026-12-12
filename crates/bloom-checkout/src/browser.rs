@@ -394,7 +394,22 @@ impl Browser {
                         elements.push(element);
                     }
                 }
-                let mut snapshot = json!({"url":url,"text":text.chars().take(30000).collect::<String>(),"elements":elements});
+                let mut snapshot = json!({"url":url,"text":text,"elements":elements});
+                self.hide_value(&mut snapshot);
+                if let Some(text) = snapshot["text"].as_str() {
+                    let cut: String = text.chars().take(30000).collect();
+                    snapshot["text"] = json!(cut);
+                }
+                if let Some(elements) = snapshot["elements"].as_array_mut() {
+                    for element in elements.iter_mut().filter_map(Value::as_object_mut) {
+                        for field in ["label", "value"] {
+                            if let Some(text) = element.get(field).and_then(Value::as_str) {
+                                let cut: String = text.chars().take(200).collect();
+                                element.insert(field.into(), json!(cut));
+                            }
+                        }
+                    }
+                }
                 fit_snapshot(&mut snapshot, SNAPSHOT_BYTES);
                 Ok(snapshot)
             }
@@ -2452,5 +2467,37 @@ mod tests {
         assert!(browser.browse(BrowseRequest::Snapshot).await.is_ok());
         fixture.abort();
         // Retained profile is evidence; no recursive removal.
+    }
+
+    #[tokio::test]
+    async fn a_hidden_item_longer_than_200_chars_is_not_exposed_in_snapshot() {
+        let root = tempfile::tempdir().unwrap();
+        let browser = Browser::launch(
+            &crate::test_chromium(),
+            &root.path().join("profile"),
+            &["--no-sandbox".into(), "--ignore-certificate-errors".into()],
+        )
+        .await
+        .unwrap();
+        let secret: String = (0..25).map(|i| format!("SEC{:02}ITEMX", i)).collect();
+        assert_eq!(secret.len(), 250);
+        browser.hide_from_agent(&secret).unwrap();
+        let padding = "a".repeat(29_950);
+        let html = format!(
+            "<!doctype html><input aria-label=\"Tax note\" value=\"{secret}\"><p>{padding} {secret}</p>"
+        );
+        let (url, server) = crate::discovery::tests::fixture(html).await;
+        browser.browse(BrowseRequest::Open { url }).await.unwrap();
+        let snapshot = browser.browse(BrowseRequest::Snapshot).await.unwrap();
+        let serialized = serde_json::to_string(&snapshot).unwrap();
+        for start in 0..=(secret.len() - 20) {
+            let piece = &secret[start..start + 20];
+            assert!(
+                !serialized.contains(piece),
+                "snapshot leaked 20-char piece of hidden item: {piece}"
+            );
+        }
+        assert_eq!(snapshot["elements"][0]["value"], "[hidden]");
+        server.abort();
     }
 }
