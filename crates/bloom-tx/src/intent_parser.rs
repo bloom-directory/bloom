@@ -335,9 +335,23 @@ pub fn parse(input: &str) -> Result<RawIntent, ParseError> {
     // JSON syntax error that should be reported by serde_json below.
     let non_empty: Vec<&str> = s.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
     let opens = |line: &&str| line.starts_with("send ") || line.starts_with('{');
-    let mut stream = serde_json::Deserializer::from_str(s).into_iter::<serde::de::IgnoredAny>();
-    let first_ended_early =
-        matches!(stream.next(), Some(Ok(_))) && !s[stream.byte_offset()..].trim().is_empty();
+    let mut json_end = None;
+    if s.starts_with('{') {
+        let mut stream = serde_json::Deserializer::from_str(s).into_iter::<serde::de::IgnoredAny>();
+        while let Some(Ok(_)) = stream.next() {
+            json_end = Some(stream.byte_offset());
+        }
+    }
+    let first_ended_early = json_end.is_some_and(|end| !s[end..].trim().is_empty());
+    if first_ended_early && non_empty.len() > 1 {
+        let end = json_end.unwrap();
+        let rest = &s[end..];
+        let trailing_start = end + (rest.len() - rest.trim_start().len());
+        let line = 1 + s[..trailing_start].bytes().filter(|&b| b == b'\n').count();
+        return Err(ParseError::Invalid(format!(
+            "line {line} is not a transaction body; write one JSON object or 'send ...' per line with no header or comment lines"
+        )));
+    }
     let one_object = (!first_ended_early && s.starts_with('{') && s.ends_with('}'))
         || serde_json::from_str::<serde::de::IgnoredAny>(s).is_ok();
     if !one_object
@@ -968,6 +982,16 @@ usd_value_hint = "42.5""#,
         );
         // One pretty-printed object is a single body.
         assert!(parse("{\n  \"kind\": \"send\",\n  \"to\": \"0x1111111111111111111111111111111111111111\",\n  \"token\": \"USDC\",\n  \"amount\": \"1\"\n}").is_ok());
+    }
+
+    #[test]
+    fn pretty_printed_json_with_trailing_text_names_trailing_line() {
+        let input = "{\n  \"kind\": \"send\",\n  \"to\": \"0x1111111111111111111111111111111111111111\",\n  \"token\": \"USDC\",\n  \"amount\": \"1\"\n}\n# trailing note";
+        let err = parse(input).unwrap_err();
+        assert!(matches!(err, ParseError::Invalid(_)), "{err}");
+        let msg = err.to_string();
+        assert!(msg.contains("line 7 is not a transaction body"), "{msg}");
+        assert!(!msg.contains("line 2"), "{msg}");
     }
 
     #[test]
