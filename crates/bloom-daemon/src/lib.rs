@@ -5348,10 +5348,12 @@ impl Daemon {
         // what risk data is stale.
         let next_wallet_projections = wallet_projections.clone();
         let next_wallet_tree = wallets_handler.clone();
+        let next_path_cache = path_cache.clone();
         vfs_builder = vfs_builder.with_root_dynamic_async("next.md", move || {
             let projections = next_wallet_projections.clone();
             let wallet_tree = next_wallet_tree.clone();
             let petal_signing = petal_signing_requests.clone();
+            let path_cache = next_path_cache.clone();
             async move {
                 let packages = wallet_tree.clone();
                 let installed = move |petal: &str| packages.installed_petal_package(petal);
@@ -5360,6 +5362,7 @@ impl Daemon {
                     wallet_tree.as_ref(),
                     Some(petal_signing.as_ref()),
                     &installed,
+                    Some(path_cache.as_ref()),
                 )
                 .await
             }
@@ -5888,12 +5891,14 @@ async fn render_next_actions(
     wallet_tree: &dyn Handler,
     petal_signing: Option<&PetalSigningRequestsHandler>,
     installed: &InstalledPetals,
+    path_cache: Option<&PathCache>,
 ) -> Vec<u8> {
     render_next_actions_with_timeout(
         projections,
         wallet_tree,
         petal_signing,
         installed,
+        path_cache,
         WALLET_PROJECTION_LIVE_TIMEOUT,
     )
     .await
@@ -5905,6 +5910,7 @@ async fn render_next_actions_with_timeout(
     wallet_tree: &dyn Handler,
     petal_signing: Option<&PetalSigningRequestsHandler>,
     installed: &InstalledPetals,
+    path_cache: Option<&PathCache>,
     live_timeout: Duration,
 ) -> Vec<u8> {
     let mut md = String::from("# Next Actions\n\n");
@@ -5960,7 +5966,7 @@ async fn render_next_actions_with_timeout(
             )
             .await,
         );
-        md.push_str(&render_wallet_paths(wallet_tree, &wallet_ids, live_timeout).await);
+        md.push_str(&render_wallet_paths(wallet_tree, &wallet_ids, path_cache, live_timeout).await);
     }
     md.into_bytes()
 }
@@ -5971,11 +5977,27 @@ async fn held_now(
     tree: &dyn Handler,
     wallet: &str,
     account: &str,
+    path_cache: Option<&PathCache>,
     limit: Duration,
 ) -> Option<Vec<(String, String)>> {
     let path = VfsPath::parse(&format!("/{wallet}/{account}/holdings.json")).ok()?;
-    let read = tokio::time::timeout(limit.min(Duration::from_secs(3)), tree.read(&path)).await;
-    let holdings: serde_json::Value = serde_json::from_slice(&read.ok()?.ok()?).ok()?;
+    // Share the router's PathCache entry (`wallets/{wallet}/{account}/holdings.json`)
+    // so repeat `/AGENTS.md` and `/next.md` reads avoid re-querying every chain RPC
+    // while still invalidating on writes.
+    let cache_key = format!("wallets/{wallet}/{account}/holdings.json");
+    let bytes = if let Some(bytes) = path_cache.and_then(|c| c.get(&cache_key)) {
+        bytes
+    } else {
+        let read = tokio::time::timeout(limit.min(Duration::from_secs(3)), tree.read(&path)).await;
+        let bytes = read.ok()?.ok()?;
+        if let (Some(cache), Some(ttl)) = (path_cache, tree.cache_ttl(&path))
+            && !ttl.is_zero()
+        {
+            cache.put(&cache_key, bytes.clone(), ttl);
+        }
+        bytes
+    };
+    let holdings: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
     Some(
         holdings["holdings"]
             .as_array()?
@@ -6020,6 +6042,7 @@ async fn account_addresses(
 async fn render_wallet_paths(
     wallet_tree: &dyn Handler,
     wallet_ids: &[String],
+    path_cache: Option<&PathCache>,
     live_timeout: Duration,
 ) -> String {
     const SHOWN: usize = 8;
@@ -6072,7 +6095,7 @@ async fn render_wallet_paths(
         match chains {
             Some(_) => {
                 let (h, addrs) = tokio::join!(
-                    held_now(wallet_tree, wallet, account, live_timeout),
+                    held_now(wallet_tree, wallet, account, path_cache, live_timeout),
                     account_addresses(wallet_tree, wallet, account, live_timeout),
                 );
                 (h, addrs)
@@ -7548,7 +7571,8 @@ mod tests {
             .into(),
             ..Default::default()
         };
-        let text = render_wallet_paths(&tree, &["alice".to_owned()], Duration::from_secs(1)).await;
+        let text =
+            render_wallet_paths(&tree, &["alice".to_owned()], None, Duration::from_secs(1)).await;
         assert!(text.contains("`alice` account `0`"), "{text}");
         assert!(text.contains("and 2 more; list `wallets/alice/`"), "{text}");
     }
@@ -7569,7 +7593,8 @@ mod tests {
             .into(),
             ..Default::default()
         };
-        let text = render_wallet_paths(&tree, &["alice".to_owned()], Duration::from_secs(1)).await;
+        let text =
+            render_wallet_paths(&tree, &["alice".to_owned()], None, Duration::from_secs(1)).await;
         assert_eq!(
             text,
             "\n## Wallets\n\n- `alice` account `0` `0x1111111111111111111111111111111111111111` (policy `wallets/alice/policy.json`, balances `wallets/alice/0/holdings.json`):\n  \
@@ -7595,7 +7620,8 @@ mod tests {
             ..Default::default()
         };
         let started = std::time::Instant::now();
-        let text = render_wallet_paths(&tree, &["alice".to_owned()], Duration::from_secs(10)).await;
+        let text =
+            render_wallet_paths(&tree, &["alice".to_owned()], None, Duration::from_secs(10)).await;
         assert!(text.contains("`alice` account `3`"), "{text}");
         // One read at a time would take 2.4 s.
         assert!(
@@ -7857,8 +7883,14 @@ mod tests {
             calls: std::sync::atomic::AtomicUsize::new(0),
         };
 
-        let rendered =
-            render_next_actions(&projections, &WalletTreeFixture::default(), None, &|_| None).await;
+        let rendered = render_next_actions(
+            &projections,
+            &WalletTreeFixture::default(),
+            None,
+            &|_| None,
+            None,
+        )
+        .await;
 
         assert_eq!(
             projections.calls.load(std::sync::atomic::Ordering::SeqCst),
@@ -7883,6 +7915,7 @@ mod tests {
             &WalletTreeFixture::default(),
             None,
             &|_| None,
+            None,
             Duration::from_millis(10),
         )
         .await;
@@ -7896,6 +7929,56 @@ mod tests {
         assert!(String::from_utf8(rendered).unwrap().contains(
             "No outbox entry, policy update or Petal signing request is listed as pending"
         ));
+    }
+
+    #[tokio::test]
+    async fn held_now_uses_shared_path_cache() {
+        struct CountingHoldingsHandler {
+            reads: std::sync::atomic::AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl Handler for CountingHoldingsHandler {
+            async fn lookup(
+                &self,
+                _p: &VfsPath,
+            ) -> Result<Entry, bloom_vfs::handler::HandlerError> {
+                Ok(Entry::file("holdings.json"))
+            }
+            async fn read(
+                &self,
+                _p: &VfsPath,
+            ) -> Result<Vec<u8>, bloom_vfs::handler::HandlerError> {
+                self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(br#"{"holdings":[{"chain":"anvil","raw":"100","display":"1 ETH"}]}"#.to_vec())
+            }
+            async fn list(
+                &self,
+                _p: &VfsPath,
+            ) -> Result<Vec<Entry>, bloom_vfs::handler::HandlerError> {
+                Ok(Vec::new())
+            }
+            fn cache_ttl(&self, _p: &VfsPath) -> Option<Duration> {
+                Some(Duration::from_secs(10))
+            }
+        }
+
+        let handler = CountingHoldingsHandler {
+            reads: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let cache = PathCache::new();
+        let first = held_now(&handler, "main", "0", Some(&cache), Duration::from_secs(2)).await;
+        let second = held_now(&handler, "main", "0", Some(&cache), Duration::from_secs(2)).await;
+        assert_eq!(first, Some(vec![("anvil".to_owned(), "1 ETH".to_owned())]));
+        assert_eq!(second, first);
+        assert_eq!(
+            handler.reads.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "second held_now read should hit the shared PathCache"
+        );
+        assert!(
+            cache.get("wallets/main/0/holdings.json").is_some(),
+            "cache key must match VfsRouter's wallets/<w>/<a>/holdings.json key"
+        );
     }
 
     #[async_trait::async_trait]
