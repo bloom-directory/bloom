@@ -1219,7 +1219,8 @@ impl FileSystem for BloomFs {
                                     // an explicit READ can retry the backend.
                                     warn!(path = %path, ?error, "mount.adapter.getattr.using_size_hint_after_render_failure");
                                     e.size
-                                } else if e.mode & 0o200 != 0 && matches!(error, FsError::NotFound) {
+                                } else if e.mode & 0o200 != 0 && matches!(error, FsError::NotFound)
+                                {
                                     // A writable file whose record does not
                                     // exist yet, e.g. a Petal record whose
                                     // parameterized route LOOKUP matches but
