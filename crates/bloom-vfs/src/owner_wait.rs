@@ -1049,9 +1049,9 @@ fn policy_declined_error(
         .map(str::to_ascii_lowercase)
         .or_else(|| doc["status"].as_str().map(str::to_ascii_lowercase))
         .unwrap_or_else(|| "in an unknown state".to_owned());
-    WriteError::Approval(format!(
-        "permission denied: policy not changed: the update is {state} (declined, expired, or the policy changed meanwhile); see {status_file}. Only write the policy again if the owner asks to retry."
-    ))
+    WriteError::Handler(HandlerError::Refused(format!(
+        "policy not changed: the update is {state} (declined, expired, or the policy changed meanwhile); see {status_file}. Only write the policy again if the owner asks to retry."
+    )))
 }
 
 async fn check_policy_declined(
@@ -1959,10 +1959,10 @@ mod tests {
         // Owner declines between write 1 and write 2: `latest/status.json`
         // disappears and `failed/a1/status.json` holds the declined status.
         wallet.declined.store(true, Ordering::SeqCst);
-        let Err(WriteError::Approval(second)) =
+        let Err(WriteError::Handler(HandlerError::Refused(second))) =
             write(&vfs, &path, b"{\"add\":1}", wait, &|| false, true).await
         else {
-            panic!("second write should report decline");
+            panic!("second write should report decline as refusal");
         };
         assert!(second.contains("cancelled"), "{second}");
         assert!(
@@ -1995,10 +1995,10 @@ mod tests {
             decliner.declined.store(true, Ordering::SeqCst);
         });
         let started = tokio::time::Instant::now();
-        let Err(WriteError::Approval(mid_err)) =
+        let Err(WriteError::Handler(HandlerError::Refused(mid_err))) =
             write(&mid_vfs, &mid_path, b"{\"add\":2}", wait, &|| false, true).await
         else {
-            panic!("mid-wait decline should return approval error");
+            panic!("mid-wait decline should return HandlerError::Refused");
         };
         assert!(started.elapsed() < wait, "should not wait until deadline");
         assert!(mid_err.contains("cancelled"), "{mid_err}");
@@ -2053,6 +2053,19 @@ mod tests {
         assert!(
             race_err.contains("Only write the policy again if the owner asks to retry."),
             "{race_err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn check_policy_declined_returns_none_when_latest_and_failed_are_absent() {
+        let wallet = Arc::new(PolicyUpdate::default());
+        let vfs = Vfs::builder().mount("wallets", wallet).build();
+        let path = VfsPath::parse("/wallets/erin/policy.json").unwrap();
+
+        let result = check_policy_declined(&vfs, "erin", &path, b"{\"add\":3}", "a1", None).await;
+        assert!(
+            result.is_none(),
+            "empty latest/ with no failed/<id>/status.json must be treated as timeout, not decline"
         );
     }
 }
