@@ -1518,7 +1518,7 @@ impl CheckoutService {
                 match status.state {
                     CardOperationState::Succeeded => {
                         let (receipt, output_aad) = std::mem::take(&mut delivered);
-                        let res: Result<()> = (|| {
+                        let res: Result<BundlePayload> = (|| {
                             let receipt = receipt.context("Missing bundle receipt")?;
                             let aad = output_aad.context("Missing bundle AAD")?;
                             if receipt.custody_operation_id.as_str() != operation_id
@@ -1537,40 +1537,53 @@ impl CheckoutService {
                             )?;
                             let payload: BundlePayload = serde_json::from_slice(&plaintext)
                                 .context("Invalid bundle payload")?;
-                            let until = tokio::time::Instant::now() + Duration::from_secs(15 * 60);
-                            {
-                                let mut kept = self.kept.lock();
-                                kept.retain(|k| k.until > tokio::time::Instant::now());
-                                for (rid, values) in payload.records {
-                                    kept.retain(|k| {
-                                        !(k.record_id == rid && k.origin == shop_origin)
-                                    });
-                                    kept.push(record::Kept {
-                                        record_id: rid,
-                                        origin: shop_origin.clone(),
-                                        frames: vec![shop_origin.clone()],
-                                        values,
-                                        until,
-                                    });
-                                }
-                            }
-                            let replaced = self.kept_card.lock().replace(KeptCard {
-                                bundle_operation_id: operation_id.clone(),
-                                card_id,
-                                origin: shop_origin,
-                                currency,
-                                max_total_minor,
-                                card: payload.card,
-                                until,
-                                view: (capability, None),
-                            });
-                            if let Some(old) = replaced {
-                                self.set_state(&old.bundle_operation_id, "expired");
-                            }
-                            Ok(())
+                            Ok(payload)
                         })();
                         match res {
-                            Ok(()) => self.set_state(&operation_id, "bundle_ready"),
+                            Ok(payload) => {
+                                let until =
+                                    tokio::time::Instant::now() + Duration::from_secs(15 * 60);
+                                let mut records_with_rev = Vec::new();
+                                for (rid, values) in payload.records {
+                                    if let Ok(IntakeResponse::Record { record }) = self
+                                        .intake(json!({"method":"record_info","record_id":rid}))
+                                        .await
+                                    {
+                                        records_with_rev.push((rid, record.revision, values));
+                                    }
+                                }
+                                {
+                                    let mut kept = self.kept.lock();
+                                    kept.retain(|k| k.until > tokio::time::Instant::now());
+                                    for (rid, revision, values) in records_with_rev {
+                                        kept.retain(|k| {
+                                            !(k.record_id == rid && k.origin == shop_origin)
+                                        });
+                                        kept.push(record::Kept {
+                                            record_id: rid,
+                                            revision,
+                                            origin: shop_origin.clone(),
+                                            frames: vec![shop_origin.clone()],
+                                            values,
+                                            until,
+                                        });
+                                    }
+                                }
+                                let replaced = self.kept_card.lock().replace(KeptCard {
+                                    bundle_operation_id: operation_id.clone(),
+                                    card_id,
+                                    origin: shop_origin,
+                                    currency,
+                                    max_total_minor,
+                                    card: payload.card,
+                                    until,
+                                    view: (capability, None),
+                                });
+                                if let Some(old) = replaced {
+                                    self.set_state(&old.bundle_operation_id, "expired");
+                                }
+                                self.set_state(&operation_id, "bundle_ready");
+                            }
                             Err(err) => {
                                 eprintln!("checkout bundle consume failed: {err:#}");
                                 self.set_state(&operation_id, "disclosure_unknown");

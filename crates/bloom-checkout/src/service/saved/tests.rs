@@ -95,7 +95,7 @@ async fn fixture() -> (
             let request: Value = serde_json::from_str(&line).unwrap();
             let response = match request["method"].as_str().unwrap() {
                 "record_info" => {
-                    json!({"kind":"record","record":{"record_id":"self","kind":"person","label":"Me","fields":["given_name","family_name"]}})
+                    json!({"kind":"record","record":{"record_id":"self","kind":"person","label":"Me","fields":["given_name","family_name"],"revision":"rev-1"}})
                 }
                 "record" | "prepare" => {
                     prepared = request;

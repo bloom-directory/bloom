@@ -2478,7 +2478,7 @@ dependencies = [
 [[package]]
 name = "bloom-broker-api"
 version = "0.1.0"
-source = "git+https://github.com/bloom-directory/bloom-broker.git?rev=414091552f8c6ee26093db4d474a5a87b1ae5af4#414091552f8c6ee26093db4d474a5a87b1ae5af4"
+source = "git+https://github.com/bloom-directory/bloom-broker.git?rev=df491b06ac87cc6031ed1b01397f4164b25a6216#df491b06ac87cc6031ed1b01397f4164b25a6216"
 dependencies = [
  "bech32",
  "bloom-rpc-wire",
@@ -2983,7 +2983,7 @@ dependencies = [
 [[package]]
 name = "bloom-signer-api"
 version = "0.1.0"
-source = "git+https://github.com/bloom-directory/bloom-signer.git?rev=010d865b65f9eb3c00877067362b6700ca8a2a66#010d865b65f9eb3c00877067362b6700ca8a2a66"
+source = "git+https://github.com/bloom-directory/bloom-signer.git?rev=5d4aa0309e5da3043a01ea40620ac4ddc9631bd3#5d4aa0309e5da3043a01ea40620ac4ddc9631bd3"
 dependencies = [
  "bloom-rpc-wire",
  "ed25519-dalek",
@@ -2999,7 +2999,7 @@ dependencies = [
 [[package]]
 name = "bloom-signer-derive"
 version = "0.1.0"
-source = "git+https://github.com/bloom-directory/bloom-signer.git?rev=010d865b65f9eb3c00877067362b6700ca8a2a66#010d865b65f9eb3c00877067362b6700ca8a2a66"
+source = "git+https://github.com/bloom-directory/bloom-signer.git?rev=5d4aa0309e5da3043a01ea40620ac4ddc9631bd3#5d4aa0309e5da3043a01ea40620ac4ddc9631bd3"
 dependencies = [
  "bip39",
  "ed25519-dalek",
@@ -9582,7 +9582,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.2",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix 1.1.6",
  "windows-sys 0.61.2",
