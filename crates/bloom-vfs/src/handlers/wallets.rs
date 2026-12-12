@@ -2737,7 +2737,7 @@ impl WalletsHandler {
                 // Retired without committing; refuse so the caller does not
                 // mistake retirement for an installed policy.
                 Err(HandlerError::Refused(format!(
-                    "policy not changed: the update is {state} (declined, expired, or the policy changed meanwhile); see {status_file}. Write the same policy again to open a new approval."
+                    "policy not changed: the update is {state} (declined, expired, or the policy changed meanwhile); see {status_file}. Only write the policy again if the owner asks to retry."
                 )))
             }
             bloom_broker_api::CeremonyState::Completed => Err(HandlerError::backend(
@@ -8584,7 +8584,7 @@ value = "0""#,
                 "{refused}"
             );
             assert!(
-                refused.contains("Write the same policy again to open a new approval."),
+                refused.contains("Only write the policy again if the owner asks to retry."),
                 "{refused}"
             );
             assert_eq!(broker.prepares.load(Ordering::SeqCst), 1);

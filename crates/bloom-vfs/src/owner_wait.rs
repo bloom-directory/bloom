@@ -1050,7 +1050,7 @@ fn policy_declined_error(
         .or_else(|| doc["status"].as_str().map(str::to_ascii_lowercase))
         .unwrap_or_else(|| "in an unknown state".to_owned());
     WriteError::Approval(format!(
-        "permission denied: policy not changed: the update is {state} (declined, expired, or the policy changed meanwhile); see {status_file}. Write the same policy again to open a new approval."
+        "permission denied: policy not changed: the update is {state} (declined, expired, or the policy changed meanwhile); see {status_file}. Only write the policy again if the owner asks to retry."
     ))
 }
 
@@ -1263,7 +1263,7 @@ mod tests {
             if n == 2 && self.decline_on_second_write.load(Ordering::SeqCst) {
                 self.declined.store(true, Ordering::SeqCst);
                 return Err(HandlerError::Refused(
-                    "policy not changed: the update is cancelled (declined, expired, or the policy changed meanwhile); see wallets/dave-decline-race/policy-updates/failed/a1/status.json. Write the same policy again to open a new approval."
+                    "policy not changed: the update is cancelled (declined, expired, or the policy changed meanwhile); see wallets/dave-decline-race/policy-updates/failed/a1/status.json. Only write the policy again if the owner asks to retry."
                         .into(),
                 ));
             }
@@ -1970,7 +1970,7 @@ mod tests {
             "{second}"
         );
         assert!(
-            second.contains("Write the same policy again to open a new approval."),
+            second.contains("Only write the policy again if the owner asks to retry."),
             "{second}"
         );
         assert_eq!(
@@ -2007,7 +2007,7 @@ mod tests {
             "{mid_err}"
         );
         assert!(
-            mid_err.contains("Write the same policy again to open a new approval."),
+            mid_err.contains("Only write the policy again if the owner asks to retry."),
             "{mid_err}"
         );
 
@@ -2051,7 +2051,7 @@ mod tests {
             "{race_err}"
         );
         assert!(
-            race_err.contains("Write the same policy again to open a new approval."),
+            race_err.contains("Only write the policy again if the owner asks to retry."),
             "{race_err}"
         );
     }
