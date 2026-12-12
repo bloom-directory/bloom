@@ -18,9 +18,14 @@ pub type Cancelled<'a> = &'a (dyn Fn() -> bool + Send + Sync);
 pub type BrowserOpener = std::sync::Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 fn is_loopback_ceremony_url(url: &str) -> bool {
-    url.starts_with("http://127.0.0.1:")
-        || url.starts_with("http://localhost:")
-        || url.starts_with("http://[::1]:")
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    parsed.scheme() == "http"
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && parsed.port().is_some()
+        && matches!(parsed.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
 }
 
 async fn try_open_browser(opener: Option<&BrowserOpener>, url: &str) -> bool {
@@ -2521,6 +2526,13 @@ mod tests {
         ));
         assert!(!is_loopback_ceremony_url("https://127.0.0.1:18734/c/1"));
         assert!(!is_loopback_ceremony_url("http://127.0.0.1.evil.com/c/1"));
+        assert!(!is_loopback_ceremony_url(
+            "http://127.0.0.1:80@evil.example/c/1"
+        ));
+        assert!(!is_loopback_ceremony_url(
+            "http://localhost:18734@evil.example/c/1"
+        ));
+        assert!(!is_loopback_ceremony_url("http://127.0.0.1/c/1"));
         assert!(!open_in_default_browser("javascript:alert(1)"));
         assert!(!open_in_default_browser("file:///etc/passwd"));
         assert!(!open_in_default_browser(

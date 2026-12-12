@@ -3245,10 +3245,10 @@ fn solana_sign_approval_error(
 ) -> Option<HandlerError> {
     use bloom_broker_api::ApprovalLifecycleState as S;
     match state {
-        // Active during a signer error can mean a concurrent confirm is
-        // signing or Broker state is settling; hand back ApprovalPending so
-        // owner_wait can re-check sent/ or retry once.
-        S::Prepared | S::AwaitingCeremony | S::Active => Some(approval_pending(outbox_path, id)),
+        S::Prepared | S::AwaitingCeremony => Some(approval_pending(outbox_path, id)),
+        // Approval is already active: surface the real signer failure instead
+        // of hiding it behind "approval pending".
+        S::Active => None,
         S::Cancelled => Some(HandlerError::Refused("owner approval was cancelled".into())),
         S::Expired => Some(HandlerError::Denied(format!(
             "owner approval expired; nothing was sent — write {outbox_path}/send.tx again to stage a fresh transaction"
@@ -14854,12 +14854,16 @@ value = "0""#,
         assert!(msg.contains(&format!("{outbox}/sent/{id}")), "{msg}");
         assert!(msg.contains(&format!("{outbox}/pending/{id}")), "{msg}");
 
-        for pending in [S::Prepared, S::AwaitingCeremony, S::Active] {
+        for pending in [S::Prepared, S::AwaitingCeremony] {
             assert!(matches!(
                 solana_sign_approval_error(pending, outbox, id),
                 Some(HandlerError::ApprovalPending(_))
             ));
         }
+        assert!(
+            solana_sign_approval_error(S::Active, outbox, id).is_none(),
+            "Active approval must surface the real signer error"
+        );
         let expired = solana_sign_approval_error(S::Expired, outbox, id).unwrap();
         assert!(
             matches!(expired, HandlerError::Denied(_)),
