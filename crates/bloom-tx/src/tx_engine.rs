@@ -4262,12 +4262,14 @@ impl TxEngine {
         let sender = staged_plans
             .first()
             .map(|staged| staged.from.as_str())
-            .ok_or_else(|| TxEngineError::ApprovalDenied("empty transaction batch".into()))?;
+            .ok_or_else(|| {
+                TxEngineError::ApprovalConstruction("empty transaction batch".into())
+            })?;
         if let Some(other) = staged_plans
             .iter()
             .find(|staged| !staged.from.eq_ignore_ascii_case(sender))
         {
-            return Err(TxEngineError::ApprovalDenied(format!(
+            return Err(TxEngineError::ApprovalConstruction(format!(
                 "a transaction batch must be sent by one account; {} and {} differ",
                 sender, other.from
             )));
@@ -12574,6 +12576,53 @@ mod tests {
                 .list("alice", "anvil", OutboxState::Pending)
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn confirm_batch_mixed_accounts_fails_without_cancelling_staged() {
+        let url = spawn_batch_rpc(Some(2)).await;
+        let directory = tempfile::tempdir().unwrap();
+        let outbox = Outbox::new(directory.path().join("outbox")).unwrap();
+        let (mut refs, mut staged, _, _) = batch_material(&["mixed-a", "mixed-b"]);
+        staged[1].from = "0x2222222222222222222222222222222222222222".into();
+        staged[1].nonce = 0;
+        for child in &mut staged {
+            child.created_ms = now_ms();
+            outbox.write_pending(child, "batch review").unwrap();
+        }
+        let (engine, _, _) = triad_batch_fixture(outbox.clone(), false, false);
+        let permit = permit_for(&directory);
+        let chain = stage_chain(&url);
+        let targets: Vec<ConfirmBatchTarget> = refs
+            .drain(..)
+            .map(|reference| ConfirmBatchTarget {
+                chain_name: reference.chain,
+                id: reference.id,
+                chain: chain.clone(),
+                policy: Policy::default(),
+            })
+            .collect();
+
+        let err = engine
+            .confirm_batch(&permit, "alice", targets, false)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, TxEngineError::ApprovalConstruction(ref msg) if msg.contains("one account")),
+            "{err:?}"
+        );
+        assert!(matches!(
+            BatchConfirmError::from(err),
+            BatchConfirmError::Failed(_)
+        ));
+        assert_eq!(
+            outbox
+                .list("alice", "anvil", OutboxState::Pending)
+                .unwrap()
+                .len(),
+            2,
+            "batch-shape error must not cancel staged transactions"
         );
     }
 
