@@ -428,10 +428,30 @@ impl SolanaTransferEngine {
     }
 
     /// Cancel a transfer only while no broadcast attempt can be in flight.
+    /// When a ceremony was prepared for the entry, best-effort cancels it on
+    /// the Broker after the outbox transition succeeds (matching EVM).
     pub async fn cancel(&self, wallet: &str, id: &str) -> Result<(), EngineError> {
         let operation_lock = self.operation_lock(wallet, id);
         let _operation_guard = operation_lock.lock().await;
+        let ceremony_message = self
+            .outbox
+            .read_in_state(wallet, &self.chain, id, SolanaOutboxState::Pending)
+            .ok()
+            .filter(|entry| {
+                entry
+                    .dir
+                    .join(crate::outbox::APPROVAL_CHALLENGE_FILE)
+                    .exists()
+            })
+            .and_then(|entry| {
+                base64::engine::general_purpose::STANDARD
+                    .decode(&entry.staged.message_b64)
+                    .ok()
+            });
         self.outbox.cancel(wallet, &self.chain, id)?;
+        if let Some(message) = ceremony_message {
+            self.signer.cancel_approval_ceremony(&message).await;
+        }
         Ok(())
     }
 

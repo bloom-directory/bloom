@@ -258,6 +258,17 @@ impl SolanaTransferSigner {
             }
         }
     }
+
+    /// Cancel the owner's ceremony for a staged transfer Bloom has discarded,
+    /// matching EVM's `end_ceremony`. Best effort: Broker refuses a ceremony
+    /// that already ended, and an unreachable one expires on its own.
+    pub async fn cancel_approval_ceremony(&self, message_bytes: &[u8]) {
+        let operation_id =
+            deterministic_operation_id(SOLANA_APPROVAL_OPERATION_DOMAIN, message_bytes);
+        if let Err(error) = self.broker.cancel_ceremony(operation_id).await {
+            tracing::debug!(%error, "solana_outbox.cancel.ceremony_cancel_failed");
+        }
+    }
 }
 
 fn normalized_ed25519_signature(

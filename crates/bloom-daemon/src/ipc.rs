@@ -2191,23 +2191,22 @@ fn is_fee_repair_write(path: &VfsPath, params: &Value) -> bool {
 fn write_path_uses_wallet_signer(path: &VfsPath) -> bool {
     let segs = path.segments();
     match segs {
-        // Wallet outbox confirm and cancel reach the VFS handler: the tx
-        // engine's central authorization evaluator decides whether policy
-        // permits autonomous execution or needs fresh review, and an EVM
-        // cancel that signs a replacement still needs the owner's Broker
-        // approval there. A Solana cancel is a local outbox transition that
-        // signs nothing. `bloom wallet cancel` reaches the same handler
-        // through `machine.execute` with no guard, so this lane never was a
-        // boundary for cancel.
+        // Wallet outbox confirm reaches the VFS handler: the tx engine's
+        // central authorization evaluator decides whether policy permits
+        // autonomous execution or needs fresh review. A Solana cancel is a
+        // local outbox transition that signs nothing, so it also reaches the
+        // VFS handler directly.
         //
-        // Replace stays out of the plain lane except as the exact fee repair
-        // `is_fee_repair_write` admits.
+        // EVM cancel and replace consume a signer and are not fully covered by
+        // the outbox-confirm review-hash marker flow, so they stay out of the
+        // plain lane (except as the exact fee repair `is_fee_repair_write`
+        // admits).
         [
             root,
             _wallet,
             _account,
             chains,
-            _chain,
+            chain,
             outbox,
             pending,
             _id,
@@ -2216,7 +2215,8 @@ fn write_path_uses_wallet_signer(path: &VfsPath) -> bool {
             && chains == "chains"
             && outbox == "outbox"
             && pending == "pending"
-            && action == "replace" =>
+            && (action == "replace"
+                || (action == "cancel" && chain != "solana" && !chain.starts_with("solana-"))) =>
         {
             true
         }
@@ -4193,9 +4193,7 @@ summary = "Demo app used by IPC tests."
             "/wallets/minnow/sealed-approvals/approval-1/revoke",
             "/wallets/minnow/0/chains/polygon/outbox/new.tx",
             "/wallets/minnow/0/chains/polygon/outbox/pending/0001/confirm",
-            // Cancel is the handler's decision too: an EVM cancel is gated
-            // there by the owner's approval, a Solana cancel signs nothing.
-            "/wallets/minnow/0/chains/polygon/outbox/pending/0001/cancel",
+            // Solana cancel signs nothing and reaches its VFS handler directly.
             "/wallets/minnow/0/chains/solana-devnet/outbox/pending/sol-1/cancel",
             // Paid-request confirm reaches its Broker exact-signing handler.
             "/requests/latest/confirm",
@@ -4208,33 +4206,38 @@ summary = "Demo app used by IPC tests."
             assert!(!write_path_uses_wallet_signer(&p), "{path}");
         }
 
-        let replace =
-            VfsPath::parse("/wallets/minnow/0/chains/polygon/outbox/pending/0001/replace").unwrap();
-        assert!(write_path_uses_wallet_signer(&replace));
+        for path in [
+            "/wallets/minnow/0/chains/polygon/outbox/pending/0001/cancel",
+            "/wallets/minnow/0/chains/polygon/outbox/pending/0001/replace",
+        ] {
+            let p = VfsPath::parse(path).unwrap();
+            assert!(write_path_uses_wallet_signer(&p), "{path}");
+        }
     }
 
-    /// A raw `replace` body is refused at the IPC lane; a raw `cancel` is the
-    /// handler's to judge, so it is not refused there.
+    /// EVM `cancel` and `replace` stay guarded at the IPC lane; Solana
+    /// `cancel` signs nothing and reaches the handler.
     #[tokio::test]
-    async fn raw_ipc_write_refuses_replace_and_forwards_cancel() {
+    async fn raw_ipc_write_guards_evm_cancel_and_replace_but_forwards_solana_cancel() {
         let server = IpcServer::new(vfs(), "0", vec![]);
-        let write = |action: &str| {
+        let write = |chain: &str, action: &str| {
             server.dispatch(Request {
                 jsonrpc: "2.0".into(),
                 id: json!(1),
                 method: "write".into(),
                 params: json!({
-                    "path": format!("/wallets/minnow/0/chains/base/outbox/pending/tx-1/{action}"),
+                    "path": format!("/wallets/minnow/0/chains/{chain}/outbox/pending/tx-1/{action}"),
                     "bytes_b64": B64.encode(b"body"),
                 }),
             })
         };
-        assert_eq!(write("replace").await.error.unwrap().code, -32007);
-        let cancel = write("cancel").await;
+        assert_eq!(write("base", "replace").await.error.unwrap().code, -32007);
+        assert_eq!(write("base", "cancel").await.error.unwrap().code, -32007);
+        let solana_cancel = write("solana-devnet", "cancel").await;
         assert_ne!(
-            cancel.error.map(|error| error.code),
+            solana_cancel.error.map(|error| error.code),
             Some(-32007),
-            "cancel must reach the handler, whatever it then says"
+            "Solana cancel must reach the handler"
         );
     }
 

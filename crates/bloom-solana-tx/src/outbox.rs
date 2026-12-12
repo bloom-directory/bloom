@@ -774,6 +774,7 @@ impl SolanaOutbox {
             dir: entry.dir.clone(),
         };
         let new_dir = self.transition(&entry, SolanaOutboxState::Failed)?;
+        let _ = fs::remove_file(new_dir.join(PRIVATE_SIGNATURE_FILE));
         let mut public = staged;
         public.signature = None;
         write_atomic(
