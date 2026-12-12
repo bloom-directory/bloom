@@ -72,30 +72,46 @@ pub enum SolanaDestinationVerdict {
 }
 
 impl SolanaDestinationVerdict {
-    /// The refusal to report, or `None` when the destination is allowed.
-    /// Names the fix: the policy document the owner approves changes to.
+    /// The refusal to report when staging, or `None` when the destination is
+    /// allowed. Names the fix: the policy document the owner approves changes to.
     pub fn refusal(&self, destination: &str, wallet: &str) -> Option<String> {
+        self.refusal_for_stage(destination, wallet, true)
+    }
+
+    /// The refusal to report, tailored to whether the check ran at staging
+    /// (`staging = true`) or at confirm (`staging = false`).
+    pub fn refusal_for_stage(
+        &self,
+        destination: &str,
+        wallet: &str,
+        staging: bool,
+    ) -> Option<String> {
+        let (not_done, retry) = if staging {
+            ("nothing was staged", "stage again")
+        } else {
+            ("nothing was sent", "confirm again")
+        };
         let fix = format!(
             "To allow it, add {{\"chain\":\"{SOLANA_POLICY_CHAIN}\",\"destination\":\"{destination}\"}} to \
              allowed_destinations in wallets/{wallet}/policy.json (the owner approves the \
-             change; it allows the address on every Solana cluster), then stage again."
+             change; it allows the address on every Solana cluster), then {retry}."
         );
         match self {
             Self::Allowed => None,
             Self::NotListed { allowed } => Some(format!(
                 "destination {destination} is not allowed by the wallet policy for chain \
                  \"{SOLANA_POLICY_CHAIN}\" (allowed: {}); the Broker would refuse the approval, \
-                 so nothing was staged. {fix}",
+                 so {not_done}. {fix}",
                 allowed.join(", ")
             )),
             Self::NoneAllowed { petal_classes } if petal_classes.is_empty() => Some(format!(
                 "the wallet policy allows no Solana destination, so the Broker would refuse the \
-                 approval; nothing was staged. {fix}"
+                 approval; {not_done}. {fix}"
             )),
             Self::NoneAllowed { petal_classes } => Some(format!(
                 "the wallet policy allows no Solana account, only the Petal classes {}; a \
                  transfer staged by hand cannot match those, and the Broker would refuse the \
-                 approval; nothing was staged. {fix}",
+                 approval; {not_done}. {fix}",
                 petal_classes.join(", ")
             )),
         }

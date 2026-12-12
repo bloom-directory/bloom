@@ -856,9 +856,6 @@ impl Config {
         }
     }
 
-    /// Apply post-load migrations for backwards compatibility.
-    ///
-    /// Add the release's new networks without replacing operator configuration,
     /// The Solana clusters a fresh config knows, each pinned to its genesis so
     /// a transfer can be broadcast on it: mainnet-beta, and devnet so the same
     /// flow can be rehearsed with free SOL first.
@@ -894,6 +891,9 @@ impl Config {
         ])
     }
 
+    /// Apply post-load migrations for backwards compatibility.
+    ///
+    /// Add the release's new networks without replacing operator configuration,
     /// and swap retired default endpoints that a saved config still holds verbatim.
     /// Like other load migrations, this updates the effective config; save persists it.
     fn migrate(&mut self) {

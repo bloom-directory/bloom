@@ -235,7 +235,7 @@ impl SolanaTransferSigner {
         };
         match self
             .broker
-            .sign_exact_payload(request)
+            .sign_exact_payload_recovering(request)
             .await
             .map_err(|e| e.to_string())?
         {

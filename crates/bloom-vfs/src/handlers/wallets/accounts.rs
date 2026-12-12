@@ -794,13 +794,22 @@ impl WalletsHandler {
             match tokio::time::timeout_at(deadline, self.solana_balance(chain, &account.address))
                 .await
             {
-                Ok(lamports) => read.found.push(amount_fields(
-                    chain,
-                    "native",
-                    SOL_SYMBOL,
-                    SOL_DECIMALS,
-                    U256::from(lamports?),
-                )),
+                Ok(lamports) => {
+                    let mut row = amount_fields(
+                        chain,
+                        "native",
+                        SOL_SYMBOL,
+                        SOL_DECIMALS,
+                        U256::from(lamports?),
+                    );
+                    if chain == "solana-devnet"
+                        || chain.ends_with("-devnet")
+                        || chain.ends_with("-testnet")
+                    {
+                        row["test_network"] = serde_json::Value::Bool(true);
+                    }
+                    read.found.push(row);
+                }
                 Err(_) => {
                     read.timed_out = true;
                     read.unread.push(SOL_SYMBOL.into());

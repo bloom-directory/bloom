@@ -80,6 +80,9 @@ jobs:
         run: |
           SOLANA_VALIDATOR_HTTP=http://127.0.0.1:8899 \
             cargo test -p bloom-it --test solana_multi_account -- --ignored --nocapture
+      - name: Run the blockhash expiry and restage E2E
+        run: |
+          cargo test -p bloom-it --test solana_restage -- --ignored --nocapture
       - name: Validator log
         if: always()
         run: cat "$RUNNER_TEMP/validator.log" || true
