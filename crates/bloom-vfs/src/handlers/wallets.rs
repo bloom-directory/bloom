@@ -2724,8 +2724,21 @@ impl WalletsHandler {
                     "pending",
                     "failed",
                 )?;
-                // Retired without committing; the caller proposes again.
-                Ok(())
+                let state = match status.state {
+                    bloom_broker_api::CeremonyState::Cancelled => "cancelled",
+                    bloom_broker_api::CeremonyState::Expired => "expired",
+                    bloom_broker_api::CeremonyState::Failed => "failed",
+                    _ => unreachable!(),
+                };
+                let status_file = format!(
+                    "wallets/{wallet}/policy-updates/failed/{}/status.json",
+                    projection.operation_id.as_str()
+                );
+                // Retired without committing; refuse so the caller does not
+                // mistake retirement for an installed policy.
+                Err(HandlerError::Refused(format!(
+                    "policy not changed: the update is {state} (declined, expired, or the policy changed meanwhile); see {status_file}. Only write the policy again if the owner asks to retry."
+                )))
             }
             bloom_broker_api::CeremonyState::Completed => Err(HandlerError::backend(
                 "policy_update ceremony reported the wallet-registration-only COMPLETED state",
@@ -8442,6 +8455,149 @@ value = "0""#,
             refused.unwrap_err().to_string().contains("takes a list"),
             "a wrong shape names the right one"
         );
+    }
+
+    #[tokio::test]
+    async fn declined_or_expired_policy_update_during_write_refuses_and_allows_reask() {
+        use bloom_broker_api::{CeremonyKind, CeremonyPublicStatus, CeremonyState};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct RacingPolicyBroker {
+            baseline: SignedPolicySnapshot,
+            status_calls: AtomicUsize,
+            terminal: CeremonyState,
+            retire_on_call: usize,
+            prepares: AtomicUsize,
+        }
+        impl bloom_broker_api::MachineBrokerService for RacingPolicyBroker {
+            fn dispatch<'a>(
+                &'a self,
+                request: MachineBrokerRequest,
+            ) -> bloom_broker_api::ServiceFuture<'a, MachineBrokerResponse> {
+                Box::pin(async move {
+                    match request {
+                        MachineBrokerRequest::PolicyRead(_) => {
+                            Ok(MachineBrokerResponse::PolicyRead(self.baseline.clone()))
+                        }
+                        MachineBrokerRequest::PolicyValidateUpdate(request) => {
+                            let n = self.prepares.fetch_add(1, Ordering::SeqCst) + 1;
+                            Ok(MachineBrokerResponse::PolicyValidateUpdate(
+                                bloom_broker_api::PolicyUpdatePrepareResponse {
+                                    operation_id: request.operation_id,
+                                    ceremony_kind: CeremonyKind::PolicyUpdate,
+                                    ceremony_url: format!("https://example.invalid/policy-{n}"),
+                                    ceremony_expires_at_ms: DecimalU64::new(u64::MAX),
+                                    review_manifest_digest: digest(90),
+                                },
+                            ))
+                        }
+                        MachineBrokerRequest::CeremonyStatus(request) => {
+                            let call = self.status_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                            let state = if call == self.retire_on_call {
+                                self.terminal
+                            } else {
+                                CeremonyState::AwaitingUser
+                            };
+                            Ok(MachineBrokerResponse::CeremonyStatus(
+                                CeremonyPublicStatus {
+                                    ceremony_id: digest(91),
+                                    ceremony_kind: CeremonyKind::PolicyUpdate,
+                                    operation_id: OperationId::new(request.id.as_str().to_owned())?,
+                                    state,
+                                    expires_at_ms: DecimalU64::new(u64::MAX),
+                                    ceremony_url: (state == CeremonyState::AwaitingUser)
+                                        .then(|| "https://example.invalid/policy".into()),
+                                    receipt_digest: None,
+                                },
+                            ))
+                        }
+                        other => panic!("unexpected policy request: {other:?}"),
+                    }
+                })
+            }
+        }
+
+        for (terminal, expected_state) in [
+            (CeremonyState::Cancelled, "cancelled"),
+            (CeremonyState::Expired, "expired"),
+        ] {
+            let f = make_handler();
+            let mut vector: serde_json::Value = serde_json::from_str(include_str!(
+                "../../../bloom-machine-client/tests/fixtures/legacy-policy-removal.json"
+            ))
+            .unwrap();
+            for field in ["current", "proposed"] {
+                vector[field]["wallet_id"] = serde_json::json!(f.wallet_name);
+            }
+            let current: CanonicalWalletPolicy =
+                serde_json::from_value(vector["current"].clone()).unwrap();
+            let proposed: CanonicalWalletPolicy =
+                serde_json::from_value(vector["proposed"].clone()).unwrap();
+            let current_bytes = serde_jcs::to_vec(&current).unwrap();
+            let proposed_bytes = serde_jcs::to_vec(&proposed).unwrap();
+            let mut projection = static_projection_value(f.wallet_addr);
+            projection.policy.canonical_policy = Base64UrlBytes::from_bytes(&current_bytes);
+            projection.policy.policy_digest =
+                Digest32::from_bytes(sha2::Sha256::digest(&current_bytes).into());
+            // Call 1: post-write `latest/status.json` on write 1 (AwaitingUser)
+            // Call 2: pre-write `before` read on write 2 (AwaitingUser)
+            // Call 3: `resume_wallet_policy_update` inside `vfs.write` on write 2 (terminal)
+            let broker = Arc::new(RacingPolicyBroker {
+                baseline: projection.policy.clone(),
+                status_calls: AtomicUsize::new(0),
+                terminal,
+                retire_on_call: 3,
+                prepares: AtomicUsize::new(0),
+            });
+            let home = bloom_proto::HomeDir::at(f._tmp.path());
+            let handler = f
+                .handler
+                .with_broker(Some(MachineBrokerClient::new(broker.clone())))
+                .with_projection_reader(Arc::new(StaticProjection(projection)))
+                .with_home_write_permit(Arc::new(HomeWritePermit::acquire(&home).unwrap()));
+            let vfs = crate::Vfs::builder()
+                .mount("wallets", Arc::new(handler))
+                .build();
+            let path = VfsPath::parse(&format!("/wallets/{}/policy.json", f.wallet_name)).unwrap();
+            let wait = std::time::Duration::from_secs(5);
+
+            // First write opens the ceremony and returns its approval link.
+            let Err(crate::owner_wait::WriteError::Approval(first)) =
+                crate::owner_wait::write(&vfs, &path, &proposed_bytes, wait, &|| false, true).await
+            else {
+                panic!("first write should ask for approval");
+            };
+            assert!(first.contains("https://example.invalid/policy"), "{first}");
+
+            // Second write hits the race: `before` saw AwaitingUser, then Broker
+            // reports Cancelled/Expired during `vfs.write` -> must refuse, not Ok(()).
+            let Err(crate::owner_wait::WriteError::Handler(HandlerError::Refused(refused))) =
+                crate::owner_wait::write(&vfs, &path, &proposed_bytes, wait, &|| false, true).await
+            else {
+                panic!(
+                    "retiring a {expected_state} policy update during write must return Refused"
+                );
+            };
+            assert!(refused.contains(expected_state), "{refused}");
+            assert!(
+                refused.contains(&format!("wallets/{}/policy-updates/failed/", f.wallet_name)),
+                "{refused}"
+            );
+            assert!(
+                refused.contains("Only write the policy again if the owner asks to retry."),
+                "{refused}"
+            );
+            assert_eq!(broker.prepares.load(Ordering::SeqCst), 1);
+
+            // Writing the same policy a third time opens a fresh approval.
+            let Err(crate::owner_wait::WriteError::Approval(third)) =
+                crate::owner_wait::write(&vfs, &path, &proposed_bytes, wait, &|| false, true).await
+            else {
+                panic!("third write after refusal should open a new approval");
+            };
+            assert!(third.contains("https://example.invalid/policy"), "{third}");
+            assert_eq!(broker.prepares.load(Ordering::SeqCst), 2);
+        }
     }
 
     impl bloom_broker_api::MachineBrokerService for StubBroker {
