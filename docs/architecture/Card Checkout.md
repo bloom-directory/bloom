@@ -116,8 +116,12 @@ a provider's. A document number or an item is typed and then replaced with
 `[hidden]` in everything the agent reads, including the order fields of a
 later payment approval; that approval carries no page picture. This holds for
 text only, for the value as typed (a page that rewrites it, such as
-percent-encoding in a link, can still show it), and until Checkout restarts. A field
-that keeps part of the value is emptied; a value under 6 letters or digits
+percent-encoding in a link, can still show it), and until Checkout restarts.
+Because the `[hidden]` filter runs on every page the agent browses, a hostile
+agent that controls a public page could probe a short numeric value (such as an
+8-digit national ID) by loading pages of candidate numbers and watching where
+`[hidden]` appears; long or mixed values are not practical to guess this way. A
+field that keeps part of the value is emptied; a value under 6 letters or digits
 is not typed. Signer refuses the other document fields for a visible fill,
 and releases a login only to the origin it was saved for. A password goes only
 into a visible `input[type=password]` in the top document of that origin.

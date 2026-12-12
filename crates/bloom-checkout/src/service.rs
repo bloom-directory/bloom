@@ -127,7 +127,7 @@ impl Store {
         // converted them to not_submitted; neither state proves no charge.
         // The person may have paid in the private view even when no saved
         // card was released. Restarting cannot turn that into proof of no charge.
-        conn.execute("UPDATE operations SET state='uncertain',status=json_set(status,'$.state','uncertain','$.ceremony_url',NULL) WHERE state IN ('submitted','needs_input','not_submitted','declined','manual_required','human_control')",[])?;
+        conn.execute("UPDATE operations SET state='uncertain',status=json_set(status,'$.state','uncertain','$.ceremony_url',NULL) WHERE state IN ('submitted','needs_input','not_submitted','declined','manual_required','human_control') AND kind NOT IN ('login','record')",[])?;
         conn.execute("UPDATE operations SET state='disclosure_unknown',status=json_set(status,'$.state','disclosure_unknown','$.ceremony_url',NULL) WHERE state IN ('release_started','filled','partially_filled')",[])?;
         // A URL is not published until awaiting_approval is committed. No
         // earlier request can have reached the person for approval.
@@ -277,6 +277,8 @@ impl Store {
                 renewal_starts_on,
                 status,
             ) = row?;
+            let mut status: Status = serde_json::from_str(&status)?;
+            status.shop_text = None;
             Ok(HistoryEntry {
                 created,
                 kind,
@@ -287,7 +289,7 @@ impl Store {
                 renewal_minor,
                 renewal_period,
                 renewal_starts_on,
-                status: serde_json::from_str(&status)?,
+                status,
             })
         })
         .collect()
@@ -583,7 +585,7 @@ impl CheckoutService {
                 {
                     // A fill released before the restart was never written.
                     Some(CardOperationState::Succeeded)
-                        if matches!(kind.as_str(), "traveler" | "record") =>
+                        if matches!(kind.as_str(), "traveler" | "record" | "login") =>
                     {
                         Some("expired")
                     }
@@ -2320,6 +2322,7 @@ impl CheckoutService {
                                 "submitted" | "needs_input" | "uncertain"
                             );
                         status.state = state.into();
+                        status.reason = None;
                         status.outcome = serde_json::from_value(recorded).ok();
                         status.ceremony_url = None;
                         let stored = self.store.update(&status).is_ok();
@@ -4312,10 +4315,9 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(
-            service.store.get(&status.operation_id).unwrap().state,
-            "paid"
-        );
+        let final_status = service.store.get(&status.operation_id).unwrap();
+        assert_eq!(final_status.state, "paid");
+        assert_eq!(final_status.reason, None);
         server.abort();
     }
 

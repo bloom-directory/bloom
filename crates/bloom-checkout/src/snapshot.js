@@ -134,11 +134,11 @@
   };
   const elements = nodes.map(e => ({
     role: e.tagName.toLowerCase(),
-    label: label(e).slice(0, 200),
+    label: label(e).slice(0, 520),
     context: context(e),
     type: e.type || null,
     // Numeric placeholders can hide the adjacent card-field caption.
-    value: field(e) && e.type !== 'checkbox' && e.type !== 'radio' && !privateInput(e) ? String(e.value).slice(0, 200) : undefined,
+    value: field(e) && e.type !== 'checkbox' && e.type !== 'radio' && !privateInput(e) ? String(e.value).slice(0, 520) : undefined,
     checked: checked(e),
     // Lets an agent read a document link without opening it. Like the page
     // url, the query and fragment, which can carry tokens, are left out.
