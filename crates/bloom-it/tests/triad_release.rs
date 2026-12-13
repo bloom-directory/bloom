@@ -2861,7 +2861,7 @@ fn linux_installer_materializes_and_checks_service_directories_at_activation() {
             "d /run/bloom/1000/broker/control 0710 bloom-broker-1000 bloom-revoke-1000 -\n",
             "d /run/bloom/1000/signer/rpc 0710 bloom-signer-1000 bloom-broker-signer-1000 -\n",
             "d /run/bloom/1000/session 0710 1000 bloom-session-1000 -\n",
-            "d /run/bloom/1000/checkout/rpc 0710 bloom-checkout-1000 bloom-machine-checkout-1000 -\n",
+            "d /run/bloom/1000/checkout/rpc 0710 bloom-checkout-1000 bloom-mco-1000 -\n",
         ),
     )
     .unwrap();
@@ -2886,8 +2886,8 @@ getent() {
     bloom-broker-signer-1000) echo "$2:x:2202:" ;;
     bloom-revoke-1000) echo "$2:x:2203:" ;;
     bloom-session-1000) echo "$2:x:2204:" ;;
-    bloom-machine-checkout-1000) echo "$2:x:2205:" ;;
-    bloom-broker-checkout-1000) echo "$2:x:2206:" ;;
+    bloom-mco-1000) echo "$2:x:2205:" ;;
+    bloom-bco-1000) echo "$2:x:2206:" ;;
     *) return 1 ;;
   esac
 }
@@ -3450,7 +3450,7 @@ fn linux_upgrade_requests_relogin_when_checkout_group_is_new() {
     let start = source.find("linux_checkout_relogin_required() {").unwrap();
     let end = start + source[start..].find("\n}\n").unwrap() + 3;
     let function = &source[start..end];
-    for (groups, expected) in [("users", "1"), ("users bloom-machine-checkout-1000", "0")] {
+    for (groups, expected) in [("users", "1"), ("users bloom-mco-1000", "0")] {
         let harness = format!(
             r#"set -Eeuo pipefail
 release_upgrade=true; root=/; login_user=alice; login_uid=1000
@@ -6110,4 +6110,133 @@ fn linux_checkout_browser_skips_the_snap_shim_and_never_blocks_install() {
     .unwrap();
     // Without a browser the unit is skipped, not failed, and Broker still starts.
     assert!(unit.contains("ExecCondition=/usr/bin/test -n ${BLOOM_CHECKOUT_CHROMIUM}"));
+}
+
+#[test]
+fn linux_sysusers_and_tmpfiles_names_fit_ten_digit_uids() {
+    let uid = "1234567890";
+    let sysusers_template = fs::read_to_string(
+        workspace().join("packaging/triad/linux/sysusers.d/bloom-login.conf.in"),
+    )
+    .unwrap();
+    let rendered = sysusers_template
+        .replace("@LOGIN_UID@", uid)
+        .replace("@LOGIN_USER@", "alice");
+    for line in rendered.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let parts: Vec<&str> = trimmed.split_whitespace().collect();
+        match parts[0] {
+            "u" | "g" => {
+                assert!(
+                    parts[1].len() <= 31,
+                    "systemd-sysusers rejects names > 31 chars: {}",
+                    parts[1]
+                );
+            }
+            "m" => {
+                assert!(
+                    parts[2].len() <= 31,
+                    "systemd-sysusers rejects group names > 31 chars: {}",
+                    parts[2]
+                );
+            }
+            other => panic!("unexpected sysusers record type: {other}"),
+        }
+    }
+    assert!(rendered.contains(&format!("g bloom-mco-{uid} -")));
+    assert!(rendered.contains(&format!("g bloom-bco-{uid} -")));
+    // Also verify with systemd-sysusers --dry-run when installed on the host.
+    if let Ok(status) = Command::new("systemd-sysusers")
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        && status.success()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let conf = dir.path().join("bloom-1234567890.conf");
+        fs::write(&conf, &rendered).unwrap();
+        let output = Command::new("systemd-sysusers")
+            .arg("--dry-run")
+            .arg(&conf)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "systemd-sysusers --dry-run failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+fn linux_upgrade_unit_recovery_accepts_v0_5_manifest_without_checkout() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    let tx = dir.path().join("tx");
+    let files = tx.join("units/files");
+    fs::create_dir_all(root.join("usr/lib/systemd/system")).unwrap();
+    fs::create_dir_all(root.join("usr/lib/systemd/user")).unwrap();
+    fs::create_dir_all(files.join("usr/lib/systemd/system")).unwrap();
+    fs::create_dir_all(files.join("usr/lib/systemd/user")).unwrap();
+
+    // Simulate a newly installed checkout unit that did not exist in v0.5.2.
+    let checkout_unit = root.join("usr/lib/systemd/system/bloom-checkout@.service");
+    fs::write(&checkout_unit, "new checkout unit\n").unwrap();
+
+    // Build a v0.5.2-style schema-3 manifest covering every pre-Checkout unit.
+    let pre_checkout_units = [
+        "usr/lib/systemd/system/bloom-broker-ceremony@.socket",
+        "usr/lib/systemd/system/bloom-broker-ceremony-ipv6@.socket",
+        "usr/lib/systemd/system/bloom-broker@.service",
+        "usr/lib/systemd/system/bloom-signer@.service",
+        "usr/lib/systemd/system/bloom-session@.path",
+        "usr/lib/systemd/system/bloom-signer-rpc@.socket",
+        "usr/lib/systemd/system/bloom-signer-control@.socket",
+        "usr/lib/systemd/system/bloom-broker-rpc@.socket",
+        "usr/lib/systemd/system/bloom-broker-control@.socket",
+        "usr/lib/systemd/user/bloom-session.service",
+        "usr/lib/systemd/user/bloom-machine.service",
+    ];
+    fs::write(tx.join("schema"), "bloom.linux-upgrade-transaction.3\n").unwrap();
+    let mut manifest = String::new();
+    for rel in pre_checkout_units {
+        fs::write(files.join(rel), format!("old {rel}\n")).unwrap();
+        manifest.push_str(&format!("present 0644 {rel}\n"));
+    }
+    fs::write(tx.join("units/manifest"), manifest).unwrap();
+
+    let output = Command::new("bash")
+        .args([
+            "-c",
+            r#"set -Eeuo pipefail
+eval "$(sed -n '/^atomic_install()/,/^}/p' "$1")"
+eval "$(sed -n '/^linux_upgrade_unit_paths()/,/^}/p' "$1")"
+eval "$(sed -n '/^linux_upgrade_unit_is_tracked()/,/^}/p' "$1")"
+eval "$(sed -n '/^restore_linux_upgrade_units()/,/^}/p' "$1")"
+restore_linux_upgrade_units "$2" "$3"
+"#,
+            "restore-v05-test",
+        ])
+        .arg(release_script("install-linux.sh"))
+        .arg(&root)
+        .arg(&tx)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "recovery from v0.5.2 manifest failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !checkout_unit.exists(),
+        "checkout unit should be removed when absent from v0.5.2 manifest"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("usr/lib/systemd/system/bloom-broker@.service")).unwrap(),
+        "old usr/lib/systemd/system/bloom-broker@.service\n"
+    );
 }

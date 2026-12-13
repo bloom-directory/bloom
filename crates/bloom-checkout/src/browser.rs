@@ -522,6 +522,15 @@ impl Browser {
         self.order_details_for_session(&session).await
     }
 
+    pub(crate) async fn shopping_url(&self) -> Result<String> {
+        let tab = self.tab.lock().await;
+        let info = self
+            .cdp
+            .call(None, "Target.getTargetInfo", json!({"targetId":tab.target}))
+            .await?;
+        Ok(info["targetInfo"]["url"].as_str().unwrap_or("").to_owned())
+    }
+
     async fn origin(&self, tab: &Tab) -> Result<String> {
         let info = self
             .cdp

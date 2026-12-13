@@ -226,6 +226,7 @@ async function refresh() {
       Boolean(state.resolving)
     );
     document.getElementById('verdict-row').hidden = !showVerdict;
+    document.getElementById('verdict-failed').hidden = !Boolean(state.resolving);
     finishBtn.classList.toggle('primary', !showVerdict);
     finishBtn.textContent = showVerdict ? 'Close (unsure)' : 'Close';
     note.textContent = state.state==='needs_input'

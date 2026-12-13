@@ -7,12 +7,12 @@ on:
         description: Public bloom-broker ref
         required: false
         type: string
-        default: 414091552f8c6ee26093db4d474a5a87b1ae5af4
+        default: df491b06ac87cc6031ed1b01397f4164b25a6216
       signer_ref:
         description: Public bloom-signer ref
         required: false
         type: string
-        default: 010d865b65f9eb3c00877067362b6700ca8a2a66
+        default: 5d4aa0309e5da3043a01ea40620ac4ddc9631bd3
       login_uid_a:
         description: First active GUI login UID
         required: true
@@ -34,11 +34,11 @@ on:
       broker_ref:
         description: Public bloom-broker ref
         required: true
-        default: 414091552f8c6ee26093db4d474a5a87b1ae5af4
+        default: df491b06ac87cc6031ed1b01397f4164b25a6216
       signer_ref:
         description: Public bloom-signer ref
         required: true
-        default: 010d865b65f9eb3c00877067362b6700ca8a2a66
+        default: 5d4aa0309e5da3043a01ea40620ac4ddc9631bd3
       login_uid_a:
         description: First active GUI login UID
         required: true
@@ -75,8 +75,8 @@ jobs:
       - name: Reject mutable sibling refs
         shell: bash
         env:
-          BROKER_REF: ${{ inputs.broker_ref || '414091552f8c6ee26093db4d474a5a87b1ae5af4' }}
-          SIGNER_REF: ${{ inputs.signer_ref || '010d865b65f9eb3c00877067362b6700ca8a2a66' }}
+          BROKER_REF: ${{ inputs.broker_ref || 'df491b06ac87cc6031ed1b01397f4164b25a6216' }}
+          SIGNER_REF: ${{ inputs.signer_ref || '5d4aa0309e5da3043a01ea40620ac4ddc9631bd3' }}
         run: |
           [[ "$BROKER_REF" =~ ^[0-9a-f]{40}$ ]]
           [[ "$SIGNER_REF" =~ ^[0-9a-f]{40}$ ]]
@@ -84,13 +84,13 @@ jobs:
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
           repository: bloom-directory/bloom-broker
-          ref: ${{ inputs.broker_ref || '414091552f8c6ee26093db4d474a5a87b1ae5af4' }}
+          ref: ${{ inputs.broker_ref || 'df491b06ac87cc6031ed1b01397f4164b25a6216' }}
           path: bloom-broker
       - name: Check out Signer
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
           repository: bloom-directory/bloom-signer
-          ref: ${{ inputs.signer_ref || '010d865b65f9eb3c00877067362b6700ca8a2a66' }}
+          ref: ${{ inputs.signer_ref || '5d4aa0309e5da3043a01ea40620ac4ddc9631bd3' }}
           path: bloom-signer
       - name: Install checkout browser
         shell: bash

@@ -71,6 +71,15 @@ pub(super) fn holdings_tokens(chain_id: u64) -> Vec<(alloy::primitives::Address,
             rows.push((address, token.symbol.to_string(), token.decimals));
         }
     }
+    // Lido stETH is not yet in bloom-broker-api's static catalog; include its
+    // canonical Ethereum address so stake/wrap receipts show exact post-tx
+    // balances without an extra RPC call.
+    if chain_id == 1
+        && !rows.iter().any(|(_, s, _)| s.eq_ignore_ascii_case("stETH"))
+        && let Ok(address) = "0xae7ab96520DE3A18E5e111B5EaAb095312D7fE84".parse()
+    {
+        rows.push((address, "stETH".to_string(), 18));
+    }
     rows
 }
 
@@ -3546,5 +3555,19 @@ mod tests {
         // A different hardened account is a different tree, not a number.
         assert_eq!(account_number(&derived(evm, "m/44'/60'/1'/0/0")), None);
         assert_eq!(account_number(&derived(solana, "m/44'/501'/1'/1'")), None);
+    }
+
+    #[test]
+    fn holdings_tokens_includes_lido_steth_on_ethereum() {
+        let eth = holdings_tokens(1);
+        assert!(
+            eth.iter().any(|(a, s, d)| s == "stETH"
+                && *d == 18
+                && *a
+                    == "0xae7ab96520DE3A18E5e111B5EaAb095312D7fE84"
+                        .parse::<alloy::primitives::Address>()
+                        .unwrap()),
+            "Ethereum holdings_tokens must include canonical stETH"
+        );
     }
 }

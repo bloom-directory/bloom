@@ -24,6 +24,7 @@ checkout_chromium=""
 checkout_view_port=""
 checkout_fixture_tls=0
 checkout_xvfb=""
+with_checkout=0
 no_checkout=0
 checkout_build=0
 services_only=0
@@ -49,6 +50,7 @@ while [ "$#" -gt 0 ]; do
     --checkout-view-port) need_value "$@"; checkout_view_port="$2"; shift 2 ;;
     --checkout-fixture-tls) checkout_fixture_tls=1; shift ;;
     --checkout-xvfb) need_value "$@"; checkout_xvfb="$2"; shift 2 ;;
+    --with-checkout) with_checkout=1; shift ;;
     --no-checkout) no_checkout=1; shift ;;
     --ceremony-port) need_value "$@"; ceremony_port_arg="$2"; ceremony_port_arg_set=1; shift 2 ;;
     --remote-upstream-port) need_value "$@"; remote_upstream_port_arg="$2"; remote_upstream_port_arg_set=1; shift 2 ;;
@@ -102,17 +104,26 @@ elif [ -n "${BLOOM_TRIAD_DEV_CEREMONY_PORT:-}" ]; then
   ceremony_port_raw="$BLOOM_TRIAD_DEV_CEREMONY_PORT"
 fi
 ceremony_port="$(parse_port '--ceremony-port (or BLOOM_TRIAD_DEV_CEREMONY_PORT)' "$ceremony_port_raw")"
-# Checkout starts by default whenever a Chromium is installed. It builds from
-# this checkout, picks a free view port, and on Linux uses Xvfb when present;
-# its display stays in Checkout's own namespace. --no-checkout opts out.
-if [ -z "$checkout_bin" ] && [ "$no_checkout" -eq 0 ] && [ -z "$checkout_chromium$checkout_xvfb" ]; then
-  checkout_chromium="$(command -v chromium chromium-browser google-chrome-stable google-chrome | head -n 1 || true)"
+# Checkout is opt-in (--with-checkout, --checkout-bin, --checkout-fixture-tls,
+# or BLOOM_INTEGRATION_CHECKOUT_BIN) so Harbor and non-checkout test scripts do
+# not build or start Checkout implicitly. --no-checkout always opts out.
+if [ "$no_checkout" -eq 1 ]; then
+  checkout_bin=""
+  checkout_chromium=""
+  checkout_view_port=""
+  checkout_xvfb=""
+elif [ -z "$checkout_bin" ] && { [ "$with_checkout" -eq 1 ] || [ "$checkout_fixture_tls" -eq 1 ] || [ -n "${BLOOM_INTEGRATION_CHECKOUT_BIN:-}" ]; }; then
+  if [ -z "$checkout_chromium" ]; then
+    checkout_chromium="$(command -v chromium chromium-browser google-chrome-stable google-chrome | head -n 1 || true)"
+  fi
   if [ -n "$checkout_chromium" ]; then
     checkout_bin="${BLOOM_INTEGRATION_CHECKOUT_BIN:-${repo_root}/target/debug/bloom-checkout}"
     [ -n "${BLOOM_INTEGRATION_CHECKOUT_BIN:-}" ] || checkout_build=1
-    [ "$(uname -s)" != Linux ] || checkout_xvfb="$(command -v Xvfb || true)"
+    if [ -z "$checkout_xvfb" ] && [ "$(uname -s)" = Linux ]; then
+      checkout_xvfb="$(command -v Xvfb || true)"
+    fi
   else
-    printf 'No Chromium found; starting without Checkout.\n' >&2
+    die "no Chromium found for Checkout; install Chromium or pass --checkout-chromium"
   fi
 fi
 if [ -n "$checkout_bin" ]; then
@@ -447,7 +458,7 @@ rewrite_broker_config() {
      .ceremony_port = $ceremony_port |
      .remote_upstream_port = $remote_upstream_port |
      .network_containment = null | .maximum_requests_per_window = 10000 |
-     del(.neutral_landing_enabled)' \
+     del(.neutral_landing_enabled, .checkout_socket_path, .checkout_uid)' \
     "$source" > "$temporary"
   chmod 0600 "$temporary"
   mv -f "$temporary" "$source"
@@ -704,16 +715,18 @@ if [ ! -e "$machine_config" ]; then
   cp "$canonical_machine_config" "$machine_config"
   chmod 0600 "$machine_config"
 fi
+checkout_config_new="${machine_config}.checkout.$$"
+awk '/^\[checkout\]$/ {skip=1;next} /^\[/ {skip=0} !skip' "$machine_config" > "$checkout_config_new"
 if [ -n "$checkout_bin" ]; then
   # This functional developer harness shares the login UID. Principal isolation
   # is tested separately under Docker and is required for production installs.
   mkdir -p "${developer_root}/state/checkout"
   chmod 0700 "${developer_root}/state/checkout"
-  checkout_config_new="${machine_config}.checkout.$$"
-  awk '/^\[checkout\]$/ {skip=1;next} /^\[/ {skip=0} !skip' "$machine_config" > "$checkout_config_new"
   printf '\n[checkout]\nsocket = "%s"\nuid = %s\n' "$checkout_socket" "$(id -u)" >> "$checkout_config_new"
-  chmod 0600 "$checkout_config_new"
-  mv "$checkout_config_new" "$machine_config"
+fi
+chmod 0600 "$checkout_config_new"
+mv "$checkout_config_new" "$machine_config"
+if [ -n "$checkout_bin" ]; then
   checkout_extra=()
   if [ "$checkout_fixture_tls" -eq 1 ]; then checkout_extra+=(--fixture-allow-insecure-tls); fi
   # A headed browser on Checkout's own private display, for shops that refuse headless ones.
