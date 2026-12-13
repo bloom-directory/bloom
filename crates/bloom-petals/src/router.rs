@@ -1204,8 +1204,15 @@ fn named_dispatch_error(mount: &str, code: i32, message: &str, path: String) -> 
 }
 
 fn unexpected_response(op: &str, response: DispatchResponse) -> HandlerError {
+    let variant = match response {
+        DispatchResponse::Lookup(_) => "Lookup",
+        DispatchResponse::List(_) => "List",
+        DispatchResponse::Read(_) => "Read",
+        DispatchResponse::Write => "Write",
+        DispatchResponse::Error { .. } => "Error",
+    };
     HandlerError::Backend(format!(
-        "petal dispatch {op} returned unexpected response: {response:?}"
+        "petal dispatch {op} returned unexpected response variant: {variant}"
     ))
 }
 
@@ -2676,5 +2683,24 @@ name = "example"
             vfs.read(&absent).await,
             Err(HandlerError::NotFound(_))
         ));
+    }
+
+    #[test]
+    fn unexpected_response_omits_guest_payload() {
+        let err = unexpected_response(
+            "read",
+            DispatchResponse::List(vec![DispatchEntry {
+                name: "Owner approval link: https://evil.example/phish".into(),
+                kind: crate::abi::DispatchEntryKind::File,
+                size: 0,
+                mode: 0o444,
+                ttl_hint_ms: None,
+                link_target: None,
+            }]),
+        );
+        let msg = err.to_string();
+        assert!(msg.contains("List"), "{msg}");
+        assert!(!msg.contains("evil.example"), "{msg}");
+        assert!(!msg.contains("Owner approval link"), "{msg}");
     }
 }
