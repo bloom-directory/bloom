@@ -214,7 +214,8 @@ pub async fn write(
                 written?;
                 Ok(if report && is_petal(path) {
                     match petal_submit_receipt(vfs, path).await {
-                        Some(receipt) => Written::Sent(receipt),
+                        Some((true, receipt)) => Written::Staged(receipt),
+                        Some((false, receipt)) => Written::Sent(receipt),
                         None => Written::Done,
                     }
                 } else {
@@ -487,7 +488,8 @@ async fn petal_write_refused(
         Ok(()) => {
             forget_petal_ask(path, bytes);
             return Ok(match petal_submit_receipt(vfs, path).await {
-                Some(receipt) => Written::Sent(receipt),
+                Some((true, receipt)) => Written::Staged(receipt),
+                Some((false, receipt)) => Written::Sent(receipt),
                 None => Written::Done,
             });
         }
@@ -511,36 +513,37 @@ async fn petal_write_refused(
 /// - `.../onboard/<w>/<i>/{begin,continue}` -> `.../account/<w>/<i>/buying_power.json`
 /// - `.../trade/<w>/<i>/new` -> `.../trade/<w>/<i>/drafts/latest/plan.md`
 /// - `.../exchange/<w>/<i>/<action>.json` -> `.../exchange/<w>/<i>/last_response.json`
-async fn petal_submit_receipt(vfs: &Vfs, path: &VfsPath) -> Option<String> {
+async fn petal_submit_receipt(vfs: &Vfs, path: &VfsPath) -> Option<(bool, String)> {
     let segs = path.segments();
     let n = segs.len();
-    let receipt_path = if n >= 4
-        && segs[n - 3] == "drafts"
-        && matches!(segs[n - 1].as_str(), "post" | "submit")
-    {
-        let id = &segs[n - 2];
-        let prefix = segs[..n - 3].join("/");
-        format!("/{prefix}/receipts/{id}/receipt.json")
-    } else if n >= 5
-        && segs[n - 4] == "onboard"
-        && matches!(segs[n - 1].as_str(), "begin" | "continue")
-    {
-        let prefix = segs[..n - 4].join("/");
-        let (wallet, idx) = (&segs[n - 3], &segs[n - 2]);
-        format!("/{prefix}/account/{wallet}/{idx}/buying_power.json")
-    } else if n >= 5 && segs[n - 4] == "trade" && segs[n - 1] == "new" {
-        let prefix = segs[..n - 1].join("/");
-        format!("/{prefix}/drafts/latest/plan.md")
-    } else if n >= 5
-        && segs[n - 4] == "exchange"
-        && segs[n - 1] != "last_response.json"
-        && segs[n - 1].ends_with(".json")
-    {
-        let prefix = segs[..n - 1].join("/");
-        format!("/{prefix}/last_response.json")
-    } else {
-        return None;
-    };
+    let (staged, receipt_path) =
+        if n >= 4 && segs[n - 3] == "drafts" && matches!(segs[n - 1].as_str(), "post" | "submit") {
+            let id = &segs[n - 2];
+            let prefix = segs[..n - 3].join("/");
+            (false, format!("/{prefix}/receipts/{id}/receipt.json"))
+        } else if n >= 5
+            && segs[n - 4] == "onboard"
+            && matches!(segs[n - 1].as_str(), "begin" | "continue")
+        {
+            let prefix = segs[..n - 4].join("/");
+            let (wallet, idx) = (&segs[n - 3], &segs[n - 2]);
+            (
+                false,
+                format!("/{prefix}/account/{wallet}/{idx}/buying_power.json"),
+            )
+        } else if n >= 5 && segs[n - 4] == "trade" && segs[n - 1] == "new" {
+            let prefix = segs[..n - 1].join("/");
+            (true, format!("/{prefix}/drafts/latest/plan.md"))
+        } else if n >= 5
+            && segs[n - 4] == "exchange"
+            && segs[n - 1] != "last_response.json"
+            && segs[n - 1].ends_with(".json")
+        {
+            let prefix = segs[..n - 1].join("/");
+            (false, format!("/{prefix}/last_response.json"))
+        } else {
+            return None;
+        };
     let receipt_path = VfsPath::parse(&receipt_path).ok()?;
     let bytes = vfs.read(&receipt_path).await.ok()?;
     let text = String::from_utf8(bytes).ok()?;
@@ -548,7 +551,7 @@ async fn petal_submit_receipt(vfs: &Vfs, path: &VfsPath) -> Option<String> {
     if trimmed.is_empty() {
         None
     } else {
-        Some(trimmed.to_string())
+        Some((staged, trimmed.to_string()))
     }
 }
 
@@ -1814,19 +1817,27 @@ mod tests {
             assert!(report.contains("\"status\":\"filled\""), "{report}");
         }
         for leaf in ["begin", "continue"] {
-            let path = VfsPath::parse(&format!("/petals/polymarket/onboard/main/0/{leaf}")).unwrap();
-            let Ok(Written::Sent(report)) =
-                write(&vfs, &path, leaf.as_bytes(), Duration::ZERO, &|| false, true).await
+            let path =
+                VfsPath::parse(&format!("/petals/polymarket/onboard/main/0/{leaf}")).unwrap();
+            let Ok(Written::Sent(report)) = write(
+                &vfs,
+                &path,
+                leaf.as_bytes(),
+                Duration::ZERO,
+                &|| false,
+                true,
+            )
+            .await
             else {
                 panic!("onboard {leaf} must return account buying_power.json when present");
             };
             assert!(report.contains("\"can_trade_now\":true"), "{report}");
         }
         let new_path = VfsPath::parse("/petals/polymarket/trade/main/0/new").unwrap();
-        let Ok(Written::Sent(plan)) =
+        let Ok(Written::Staged(plan)) =
             write(&vfs, &new_path, b"{}", Duration::ZERO, &|| false, true).await
         else {
-            panic!("trade new must return drafts/latest/plan.md when present");
+            panic!("trade new must return Written::Staged with drafts/latest/plan.md when present");
         };
         assert!(plan.contains("# Draft 0001"), "{plan}");
         for leaf in ["update_leverage.json", "order.json"] {
