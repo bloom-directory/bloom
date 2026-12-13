@@ -1874,7 +1874,19 @@ pub(crate) mod tests {
             (japanese.clone(), words("", "注文を確定する"), None),
             // A label that is not on the page finds nothing.
             (japanese.clone(), words("合計", "購入"), None),
-            (japanese, words("総額", "注文を確定する"), None),
+            (japanese.clone(), words("総額", "注文を確定する"), None),
+            // Quoting a subtotal label when a larger amount is visible on the
+            // page is refused so the person pays in the private view.
+            (japanese, words("小計", "注文を確定する"), None),
+            (
+                page(
+                    "ja",
+                    &["小計 ¥1,000", "送料 ¥200", "合計 ¥1,200"],
+                    "注文を確定する",
+                ),
+                words("小計", "注文を確定する"),
+                None,
+            ),
             (
                 page("sv", &["Att betala 1 299,00 kr"], "Slutför köp"),
                 words("Att betala", "slutför  köp"),

@@ -137,9 +137,12 @@
     const chargeLabel = /^el precio se cobrar[aá] en(?![\p{L}\p{N}])/iu;
     const amountLabel = lines.some(line => chargeLabel.test(line)) ? chargeLabel : label;
     const amounts = [];
+    let usedQuoted = false;
     for (let i = 0; i < lines.length; i++) {
-      const match = lines[i].match(amountLabel) || (amountLabel === label && quoted && lines[i].match(quoted));
+      const builtIn = lines[i].match(amountLabel);
+      const match = builtIn || (amountLabel === label && quoted && lines[i].match(quoted));
       if (!match) continue;
+      if (!builtIn) usedQuoted = true;
       if (unclear.has(lines[i])) return null;
       const rawRest = lines[i].slice(match[0].length);
       const parens = [...rawRest.matchAll(/\(([^)]*)\)/g)].map(m => m[1]);
@@ -183,6 +186,26 @@
     }
     if (!amounts.length) { totalRefusal = 'total_not_found'; return null; }
     if (amounts.some(a => a.total !== amounts[0].total || a.currency !== amounts[0].currency)) { totalRefusal = 'conflicting_totals'; return null; }
+    // A quoted label is supplied by the agent and may name a subtotal. Accept
+    // it only when no visible amount in the same currency on the page is larger.
+    if (usedQuoted) {
+      for (let i = 0; i < lines.length; i++) {
+        for (const m of lines[i].matchAll(money)) {
+          const other = parseAmount(m[0]);
+          if (other && other.currency === amounts[0].currency && other.total > amounts[0].total) {
+            totalRefusal = 'conflicting_totals';
+            return null;
+          }
+        }
+        if (i + 1 < lines.length && amountOnly(lines[i]) && amountOnly(lines[i + 1])) {
+          const other = parseAmount(`${lines[i]} ${lines[i + 1]}`);
+          if (other && other.currency === amounts[0].currency && other.total > amounts[0].total) {
+            totalRefusal = 'conflicting_totals';
+            return null;
+          }
+        }
+      }
+    }
     return amounts[0];
   };
   const visible = e => e.getClientRects().length && e.checkVisibility({opacityProperty:true,visibilityProperty:true});

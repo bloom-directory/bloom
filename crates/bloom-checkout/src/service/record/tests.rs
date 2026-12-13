@@ -779,3 +779,17 @@ async fn a_replaced_record_requires_a_new_approval() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn a_saved_login_is_refused_when_hidden_values_are_present() {
+    let values = json!({"username":"alice","password":"hunter2"});
+    let (f, _) = fixture(SIGN_IN, login, values).await;
+    f.service.browser.remember_hidden_values();
+    let user = element(&f.service, "Tunnus").await;
+    let error = request(&f.service, BTreeMap::new(), Some(user))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("take-over"), "{error}");
+    assert_eq!(f.methods.lock().clone(), ["record_info"]);
+}
