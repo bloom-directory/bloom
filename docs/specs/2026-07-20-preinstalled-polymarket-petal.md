@@ -182,12 +182,11 @@ bloom vfs cat /petals/polymarket/meta/route-contract.json
 The list and route-contract read must show the installed external Petal without
 a separate manual installation command.
 
-The package's immutable operator and agent documents are also exposed directly
+The package's immutable operator and agent document is also exposed directly
 through the Petal mount:
 
 ```sh
 bloom vfs cat /petals/polymarket/README.md
-bloom vfs cat /petals/polymarket/AGENTS.md
 ```
 
 These files come from the installed content-addressed package and are read-only;
@@ -225,7 +224,7 @@ Add deterministic tests covering:
 - release manifest verification rejects the wrong repository, source commit,
   tag, archive, package hash, or tooling provenance;
 - a valid prebuilt archive installs without invoking a source build;
-- package `README.md` and `AGENTS.md` are readable and immutable at the Petal
+- package `README.md` is readable and immutable at the Petal
   mount root;
 - failed installation is retryable and leaves no authoritative partial owner;
 - initialization reports the pre-installed Petal;

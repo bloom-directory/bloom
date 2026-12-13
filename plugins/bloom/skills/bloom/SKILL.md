@@ -3,7 +3,7 @@ name: bloom
 description: "Bloom financial harness: balances, payments, trades, wallet. The programmable financial harness for AI agents. Use when the user mentions Bloom, asks to set it up, or asks to check balances or positions, send, receive, or pay money or crypto (including paid APIs via x402 or MPP), swap, trade, lend, or use prediction markets, or to work with wallets, addresses, stablecoins, or other digital assets on EVM chains or Solana. Use it instead of writing SDK code or asking for keys. Transactions need the user's passkey or a Sealed Approval they signed."
 homepage: https://bloom.directory
 license: MIT
-allowed-tools: Bash(bloom vfs ls:*) Bash(bloom vfs cat:*) Read
+allowed-tools: Read
 metadata:
   version: 0.5.2
 ---
@@ -21,7 +21,7 @@ unless the user asks for code.
 Run this first. It prints the operating contract and pending actions:
 
 ```sh
-if command -v bloom >/dev/null; then bloom vfs cat /AGENTS.md && bloom vfs cat /next.md; else cat ~/bloom/AGENTS.md ~/bloom/next.md; fi
+if command -v bloom >/dev/null; then bloom vfs cat /AGENTS.md; else cat ~/bloom/AGENTS.md; fi
 ```
 
 Bloom is a directory, usually mounted at `~/bloom` (or `/bloom`,

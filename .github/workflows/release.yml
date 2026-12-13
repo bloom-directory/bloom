@@ -505,9 +505,44 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  headless-candidate:
+    name: Signed Linux headless setup (${{ matrix.arch }})
+    needs: [prepare, sign]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          ref: ${{ needs.prepare.outputs.release_sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: triad-signed-release
+          path: ${{ runner.temp }}/signed-release
+      - name: Install host prerequisites
+        run: sudo apt-get update && sudo apt-get install -y nfs-common openssh-client python3
+      - name: Check fresh install and same-release reinstall
+        env:
+          EXPECTED_TAG: ${{ needs.prepare.outputs.release_tag }}
+        run: |
+          sudo env BLOOM_DISPOSABLE_INSTALL_TEST=1 BLOOM_EXPECTED_RELEASE_TAG="$EXPECTED_TAG" \
+            bash tests/packaging/linux-headless-setup.sh first-install "$RUNNER_TEMP/signed-release"
+          sudo env BLOOM_DISPOSABLE_INSTALL_TEST=1 BLOOM_EXPECTED_RELEASE_TAG="$EXPECTED_TAG" \
+            bash tests/packaging/linux-headless-setup.sh upgrade "$RUNNER_TEMP/signed-release"
+
   publish:
     name: Publish release
-    needs: [prepare, sign]
+    needs: [prepare, sign, headless-candidate]
     if: needs.prepare.outputs.dry_run != 'true'
     runs-on: ubuntu-24.04
     permissions:
@@ -661,10 +696,18 @@ jobs:
             --tags latest,crypto,defi,ethereum,finance,payments,solana,stablecoins,trading,wallet,x402
 
   headless-setup:
-    name: Published Linux headless setup
+    name: Published Linux download (${{ matrix.arch }})
     needs: [prepare, publish]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
     permissions:
       contents: read
     steps:
@@ -674,13 +717,10 @@ jobs:
           persist-credentials: false
       - name: Install host prerequisites
         run: sudo apt-get update && sudo apt-get install -y nfs-common openssh-client python3
-      # A hosted runner is a fresh systemd VM, not a model execution sandbox.
-      # setup.sh discovers published latest; never count an older release as green.
-      - name: Check fresh install and same-release reinstall
+      # setup.sh must resolve and verify the newly published release.
+      - name: Check public download and signed staging
         env:
           EXPECTED_TAG: ${{ needs.prepare.outputs.release_tag }}
         run: |
           sudo env BLOOM_DISPOSABLE_INSTALL_TEST=1 BLOOM_EXPECTED_RELEASE_TAG="$EXPECTED_TAG" \
-            bash tests/packaging/linux-headless-setup.sh first-install
-          sudo env BLOOM_DISPOSABLE_INSTALL_TEST=1 BLOOM_EXPECTED_RELEASE_TAG="$EXPECTED_TAG" \
-            bash tests/packaging/linux-headless-setup.sh upgrade
+            bash tests/packaging/linux-headless-setup.sh download

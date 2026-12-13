@@ -19,9 +19,11 @@ my-petal/
       status.json.wasm
 ```
 
-`README.md` is developer/contributor documentation. `AGENTS.md` is the
-operating contract for users and agents: document paths, input bodies,
-side effects, approval steps, idempotency, and how to recognize completion.
+`README.md` is the operating contract exposed to users and agents at
+`/petals/<name>/README.md`: document paths, input bodies, side effects,
+approval steps, idempotency, and how to recognize completion. `AGENTS.md` is
+still validated in the package archive for source-checkout tooling, but Bloom
+does not serve it through VFS.
 
 The `name` in `petal.toml` must equal the sole directory under `petal/`. It may
 contain ASCII letters, digits, `-`, and `_`; it may not contain dots or Unicode.

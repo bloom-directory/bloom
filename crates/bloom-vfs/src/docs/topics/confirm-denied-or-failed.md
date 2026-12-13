@@ -22,6 +22,8 @@ disappeared: list `sent/` and `failed/` first.
 
 An entry a Petal staged is confirmed where that Petal's README says, and that
 confirm never waits for approval: retry it there once the owner approves.
+`Operation not permitted` on the entry's own `confirm` means that Petal
+confirms it; its `plan.md` says where.
 Identify an entry by its `intent.json` and `plan.md`, never by position.
 
 When a Petal stages a canonical ERC-20 `transfer(address,uint256)` with no

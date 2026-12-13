@@ -33,6 +33,7 @@ use alloy::transports::TransportError;
 use tracing::warn;
 
 use crate::error::BloomRpcError;
+use crate::reply::{is_unknown_block_reply, mentions_unknown_block};
 
 /// A short-lived handle that pins reads to a specific block hash so
 /// multi-call operations stay self-consistent across a fallback event.
@@ -201,17 +202,11 @@ impl<'a> Session<'a> {
 /// deterministic capability gaps — those should propagate as-is so the
 /// session doesn't silently mask a real bug.
 fn is_unknown_block_error(error: &TransportError) -> bool {
-    let msg = match error {
-        TransportError::ErrorResp(payload) => payload.message.to_ascii_lowercase(),
-        TransportError::DeserError { text, .. } => text.to_ascii_lowercase(),
-        other => other.to_string().to_ascii_lowercase(),
-    };
-    // Common phrasings across geth/erigon/anvil/Alchemy/Infura/QuickNode.
-    msg.contains("unknown block")
-        || msg.contains("block not found")
-        || msg.contains("header not found")
-        || msg.contains("could not find block")
-        || msg.contains("hash is not currently canonical")
+    match error {
+        TransportError::ErrorResp(payload) => is_unknown_block_reply(payload),
+        TransportError::DeserError { text, .. } => mentions_unknown_block(text),
+        other => mentions_unknown_block(&other.to_string()),
+    }
 }
 
 #[cfg(test)]
@@ -247,6 +242,21 @@ mod tests {
             -32000,
             "hash is not currently canonical"
         )));
+        // geth's, bor's and op-geth's answer to an unknown block hash.
+        assert!(is_unknown_block_error(&err_resp(
+            -32000,
+            "header for hash not found"
+        )));
+        // Anvil's answer to an unknown block hash.
+        assert!(is_unknown_block_error(&err_resp(
+            -32001,
+            "Resource not found"
+        )));
+        // Anvil's answer to a block number above its head.
+        assert!(is_unknown_block_error(&err_resp(
+            -32602,
+            "BlockOutOfRangeError: block height is 3 but requested was 5"
+        )));
     }
 
     #[test]
@@ -269,6 +279,11 @@ mod tests {
     #[test]
     fn unknown_block_matcher_ignores_unrelated_errors() {
         assert!(!is_unknown_block_error(&err_resp(3, "execution reverted")));
+        // The contract chose this reason; the node had the block.
+        assert!(!is_unknown_block_error(&err_resp(
+            3,
+            "execution reverted: block not found"
+        )));
         assert!(!is_unknown_block_error(&err_resp(
             -32000,
             "insufficient funds for gas * price + value"
