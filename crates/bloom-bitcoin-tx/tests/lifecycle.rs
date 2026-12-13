@@ -31,9 +31,11 @@ struct MockEsploraState {
     tx_statuses: HashMap<String, Option<String>>,
     broadcasts: Vec<String>,
     reject_broadcast: bool,
+    tip_height: Option<u64>,
 }
 
 async fn spawn_esplora(state: Arc<RwLock<MockEsploraState>>) -> String {
+    let s0 = state.clone();
     let s1 = state.clone();
     let s2 = state.clone();
     let s3 = state.clone();
@@ -43,7 +45,13 @@ async fn spawn_esplora(state: Arc<RwLock<MockEsploraState>>) -> String {
             "/block-height/0",
             get(|| async { BITCOIN_MAINNET_GENESIS_HASH }),
         )
-        .route("/blocks/tip/height", get(|| async { "890125" }))
+        .route(
+            "/blocks/tip/height",
+            get(move || {
+                let s = s0.clone();
+                async move { s.read().tip_height.unwrap_or(890125).to_string() }
+            }),
+        )
         .route(
             "/fee-estimates",
             get(|| async { r#"{"1":10.0,"2":8.0,"6":4.0,"12":2.0}"# }),
@@ -1481,4 +1489,333 @@ async fn confirm_exhausted_approval_recovers_signed_result_without_re_requesting
         .unwrap();
     assert_eq!(sent.approval_attempt, 0);
     assert_eq!(state.read().broadcasts.len(), 1);
+}
+
+#[tokio::test]
+async fn corrupt_outbox_entry_fails_closed_for_locks_and_stage() {
+    let signing_key = SigningKey::from_bytes(&[0x33u8; 32].into()).unwrap();
+    let compressed_pubkey: [u8; 33] = signing_key
+        .verifying_key()
+        .to_sec1_point(true)
+        .as_bytes()
+        .try_into()
+        .unwrap();
+    let sender_addr = derive_p2wpkh_address(&compressed_pubkey).unwrap();
+    let sender_pk = CompressedPublicKey::from_slice(&compressed_pubkey).unwrap();
+    let funding_tx = Transaction {
+        version: Version::TWO,
+        lock_time: LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: OutPoint::null(),
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::MAX,
+            witness: Witness::new(),
+        }],
+        output: vec![TxOut {
+            value: Amount::from_sat(200_000),
+            script_pubkey: ScriptBuf::new_p2wpkh(&sender_pk.wpubkey_hash()),
+        }],
+    };
+    let funding_txid = funding_tx.compute_txid().to_string();
+    let funding_hex = serialize_hex(&funding_tx);
+
+    let state = Arc::new(RwLock::new(MockEsploraState::default()));
+    {
+        let mut guard = state.write();
+        guard.utxos_json = serde_json::json!([{
+            "txid": funding_txid,
+            "vout": 0,
+            "status": {"confirmed": true, "block_height": 890100},
+            "value": 200_000
+        }])
+        .to_string();
+        guard.raw_txs.insert(funding_txid.clone(), funding_hex);
+    }
+    let url = spawn_esplora(state).await;
+    let client = Arc::new(
+        BitcoinClient::new(BitcoinSpec {
+            name: "bitcoin".into(),
+            endpoints: vec![EndpointSpec {
+                url,
+                weight: 100,
+                cu_per_sec: None,
+                max_rps: None,
+                http_only: true,
+            }],
+            expected_genesis_hex: Some(BITCOIN_MAINNET_GENESIS_HASH.into()),
+        })
+        .unwrap(),
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+    let outbox = BitcoinOutbox::new(tmp.path().to_path_buf()).unwrap();
+    let engine = BitcoinTransferEngine::new(client, outbox.clone(), None);
+    let pin = BitcoinAccountPin {
+        wallet: "main".into(),
+        chain: "bitcoin".into(),
+        compressed_pubkey,
+        key_ref: dummy_key_ref(),
+    };
+
+    let (staged, _) = engine
+        .stage(
+            &pin,
+            &BitcoinTransferIntent {
+                to: sender_addr.clone(),
+                amount: "50000 sats".into(),
+                fee_rate: Some("10".into()),
+                replaces_unresolved_id: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Corrupt pending/<id>/status.json: list_entries, locked_outpoints, balance_breakdown,
+    // and stage must all fail closed rather than silently dropping the UTXO lock.
+    let pending_status = outbox
+        .entry_dir("main", "bitcoin", BitcoinOutboxState::Pending, &staged.id)
+        .join(bloom_bitcoin_tx::STATUS_FILE);
+    std::fs::write(&pending_status, b"{corrupt json").unwrap();
+
+    let list_err = outbox
+        .list_entries("main", "bitcoin", BitcoinOutboxState::Pending)
+        .unwrap_err();
+    assert!(
+        matches!(
+            list_err,
+            bloom_bitcoin_tx::OutboxError::CorruptEntry {
+                state: "pending",
+                ..
+            }
+        ),
+        "expected CorruptEntry for pending, got {list_err:?}"
+    );
+    assert!(
+        outbox
+            .locked_outpoints("main", "bitcoin", &std::collections::HashSet::new())
+            .is_err()
+    );
+    let stage_err = engine
+        .stage(
+            &pin,
+            &BitcoinTransferIntent {
+                to: sender_addr.clone(),
+                amount: "50000 sats".into(),
+                fee_rate: Some("10".into()),
+                replaces_unresolved_id: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        stage_err.contains("corrupt Bitcoin outbox entry") && stage_err.contains(&staged.id),
+        "stage error should identify corrupt entry: {stage_err}"
+    );
+    assert!(
+        engine
+            .balance_breakdown("main", "bitcoin", &sender_addr)
+            .await
+            .is_err()
+    );
+
+    // Move corrupt entry to sent/ and remove pending/: sent/ must also fail closed.
+    let sent_dir = outbox.entry_dir("main", "bitcoin", BitcoinOutboxState::Sent, &staged.id);
+    std::fs::create_dir_all(sent_dir.parent().unwrap()).unwrap();
+    std::fs::rename(
+        outbox.entry_dir("main", "bitcoin", BitcoinOutboxState::Pending, &staged.id),
+        &sent_dir,
+    )
+    .unwrap();
+    let sent_err = outbox
+        .locked_outpoints("main", "bitcoin", &std::collections::HashSet::new())
+        .unwrap_err();
+    assert!(
+        matches!(
+            sent_err,
+            bloom_bitcoin_tx::OutboxError::CorruptEntry { state: "sent", .. }
+        ),
+        "expected CorruptEntry for sent, got {sent_err:?}"
+    );
+}
+
+#[tokio::test]
+async fn shallow_confirmation_keeps_inputs_locked_and_demotes_on_reorg() {
+    let signing_key = SigningKey::from_bytes(&[0x44u8; 32].into()).unwrap();
+    let compressed_pubkey: [u8; 33] = signing_key
+        .verifying_key()
+        .to_sec1_point(true)
+        .as_bytes()
+        .try_into()
+        .unwrap();
+    let sender_addr = derive_p2wpkh_address(&compressed_pubkey).unwrap();
+    let sender_pk = CompressedPublicKey::from_slice(&compressed_pubkey).unwrap();
+    let funding_tx = Transaction {
+        version: Version::TWO,
+        lock_time: LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: OutPoint::null(),
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::MAX,
+            witness: Witness::new(),
+        }],
+        output: vec![TxOut {
+            value: Amount::from_sat(200_000),
+            script_pubkey: ScriptBuf::new_p2wpkh(&sender_pk.wpubkey_hash()),
+        }],
+    };
+    let funding_txid = funding_tx.compute_txid().to_string();
+    let funding_hex = serialize_hex(&funding_tx);
+
+    let state = Arc::new(RwLock::new(MockEsploraState {
+        tip_height: Some(890125),
+        ..Default::default()
+    }));
+    {
+        let mut guard = state.write();
+        guard.utxos_json = serde_json::json!([{
+            "txid": funding_txid,
+            "vout": 0,
+            "status": {"confirmed": true, "block_height": 890100},
+            "value": 200_000
+        }])
+        .to_string();
+        guard.raw_txs.insert(funding_txid.clone(), funding_hex);
+    }
+    let url = spawn_esplora(state.clone()).await;
+    let make_client = || {
+        Arc::new(
+            BitcoinClient::new(BitcoinSpec {
+                name: "bitcoin".into(),
+                endpoints: vec![EndpointSpec {
+                    url: url.clone(),
+                    weight: 100,
+                    cu_per_sec: None,
+                    max_rps: None,
+                    http_only: true,
+                }],
+                expected_genesis_hex: Some(BITCOIN_MAINNET_GENESIS_HASH.into()),
+            })
+            .unwrap(),
+        )
+    };
+    let client = make_client();
+    let tmp = tempfile::tempdir().unwrap();
+    let outbox = BitcoinOutbox::new(tmp.path().to_path_buf()).unwrap();
+    let engine = BitcoinTransferEngine::new(client.clone(), outbox.clone(), None);
+    let pin = BitcoinAccountPin {
+        wallet: "main".into(),
+        chain: "bitcoin".into(),
+        compressed_pubkey,
+        key_ref: dummy_key_ref(),
+    };
+
+    let (mut staged, _) = engine
+        .stage(
+            &pin,
+            &BitcoinTransferIntent {
+                to: sender_addr,
+                amount: "50000 sats".into(),
+                fee_rate: Some("10".into()),
+                replaces_unresolved_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    let txid = hex::encode([0x77u8; 32]);
+    staged.status = BitcoinTxStatus::Sent;
+    staged.txid = Some(txid.clone());
+    outbox
+        .transition(
+            "main",
+            "bitcoin",
+            BitcoinOutboxState::Pending,
+            BitcoinOutboxState::Sent,
+            &staged,
+        )
+        .unwrap();
+
+    // 1 confirmation at tip 890125 -> Confirmed with receipt, but inputs stay locked.
+    state.write().tx_statuses.insert(
+        txid.clone(),
+        Some(r#"{"confirmed":true,"block_height":890125,"block_hash":"0000000000000000000123456789abcdef0123456789abcdef0123456789abcd","block_time":1700000100}"#.to_owned()),
+    );
+    let reconciler = BitcoinReconciler::new(client, outbox.clone()).with_eviction_grace_ms(0);
+    assert_eq!(
+        reconciler
+            .reconcile_wallet_chain("main", "bitcoin")
+            .await
+            .unwrap(),
+        1
+    );
+    let receipt = outbox
+        .read_receipt("main", "bitcoin", &staged.id)
+        .unwrap()
+        .expect("receipt written at 1 confirmation");
+    assert_eq!(receipt.confirmations, 1);
+    let locked = outbox
+        .locked_outpoints("main", "bitcoin", &std::collections::HashSet::new())
+        .unwrap();
+    assert!(
+        locked.contains(&(funding_txid.clone(), 0)),
+        "1-confirmation transfer must keep spent inputs locked against a shallow reorg"
+    );
+
+    // 1-block reorg puts the tx back in the mempool (confirmed: false):
+    // reconciler removes receipt.json and demotes status back to Sent.
+    state
+        .write()
+        .tx_statuses
+        .insert(txid.clone(), Some(r#"{"confirmed":false}"#.to_owned()));
+    assert_eq!(
+        reconciler
+            .reconcile_wallet_chain("main", "bitcoin")
+            .await
+            .unwrap(),
+        1
+    );
+    let after_reorg = outbox
+        .load("main", "bitcoin", BitcoinOutboxState::Sent, &staged.id)
+        .unwrap();
+    assert_eq!(after_reorg.status, BitcoinTxStatus::Sent);
+    assert!(
+        outbox
+            .read_receipt("main", "bitcoin", &staged.id)
+            .unwrap()
+            .is_none(),
+        "reorged tx must have receipt.json removed"
+    );
+
+    // Once re-confirmed and buried to FINAL_CONFIRMATIONS (6), inputs are released.
+    {
+        let mut guard = state.write();
+        guard.tip_height = Some(890125 + bloom_bitcoin_tx::FINAL_CONFIRMATIONS - 1);
+        guard.tx_statuses.insert(
+            txid,
+            Some(r#"{"confirmed":true,"block_height":890125,"block_hash":"0000000000000000000123456789abcdef0123456789abcdef0123456789abcd","block_time":1700000100}"#.to_owned()),
+        );
+    }
+    let fresh_reconciler =
+        BitcoinReconciler::new(make_client(), outbox.clone()).with_eviction_grace_ms(0);
+    assert_eq!(
+        fresh_reconciler
+            .reconcile_wallet_chain("main", "bitcoin")
+            .await
+            .unwrap(),
+        1
+    );
+    let final_receipt = outbox
+        .read_receipt("main", "bitcoin", &staged.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        final_receipt.confirmations,
+        bloom_bitcoin_tx::FINAL_CONFIRMATIONS
+    );
+    let locked_after_final = outbox
+        .locked_outpoints("main", "bitcoin", &std::collections::HashSet::new())
+        .unwrap();
+    assert!(
+        !locked_after_final.contains(&(funding_txid, 0)),
+        "finalized transfer should release spent input lock"
+    );
 }

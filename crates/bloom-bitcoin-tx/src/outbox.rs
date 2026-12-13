@@ -35,10 +35,22 @@ impl BitcoinOutboxState {
     }
 }
 
+/// Confirmation depth after which a confirmed transaction is considered final:
+/// its spent inputs are released from `locked_outpoints` and the reconciler
+/// stops re-checking Esplora for reorgs.
+pub const FINAL_CONFIRMATIONS: u64 = 6;
+
 #[derive(Debug, Error)]
 pub enum OutboxError {
     #[error("Bitcoin outbox entry '{0}' not found")]
     NotFound(String),
+    #[error("corrupt Bitcoin outbox entry '{state}/{id}' at {path}: {detail}")]
+    CorruptEntry {
+        state: &'static str,
+        id: String,
+        path: PathBuf,
+        detail: String,
+    },
     #[error("io error at {path}: {source}")]
     Io {
         path: PathBuf,
@@ -306,8 +318,25 @@ impl BitcoinOutbox {
     ) -> Result<Vec<StagedBitcoinTransfer>, OutboxError> {
         let mut out = Vec::new();
         for id in self.list_ids(wallet, chain, state)? {
-            if let Ok(entry) = self.load(wallet, chain, state, &id) {
-                out.push(entry);
+            match self.load(wallet, chain, state, &id) {
+                Ok(entry) => out.push(entry),
+                Err(err) => {
+                    if matches!(
+                        state,
+                        BitcoinOutboxState::Pending | BitcoinOutboxState::Sent
+                    ) {
+                        let entry_dir = self.entry_dir(wallet, chain, state, &id);
+                        if !entry_dir.exists() {
+                            continue;
+                        }
+                        return Err(OutboxError::CorruptEntry {
+                            state: state.dir_name(),
+                            id,
+                            path: entry_dir.join(STATUS_FILE),
+                            detail: err.to_string(),
+                        });
+                    }
+                }
             }
         }
         Ok(out)
@@ -366,11 +395,17 @@ impl BitcoinOutbox {
             }
         }
         for entry in self.list_entries(wallet, chain, BitcoinOutboxState::Sent)? {
-            if matches!(
-                entry.status,
-                BitcoinTxStatus::Confirmed | BitcoinTxStatus::Superseded
-            ) {
+            if entry.status == BitcoinTxStatus::Superseded {
                 continue;
+            }
+            if entry.status == BitcoinTxStatus::Confirmed {
+                let is_final = matches!(
+                    self.read_receipt(wallet, chain, &entry.id),
+                    Ok(Some(receipt)) if receipt.confirmations >= FINAL_CONFIRMATIONS
+                );
+                if is_final {
+                    continue;
+                }
             }
             if entry.status == BitcoinTxStatus::Unresolved
                 && exclude_unresolved_ids.contains(&entry.id)
@@ -420,6 +455,32 @@ impl BitcoinOutbox {
             .entry_dir(wallet, chain, BitcoinOutboxState::Sent, id)
             .join(RECEIPT_FILE);
         Self::write_atomic(&path, &serde_json::to_vec_pretty(receipt)?)
+    }
+
+    pub fn read_receipt(
+        &self,
+        wallet: &str,
+        chain: &str,
+        id: &str,
+    ) -> Result<Option<BitcoinReceipt>, OutboxError> {
+        let path = self
+            .entry_dir(wallet, chain, BitcoinOutboxState::Sent, id)
+            .join(RECEIPT_FILE);
+        if !path.exists() {
+            return Ok(None);
+        }
+        let bytes = fs::read(&path).map_err(|source| OutboxError::Io { path, source })?;
+        Ok(Some(serde_json::from_slice(&bytes)?))
+    }
+
+    pub fn remove_receipt(&self, wallet: &str, chain: &str, id: &str) -> Result<(), OutboxError> {
+        let path = self
+            .entry_dir(wallet, chain, BitcoinOutboxState::Sent, id)
+            .join(RECEIPT_FILE);
+        if path.exists() {
+            fs::remove_file(&path).map_err(|source| OutboxError::Io { path, source })?;
+        }
+        Ok(())
     }
 
     pub fn write_unresolved(

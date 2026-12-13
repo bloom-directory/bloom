@@ -536,7 +536,12 @@ impl WalletsHandler {
                 let entry = engine
                     .outbox()
                     .load(wallet, chain, st, id)
-                    .map_err(|e| HandlerError::not_found(e.to_string()))?;
+                    .map_err(|e| match e {
+                        bloom_bitcoin_tx::OutboxError::NotFound(_) => {
+                            HandlerError::not_found(e.to_string())
+                        }
+                        other => HandlerError::backend(other.to_string()),
+                    })?;
                 if entry.account_key_ref != family.key_ref {
                     return Err(HandlerError::not_found(id.clone()));
                 }
@@ -566,10 +571,16 @@ impl WalletsHandler {
                                 "Bitcoin engine unavailable for '{chain}'"
                             ))
                         })?;
-                        let entry = engine
-                            .outbox()
-                            .load(wallet, chain, st, id)
-                            .map_err(|_| HandlerError::not_found(id.clone()))?;
+                        let entry =
+                            engine
+                                .outbox()
+                                .load(wallet, chain, st, id)
+                                .map_err(|e| match e {
+                                    bloom_bitcoin_tx::OutboxError::NotFound(_) => {
+                                        HandlerError::not_found(id.clone())
+                                    }
+                                    other => HandlerError::backend(other.to_string()),
+                                })?;
                         if entry.account_key_ref != family.key_ref {
                             return Err(HandlerError::not_found(id.clone()));
                         }
@@ -644,7 +655,12 @@ impl WalletsHandler {
                 let entry = engine
                     .outbox()
                     .load(wallet, chain, st, id)
-                    .map_err(|_| HandlerError::not_found(id.clone()))?;
+                    .map_err(|e| match e {
+                        bloom_bitcoin_tx::OutboxError::NotFound(_) => {
+                            HandlerError::not_found(id.clone())
+                        }
+                        other => HandlerError::backend(other.to_string()),
+                    })?;
                 if entry.account_key_ref != family.key_ref {
                     return Err(HandlerError::not_found(id.clone()));
                 }
@@ -726,7 +742,12 @@ impl WalletsHandler {
                 let entry = engine
                     .outbox()
                     .load(wallet, chain, st, id)
-                    .map_err(|_| HandlerError::not_found(id.clone()))?;
+                    .map_err(|e| match e {
+                        bloom_bitcoin_tx::OutboxError::NotFound(_) => {
+                            HandlerError::not_found(id.clone())
+                        }
+                        other => HandlerError::backend(other.to_string()),
+                    })?;
                 if entry.account_key_ref != family.key_ref {
                     return Err(HandlerError::not_found(id.clone()));
                 }

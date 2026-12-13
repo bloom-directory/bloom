@@ -4,7 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use bloom_bitcoin::BitcoinClient;
 
-use crate::outbox::{BitcoinOutbox, BitcoinOutboxState};
+use crate::outbox::{BitcoinOutbox, BitcoinOutboxState, FINAL_CONFIRMATIONS};
 use crate::types::{BitcoinReceipt, BitcoinTxStatus, StagedBitcoinTransfer};
 
 /// Grace period after broadcast before a 404 from Esplora is treated as
@@ -108,12 +108,21 @@ impl BitcoinReconciler {
             else {
                 continue;
             };
-            if matches!(
-                entry.status,
-                BitcoinTxStatus::Confirmed | BitcoinTxStatus::Superseded
-            ) {
+            if entry.status == BitcoinTxStatus::Superseded {
                 continue;
             }
+            let was_confirmed = entry.status == BitcoinTxStatus::Confirmed;
+            let existing_receipt = if was_confirmed {
+                match self.outbox.read_receipt(wallet, chain, &entry.id) {
+                    Ok(Some(receipt)) if receipt.confirmations >= FINAL_CONFIRMATIONS => {
+                        continue;
+                    }
+                    Ok(other) => other,
+                    Err(_) => None,
+                }
+            } else {
+                None
+            };
             let Some(txid) = entry.txid.clone() else {
                 continue;
             };
@@ -135,6 +144,15 @@ impl BitcoinReconciler {
                         block_time: status.block_time,
                         confirmations,
                     };
+                    if was_confirmed {
+                        if existing_receipt.as_ref() != Some(&receipt) {
+                            self.outbox
+                                .write_receipt(wallet, chain, &entry.id, &receipt)
+                                .map_err(|e| e.to_string())?;
+                            updated += 1;
+                        }
+                        continue;
+                    }
                     self.outbox
                         .write_receipt(wallet, chain, &entry.id, &receipt)
                         .map_err(|e| e.to_string())?;
@@ -191,7 +209,20 @@ impl BitcoinReconciler {
                     updated += 1;
                 }
                 Ok(Some(_unconfirmed)) => {
-                    if was_unresolved {
+                    if was_confirmed {
+                        // Shallow confirmation was reorged back into the mempool:
+                        // remove receipt.json and demote to Sent so inputs stay locked.
+                        self.outbox
+                            .remove_receipt(wallet, chain, &entry.id)
+                            .map_err(|e| e.to_string())?;
+                        entry.status = BitcoinTxStatus::Sent;
+                        entry.error = None;
+                        self.outbox
+                            .save(BitcoinOutboxState::Sent, &entry, None)
+                            .map_err(|e| e.to_string())?;
+                        self.client.invalidate_address_cache(&entry.sender_address);
+                        updated += 1;
+                    } else if was_unresolved {
                         // Transaction reappeared in the mempool: restore Sent
                         // status and remove unresolved.md.
                         entry.status = BitcoinTxStatus::Sent;
@@ -206,6 +237,14 @@ impl BitcoinReconciler {
                     }
                 }
                 Ok(None) => {
+                    if was_confirmed {
+                        // Shallow confirmation disappeared (reorg + eviction):
+                        // remove receipt.json before attempting rebroadcast/unresolved.
+                        self.outbox
+                            .remove_receipt(wallet, chain, &entry.id)
+                            .map_err(|e| e.to_string())?;
+                        self.client.invalidate_address_cache(&entry.sender_address);
+                    }
                     // Always attempt idempotent rebroadcast of persisted signed
                     // bytes on 404 (both Sent and Unresolved, regardless of age
                     // or error flag) so crashes or outages self-heal.
@@ -238,6 +277,13 @@ impl BitcoinReconciler {
                         );
                         self.mark_unresolved(wallet, chain, &mut entry, &msg)?;
                         newly_unresolved_txids.insert(txid);
+                        updated += 1;
+                    } else if was_confirmed {
+                        entry.status = BitcoinTxStatus::Sent;
+                        entry.error = None;
+                        self.outbox
+                            .save(BitcoinOutboxState::Sent, &entry, None)
+                            .map_err(|e| e.to_string())?;
                         updated += 1;
                     }
                 }

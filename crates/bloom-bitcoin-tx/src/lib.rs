@@ -10,7 +10,7 @@ pub mod tx;
 pub mod types;
 
 pub use engine::{BitcoinAccountPin, BitcoinTransferEngine, render_plan_md};
-pub use outbox::{BitcoinOutbox, BitcoinOutboxState, OutboxError};
+pub use outbox::{BitcoinOutbox, BitcoinOutboxState, FINAL_CONFIRMATIONS, OutboxError};
 pub use reconcile::BitcoinReconciler;
 pub use signing::{
     BITCOIN_CONFIRM_ACTION_CLASS, BitcoinApprovalStatus, BitcoinSignOutcome, BitcoinSigningBackend,
