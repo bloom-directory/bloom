@@ -5415,6 +5415,102 @@ mod tests {
         );
         server.abort();
     }
+    #[tokio::test]
+    async fn a_human_verdict_lifts_the_unresolved_shop_block() {
+        for (verdict, expected_prior_state) in [
+            (HumanVerdict::NotCharged, "resolved"),
+            (HumanVerdict::Confirmed, "paid"),
+        ] {
+            let (service, browser, origin, server) =
+                shopping_service("<html><div>Total USD 10.00</div><button>Pay now</button></html>")
+                    .await;
+            let prior = "a".repeat(64);
+            service
+                .store
+                .insert(
+                    &Status {
+                        operation_id: prior.clone(),
+                        state: "uncertain".into(),
+                        ceremony_url: None,
+                        filled_fields: vec![],
+                        unfilled_fields: vec![],
+                        outcome: None,
+                        paused: false,
+                        reason: None,
+                        view_url: None,
+                        shop_text: None,
+                    },
+                    "card",
+                    "Fixture prior",
+                )
+                .unwrap();
+            service
+                .store
+                .record_order(&prior, Some(&origin), Some((1000, "USD")), None)
+                .unwrap();
+            assert_eq!(
+                service.store.unresolved(&origin).unwrap().as_deref(),
+                Some(prior.as_str())
+            );
+            let resolve_op = "b".repeat(64);
+            service
+                .store
+                .insert(
+                    &Status {
+                        operation_id: resolve_op.clone(),
+                        state: "human_control".into(),
+                        ceremony_url: None,
+                        filled_fields: vec![],
+                        unfilled_fields: vec![],
+                        outcome: None,
+                        paused: false,
+                        reason: None,
+                        view_url: None,
+                        shop_text: None,
+                    },
+                    "take_over",
+                    "Resolve prior",
+                )
+                .unwrap();
+            *service.resolving.lock() = Some((resolve_op.clone(), prior.clone()));
+            let tab = browser.handoff().await.unwrap();
+            let token = "verdict-token".to_owned();
+            *service.private.lock().await = Some(PrivateCheckout {
+                operation_id: resolve_op.clone(),
+                mode: Mode::TakeOver,
+                view_target: tab.target.clone(),
+                view_session: tab.session.clone(),
+                seen_pages: std::collections::HashSet::from([tab.target.clone()]),
+                tab,
+                discovery: None,
+                recipient: None,
+                capability: token.clone(),
+                session: Some(token.clone()),
+                approved: true,
+                manual_submission: false,
+                submitted: false,
+                stay_signed_in: false,
+            });
+            service
+                .private_action(
+                    &token,
+                    ViewAction::Finish {
+                        stay_signed_in: false,
+                        verdict: Some(verdict),
+                        order_id: None,
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                service.store.get(&prior).unwrap().state,
+                expected_prior_state
+            );
+            assert_eq!(service.store.get(&resolve_op).unwrap().state, "resolved");
+            assert_eq!(service.store.unresolved(&origin).unwrap(), None);
+            server.abort();
+        }
+    }
     #[test]
     fn interrupted_fill_is_not_retried_after_restart() {
         let root = tempfile::tempdir().unwrap();
