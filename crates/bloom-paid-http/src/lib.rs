@@ -128,6 +128,18 @@ struct TomlBody {
     inline: Option<String>,
 }
 
+fn parse_max_amount_usd(raw: &str) -> Result<f64, String> {
+    let val: f64 = raw.parse().map_err(|_| {
+        format!("invalid max_amount_usd '{raw}': write a bare non-negative number like 0.05")
+    })?;
+    if !val.is_finite() || val < 0.0 {
+        return Err(format!(
+            "invalid max_amount_usd '{raw}': write a bare non-negative number like 0.05"
+        ));
+    }
+    Ok(val)
+}
+
 pub fn parse_request(input: &str) -> Result<ParsedRequest, String> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
@@ -137,6 +149,10 @@ pub fn parse_request(input: &str) -> Result<ParsedRequest, String> {
         && trimmed.contains('=')
         && let Ok(t) = toml::from_str::<TomlRequest>(trimmed)
     {
+        let max_amount_usd = match t.max_amount_usd.as_deref() {
+            Some(v) => Some(parse_max_amount_usd(v)?),
+            None => None,
+        };
         return Ok(ParsedRequest {
             method: t
                 .method
@@ -144,7 +160,7 @@ pub fn parse_request(input: &str) -> Result<ParsedRequest, String> {
                 .to_ascii_uppercase(),
             url: Url::parse(&t.url).map_err(|e| format!("url: {e}"))?,
             wallet: t.wallet,
-            max_amount_usd: t.max_amount_usd.as_deref().and_then(|v| v.parse().ok()),
+            max_amount_usd,
             headers: t.headers,
             body: t.body.and_then(|b| b.inline),
         });
@@ -162,9 +178,10 @@ pub fn parse_request(input: &str) -> Result<ParsedRequest, String> {
     for attr in parts {
         if let Some(v) = attr.strip_prefix("wallet=") {
             wallet = Some(v.trim_matches('"').to_string());
-        }
-        if let Some(v) = attr.strip_prefix("max_amount_usd=") {
-            max_amount_usd = v.trim_matches('"').parse().ok();
+        } else if let Some(v) = attr.strip_prefix("max_amount_usd=") {
+            max_amount_usd = Some(parse_max_amount_usd(v.trim_matches('"'))?);
+        } else {
+            return Err(format!("unknown request attribute: {attr}"));
         }
     }
     let mut headers = BTreeMap::new();

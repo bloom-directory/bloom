@@ -13700,9 +13700,9 @@ value = "0""#,
     #[tokio::test]
     async fn slow_holdings_keep_completed_rows_and_name_the_rest() {
         let f = make_handler();
-        // 800 ms per read: native at 0.8 s, four tokens at 1.6 s, the rest past 2 s.
+        // 2 s per read: native at 2 s, four tokens at 4 s, the rest past 5 s.
         let (url, _) =
-            spawn_holdings_node(1, 1, |_| Some(1), std::time::Duration::from_millis(800)).await;
+            spawn_holdings_node(1, 1, |_| Some(1), std::time::Duration::from_secs(2)).await;
         f.handler.chains.add(holdings_chain("ethereum", 1, url));
         let tokens = accounts::holdings_tokens(1);
         assert!(tokens.len() > 4, "{} tokens", tokens.len());
