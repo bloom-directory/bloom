@@ -62,6 +62,9 @@ pub enum BitcoinApprovalStatus {
         ceremony_expires_at_ms: Option<u64>,
     },
     Active,
+    /// Approval was consumed by a signing request; Broker may already hold the
+    /// completed signing result under the current `signing_operation_id`.
+    Exhausted,
     Cancelled,
     Terminal,
 }
@@ -76,6 +79,17 @@ pub trait BitcoinSigningBackend: Send + Sync {
         &'a self,
         approval_id: Digest32,
     ) -> Pin<Box<dyn Future<Output = Result<BitcoinApprovalStatus, String>> + Send + 'a>>;
+
+    /// Recover a completed signing result for a previous `signing_operation_id`
+    /// when approval is already `Exhausted` or Broker reports an operation ID
+    /// conflict after a lost response.
+    fn recover_signed_transfer<'a>(
+        &'a self,
+        _operation_id: OperationId,
+        _expected_inputs: usize,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<Vec<[u8; 65]>>, String>> + Send + 'a>> {
+        Box::pin(async { Ok(None) })
+    }
 
     /// Best-effort cancellation of an open owner approval ceremony when a
     /// pending transfer is discarded.
@@ -101,6 +115,26 @@ pub fn bitcoin_approval_operation_id(
     let attempt_bytes = approval_attempt.to_le_bytes();
     Ok(deterministic_op_id(
         BITCOIN_APPROVAL_OPERATION_DOMAIN,
+        entry_id.as_bytes(),
+        &evidence_bytes,
+        &attempt_bytes,
+    ))
+}
+
+pub fn bitcoin_signing_operation_id(
+    entry_id: &str,
+    unsigned_tx_hex: &str,
+    prev_txs_hex: &[String],
+    approval_attempt: u32,
+) -> Result<OperationId, String> {
+    let evidence = BitcoinTransferEvidence {
+        unsigned_tx_hex,
+        prev_txs_hex,
+    };
+    let evidence_bytes = serde_json::to_vec(&evidence).map_err(|e| e.to_string())?;
+    let attempt_bytes = approval_attempt.to_le_bytes();
+    Ok(deterministic_op_id(
+        BITCOIN_SIGNING_OPERATION_DOMAIN,
         entry_id.as_bytes(),
         &evidence_bytes,
         &attempt_bytes,
@@ -306,15 +340,48 @@ impl BitcoinTransferSigner {
                     })
                 }
                 ApprovalLifecycleState::Active => Ok(BitcoinApprovalStatus::Active),
+                ApprovalLifecycleState::Exhausted => Ok(BitcoinApprovalStatus::Exhausted),
                 ApprovalLifecycleState::Cancelled => Ok(BitcoinApprovalStatus::Cancelled),
                 ApprovalLifecycleState::Orphaned
-                | ApprovalLifecycleState::Exhausted
                 | ApprovalLifecycleState::Expired
                 | ApprovalLifecycleState::Revoked
                 | ApprovalLifecycleState::Failed => Ok(BitcoinApprovalStatus::Terminal),
             },
             Err(err) => Err(format!("Broker approval_status failed: {err}")),
         }
+    }
+
+    pub async fn recover_signed_transfer(
+        &self,
+        operation_id: OperationId,
+        expected_inputs: usize,
+    ) -> Result<Option<Vec<[u8; 65]>>, String> {
+        let status = match self.broker.operation_status(operation_id.clone()).await {
+            Ok(status) => status,
+            Err(_) => return Ok(None),
+        };
+        if status.operation_id != operation_id {
+            return Ok(None);
+        }
+        let Some(signed) = status.result else {
+            return Ok(None);
+        };
+        if signed.signatures.len() != expected_inputs {
+            return Err(format!(
+                "Signer returned {} signatures for {} inputs",
+                signed.signatures.len(),
+                expected_inputs
+            ));
+        }
+        let mut sigs = Vec::with_capacity(signed.signatures.len());
+        for (i, sig) in signed.signatures.iter().enumerate() {
+            let raw = sig.bytes.decode();
+            let arr: [u8; 65] = raw
+                .try_into()
+                .map_err(|_| format!("input {i} signature is not 65 bytes"))?;
+            sigs.push(arr);
+        }
+        Ok(Some(sigs))
     }
 
     pub async fn cancel_ceremony(&self, operation_id: OperationId) -> Result<(), String> {
@@ -339,6 +406,18 @@ impl BitcoinSigningBackend for BitcoinTransferSigner {
         approval_id: Digest32,
     ) -> Pin<Box<dyn Future<Output = Result<BitcoinApprovalStatus, String>> + Send + 'a>> {
         Box::pin(BitcoinTransferSigner::approval_status(self, approval_id))
+    }
+
+    fn recover_signed_transfer<'a>(
+        &'a self,
+        operation_id: OperationId,
+        expected_inputs: usize,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<Vec<[u8; 65]>>, String>> + Send + 'a>> {
+        Box::pin(BitcoinTransferSigner::recover_signed_transfer(
+            self,
+            operation_id,
+            expected_inputs,
+        ))
     }
 
     fn cancel_ceremony<'a>(

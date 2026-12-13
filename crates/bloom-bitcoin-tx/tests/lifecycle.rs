@@ -1298,3 +1298,187 @@ async fn superseded_parent_cascades_superseded_to_descendant() {
         BitcoinTxStatus::Superseded
     );
 }
+
+#[tokio::test]
+async fn confirm_exhausted_approval_recovers_signed_result_without_re_requesting() {
+    let signing_key = SigningKey::from_slice(&[0x43u8; 32]).unwrap();
+    let compressed_pubkey: [u8; 33] = signing_key
+        .verifying_key()
+        .to_sec1_point(true)
+        .as_bytes()
+        .try_into()
+        .unwrap();
+    let sender_addr = derive_p2wpkh_address(&compressed_pubkey).unwrap();
+    let sender_pk = CompressedPublicKey::from_slice(&compressed_pubkey).unwrap();
+    let sender_script = ScriptBuf::new_p2wpkh(&sender_pk.wpubkey_hash());
+    let prev_tx = Transaction {
+        version: Version::TWO,
+        lock_time: LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: OutPoint::null(),
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::MAX,
+            witness: Witness::new(),
+        }],
+        output: vec![TxOut {
+            value: Amount::from_sat(100_000),
+            script_pubkey: sender_script,
+        }],
+    };
+    let prev_txid = prev_tx.compute_txid().to_string();
+
+    let state = Arc::new(RwLock::new(MockEsploraState::default()));
+    {
+        let mut g = state.write();
+        g.raw_txs.insert(prev_txid.clone(), serialize_hex(&prev_tx));
+        g.utxos_json = serde_json::json!([{
+            "txid": prev_txid,
+            "vout": 0,
+            "status": {"confirmed": true, "block_height": 890_000},
+            "value": 100_000
+        }])
+        .to_string();
+    }
+    let url = spawn_esplora(state.clone()).await;
+    let client = Arc::new(
+        BitcoinClient::new(BitcoinSpec {
+            name: "bitcoin".into(),
+            endpoints: vec![EndpointSpec {
+                url,
+                weight: 100,
+                cu_per_sec: None,
+                max_rps: None,
+                http_only: true,
+            }],
+            expected_genesis_hex: Some(BITCOIN_MAINNET_GENESIS_HASH.into()),
+        })
+        .unwrap(),
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let outbox = BitcoinOutbox::new(tmp.path().join("btc-outbox")).unwrap();
+
+    struct ExhaustedRecoverBackend {
+        approval_id: Digest32,
+        recovered: parking_lot::Mutex<Vec<[u8; 65]>>,
+        sign_calls: std::sync::atomic::AtomicUsize,
+    }
+    impl bloom_bitcoin_tx::BitcoinSigningBackend for ExhaustedRecoverBackend {
+        fn sign_transfer<'a>(
+            &'a self,
+            request: bloom_bitcoin_tx::SignBitcoinTransferRequest<'a>,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<bloom_bitcoin_tx::BitcoinSignOutcome, String>,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            self.sign_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move {
+                Ok(bloom_bitcoin_tx::BitcoinSignOutcome::ApprovalRequired {
+                    approval_id: self.approval_id.clone(),
+                    ceremony_url: "http://127.0.0.1:28735/ceremony/first".into(),
+                    ceremony_expires_at_ms: request.expires_at_ms,
+                })
+            })
+        }
+        fn approval_status<'a>(
+            &'a self,
+            _approval_id: Digest32,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<bloom_bitcoin_tx::BitcoinApprovalStatus, String>,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async { Ok(bloom_bitcoin_tx::BitcoinApprovalStatus::Exhausted) })
+        }
+        fn recover_signed_transfer<'a>(
+            &'a self,
+            _operation_id: bloom_broker_api::OperationId,
+            expected_inputs: usize,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<Option<Vec<[u8; 65]>>, String>> + Send + 'a,
+            >,
+        > {
+            let sigs = self.recovered.lock().clone();
+            assert_eq!(expected_inputs, sigs.len());
+            Box::pin(async move { Ok(Some(sigs)) })
+        }
+    }
+
+    let backend = Arc::new(ExhaustedRecoverBackend {
+        approval_id: Digest32::from_bytes([0x55; 32]),
+        recovered: parking_lot::Mutex::new(Vec::new()),
+        sign_calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let engine = BitcoinTransferEngine::with_backend(client, outbox.clone(), Some(backend.clone()));
+    let pin = BitcoinAccountPin {
+        wallet: "main".into(),
+        chain: "bitcoin".into(),
+        compressed_pubkey,
+        key_ref: dummy_key_ref(),
+    };
+    let (staged, _) = engine
+        .stage(
+            &pin,
+            &BitcoinTransferIntent {
+                to: sender_addr,
+                amount: "20000 sats".into(),
+                fee_rate: Some("10".into()),
+                replaces_unresolved_id: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Compute the exact signature that Broker would have stored before the
+    // response was lost.
+    let preimage: [u8; 32] = hex::decode(&staged.preimage_sha256s_hex[0])
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let sighash: [u8; 32] = {
+        use sha2::Digest as _;
+        sha2::Sha256::digest(preimage).into()
+    };
+    let (sig, rec) = signing_key.sign_prehash_recoverable(&sighash);
+    let mut raw_sig = [0u8; 65];
+    raw_sig[..64].copy_from_slice(&sig.to_bytes());
+    raw_sig[64] = rec.to_byte();
+    *backend.recovered.lock() = vec![raw_sig];
+
+    // First confirm records approval_id via ApprovalRequired.
+    let first = engine.confirm("main", "bitcoin", &staged.id).await.unwrap();
+    assert!(matches!(
+        first,
+        bloom_bitcoin_tx::BitcoinSignOutcome::ApprovalRequired { .. }
+    ));
+    assert_eq!(
+        backend.sign_calls.load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+
+    // Second confirm sees Exhausted, recovers signatures via operation_status,
+    // broadcasts, and never calls sign_transfer again or bumps approval_attempt.
+    let second = engine.confirm("main", "bitcoin", &staged.id).await.unwrap();
+    assert!(matches!(
+        second,
+        bloom_bitcoin_tx::BitcoinSignOutcome::Signed { .. }
+    ));
+    assert_eq!(
+        backend.sign_calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "Exhausted recovery must not call sign_transfer or open a second ceremony"
+    );
+    let sent = outbox
+        .load("main", "bitcoin", BitcoinOutboxState::Sent, &staged.id)
+        .unwrap();
+    assert_eq!(sent.approval_attempt, 0);
+    assert_eq!(state.read().broadcasts.len(), 1);
+}

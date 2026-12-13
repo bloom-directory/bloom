@@ -10,7 +10,7 @@ use sha2::{Digest as _, Sha256};
 use crate::outbox::{BitcoinOutbox, BitcoinOutboxState, validate_entry_id};
 use crate::signing::{
     BitcoinApprovalStatus, BitcoinSignOutcome, BitcoinSigningBackend, BitcoinTransferSigner,
-    SignBitcoinTransferRequest,
+    SignBitcoinTransferRequest, bitcoin_signing_operation_id,
 };
 use crate::tx::{
     UtxoSpendability, assemble_signed_p2wpkh_tx, classify_utxo, derive_p2wpkh_address, format_btc,
@@ -469,6 +469,7 @@ impl BitcoinTransferEngine {
 
         // Ask Broker for the live approval status instead of guessing from
         // local timestamps or Broker error text.
+        let mut recovered_signatures: Option<Vec<[u8; 65]>> = None;
         if let Some(ref existing_id) = staged.approval_id {
             match signer.approval_status(existing_id.clone()).await? {
                 BitcoinApprovalStatus::Pending {
@@ -489,6 +490,31 @@ impl BitcoinTransferEngine {
                 }
                 BitcoinApprovalStatus::Active => {
                     // Owner approved; proceed to sign with existing approval_id.
+                }
+                BitcoinApprovalStatus::Exhausted => {
+                    // Broker already consumed this approval. Recover the earlier
+                    // signing result before asking for a second ceremony.
+                    let signing_op_id = bitcoin_signing_operation_id(
+                        &staged.id,
+                        &staged.unsigned_tx_hex,
+                        &staged.prev_txs_hex,
+                        staged.approval_attempt,
+                    )?;
+                    if let Some(signatures) = signer
+                        .recover_signed_transfer(signing_op_id, preimage_sha256s.len())
+                        .await?
+                    {
+                        recovered_signatures = Some(signatures);
+                    } else {
+                        staged.approval_id = None;
+                        staged.approval_ceremony_url = None;
+                        staged.approval_issued_at_ms = None;
+                        staged.approval_expires_at_ms = None;
+                        staged.approval_attempt = staged.approval_attempt.saturating_add(1);
+                        self.outbox
+                            .save(BitcoinOutboxState::Pending, &staged, None)
+                            .map_err(|e| e.to_string())?;
+                    }
                 }
                 BitcoinApprovalStatus::Cancelled => {
                     let msg = "owner declined the approval; transfer cancelled".to_owned();
@@ -551,42 +577,62 @@ impl BitcoinTransferEngine {
                 }
             };
 
-        let outcome = match signer
-            .sign_transfer(SignBitcoinTransferRequest {
-                entry_id: &staged.id,
-                wallet_id: wallet,
-                account_key_ref: staged.account_key_ref.clone(),
-                unsigned_tx_hex: &staged.unsigned_tx_hex,
-                prev_txs_hex: &staged.prev_txs_hex,
-                preimage_sha256s: &preimage_sha256s,
-                destination: &staged.to,
-                amount_sats: staged.amount_sats,
-                fee_sats: staged.fee_sats,
-                genesis_hash: &staged.genesis_hash,
-                approval_id: staged.approval_id.clone(),
-                approval_attempt: staged.approval_attempt,
-                issued_at_ms,
-                expires_at_ms,
-                canonical_plan_facts_digest: plan_digest,
-            })
-            .await
-        {
-            Ok(outcome) => outcome,
-            Err(err) => {
-                if err.contains("OPERATION_ID_CONFLICT") {
-                    staged.approval_id = None;
-                    staged.approval_ceremony_url = None;
-                    staged.approval_issued_at_ms = None;
-                    staged.approval_expires_at_ms = None;
-                    staged.approval_attempt = staged.approval_attempt.saturating_add(1);
-                    let _ = self.outbox.save(BitcoinOutboxState::Pending, &staged, None);
-                } else if staged.approval_id.is_none() && is_definite_prepare_refusal(&err) {
-                    staged.approval_issued_at_ms = None;
-                    staged.approval_expires_at_ms = None;
-                    staged.approval_attempt = staged.approval_attempt.saturating_add(1);
-                    let _ = self.outbox.save(BitcoinOutboxState::Pending, &staged, None);
+        let outcome = if let Some(signatures) = recovered_signatures {
+            BitcoinSignOutcome::Signed { signatures }
+        } else {
+            match signer
+                .sign_transfer(SignBitcoinTransferRequest {
+                    entry_id: &staged.id,
+                    wallet_id: wallet,
+                    account_key_ref: staged.account_key_ref.clone(),
+                    unsigned_tx_hex: &staged.unsigned_tx_hex,
+                    prev_txs_hex: &staged.prev_txs_hex,
+                    preimage_sha256s: &preimage_sha256s,
+                    destination: &staged.to,
+                    amount_sats: staged.amount_sats,
+                    fee_sats: staged.fee_sats,
+                    genesis_hash: &staged.genesis_hash,
+                    approval_id: staged.approval_id.clone(),
+                    approval_attempt: staged.approval_attempt,
+                    issued_at_ms,
+                    expires_at_ms,
+                    canonical_plan_facts_digest: plan_digest,
+                })
+                .await
+            {
+                Ok(outcome) => outcome,
+                Err(err) => {
+                    if err.contains("OPERATION_ID_CONFLICT") {
+                        let signing_op_id = bitcoin_signing_operation_id(
+                            &staged.id,
+                            &staged.unsigned_tx_hex,
+                            &staged.prev_txs_hex,
+                            staged.approval_attempt,
+                        )?;
+                        if let Ok(Some(signatures)) = signer
+                            .recover_signed_transfer(signing_op_id, preimage_sha256s.len())
+                            .await
+                        {
+                            BitcoinSignOutcome::Signed { signatures }
+                        } else {
+                            staged.approval_id = None;
+                            staged.approval_ceremony_url = None;
+                            staged.approval_issued_at_ms = None;
+                            staged.approval_expires_at_ms = None;
+                            staged.approval_attempt = staged.approval_attempt.saturating_add(1);
+                            let _ = self.outbox.save(BitcoinOutboxState::Pending, &staged, None);
+                            return Err(err);
+                        }
+                    } else {
+                        if staged.approval_id.is_none() && is_definite_prepare_refusal(&err) {
+                            staged.approval_issued_at_ms = None;
+                            staged.approval_expires_at_ms = None;
+                            staged.approval_attempt = staged.approval_attempt.saturating_add(1);
+                            let _ = self.outbox.save(BitcoinOutboxState::Pending, &staged, None);
+                        }
+                        return Err(err);
+                    }
                 }
-                return Err(err);
             }
         };
 
