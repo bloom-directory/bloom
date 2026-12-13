@@ -31,7 +31,7 @@ impl SolanaReconciler {
         Self {
             outbox,
             chains,
-            interval: Duration::from_secs(15),
+            interval: Duration::from_secs(2),
             audit,
         }
     }
