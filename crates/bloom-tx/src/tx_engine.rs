@@ -6085,10 +6085,6 @@ fn parse_approve_amount(s: &str) -> Result<U256, String> {
 /// each field, so a long one never hides the recipient or amounts after it.
 /// Each value is capped at 80 characters, and one holding control
 /// characters is quoted, so none can add lines to plan.md.
-fn call_argument(arg: &serde_json::Value) -> String {
-    call_argument_for_type(arg, None)
-}
-
 fn call_argument_for_type(
     arg: &serde_json::Value,
     ty: Option<&alloy::dyn_abi::DynSolType>,
@@ -9378,7 +9374,10 @@ mod tests {
     #[test]
     fn a_call_struct_shows_every_field() {
         let long = format!("0x{}", "ab".repeat(64));
-        let shown = call_argument(&serde_json::json!([long, 500, ["0xrecipient", "1000000"]]));
+        let shown = call_argument_for_type(
+            &serde_json::json!([long, 500, ["0xrecipient", "1000000"]]),
+            None,
+        );
         assert!(
             shown.ends_with("…, 500, [0xrecipient, 1000000]]"),
             "{shown}"

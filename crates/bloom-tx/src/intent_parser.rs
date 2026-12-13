@@ -365,14 +365,16 @@ pub fn parse(input: &str) -> Result<RawIntent, ParseError> {
                     && !s[end..].trim().is_empty()
                 {
                     let rest = &s[end..];
-                    let prefix_offset = input.len() - input.trim_start().len();
-                    let trailing_start =
-                        prefix_offset + end + (rest.len() - rest.trim_start().len());
-                    let line = 1 + input[..trailing_start]
-                        .bytes()
-                        .filter(|&b| b == b'\n')
-                        .count();
-                    return Err(bad_line_err(line));
+                    let leading_ws = rest.len() - rest.trim_start().len();
+                    if rest[..leading_ws].contains('\n') {
+                        let prefix_offset = input.len() - input.trim_start().len();
+                        let trailing_start = prefix_offset + end + leading_ws;
+                        let line = 1 + input[..trailing_start]
+                            .bytes()
+                            .filter(|&b| b == b'\n')
+                            .count();
+                        return Err(bad_line_err(line));
+                    }
                 }
                 return Err(json_err.into());
             }
