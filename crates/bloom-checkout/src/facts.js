@@ -318,11 +318,10 @@
     installments = Number(match[1]);
   } else if (selectedCounts.size === 1) {
     installments = [...selectedCounts][0];
-  } else if (/installments?|cuotas|parcelas/i.test(text) && !shopifyCard) return {refusal:'installment_choice'};
+  } else if (/installments?|cuotas|parcelas|delbetalning|avbetalning|afbetaling|termijnen|raty|ratach|할부|ผ่อนชำระ/i.test(text) || /分割|\d+\s*回払い|分期/.test(text) && !shopifyCard) return {refusal:'installment_choice'};
   // The words a checkout uses to say it recurs, in the languages the rest of
-  // this reader already covers. A German page saying "Abonnement" is as plain
-  // as an English one saying "subscription".
-  const recurringWords = /\b(subscriptions?|recurring|auto(?:matic(?:ally)?)?[\s-]*renew(?:s|al|ing)?|renews|monthly|annually|yearly|weekly|quarterly|fortnightly|biweekly|memberships?|billed\s+(?:every|quarterly|annually|yearly|monthly|weekly)|(?:every|alle|tous\s+les|cada)\s+\d+\s+(?:days?|weeks?|months?|years?|tage?|wochen?|monate?|jahre?|jours?|semaines?|mois|ans?|d[ií]as?|semanas?|mes(?:es)?|a[ñn]os?)|per\s+quarter|suscripci[oó]n|abonnements?|abonament|abbonamento|assinatura|mensual(?:idad)?|mensuel(?:le)?|mensile|monatlich|j[äa]hrlich|anual|annuel(?:le)?|annuale)\b/iu.test(text) || /verl[äa]ngert sich automatisch/iu.test(text) || /\/\s*\d+\s*(?:days?|weeks?|months?|years?|mo|yr)(?![\p{L}\p{N}])/iu.test(text);
+  // this reader already covers plus common languages reached via quoted labels.
+  const recurringWords = /\b(subscriptions?|recurring|auto(?:matic(?:ally)?)?[\s-]*renew(?:s|al|ing)?|renews|monthly|annually|yearly|weekly|quarterly|fortnightly|biweekly|memberships?|billed\s+(?:every|quarterly|annually|yearly|monthly|weekly)|(?:every|alle|tous\s+les|cada)\s+\d+\s+(?:days?|weeks?|months?|years?|tage?|wochen?|monate?|jahre?|jours?|semaines?|mois|ans?|d[ií]as?|semanas?|mes(?:es)?|a[ñn]os?)|per\s+quarter|suscripci[oó]n|abonnements?|abonament|abbonamento|assinatura|mensual(?:idad)?|mensuel(?:le)?|mensile|monatlich|j[äa]hrlich|anual|annuel(?:le)?|annuale|prenumeration(?:er)?|m[åa]nad(?:svis)?|m[åa]nedlig|[åa]rlig(?:en)?|f[öo]rnyas|fornyes|maandelijks|jaarlijks|verlengt|subskrypcj[aęi]|odnawia|miesi[ęe]czn\w*|roczn\w*)\b/iu.test(text) || /verl[äa]ngert sich automatisch/iu.test(text) || /\/\s*(?:\d+\s*)?(?:days?|weeks?|months?|years?|mo|yr|m[åa]n(?:ad)?|[åa]r)(?![\p{L}\p{N}])/iu.test(text) || /月額|年額|定期(?:購入|便|課金)?|自動更新|サブスク|毎月|毎週|毎年|订阅|訂閱|自动续费|自動續費|구독|정기|매월|매년|자동\s*갱신|รายเดือน|รายปี|ต่ออายุอัตโนมัติ/.test(text);
   // A trial price hides what a subscription really costs. Read the ongoing
   // price the page prints as "<amount> per <period>", and the day it starts
   // when the page writes a date no reader could take two ways. Anything less
