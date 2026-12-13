@@ -549,7 +549,7 @@ impl Browser {
     /// traveler values were filled: a merchant may store and redisplay them.
     pub(crate) async fn return_control_signed_in(&self) -> Result<()> {
         if self.has_private_traveler_data() {
-            bail!("Saved traveler details were used here; this session cannot be kept");
+            bail!("Private card or saved details were used here; this session cannot be kept");
         }
         self.reset_shopping(true).await.inspect_err(|_| {
             self.unusable.store(true, Ordering::SeqCst);

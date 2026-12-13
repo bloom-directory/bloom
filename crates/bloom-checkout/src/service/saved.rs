@@ -249,11 +249,26 @@ impl CheckoutService {
                 }
             }
             if tokio::time::Instant::now() >= deadline {
-                let _ = self
-                    .intake(json!({"method":"cancel","operation_id":operation}))
-                    .await;
+                let cancelled = matches!(
+                    self.intake(json!({"method":"cancel","operation_id":operation}))
+                        .await,
+                    Ok(IntakeResponse::Result {
+                        status: CardOperationStatus {
+                            state: CardOperationState::Cancelled,
+                            ..
+                        },
+                        ..
+                    })
+                );
                 let _gate = self.action_gate.lock().await;
-                self.set_state(&operation, "disclosure_unknown");
+                self.set_state(
+                    &operation,
+                    if cancelled {
+                        "failed_before_release"
+                    } else {
+                        "disclosure_unknown"
+                    },
+                );
                 self.saved_done();
                 return;
             }
