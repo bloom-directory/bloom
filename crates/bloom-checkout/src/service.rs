@@ -1050,12 +1050,27 @@ impl CheckoutService {
                 }
             }
             if tokio::time::Instant::now() >= deadline {
-                // Broker never reported a final state. Cancel there and leave
-                // the result for the person to check, as saved details do.
-                let _ = self
-                    .intake(json!({"method":"cancel","operation_id":operation_id}))
-                    .await;
-                self.set_state(&operation_id, "disclosure_unknown");
+                // Broker never reported a final state. Cancel there; only when
+                // Broker confirms cancellation do we know no card was released.
+                let cancelled = matches!(
+                    self.intake(json!({"method":"cancel","operation_id":operation_id}))
+                        .await,
+                    Ok(IntakeResponse::Result {
+                        status: CardOperationStatus {
+                            state: CardOperationState::Cancelled,
+                            ..
+                        },
+                        ..
+                    })
+                );
+                self.set_state(
+                    &operation_id,
+                    if cancelled {
+                        "failed_before_release"
+                    } else {
+                        "disclosure_unknown"
+                    },
+                );
                 if self.return_unreleased().await.is_ok() {
                     *private = None;
                 } else {
@@ -1166,15 +1181,19 @@ impl CheckoutService {
         {
             status.state = if error.downcast_ref::<BeforeFill>().is_some() {
                 "failed_before_release"
-            } else if status.filled_fields.is_empty() {
-                "disclosure_unknown"
             } else {
-                "partially_filled"
+                self.browser.remember_private_traveler_use();
+                if status.filled_fields.is_empty() {
+                    "disclosure_unknown"
+                } else {
+                    "partially_filled"
+                }
             }
             .into();
             self.store.update(&status)?;
             return Ok(());
         }
+        self.browser.remember_private_traveler_use();
         drop(card);
         drop(plaintext);
         status.state = "filled".into();
@@ -2220,7 +2239,9 @@ impl CheckoutService {
                 let checkout = private.as_mut().context("No active private checkout")?;
                 authorize_view(checkout, token)?;
                 if stay_signed_in && self.browser.has_private_traveler_data() {
-                    bail!("Saved traveler details were used here; this session cannot be kept");
+                    bail!(
+                        "Private card or saved details were used here; this session cannot be kept"
+                    );
                 }
                 checkout.stay_signed_in = stay_signed_in;
             }
@@ -2232,9 +2253,11 @@ impl CheckoutService {
                     (checkout.operation_id.clone(), checkout.mode)
                 };
                 // Refuse before any change: the view hides this choice, but a
-                // direct request must not keep pages that held traveler values.
+                // direct request must not keep pages that held card or saved values.
                 if stay_signed_in && self.browser.has_private_traveler_data() {
-                    bail!("Saved traveler details were used here; this session cannot be kept");
+                    bail!(
+                        "Private card or saved details were used here; this session cannot be kept"
+                    );
                 }
                 self.finish(&operation_id, mode, stay_signed_in).await?;
             }

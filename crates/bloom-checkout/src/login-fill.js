@@ -21,7 +21,7 @@
   };
   if (action === 'has_password') return visible(binding.password) && binding.password.type === 'password';
   if (action === 'username') {
-    if (!binding.user) return 'typed';
+    if (!binding.user) return 'skipped';
     if (!visible(binding.user) || binding.user.type === 'password') throw Error('username box changed');
     return type(binding.user);
   }
