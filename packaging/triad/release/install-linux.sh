@@ -75,11 +75,12 @@ write_linux_checkout_environment() {
     xvfb="$(command -v Xvfb || true)"
     if [[ "$xvfb" == /* && -x "$xvfb" ]]; then
       display_args="--xvfb $xvfb"
-    elif [[ -n "$chromium" ]]; then
+    fi
+    if [[ -n "$chromium" ]]; then
       if [[ -r /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]] &&
         [[ "$(</proc/sys/kernel/apparmor_restrict_unprivileged_userns)" == 1 ]]; then
-        echo "note: kernel.apparmor_restrict_unprivileged_userns=1 blocks Checkout's private display; installing Xvfb will not help while AppArmor restricts unprivileged user namespaces." >&2
-      else
+        echo "note: kernel.apparmor_restrict_unprivileged_userns=1 blocks Checkout's private display; Checkout will fall back to headless mode while AppArmor restricts unprivileged user namespaces." >&2
+      elif [[ -z "$display_args" ]]; then
         echo "note: install Xvfb (package xvfb or xorg-server-xvfb) and rerun the installer so shops that refuse headless browsers work with checkout." >&2
       fi
     fi

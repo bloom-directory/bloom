@@ -202,6 +202,12 @@ impl CheckoutService {
                     Use::Details(Box::new(discovery), record_id.clone(), record.revision)
                 }
                 RecordKind::Login => {
+                    if self.browser.has_private_traveler_data() || self.browser.has_hidden_values()
+                    {
+                        return Err(refused(
+                            "Private details were used in this session; use a take-over to sign in",
+                        ));
+                    }
                     if let (Some(bound), Some(reference)) = (&bound, refs.first())
                         && !bound.top
                     {
@@ -377,9 +383,11 @@ impl CheckoutService {
         // that reads `signed_in` and immediately browses does not see a paused
         // browser.
         let mut paused = false;
+        let mut session_discarded = false;
         if keep_only_cookies {
             let returned =
                 if self.browser.has_private_traveler_data() || self.browser.has_hidden_values() {
+                    session_discarded = true;
                     self.browser.return_control().await
                 } else {
                     self.browser.return_control_signed_in().await
@@ -392,6 +400,9 @@ impl CheckoutService {
         }
         match outcome {
             Ok(Some(mut status)) => {
+                if session_discarded && status.state == "signed_in" {
+                    status.state = "needs_input".into();
+                }
                 if paused {
                     status.paused = true;
                 }
