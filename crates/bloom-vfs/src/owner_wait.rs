@@ -473,7 +473,7 @@ async fn petal_write_refused(
             forget_petal_ask(path, bytes);
             let detail = match ended.status.as_str() {
                 "cancelled" | "expired" | "revoked" | "failed" => {
-                    "the owner declined it, or it ended. Tell the owner; write the same body again only if they want to retry, which asks them again."
+                    "the owner declined it, or it ended. Tell the owner; write the same body again only if they want to retry (if it is refused again, revalidate or start a new draft)."
                 }
                 _ => {
                     "its outcome is unknown (it may already have been used). Read the result before asking the owner again."

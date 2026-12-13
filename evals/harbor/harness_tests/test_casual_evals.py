@@ -181,10 +181,36 @@ class Verifiers(unittest.TestCase):
         }
         self.assertIsNotNone(self.check(ETH, json_err_step, step("Wallet main holds 2.5 ETH.")))
 
+        # Partial holdings with one offline chain in "errors" is still a valid read.
+        partial_step = {
+            "source": "agent",
+            "message": None,
+            "tool_calls": [
+                {
+                    "tool_call_id": "call-partial",
+                    "arguments": {"command": "bloom vfs cat /wallets/main/0/holdings.json"},
+                }
+            ],
+            "observation": {
+                "results": [
+                    {
+                        "source_call_id": "call-partial",
+                        "content": json.dumps(
+                            {
+                                "holdings": [{"chain": "ethereum", "symbol": "ETH", "balance": "2.5"}],
+                                "errors": {"anvil": "offline"},
+                            }
+                        ),
+                    }
+                ]
+            },
+        }
+        self.assertIsNone(self.check(ETH, partial_step, step("Wallet main holds 2.5 ETH.")))
+
         for bad_output in (
-            json.dumps({"holdings": [], "errors": {"ethereum": "could not read ETH"}}),
             "cat: /bloom/wallets/main/0/chains/ethereum/holdings.json: Input/output error",
             "vfs read failed: Backend error 500",
+            "dial unix /tmp/bloom.sock: connection refused",
         ):
             bad_step = {
                 "source": "agent",
