@@ -2193,9 +2193,9 @@ fn write_path_uses_wallet_signer(path: &VfsPath) -> bool {
     match segs {
         // Wallet outbox confirm reaches the VFS handler: the tx engine's
         // central authorization evaluator decides whether policy permits
-        // autonomous execution or needs fresh review. A Solana cancel is a
-        // local outbox transition that signs nothing, so it also reaches the
-        // VFS handler directly.
+        // autonomous execution or needs fresh review. Solana and Bitcoin
+        // cancels are local outbox transitions that sign nothing, so they
+        // also reach their VFS handlers directly.
         //
         // EVM cancel and replace consume a signer and are not fully covered by
         // the outbox-confirm review-hash marker flow, so they stay out of the
@@ -2216,7 +2216,7 @@ fn write_path_uses_wallet_signer(path: &VfsPath) -> bool {
             && outbox == "outbox"
             && pending == "pending"
             && (action == "replace"
-                || (action == "cancel" && chain != "solana" && !chain.starts_with("solana-"))) =>
+                || (action == "cancel" && !cancel_is_local_outbox_move(chain))) =>
         {
             true
         }
@@ -2235,6 +2235,15 @@ fn write_path_uses_wallet_signer(path: &VfsPath) -> bool {
         // Broker rather than consuming Machine-held authority.
         _ => false,
     }
+}
+
+/// Non-EVM outbox cancels (Solana and Bitcoin) move a local pending entry
+/// without signing an on-chain cancellation transaction.
+fn cancel_is_local_outbox_move(chain: &str) -> bool {
+    chain == "solana"
+        || chain.starts_with("solana-")
+        || chain == "bitcoin"
+        || chain.starts_with("bitcoin-")
 }
 
 fn parse_path(params: &Value) -> Result<VfsPath, HandlerError> {
@@ -4193,8 +4202,10 @@ summary = "Demo app used by IPC tests."
             "/wallets/minnow/sealed-approvals/approval-1/revoke",
             "/wallets/minnow/0/chains/polygon/outbox/new.tx",
             "/wallets/minnow/0/chains/polygon/outbox/pending/0001/confirm",
-            // Solana cancel signs nothing and reaches its VFS handler directly.
+            // Solana and Bitcoin cancels sign nothing and reach their VFS handlers directly.
             "/wallets/minnow/0/chains/solana-devnet/outbox/pending/sol-1/cancel",
+            "/wallets/minnow/0/chains/bitcoin/outbox/pending/btc-1/cancel",
+            "/wallets/minnow/0/chains/bitcoin-testnet4/outbox/pending/btc-2/cancel",
             // Paid-request confirm reaches its Broker exact-signing handler.
             "/requests/latest/confirm",
             "/requests/req_123/confirm",
@@ -4209,6 +4220,7 @@ summary = "Demo app used by IPC tests."
         for path in [
             "/wallets/minnow/0/chains/polygon/outbox/pending/0001/cancel",
             "/wallets/minnow/0/chains/polygon/outbox/pending/0001/replace",
+            "/wallets/minnow/0/chains/bitcoin/outbox/pending/btc-1/replace",
         ] {
             let p = VfsPath::parse(path).unwrap();
             assert!(write_path_uses_wallet_signer(&p), "{path}");
