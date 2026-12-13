@@ -33,6 +33,10 @@ use sha2::{Digest as _, Sha256};
 const MNEMONIC: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon \
 abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon \
 abandon abandon art";
+/// Distinct BIP-39 test vector so the companion prepared-ceremony test uses
+/// its own fee-payer address and cannot race the first test's balance checks.
+const MNEMONIC_PREPARED: &str = "zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo \
+zoo zoo zoo zoo zoo zoo zoo vote";
 const RPC: &str = "http://127.0.0.1:8899";
 const LAMPORTS: u64 = 250_000_000;
 
@@ -279,6 +283,35 @@ fn block_height() -> Result<u64> {
         .ok_or_else(|| anyhow!("validator did not answer getBlockHeight"))
 }
 
+/// Ensure `address` holds at least `min_lamports` with no unconfirmed airdrop
+/// left in flight when this returns. Reusing a validator across tests means an
+/// address may already be funded; requesting another airdrop and breaking on
+/// `bal >= min_lamports` would return before the new airdrop lands and skew
+/// subsequent balance deltas.
+async fn ensure_funded(address: &str, min_lamports: u64) -> Result<u64> {
+    let before = rpc("getBalance", serde_json::json!([address]))?["result"]["value"]
+        .as_u64()
+        .unwrap_or(0);
+    if before >= min_lamports {
+        return Ok(before);
+    }
+    let airdrop = 2_000_000_000u64.max(min_lamports - before);
+    let target = before + airdrop;
+    rpc("requestAirdrop", serde_json::json!([address, airdrop]))?;
+    for _ in 0..40 {
+        let bal = rpc("getBalance", serde_json::json!([address]))?["result"]["value"]
+            .as_u64()
+            .unwrap_or(0);
+        if bal >= target {
+            return Ok(bal);
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+    Err(anyhow!(
+        "airdrop of {airdrop} lamports to {address} did not confirm (target >= {target})"
+    ))
+}
+
 /// A unique, non-fixed 32-byte destination so the test is idempotent even on a
 /// reused ledger: a fresh address starts at zero balance and cannot collide
 /// with a prior run. Derived from a monotonic nonce rather than a fixed byte
@@ -412,23 +445,7 @@ async fn solana_expired_blockhash_fails_closed_then_restages() -> Result<()> {
 
     // 3. Fund the derived child and record its starting balance.
     step("3", "airdrop to the mnemonic-derived fee payer");
-    rpc(
-        "requestAirdrop",
-        serde_json::json!([address, 2_000_000_000u64]),
-    )?;
-    for _ in 0..40 {
-        let bal = rpc("getBalance", serde_json::json!([address]))?["result"]["value"]
-            .as_u64()
-            .unwrap_or(0);
-        if bal >= 2_000_000_000 {
-            println!("    funded: {bal} lamports");
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-    }
-    let payer_before = rpc("getBalance", serde_json::json!([address]))?["result"]["value"]
-        .as_u64()
-        .unwrap_or(0);
+    let payer_before = ensure_funded(&address, 2_000_000_000).await?;
     println!("    fee payer balance before = {payer_before} lamports");
 
     // 4. A unique, non-fixed destination — idempotent on a reused ledger.
@@ -728,8 +745,8 @@ async fn solana_expired_blockhash_fails_closed_then_restages() -> Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
 async fn solana_prepared_ceremony_expired_blockhash_fails_closed_then_restages() -> Result<()> {
-    let seed =
-        bloom_signer_derive::seed_from_mnemonic(MNEMONIC).map_err(|e| anyhow!("seed: {e}"))?;
+    let seed = bloom_signer_derive::seed_from_mnemonic(MNEMONIC_PREPARED)
+        .map_err(|e| anyhow!("seed: {e}"))?;
     let seed64: [u8; 64] = (*seed).as_slice().try_into().unwrap();
     let derived = bloom_signer_derive::derive_solana_account(&seed64, 0)
         .map_err(|e| anyhow!("derive: {e}"))?;
@@ -821,19 +838,7 @@ async fn solana_prepared_ceremony_expired_blockhash_fails_closed_then_restages()
     )
     .map_err(|e| anyhow!("daemon: {e}"))?;
 
-    rpc(
-        "requestAirdrop",
-        serde_json::json!([address, 2_000_000_000u64]),
-    )?;
-    for _ in 0..40 {
-        let bal = rpc("getBalance", serde_json::json!([address]))?["result"]["value"]
-            .as_u64()
-            .unwrap_or(0);
-        if bal >= 2_000_000_000 {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-    }
+    ensure_funded(&address, 2_000_000_000).await?;
 
     let destination = bs58::encode(unique_destination()).into_string();
     broker.allowed_destinations.lock().push(destination.clone());
@@ -933,4 +938,16 @@ async fn solana_prepared_ceremony_expired_blockhash_fails_closed_then_restages()
         .to_string();
     assert_ne!(t2_id, t1_id);
     Ok(())
+}
+
+#[test]
+fn restage_tests_derive_distinct_fee_payers() {
+    let derive_addr = |mnemonic: &str| {
+        let seed =
+            bloom_signer_derive::seed_from_mnemonic(mnemonic).expect("valid BIP-39 mnemonic");
+        let seed64: [u8; 64] = (*seed).as_slice().try_into().unwrap();
+        let derived = bloom_signer_derive::derive_solana_account(&seed64, 0).expect("derive");
+        bs58::encode(derived.public_key).into_string()
+    };
+    assert_ne!(derive_addr(MNEMONIC), derive_addr(MNEMONIC_PREPARED));
 }
