@@ -28,7 +28,7 @@ On a mount a write is refused: read `latest/plan.md`, write `y` to `latest/confi
 
 - Keep secrets (mnemonics, recovery secrets, passkeys) only in the Broker page, never in a write, file, args, env or logs.
 - Show the human the approval link unchanged and say what you asked for; repeat a Petal or `policy.json` write if the reply asks.
-- Refusals (`Operation not permitted`, `policy denied`, or `the owner declined` / cancelled approval) are final. Do not change policy, switch accounts or switch interfaces to bypass them. If a router/contract you chose is refused, use one for the same action allowed by `wallets/<wallet>/policy.json`; never change a payee.
+- Refusals (`Operation not permitted`, `policy denied`, or `the owner declined` / cancelled approval) are final unless the owner asks to retry. Do not change policy, switch accounts or switch interfaces to bypass them. If a router/contract you chose is refused, use one for the same action allowed by `wallets/<wallet>/policy.json`; never change a payee.
 - Only change `wallets/<wallet>/policy.json` when the owner asks (`{"add_destinations":[{"chain":"<chain>","destination":"0x..."}]}`).
 - On an error, read the result before retrying; never re-stage while an outcome is pending or unknown.
 - Report partial or failed runs as failures, naming unfinished steps.

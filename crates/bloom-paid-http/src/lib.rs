@@ -1082,4 +1082,17 @@ mod tests {
         );
         assert_eq!(usd_to_atomic_units(arc_usdc, 0.25), Some(250_000));
     }
+
+    #[test]
+    fn parse_request_rejects_bad_max_amount_usd_and_unknown_attributes() {
+        let err =
+            crate::parse_request("GET https://api.example/x max_amount_usd=$0.05").unwrap_err();
+        assert!(err.contains("invalid max_amount_usd"), "{err}");
+        let err = crate::parse_request("GET https://api.example/x max_amount_usd=-1").unwrap_err();
+        assert!(err.contains("invalid max_amount_usd"), "{err}");
+        let err = crate::parse_request("GET https://api.example/x foo=bar").unwrap_err();
+        assert!(err.contains("unknown request attribute"), "{err}");
+        let parsed = crate::parse_request("GET https://api.example/x max_amount_usd=0.05").unwrap();
+        assert_eq!(parsed.max_amount_usd, Some(0.05));
+    }
 }
