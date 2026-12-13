@@ -52,51 +52,29 @@ pub const RECEIPT_POLLS: u32 = 10;
 /// wait. With [`APPROVAL_WAIT`] it stays under a 60 s request timeout.
 pub const REPORT_WAIT: Duration = Duration::from_secs(8);
 
-fn env_disables_browser_open(no_browser: Option<&str>, has_ssh: bool, has_display: bool) -> bool {
+fn env_disables_browser_open(no_browser: Option<&str>, has_ssh: bool) -> bool {
     if no_browser
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
     {
         return true;
     }
-    if has_ssh {
-        return true;
-    }
-    #[cfg(target_os = "linux")]
-    {
-        if !has_display {
-            return true;
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = has_display;
-    false
+    has_ssh
 }
 
 /// Whether the current process environment indicates that ceremony auto-open
-/// should be skipped: `BLOOM_NO_BROWSER` (`1`/`true`/`yes`), an SSH session
-/// (`SSH_CONNECTION` or `SSH_TTY`), or on Linux a headless session without
-/// `DISPLAY` or `WAYLAND_DISPLAY`.
+/// should be skipped: `BLOOM_NO_BROWSER` (`1`/`true`/`yes`) or an SSH session
+/// (`SSH_CONNECTION` or `SSH_TTY`).
 ///
 /// IPC clients call this so Machine (which may run as a systemd user service
 /// or macOS LaunchAgent without the caller's SSH or `BLOOM_NO_BROWSER`
-/// environment) suppresses auto-open and returns the approval link immediately.
+/// environment) suppresses auto-open. `DISPLAY`/`WAYLAND_DISPLAY` are not
+/// checked here because an agent sandbox may omit them while Machine runs on
+/// the owner's desktop and launches via `systemd-run --user`.
 pub fn client_disables_browser_open() -> bool {
     let no_browser = std::env::var("BLOOM_NO_BROWSER").ok();
     let has_ssh = std::env::var_os("SSH_CONNECTION").is_some_and(|v| !v.is_empty())
         || std::env::var_os("SSH_TTY").is_some_and(|v| !v.is_empty());
-    let has_display = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
-        || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
-    env_disables_browser_open(no_browser.as_deref(), has_ssh, has_display)
-}
-
-fn server_disables_browser_open() -> bool {
-    let no_browser = std::env::var("BLOOM_NO_BROWSER").ok();
-    let has_ssh = std::env::var_os("SSH_CONNECTION").is_some_and(|v| !v.is_empty())
-        || std::env::var_os("SSH_TTY").is_some_and(|v| !v.is_empty());
-    // Do not pre-check DISPLAY/WAYLAND_DISPLAY here: on Linux, Machine may run
-    // as a systemd user service without desktop env vars while `systemd-run
-    // --user` inherits them from the user manager.
-    env_disables_browser_open(no_browser.as_deref(), has_ssh, true)
+    env_disables_browser_open(no_browser.as_deref(), has_ssh)
 }
 
 /// Open a loopback ceremony URL in the user's default browser when a local
@@ -115,12 +93,12 @@ pub fn open_in_default_browser(url: &str) -> bool {
     if !is_loopback_ceremony_url(url) {
         return false;
     }
-    if server_disables_browser_open() {
+    if client_disables_browser_open() {
         return false;
     }
     #[cfg(target_os = "linux")]
     {
-        let systemd_ok = std::process::Command::new("systemd-run")
+        match std::process::Command::new("systemd-run")
             .args([
                 "--user",
                 "--property=KillMode=process",
@@ -135,30 +113,53 @@ pub fn open_in_default_browser(url: &str) -> bool {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status()
-            .is_ok_and(|s| s.success());
-        if systemd_ok {
-            return true;
+        {
+            Ok(status) if status.success() => return true,
+            Ok(status) => {
+                tracing::debug!(?status, "systemd-run failed to queue ceremony browser open");
+            }
+            Err(error) => {
+                tracing::debug!(%error, "systemd-run unavailable for ceremony browser open");
+            }
         }
         let has_display = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
             || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
-        has_display
-            && std::process::Command::new("xdg-open")
-                .arg(url)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .is_ok()
+        if !has_display {
+            return false;
+        }
+        match std::process::Command::new("xdg-open")
+            .arg(url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            Ok(_) => true,
+            Err(error) => {
+                tracing::debug!(%error, "xdg-open failed for ceremony browser open");
+                false
+            }
+        }
     }
     #[cfg(target_os = "macos")]
     {
-        std::process::Command::new("open")
+        match std::process::Command::new("open")
             .arg(url)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status()
-            .is_ok_and(|s| s.success())
+        {
+            Ok(status) if status.success() => true,
+            Ok(status) => {
+                tracing::debug!(?status, "open failed for ceremony browser open");
+                false
+            }
+            Err(error) => {
+                tracing::debug!(%error, "open unavailable for ceremony browser open");
+                false
+            }
+        }
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
@@ -205,14 +206,33 @@ fn sent_entry_path(confirm: &VfsPath) -> Option<VfsPath> {
     VfsPath::parse(&format!("/{}", segments.join("/"))).ok()
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum SentElsewhere {
+    NotSent,
+    Sent,
+    OutcomeUnknown(Option<String>),
+}
+
+impl SentElsewhere {
+    fn outcome_unknown_error(sig: Option<String>) -> HandlerError {
+        let detail = match sig {
+            Some(sig) if !sig.is_empty() => format!(" (signature {sig})"),
+            _ => String::new(),
+        };
+        HandlerError::Backend(format!(
+            "broadcast outcome unknown{detail}; reconcile by signature before staging again"
+        ))
+    }
+}
+
 /// Whether another confirm already signed this entry and moved it to
 /// `sent/`.
-async fn sent_elsewhere(vfs: &Vfs, confirm: &VfsPath) -> bool {
+async fn sent_elsewhere(vfs: &Vfs, confirm: &VfsPath) -> SentElsewhere {
     let Some(sent) = sent_entry_path(confirm) else {
-        return false;
+        return SentElsewhere::NotSent;
     };
     if vfs.lookup(&sent).await.is_err() {
-        return false;
+        return SentElsewhere::NotSent;
     }
     let leaf = |leaf: &str| VfsPath::parse(&format!("{}/{leaf}", sent.to_string_path())).ok();
     let has = |name: &str| {
@@ -226,32 +246,42 @@ async fn sent_elsewhere(vfs: &Vfs, confirm: &VfsPath) -> bool {
     };
     // EVM writes its hash before every move to `sent/`.
     if has("tx_hash").await {
-        return true;
+        return SentElsewhere::Sent;
     }
     let Some(attempt_path) = leaf(bloom_solana_tx::outbox::BROADCAST_ATTEMPT_FILE) else {
-        return false;
+        return SentElsewhere::NotSent;
     };
     let attempt = match vfs.read(&attempt_path).await {
         Ok(bytes) => bytes,
         // No attempt marker: an entry of a family that moves to `sent/`
         // only once sent, as before.
-        Err(HandlerError::NotFound(_)) => return true,
-        Err(_) => return false,
+        Err(HandlerError::NotFound(_)) => return SentElsewhere::Sent,
+        Err(_) => return SentElsewhere::NotSent,
     };
     let Ok(attempt) = serde_json::from_slice::<Value>(&attempt) else {
-        return false;
+        return SentElsewhere::NotSent;
     };
     if attempt["schema"] != bloom_solana_tx::outbox::SOLANA_BROADCAST_SCHEMA {
-        return true;
+        return SentElsewhere::Sent;
     }
-    has(bloom_solana_tx::outbox::SUBMISSION_FILE).await || has("receipt.json").await
+    if has(bloom_solana_tx::outbox::SUBMISSION_FILE).await || has("receipt.json").await {
+        SentElsewhere::Sent
+    } else {
+        SentElsewhere::OutcomeUnknown(attempt["signature"].as_str().map(str::to_owned))
+    }
 }
 
 /// Repeat the confirm; an entry that reached `sent/` meanwhile is the send.
 async fn write_or_sent(vfs: &Vfs, path: &VfsPath, bytes: &[u8]) -> Result<(), HandlerError> {
     match vfs.write(path, bytes).await {
-        Err(_) if sent_elsewhere(vfs, path).await => Ok(()),
-        result => result,
+        Err(err) => match sent_elsewhere(vfs, path).await {
+            SentElsewhere::Sent => Ok(()),
+            SentElsewhere::OutcomeUnknown(sig) if matches!(err, HandlerError::NotFound(_)) => {
+                Err(SentElsewhere::outcome_unknown_error(sig))
+            }
+            SentElsewhere::OutcomeUnknown(_) | SentElsewhere::NotSent => Err(err),
+        },
+        Ok(()) => Ok(()),
     }
 }
 
@@ -1061,8 +1091,12 @@ async fn await_approval(
             if first {
                 return Err(denied.into());
             }
-            if sent_elsewhere(vfs, path).await {
-                return Ok(());
+            match sent_elsewhere(vfs, path).await {
+                SentElsewhere::Sent => return Ok(()),
+                SentElsewhere::OutcomeUnknown(sig) => {
+                    return Err(SentElsewhere::outcome_unknown_error(sig).into());
+                }
+                SentElsewhere::NotSent => {}
             }
             return Ok(write_or_sent(vfs, path, bytes).await?);
         };
@@ -1088,10 +1122,13 @@ async fn await_approval(
         }
         match state {
             "active" if retried_active => {
-                if sent_elsewhere(vfs, path).await {
-                    return Ok(());
-                }
-                return Err(HandlerError::PermissionDenied.into());
+                return match sent_elsewhere(vfs, path).await {
+                    SentElsewhere::Sent => Ok(()),
+                    SentElsewhere::OutcomeUnknown(sig) => {
+                        Err(SentElsewhere::outcome_unknown_error(sig).into())
+                    }
+                    SentElsewhere::NotSent => Err(HandlerError::PermissionDenied.into()),
+                };
             }
             "active" => {
                 retried_active = true;
@@ -1101,8 +1138,20 @@ async fn await_approval(
                     }
                     // The write waited on the entry lock while the other
                     // confirm signed, then found the entry in sent/.
-                    Err(_) if sent_elsewhere(vfs, path).await => return Ok(()),
-                    result => return Ok(result?),
+                    Err(err) => {
+                        return match sent_elsewhere(vfs, path).await {
+                            SentElsewhere::Sent => Ok(()),
+                            SentElsewhere::OutcomeUnknown(sig)
+                                if matches!(err, HandlerError::NotFound(_)) =>
+                            {
+                                Err(SentElsewhere::outcome_unknown_error(sig).into())
+                            }
+                            SentElsewhere::OutcomeUnknown(_) | SentElsewhere::NotSent => {
+                                Err(err.into())
+                            }
+                        };
+                    }
+                    Ok(()) => return Ok(()),
                 }
             }
             // Used while the entry is still pending: another confirm may
@@ -1110,14 +1159,24 @@ async fn await_approval(
             // then reports where the entry went.
             "exhausted" => {
                 return match vfs.write(path, bytes).await {
-                    Err(_) if sent_elsewhere(vfs, path).await => Ok(()),
-                    Err(HandlerError::PermissionDenied | HandlerError::ApprovalPending(_)) => {
-                        let next = challenge["next"].as_str().unwrap_or_default();
-                        Err(WriteError::Approval(format!(
-                            "permission denied: owner approval exhausted. {next} Details: {challenge_file}"
-                        )))
-                    }
-                    result => Ok(result?),
+                    Err(err) => match sent_elsewhere(vfs, path).await {
+                        SentElsewhere::Sent => Ok(()),
+                        SentElsewhere::OutcomeUnknown(sig)
+                            if matches!(err, HandlerError::NotFound(_)) =>
+                        {
+                            Err(SentElsewhere::outcome_unknown_error(sig).into())
+                        }
+                        SentElsewhere::OutcomeUnknown(_) | SentElsewhere::NotSent => match err {
+                            HandlerError::PermissionDenied | HandlerError::ApprovalPending(_) => {
+                                let next = challenge["next"].as_str().unwrap_or_default();
+                                Err(WriteError::Approval(format!(
+                                    "permission denied: owner approval exhausted. {next} Details: {challenge_file}"
+                                )))
+                            }
+                            other => Err(other.into()),
+                        },
+                    },
+                    Ok(()) => Ok(()),
                 };
             }
             "awaiting_ceremony" | "unknown" => retried_active = false,
@@ -2476,6 +2535,9 @@ mod tests {
                 }
                 Err(HandlerError::not_found(s))
             }
+            async fn write(&self, path: &VfsPath, _data: &[u8]) -> Result<(), HandlerError> {
+                Err(HandlerError::not_found(path.to_string_path()))
+            }
         }
 
         let check = |chain: &'static str, files: Vec<(&'static str, &'static [u8])>| async move {
@@ -2489,10 +2551,11 @@ mod tests {
             sent_elsewhere(&vfs, &path).await
         };
 
-        let solana_attempt = br#"{"schema":"bloom.solana-broadcast-attempt/1"}"#;
+        let solana_attempt =
+            br#"{"schema":"bloom.solana-broadcast-attempt/1","signature":"5sig123"}"#;
         let evm_attempt = br#"{"schema":"bloom.broadcast_attempted.v1"}"#;
 
-        assert!(
+        assert_eq!(
             check(
                 "base",
                 vec![
@@ -2500,10 +2563,32 @@ mod tests {
                     ("broadcast_attempted.json", evm_attempt),
                 ]
             )
-            .await
+            .await,
+            SentElsewhere::Sent
         );
-        assert!(!check("solana", vec![("broadcast_attempted.json", solana_attempt)]).await);
-        assert!(
+        assert_eq!(
+            check("solana", vec![("broadcast_attempted.json", solana_attempt)]).await,
+            SentElsewhere::OutcomeUnknown(Some("5sig123".to_owned()))
+        );
+        // write_or_sent surfaces outcome-unknown instead of generic not-found.
+        let vfs = Vfs::builder()
+            .mount(
+                "wallets",
+                Arc::new(SentEntry(vec![(
+                    "broadcast_attempted.json",
+                    solana_attempt,
+                )])),
+            )
+            .build();
+        let sol_path =
+            VfsPath::parse("/wallets/w/0/chains/solana/outbox/pending/tx-1/confirm").unwrap();
+        let err = write_or_sent(&vfs, &sol_path, b"y").await.unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("outcome unknown"), "{msg}");
+        assert!(msg.contains("reconcile by signature"), "{msg}");
+        assert!(msg.contains("5sig123"), "{msg}");
+
+        assert_eq!(
             check(
                 "solana",
                 vec![
@@ -2511,9 +2596,13 @@ mod tests {
                     ("submitted.json", b"{}"),
                 ]
             )
-            .await
+            .await,
+            SentElsewhere::Sent
         );
-        assert!(!check("solana", vec![("broadcast_attempted.json", b"{not-json")]).await);
+        assert_eq!(
+            check("solana", vec![("broadcast_attempted.json", b"{not-json")]).await,
+            SentElsewhere::NotSent
+        );
     }
 
     #[test]
@@ -2541,15 +2630,13 @@ mod tests {
     }
 
     #[test]
-    fn env_disables_browser_open_handles_opt_out_ssh_and_display() {
-        assert!(env_disables_browser_open(Some("1"), false, true));
-        assert!(env_disables_browser_open(Some("TRUE"), false, true));
-        assert!(env_disables_browser_open(Some(" yes "), false, true));
-        assert!(!env_disables_browser_open(Some("0"), false, true));
-        assert!(env_disables_browser_open(None, true, true));
-        assert!(!env_disables_browser_open(None, false, true));
-        #[cfg(target_os = "linux")]
-        assert!(env_disables_browser_open(None, false, false));
+    fn env_disables_browser_open_handles_opt_out_and_ssh() {
+        assert!(env_disables_browser_open(Some("1"), false));
+        assert!(env_disables_browser_open(Some("TRUE"), false));
+        assert!(env_disables_browser_open(Some(" yes "), false));
+        assert!(!env_disables_browser_open(Some("0"), false));
+        assert!(env_disables_browser_open(None, true));
+        assert!(!env_disables_browser_open(None, false));
     }
 
     #[tokio::test]
