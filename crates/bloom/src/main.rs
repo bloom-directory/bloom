@@ -4260,9 +4260,32 @@ async fn run(cli: Cli) -> Result<()> {
                 return write_policy(&client_endpoint, wallet, params).await;
             }
             let client = IpcClient::new(&client_endpoint.socket);
-            let written = try_ipc(&client, &client_endpoint, "write", params)
-                .await
-                .with_context(|| format!("ipc write via {}", client_endpoint.display))?;
+            let written = match try_ipc_coded(&client, &client_endpoint, "write", params).await {
+                Ok(written) => written,
+                Err((IPC_ERR_PERMISSION_DENIED, error)) => {
+                    if let Some((url, waits)) = petal_approval_pending(&error.to_string()) {
+                        println!("Approval required: {url}");
+                        if waits {
+                            println!(
+                                "Next: the same write again (waits for the owner's approval, then sends)"
+                            );
+                        } else {
+                            println!(
+                                "Next: tell the owner; once they approve, run the same write again"
+                            );
+                        }
+                        EXIT_CODE_OVERRIDE
+                            .store(EXIT_APPROVAL_PENDING, std::sync::atomic::Ordering::SeqCst);
+                        return Ok(());
+                    }
+                    return Err(anyhow::Error::new(error)
+                        .context(format!("ipc write via {}", client_endpoint.display)));
+                }
+                Err((_, error)) => {
+                    return Err(anyhow::Error::new(error)
+                        .context(format!("ipc write via {}", client_endpoint.display)));
+                }
+            };
             // A confirm that sent answers with its receipts; a new.tx
             // write, with what it staged.
             if let Some(report) = ["sent", "staged"]
@@ -7120,6 +7143,39 @@ mod tests {
             PendingCancelStep::Fail
         );
         assert_eq!(pending_cancel_step(None), PendingCancelStep::Fail);
+    }
+}
+
+/// Extracts `(ceremony_url, waits_on_retry)` from a Petal `WriteError::Approval`
+/// message produced by `bloom_vfs::owner_wait::ask_owner`, so `bloom vfs write`
+/// prints the same clean `Approval required:` prompt and exits 3 like `policy.json`.
+fn petal_approval_pending(message: &str) -> Option<(&str, bool)> {
+    let rest = message.split_once("Owner approval link: ")?.1;
+    let url = rest.split_whitespace().next()?.trim_end_matches('.');
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return None;
+    }
+    let waits = rest.contains("it waits for their approval, then sends");
+    Some((url, waits))
+}
+
+#[cfg(test)]
+mod petal_approval_pending_tests {
+    use super::petal_approval_pending;
+
+    #[test]
+    fn parses_waiting_and_non_waiting_petal_links() {
+        let waiting = "permission denied: hyperliquid Petal: `approval required` . Owner approval link: http://localhost:29737/ceremony/abc-123 . Tell the owner, then write the same body again: it waits for their approval, then sends.";
+        assert_eq!(
+            petal_approval_pending(waiting),
+            Some(("http://localhost:29737/ceremony/abc-123", true))
+        );
+        let non_waiting = "permission denied: polymarket Petal: `approval required` . Owner approval link: https://relay.test/ceremony/xyz. Tell the owner; once they approve, write the same body again.";
+        assert_eq!(
+            petal_approval_pending(non_waiting),
+            Some(("https://relay.test/ceremony/xyz", false))
+        );
+        assert_eq!(petal_approval_pending("permission denied: bad input"), None);
     }
 }
 
