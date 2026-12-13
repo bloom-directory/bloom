@@ -463,6 +463,18 @@ legacy_wallet_migrated() {
   return 1
 }
 
+macos_installed_bloom_at_least_060() {
+  local bloom_bin version major minor
+  $live || return 1
+  bloom_bin="$release_base/current/bloom"
+  [[ -x "$bloom_bin" ]] || return 1
+  version="$("$bloom_bin" --version 2>/dev/null || true)"
+  [[ "$version" =~ ([0-9]+)\.([0-9]+)\.[0-9]+ ]] || return 1
+  major="${BASH_REMATCH[1]}"
+  minor="${BASH_REMATCH[2]}"
+  (( major > 0 || (major == 0 && minor >= 6) ))
+}
+
 preflight_legacy_wallets_for_login() {
   local wallet_root wallet_dir kind_file kind wallet_name unmigrated=""
   resolve_login_home
@@ -485,7 +497,11 @@ preflight_legacy_wallets_for_login() {
     unmigrated="${unmigrated:+$unmigrated, }$wallet_name"
   done
   if [[ -n "$unmigrated" ]]; then
-    die "Unmigrated legacy v1 passkey wallet(s) found under $wallet_root: $unmigrated. Migrate legacy v1 passkey wallets with Bloom v0.5.x before upgrading to v0.6.0, move the old keystore aside, or pass --allow-unmigrated-v1-passkey immediately after install or restore. See install/install.md and packaging/triad/macos/README.md (Upgrading from v0.5.x with legacy v1 passkey wallets)."
+    if macos_installed_bloom_at_least_060; then
+      die "Unmigrated legacy v1 passkey wallet(s) found under $wallet_root: $unmigrated. Installed Bloom is already v0.6.0+ and cannot migrate v1 passkey wallets directly; move the old keystore aside, pass --allow-unmigrated-v1-passkey immediately after install or restore, or install Bloom v0.5.2, migrate, then upgrade. See install/install.md and packaging/triad/macos/README.md (Upgrading from v0.5.x with legacy v1 passkey wallets)."
+    else
+      die "Unmigrated legacy v1 passkey wallet(s) found under $wallet_root: $unmigrated. Install Bloom v0.5.2, migrate those wallets, then upgrade; or move the old keystore aside, or pass --allow-unmigrated-v1-passkey immediately after install or restore. See install/install.md and packaging/triad/macos/README.md (Upgrading from v0.5.x with legacy v1 passkey wallets)."
+    fi
   fi
 }
 
@@ -1406,8 +1422,8 @@ case "$action" in
     $live && { lock_installer; [[ "$(id -u "$login_user")" == "$login_uid" ]] || die "LOGIN_USER does not match LOGIN_UID"; launchctl print "gui/$login_uid" >/dev/null 2>&1 || die "LOGIN_USER has no active GUI domain"; snapshot_live_payload; }
     requested_uid="$login_uid"; requested_user="$login_user"; load_names; paths; verify_payload; preflight_compatibility; prepare_verified_payload_for_execution
     preflight_cli_link
-    preflight_legacy_wallets
     find_interrupted_upgrade
+    preflight_legacy_wallets
     login_uid="$requested_uid"; login_user="$requested_user"; load_names; paths
     shared_digest="$(current_release_digest)"
     validate_active_release_set "$shared_digest"

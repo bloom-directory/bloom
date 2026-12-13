@@ -100,6 +100,7 @@ if refused_output="$(run_installer "$digest_a" install "$root" 501 releaseuser "
   exit 1
 fi
 grep -F "Unmigrated legacy v1 passkey wallet(s) found" <<<"$refused_output" >/dev/null
+grep -F "Install Bloom v0.5.2, migrate those wallets, then upgrade" <<<"$refused_output" >/dev/null
 grep -F -- "--allow-unmigrated-v1-passkey" <<<"$refused_output" >/dev/null
 [[ ! -e "$root/usr/local/bin/bloom" && ! -L "$root/usr/local/bin/bloom" ]]
 [[ -f "$legacy" ]]

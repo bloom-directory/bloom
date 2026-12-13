@@ -5688,6 +5688,10 @@ fn linux_installer_preflight_refuses_unmigrated_v1_passkey_and_skips_migrated() 
     let stderr = String::from_utf8_lossy(&refused.stderr);
     assert!(stderr.contains("pending"), "{stderr}");
     assert!(
+        stderr.contains("Install Bloom v0.5.2, migrate those wallets, then upgrade"),
+        "{stderr}"
+    );
+    assert!(
         stderr.contains("Upgrading from v0.5.x with legacy v1 passkey wallets"),
         "{stderr}"
     );
@@ -5813,5 +5817,56 @@ preflight_linux_legacy_wallets '{home}' 1000 alice / false
         migrated.status.success(),
         "already-migrated wallet must not be refused: {}",
         String::from_utf8_lossy(&migrated.stderr)
+    );
+
+    // 6. When installed Bloom is already >= 0.6.0, preflight rewords advice
+    // rather than telling the user to migrate with v0.5.x before upgrading.
+    let v060_harness = format!(
+        r#"set -Eeuo pipefail
+{functions}
+linux_current_bloom_address() {{ return 1; }}
+linux_installed_bloom_at_least_060() {{ return 0; }}
+preflight_linux_legacy_wallets '{home}' 1000 alice / false
+"#,
+        home = migrated_home.display(),
+    );
+    let v060_refused = Command::new("bash")
+        .arg("-c")
+        .arg(v060_harness)
+        .output()
+        .unwrap();
+    assert_eq!(v060_refused.status.code(), Some(65), "{v060_refused:?}");
+    let v060_stderr = String::from_utf8_lossy(&v060_refused.stderr);
+    assert!(
+        v060_stderr.contains("Installed Bloom is already v0.6.0+"),
+        "{v060_stderr}"
+    );
+    assert!(
+        v060_stderr.contains("install Bloom v0.5.2, migrate, then upgrade"),
+        "{v060_stderr}"
+    );
+
+    // 7. Interrupted-upgrade recovery runs before the legacy-wallet preflight
+    // in both Linux and macOS installers.
+    let recover_pos = source
+        .find("recover_interrupted_linux_upgrade \"$root\"")
+        .unwrap();
+    let preflight_pos = source
+        .find("preflight_all_linux_legacy_wallets \"${root%/}$login_home\"")
+        .unwrap();
+    assert!(
+        recover_pos < preflight_pos,
+        "Linux installer must run interrupted-upgrade recovery before legacy-wallet preflight"
+    );
+    let macos_source = fs::read_to_string(release_script("install-macos.sh")).unwrap();
+    let macos_recover_pos = macos_source
+        .find("\n    find_interrupted_upgrade\n")
+        .unwrap();
+    let macos_preflight_pos = macos_source
+        .find("\n    preflight_legacy_wallets\n")
+        .unwrap();
+    assert!(
+        macos_recover_pos < macos_preflight_pos,
+        "macOS installer must run find_interrupted_upgrade before legacy-wallet preflight"
     );
 }

@@ -1483,6 +1483,18 @@ resolve_linux_login_home() {
   printf '%s\n' "${install_root%/}$home"
 }
 
+linux_installed_bloom_at_least_060() {
+  local install_root="$1" bloom_bin version major minor
+  [[ "$install_root" == "/" ]] || return 1
+  bloom_bin="/usr/libexec/bloom/current/bin/bloom"
+  [[ -x "$bloom_bin" ]] || return 1
+  version="$(timeout 5 "$bloom_bin" --version 2>/dev/null || true)"
+  [[ "$version" =~ ([0-9]+)\.([0-9]+)\.[0-9]+ ]] || return 1
+  major="${BASH_REMATCH[1]}"
+  minor="${BASH_REMATCH[2]}"
+  (( major > 0 || (major == 0 && minor >= 6) ))
+}
+
 preflight_linux_legacy_wallets() {
   local user_home="$1" uid="$2" user="$3" install_root="$4" allow="$5"
   local wallet_root wallet_dir kind_file kind wallet_name unmigrated=""
@@ -1507,7 +1519,11 @@ preflight_linux_legacy_wallets() {
     unmigrated="${unmigrated:+$unmigrated, }$wallet_name"
   done
   if [[ -n "$unmigrated" ]]; then
-    echo "Unmigrated legacy v1 passkey wallet(s) found under $wallet_root: $unmigrated. Migrate legacy v1 passkey wallets with Bloom v0.5.x before upgrading to v0.6.0, move the old keystore aside, or pass --allow-unmigrated-v1-passkey immediately after install. See install/install.md and packaging/triad/release/README.md (Upgrading from v0.5.x with legacy v1 passkey wallets)." >&2
+    if linux_installed_bloom_at_least_060 "$install_root"; then
+      echo "Unmigrated legacy v1 passkey wallet(s) found under $wallet_root: $unmigrated. Installed Bloom is already v0.6.0+ and cannot migrate v1 passkey wallets directly; move the old keystore aside, pass --allow-unmigrated-v1-passkey immediately after install, or install Bloom v0.5.2, migrate, then upgrade. See install/install.md and packaging/triad/release/README.md (Upgrading from v0.5.x with legacy v1 passkey wallets)." >&2
+    else
+      echo "Unmigrated legacy v1 passkey wallet(s) found under $wallet_root: $unmigrated. Install Bloom v0.5.2, migrate those wallets, then upgrade; or move the old keystore aside, or pass --allow-unmigrated-v1-passkey immediately after install. See install/install.md and packaging/triad/release/README.md (Upgrading from v0.5.x with legacy v1 passkey wallets)." >&2
+    fi
     exit 65
   fi
 }
@@ -1649,13 +1665,13 @@ case "$action" in
         exit 65
       fi
     done
-    preflight_all_linux_legacy_wallets "${root%/}$login_home" "$login_uid" "$login_user" "$root" "$allow_unmigrated_v1_passkey"
     release_digest="$(sha256_digest "$payload/SHA256SUMS")"
     [[ "$release_digest" =~ ^[0-9a-f]{64}$ ]] || {
       echo "signed payload release digest is invalid" >&2
       exit 65
     }
     recover_interrupted_linux_upgrade "$root"
+    preflight_all_linux_legacy_wallets "${root%/}$login_home" "$login_uid" "$login_user" "$root" "$allow_unmigrated_v1_passkey"
     if linux_root_is_live "$root"; then
       require_linux_ipv6_loopback /proc
     fi
