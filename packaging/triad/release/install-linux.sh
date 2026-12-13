@@ -54,7 +54,7 @@ linux_checkout_browser() {
 
 linux_checkout_relogin_required() {
   if [[ "$release_upgrade" == true && "$root" == "/" ]] &&
-    id -nG "$login_user" | tr ' ' '\n' | grep -Fxq "bloom-machine-checkout-$login_uid"; then
+    id -nG "$login_user" | tr ' ' '\n' | grep -Fxq "bloom-mco-$login_uid"; then
     printf 0
   else
     printf 1
@@ -76,7 +76,12 @@ write_linux_checkout_environment() {
     if [[ "$xvfb" == /* && -x "$xvfb" ]]; then
       display_args="--xvfb $xvfb"
     elif [[ -n "$chromium" ]]; then
-      echo "note: install Xvfb (package xvfb or xorg-server-xvfb) and rerun the installer so shops that refuse headless browsers work with checkout." >&2
+      if [[ -r /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]] &&
+        [[ "$(</proc/sys/kernel/apparmor_restrict_unprivileged_userns)" == 1 ]]; then
+        echo "note: kernel.apparmor_restrict_unprivileged_userns=1 blocks Checkout's private display; installing Xvfb will not help while AppArmor restricts unprivileged user namespaces." >&2
+      else
+        echo "note: install Xvfb (package xvfb or xorg-server-xvfb) and rerun the installer so shops that refuse headless browsers work with checkout." >&2
+      fi
     fi
   else
     # Offline installer fixtures do not allocate or start host service accounts.
@@ -222,8 +227,8 @@ numericize_linux_tmpfiles_ownership() {
   signer_gid="$(id -g "$signer_name")"
   checkout_uid="$(id -u "$checkout_name")"
   checkout_gid="$(id -g "$checkout_name")"
-  machine_checkout_gid="$(getent group "bloom-machine-checkout-$layout_uid" | cut -d: -f3)"
-  broker_checkout_gid="$(getent group "bloom-broker-checkout-$layout_uid" | cut -d: -f3)"
+  machine_checkout_gid="$(getent group "bloom-mco-$layout_uid" | cut -d: -f3)"
+  broker_checkout_gid="$(getent group "bloom-bco-$layout_uid" | cut -d: -f3)"
   machine_broker_gid="$(getent group "$machine_broker_name" | cut -d: -f3)"
   broker_signer_gid="$(getent group "$broker_signer_name" | cut -d: -f3)"
   revoke_gid="$(getent group "$revoke_name" | cut -d: -f3)"
@@ -243,9 +248,9 @@ numericize_linux_tmpfiles_ownership() {
   awk \
     -v checkout_name="$checkout_name" \
     -v checkout_uid="$checkout_uid" -v checkout_gid="$checkout_gid" \
-    -v machine_checkout_name="bloom-machine-checkout-$layout_uid" \
+    -v machine_checkout_name="bloom-mco-$layout_uid" \
     -v machine_checkout_gid="$machine_checkout_gid" \
-    -v broker_checkout_name="bloom-broker-checkout-$layout_uid" \
+    -v broker_checkout_name="bloom-bco-$layout_uid" \
     -v broker_checkout_gid="$broker_checkout_gid" \
     -v broker_name="$broker_name" \
     -v broker_uid="$broker_uid" \
@@ -954,10 +959,20 @@ restore_linux_upgrade_units() {
     relatives+=("$relative")
   done < "$manifest"
   while IFS= read -r tracked; do
-    [[ " $covered " == *" $tracked "* ]] || {
-      echo "Linux upgrade unit snapshot does not cover the tracked unit set" >&2
-      return 65
-    }
+    if [[ " $covered " == *" $tracked "* ]]; then
+      continue
+    fi
+    # Releases before Checkout (v0.5.x) wrote schema-2/3 manifests without
+    # bloom-checkout@.service. Treat that unit as absent so recovery removes
+    # any newly installed checkout unit instead of stranding the host.
+    if [[ "$tracked" == usr/lib/systemd/system/bloom-checkout@.service ]]; then
+      states+=("absent")
+      modes+=("-")
+      relatives+=("$tracked")
+      continue
+    fi
+    echo "Linux upgrade unit snapshot does not cover the tracked unit set" >&2
+    return 65
   done < <(linux_upgrade_unit_paths)
 
   # Activation audit: the only persisted enablement this design creates is
@@ -2175,8 +2190,8 @@ case "$action" in
           "bloom-revoke-$login_uid" \
           "bloom-session-$login_uid" \
           "bloom-checkout-$login_uid" \
-          "bloom-machine-checkout-$login_uid" \
-          "bloom-broker-checkout-$login_uid"
+          "bloom-mco-$login_uid" \
+          "bloom-bco-$login_uid"
         do
           if getent group "$service_group" >/dev/null; then
             groupdel "$service_group" 2>/dev/null || \

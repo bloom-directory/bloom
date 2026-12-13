@@ -471,11 +471,22 @@ impl Browser {
         self.origin(&tab).await
     }
 
+    #[cfg(test)]
     pub(crate) async fn shopping_scope(&self) -> Result<(String, String)> {
         let tab = self.tab.lock().await;
         Ok((journey_context(&tab), self.origin(&tab).await?))
     }
 
+    pub(crate) async fn shopping_url(&self) -> Result<String> {
+        let tab = self.tab.lock().await;
+        let info = self
+            .cdp
+            .call(None, "Target.getTargetInfo", json!({"targetId":tab.target}))
+            .await?;
+        Ok(info["targetInfo"]["url"].as_str().unwrap_or("").to_owned())
+    }
+
+    #[cfg(test)]
     async fn origin(&self, tab: &Tab) -> Result<String> {
         let info = self
             .cdp
@@ -930,6 +941,7 @@ fn fit_snapshot(snapshot: &mut Value, budget: usize) {
     }
 }
 
+#[cfg(test)]
 fn journey_context(tab: &Tab) -> String {
     format!("{}:{}", tab.context, tab.journey)
 }

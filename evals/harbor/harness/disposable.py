@@ -364,6 +364,7 @@ class DisposableTriad:
             str(self.root / "ready"),
             "--ceremony-port",
             self.origin.rsplit(":", 1)[1],
+            "--no-checkout",
             "--mount",
             str(self.mount),
         ]

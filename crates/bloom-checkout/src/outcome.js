@@ -29,17 +29,21 @@
   // Mixed success and failure copy (help text, FAQs) proves neither.
   if (failed) return {state:'waiting',reason:'mixed_outcome'};
   const match = text.match(/(?:order|confirmation|receipt)\s*(?:number\s*[:#]?|id\s*[:#]?|#|:)\s*([A-Za-z0-9-]{3,64})/i);
-  // A long digit run, even split by hyphens, may be a card or document number.
-  const id = match && match[1].length <= 32 && !/^\d{11,}$/.test(match[1].replace(/-/g, '')) ? match[1] : null;
-  const amounts=[...text.matchAll(/(?:total|amount paid|charged)\s*[:]?\s*([A-Z]{3})\s*([0-9]+)\.([0-9]{2})\b/gi)];
-  const amount=amounts.length===1 ? amounts[0] : null;
+  // Require a digit so ordinary words ("received", "confirmed") are not
+  // recorded as order codes. A long digit run, even split by hyphens, may be
+  // a card or document number.
+  const id = match && match[1].length <= 32 && /\d/.test(match[1]) && !/^\d{11,}$/.test(match[1].replace(/-/g, '')) ? match[1] : null;
+  const isoCodes = new Set(Intl.supportedValuesOf('currency'));
+  const amounts = [...text.matchAll(/(?:total|amount paid|charged)\s*[:]?\s*([A-Za-z]{3})\s*([0-9]+)\.([0-9]{2})\b/gi)]
+    .filter(m => /^[A-Z]{3}$/.test(m[1]) && isoCodes.has(m[1]));
+  const amount = amounts.length === 1 ? amounts[0] : null;
   // This reader accepts two decimal places only. Do not misstate currencies
   // whose ISO minor unit has a different exponent.
   const nonTwoDecimal = new Set('BIF CLP DJF GNF ISK JPY KMF KRW PYG RWF UGX UYI VND VUV XAF XOF XPF BHD IQD JOD KWD LYD OMR TND CLF UYW'.split(' '));
-  const total=amount && !nonTwoDecimal.has(amount[1].toUpperCase()) ? Number(amount[2])*100+Number(amount[3]) : null;
+  const total = amount && !nonTwoDecimal.has(amount[1]) ? Number(amount[2])*100+Number(amount[3]) : null;
   // A success phrase is not paid. Checkout accepts it only after a recorded
   // submission, only from the top document, and only if it is new.
   return {state:'payment_phrase',source:'merchant-reported',confirmation_reached:true,order_id:id,
-    merchant_reported_total_minor:Number.isSafeInteger(total) ? total : null,currency:amount ? amount[1].toUpperCase() : null,
+    merchant_reported_total_minor:Number.isSafeInteger(total) ? total : null,currency:amount ? amount[1] : null,
     phrase:phrase.toLowerCase()};
 })()

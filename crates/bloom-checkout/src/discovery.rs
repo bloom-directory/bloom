@@ -705,7 +705,39 @@ impl Discovery {
 
     /// Whether private-view coordinates point at the exact pay control that
     /// discovery bound. Used to persist a manual retry before dispatching it.
-    pub async fn is_submit_point(&self, tab: &PrivateTab, x: f64, y: f64) -> Result<bool> {
+    /// Returns `Some(true)` when `(x, y)` hits the mapped pay button,
+    /// `Some(false)` when the pay button is mapped and `(x, y)` is elsewhere,
+    /// and `None` when the button is detached and cannot be re-found.
+    pub async fn is_submit_point(&self, tab: &PrivateTab, x: f64, y: f64) -> Result<Option<bool>> {
+        let connected = evaluate(
+            tab,
+            &self.facts_session,
+            self.main_world,
+            "(()=>!!globalThis.__bloomPayButton?.isConnected)()".into(),
+        )
+        .await?;
+        if connected != true {
+            let _ = run(
+                tab,
+                &self.facts_session,
+                self.main_world,
+                Script::Facts {
+                    fixture: fixture_totals(tab),
+                    words: &self.words,
+                },
+            )
+            .await;
+            let reconnected = evaluate(
+                tab,
+                &self.facts_session,
+                self.main_world,
+                "(()=>!!globalThis.__bloomPayButton?.isConnected)()".into(),
+            )
+            .await?;
+            if reconnected != true {
+                return Ok(None);
+            }
+        }
         let result = evaluate(
             tab,
             &self.facts_session,
@@ -715,7 +747,7 @@ impl Discovery {
             ),
         )
         .await?;
-        Ok(result == true)
+        Ok(Some(result == true))
     }
 }
 
@@ -2435,6 +2467,109 @@ pub(crate) mod tests {
         }
     }
 
+    /// Periodic prices ("/ month", "per month", "/year", "per week",
+    /// "every month"), recurring billing words ("billed yearly", "weekly",
+    /// "membership"), and a "Subscribe" pay button are always treated as
+    /// recurring — never approved as one-time charges (R5).
+    #[tokio::test]
+    async fn periodic_prices_and_subscribe_buttons_are_always_recurring() {
+        let browser = browser().await;
+        let page = |lang: &str, lines: &[&str], button: &str| {
+            let body: String = lines.iter().map(|l| format!("<div>{l}</div>")).collect();
+            format!(
+                "<!doctype html><html lang='{lang}'><body>{body}{}<button>{button}</button></body></html>",
+                inputs()
+            )
+        };
+        for (lang, lines, button, expected) in [
+            (
+                "en-US",
+                &["Pro plan $20.00 / month", "Total $20.00"][..],
+                "Subscribe",
+                Some((2000, "month")),
+            ),
+            (
+                "en-US",
+                &["Pro plan $20.00 per month", "Total $20.00"][..],
+                "Pay",
+                Some((2000, "month")),
+            ),
+            (
+                "en-US",
+                &["Pro plan $99.00/year", "Total $99.00"][..],
+                "Pay",
+                Some((9900, "year")),
+            ),
+            (
+                "en-US",
+                &["Meal box $30.00 per week", "Total $30.00"][..],
+                "Pay",
+                Some((3000, "week")),
+            ),
+            (
+                "en-US",
+                &["Plan $20.00 every month", "Total $20.00"][..],
+                "Pay",
+                Some((2000, "month")),
+            ),
+            (
+                "en-US",
+                &["Membership $99.00/year", "Total $99.00"][..],
+                "Pay",
+                Some((9900, "year")),
+            ),
+            // Recurring wording without an explicit ongoing price refuses with
+            // ChargeTermsUnreadable instead of approving as one-time.
+            ("en-US", &["Billed yearly", "Total $99.00"][..], "Pay", None),
+            ("en-US", &["Weekly pass", "Total $15.00"][..], "Pay", None),
+            (
+                "en-US",
+                &["Club membership", "Total $49.00"][..],
+                "Pay",
+                None,
+            ),
+            (
+                "en-US",
+                &["Pro plan", "Total $20.00"][..],
+                "Subscribe",
+                None,
+            ),
+        ] {
+            let (url, server) = fixture(page(lang, lines, button)).await;
+            let tab = open(&browser, url).await;
+            match Discovery::read(&tab).await {
+                Ok(discovery) => {
+                    let (minor, period) = expected.unwrap_or_else(|| {
+                        panic!(
+                            "expected refusal for {lines:?} / {button}, got {:?}",
+                            discovery.facts
+                        )
+                    });
+                    assert!(discovery.facts.recurring, "{lines:?} / {button}");
+                    assert_eq!(discovery.facts.renewal_minor, Some(minor), "{lines:?}");
+                    assert_eq!(
+                        discovery
+                            .facts
+                            .renewal_period
+                            .map(|p| format!("{p:?}").to_lowercase()),
+                        Some(period.to_owned()),
+                        "{lines:?}"
+                    );
+                }
+                Err(error) => {
+                    assert_eq!(expected, None, "{lines:?} / {button}: {error:#}");
+                    assert_eq!(
+                        error.downcast_ref::<PreparationReason>().copied(),
+                        Some(PreparationReason::ChargeTermsUnreadable),
+                        "{lines:?} / {button}"
+                    );
+                }
+            }
+            browser.return_control().await.unwrap();
+            server.abort();
+        }
+    }
+
     /// A charge of nothing is approvable only as a subscription: the renewal
     /// terms are what the person is agreeing to. A page with no amount and no
     /// subscription has nothing to approve and stays manual.
@@ -2678,7 +2813,10 @@ pub(crate) mod tests {
             ),
             (
                 "subscription",
-                format!("<form>{}<button>Subscribe</button></form>", inputs()),
+                format!(
+                    "<div>USD 3.99/month</div><form>{}<button>Subscribe</button></form>",
+                    inputs()
+                ),
                 true,
             ),
             (
@@ -2745,7 +2883,7 @@ pub(crate) mod tests {
             assert_eq!(result.is_ok(), accepted, "{name}");
             if let Ok(discovery) = result {
                 assert_eq!(discovery.facts.total_minor, 399);
-                assert!(!discovery.facts.recurring, "{name}");
+                assert_eq!(discovery.facts.recurring, name == "subscription", "{name}");
                 discovery.recheck(&tab).await.unwrap();
                 tab.cdp.evaluate(&tab.session, "document.addEventListener('click', event => { event.preventDefault(); globalThis.clicked = event.target.textContent; });".into()).await.unwrap();
                 assert!(discovery.submit(&tab).await.unwrap());
@@ -2845,6 +2983,38 @@ pub(crate) mod tests {
         browser.return_control().await.unwrap();
         server.abort();
         outcome
+    }
+
+    #[tokio::test]
+    async fn outcome_ignores_word_order_codes_and_non_iso_currencies() {
+        let browser = browser().await;
+        let words = outcome_of(
+            &browser,
+            "<h1>Order confirmed</h1><p>Order: received</p><p>Total was 12.34</p>",
+        )
+        .await;
+        assert_eq!(words["state"], "payment_phrase");
+        assert_eq!(words["order_id"], Value::Null);
+        assert_eq!(words["currency"], Value::Null);
+        assert_eq!(words["merchant_reported_total_minor"], Value::Null);
+
+        let fake_code = outcome_of(
+            &browser,
+            "<h1>Order confirmed</h1><p>Order #XYZ-123</p><p>Total ABC 12.34</p>",
+        )
+        .await;
+        assert_eq!(fake_code["order_id"], "XYZ-123");
+        assert_eq!(fake_code["currency"], Value::Null);
+        assert_eq!(fake_code["merchant_reported_total_minor"], Value::Null);
+
+        let real = outcome_of(
+            &browser,
+            "<h1>Order confirmed</h1><p>Order #ORD-42</p><p>Total USD 12.34</p>",
+        )
+        .await;
+        assert_eq!(real["order_id"], "ORD-42");
+        assert_eq!(real["currency"], "USD");
+        assert_eq!(real["merchant_reported_total_minor"], 1234);
     }
 
     #[tokio::test]

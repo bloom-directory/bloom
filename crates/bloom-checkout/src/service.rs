@@ -208,18 +208,24 @@ impl Store {
     }
     /// The shop and, when Bloom read one, the total the human approved.
     fn unresolved(&self, shop: &str) -> Result<Option<String>> {
+        let Some(target) = shop_block_key(shop) else {
+            return Ok(None);
+        };
         let conn = self.0.lock();
-        match conn.query_row(
-            "SELECT id FROM operations WHERE shop=?1 AND kind IN ('card','site') AND state IN \
-             ('submitted','needs_input','uncertain','disclosure_unknown','partially_filled','filled','release_started','restart_cancelling') \
-             LIMIT 1",
-            [shop],
-            |row| row.get(0),
-        ) {
-            Ok(id) => Ok(Some(id)),
-            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-            Err(error) => Err(error.into()),
+        let mut query = conn.prepare(
+            "SELECT id, shop FROM operations WHERE shop IS NOT NULL AND kind IN ('card','site') AND state IN \
+             ('submitted','needs_input','uncertain','disclosure_unknown','partially_filled','filled','release_started','restart_cancelling')",
+        )?;
+        let rows = query.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (id, stored) = row?;
+            if shop_block_key(&stored).as_deref() == Some(target.as_str()) {
+                return Ok(Some(id));
+            }
         }
+        Ok(None)
     }
     /// `renewal` is the ongoing price, its period and the date it starts, as
     /// the human approved them. It is what makes a subscription findable later,
@@ -746,8 +752,8 @@ impl CheckoutService {
                     Mode::TakeOver => "take_over",
                 };
                 if matches!(mode, Mode::Card | Mode::Site)
-                    && let Ok((_, origin)) = self.browser.shopping_scope().await
-                    && let Some(operation_id) = self.store.unresolved(&origin)?
+                    && let Ok(url) = self.browser.shopping_url().await
+                    && let Some(operation_id) = self.store.unresolved(&url)?
                 {
                     return Err(Refusal::Blocked { operation_id }.into());
                 }
@@ -770,21 +776,25 @@ impl CheckoutService {
                         // The agent learns the code Checkout chose, never page,
                         // merchant or card content.
                         Some(Err(error)) => {
-                            eprintln!("payment page needs the private view: {error:#}");
+                            eprintln!("payment page needs the private view: {}", loggable(&error));
                             status.reason = error.downcast_ref::<PreparationReason>().copied();
                             None
                         }
                         None => None,
                     };
-                    let shop = match &discovery {
-                        Some(discovery) => Some(discovery.facts.origin.clone()),
-                        None => tab_url(&tab)
-                            .await
-                            .and_then(|url| url::Url::parse(&url).ok())
+                    let page_url = tab_url(&tab).await;
+                    let shop = match (&discovery, page_url.as_deref()) {
+                        (_, Some(url)) if shared_provider_url(url).is_some() => {
+                            shared_provider_url(url)
+                        }
+                        (Some(discovery), _) => Some(discovery.facts.origin.clone()),
+                        (None, Some(url)) => url::Url::parse(url)
+                            .ok()
                             .filter(|url| {
                                 matches!(url.scheme(), "http" | "https") && url.host_str().is_some()
                             })
                             .map(|url| url.origin().ascii_serialization()),
+                        (None, None) => None,
                     };
                     if matches!(mode, Mode::Card | Mode::Site) {
                         let origin = shop
@@ -881,12 +891,10 @@ impl CheckoutService {
                             Ok((value, true))
                         }
                         response => {
-                            eprintln!(
-                                "checkout approval was not prepared: {:#}",
-                                response
-                                    .err()
-                                    .unwrap_or_else(|| anyhow::anyhow!("unexpected reply"))
-                            );
+                            let error = response
+                                .err()
+                                .unwrap_or_else(|| anyhow::anyhow!("unexpected reply"));
+                            eprintln!("checkout approval was not prepared: {}", loggable(&error));
                             // A timed-out reply can follow a prepared approval.
                             // Cancel it so it does not hold the approval slot.
                             let _ = self
@@ -1623,7 +1631,10 @@ impl CheckoutService {
                 // or the person pressed pay. "needs_input" alone may mean the
                 // pay button was never pressed.
                 let completed_allowed = status.state == "submitted"
-                    || (matches!(status.state.as_str(), "needs_input" | "uncertain") && submitted);
+                    || (matches!(
+                        status.state.as_str(),
+                        "needs_input" | "uncertain" | "manual_required"
+                    ) && submitted);
                 let outcome = observed
                     .iter()
                     .find_map(|(is_top, outcome)| {
@@ -1703,7 +1714,7 @@ impl CheckoutService {
                             .is_some_and(|s| s.operation == id)
                             && matches!(
                                 status.state.as_str(),
-                                "submitted" | "needs_input" | "uncertain"
+                                "submitted" | "needs_input" | "uncertain" | "manual_required"
                             );
                         status.state = state.into();
                         status.reason = None;
@@ -1968,7 +1979,7 @@ impl CheckoutService {
                 {
                     bail!("Invalid private pointer");
                 }
-                let (tab, session, operation_id, discovery) = {
+                let (tab, session, operation_id, mode, discovery, already_submitted) = {
                     let private = self.private.lock().await;
                     let checkout = private.as_ref().context("No active private checkout")?;
                     authorize_view(checkout, token)?;
@@ -1976,9 +1987,12 @@ impl CheckoutService {
                         checkout.tab.clone(),
                         checkout.view_session.clone(),
                         checkout.operation_id.clone(),
+                        checkout.mode,
                         checkout.discovery.clone(),
+                        checkout.submitted || checkout.manual_submission,
                     )
                 };
+                let mut unmapped_payment_click = false;
                 if let Some(discovery) = discovery.filter(|d| d.facts_session == session) {
                     let payment = tokio::time::timeout(
                         Duration::from_secs(2),
@@ -1986,29 +2000,54 @@ impl CheckoutService {
                     )
                     .await
                     .map_err(|_| anyhow::anyhow!("Private page is still loading"))??;
-                    if payment {
-                        let mut status = self.store.get(&operation_id)?;
-                        if status.state != "needs_input" {
-                            bail!("Payment was already attempted; do not click it again");
+                    match payment {
+                        Some(true) => {
+                            let mut status = self.store.get(&operation_id)?;
+                            if status.state != "needs_input" {
+                                bail!("Payment was already attempted; do not click it again");
+                            }
+                            tokio::time::timeout(Duration::from_secs(2), discovery.recheck(&tab))
+                                .await
+                                .map_err(|_| anyhow::anyhow!("Private page is still loading"))??;
+                            self.remember_before_submit(&operation_id, &tab).await;
+                            {
+                                let mut private = self.private.lock().await;
+                                let checkout = private
+                                    .as_mut()
+                                    .filter(|checkout| checkout.operation_id == operation_id)
+                                    .context("Private checkout changed")?;
+                                authorize_view(checkout, token)?;
+                                checkout.manual_submission = true;
+                            }
+                            // The next browser input may submit. Persist that fact first.
+                            status.state = "submitted".into();
+                            status.outcome = None;
+                            self.store.update(&status)?;
                         }
-                        tokio::time::timeout(Duration::from_secs(2), discovery.recheck(&tab))
-                            .await
-                            .map_err(|_| anyhow::anyhow!("Private page is still loading"))??;
-                        self.remember_before_submit(&operation_id, &tab).await;
-                        {
-                            let mut private = self.private.lock().await;
-                            let checkout = private
-                                .as_mut()
-                                .filter(|checkout| checkout.operation_id == operation_id)
-                                .context("Private checkout changed")?;
-                            authorize_view(checkout, token)?;
-                            checkout.manual_submission = true;
+                        Some(false) => {}
+                        None => {
+                            unmapped_payment_click = matches!(mode, Mode::Card | Mode::Site);
                         }
-                        // The next browser input may submit. Persist that fact first.
-                        status.state = "submitted".into();
-                        status.outcome = None;
-                        self.store.update(&status)?;
                     }
+                } else if matches!(mode, Mode::Card | Mode::Site) {
+                    unmapped_payment_click = true;
+                }
+                if unmapped_payment_click {
+                    // The page cannot be mapped (manual_required, detached button
+                    // that could not be re-found, or cross-frame payment button
+                    // such as embedded Stripe). Record pre-submit text once and
+                    // mark manual_submission so outcome watching can observe
+                    // confirmation instead of staying stuck with completed_allowed=false.
+                    if !already_submitted {
+                        self.remember_before_submit(&operation_id, &tab).await;
+                    }
+                    let mut private = self.private.lock().await;
+                    let checkout = private
+                        .as_mut()
+                        .filter(|checkout| checkout.operation_id == operation_id)
+                        .context("Private checkout changed")?;
+                    authorize_view(checkout, token)?;
+                    checkout.manual_submission = true;
                 }
                 for kind in ["mousePressed", "mouseReleased"] {
                     tokio::time::timeout(
@@ -2207,6 +2246,89 @@ async fn tab_url(tab: &PrivateTab) -> Option<String> {
     info["targetInfo"]["url"].as_str().map(str::to_owned)
 }
 
+fn is_shared_payment_provider(host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if matches!(host.as_str(), "buy.stripe.com" | "checkout.stripe.com") {
+        return true;
+    }
+    if host == "paypal.com" || host.ends_with(".paypal.com") {
+        return true;
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    // Mercado Pago uses country-specific domains (mercadopago.com.ar,
+    // mercadopago.com.br, mercadopago.cl, www.mercadopago.com.mx, ...).
+    labels
+        .iter()
+        .enumerate()
+        .any(|(i, label)| *label == "mercadopago" && i + 1 < labels.len())
+}
+
+fn shared_provider_url(raw: &str) -> Option<String> {
+    let url = url::Url::parse(raw).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = url.host_str()?;
+    if !is_shared_payment_provider(host) {
+        return None;
+    }
+    let origin = url.origin().ascii_serialization();
+    let path = url.path().trim_end_matches('/');
+    if path.is_empty() {
+        Some(origin)
+    } else {
+        Some(format!("{origin}{path}"))
+    }
+}
+
+fn registrable_domain(host: &str) -> String {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if host == "localhost" || host.parse::<std::net::IpAddr>().is_ok() {
+        return host;
+    }
+    let labels: Vec<&str> = host.split('.').filter(|l| !l.is_empty()).collect();
+    if labels.len() <= 2 {
+        return labels.join(".");
+    }
+    const TWO_PART_SUFFIXES: &[&str] = &[
+        "co.uk", "org.uk", "ac.uk", "com.ar", "com.br", "com.mx", "com.au", "net.au", "co.nz",
+        "co.jp", "com.co", "com.pe", "com.uy", "com.tr", "com.sg", "com.hk", "co.za", "co.in",
+        "com.tw", "co.kr", "com.cn", "com.my", "com.ph", "com.vn", "co.il", "co.id", "com.eg",
+        "com.sa", "com.ng", "com.ua", "com.pl", "com.es",
+    ];
+    let last_two = format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1]);
+    let keep = if TWO_PART_SUFFIXES.contains(&last_two.as_str()) && labels.len() >= 3 {
+        3
+    } else {
+        2
+    };
+    labels[labels.len() - keep..].join(".")
+}
+
+/// Normalizes a merchant URL or origin for the unresolved-payment shop block:
+/// - Merchant subdomains (`www.shop.example`, `checkout.shop.example`) share
+///   one block key with `shop.example` (registrable domain + scheme + port).
+/// - Shared payment providers (`buy.stripe.com`, `checkout.stripe.com`,
+///   PayPal, Mercado Pago) include the link path so an uncertain payment on
+///   one merchant's payment link does not block unrelated merchants.
+/// - Localhost/IP fixtures keep their exact host and port.
+fn shop_block_key(raw: &str) -> Option<String> {
+    let url = url::Url::parse(raw).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = url.host_str()?;
+    if is_shared_payment_provider(host) {
+        return shared_provider_url(raw);
+    }
+    let domain = registrable_domain(host);
+    let port = match url.port() {
+        Some(port) => format!(":{port}"),
+        None => String::new(),
+    };
+    Some(format!("{}://{domain}{port}", url.scheme()))
+}
+
 fn hex_token(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -2252,7 +2374,7 @@ pub async fn serve_api(service: Arc<CheckoutService>, path: &Path, machine_uid: 
                             json!(error.downcast_ref::<Refusal>())
                         }
                         Err(error) => {
-                            eprintln!("checkout request rejected: {error:#}");
+                            eprintln!("checkout request rejected: {}", loggable(&error));
                             json!({"error":"Checkout request rejected or unavailable. Check status before retrying."})
                         }
                     }
@@ -5109,5 +5231,113 @@ mod tests {
             "uncertain"
         );
         assert!(reopened.consume("legacy-not-submitted-operation").is_err());
+    }
+
+    #[test]
+    fn unresolved_shop_block_groups_merchant_subdomains_and_isolates_shared_providers() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("checkout.sqlite3")).unwrap();
+        let make_status = |id: &str| Status {
+            operation_id: id.into(),
+            state: "uncertain".into(),
+            ceremony_url: None,
+            filled_fields: vec!["number".into()],
+            unfilled_fields: vec![],
+            outcome: None,
+            paused: false,
+            reason: None,
+            view_url: None,
+            shop_text: None,
+        };
+
+        // Uncertain payment on apex domain blocks www. and checkout. subdomains.
+        store
+            .insert(&make_status("op-merchant"), "card", "Order")
+            .unwrap();
+        store
+            .record_order("op-merchant", Some("https://shop.example"), None, None)
+            .unwrap();
+        assert_eq!(
+            store
+                .unresolved("https://www.shop.example")
+                .unwrap()
+                .as_deref(),
+            Some("op-merchant")
+        );
+        assert_eq!(
+            store
+                .unresolved("https://checkout.shop.example/pay")
+                .unwrap()
+                .as_deref(),
+            Some("op-merchant")
+        );
+        assert_eq!(store.unresolved("https://other.example").unwrap(), None);
+
+        // Two-part public suffixes (.com.ar, .co.uk) do not collapse across merchants.
+        store
+            .insert(&make_status("op-ar"), "card", "Order AR")
+            .unwrap();
+        store
+            .record_order("op-ar", Some("https://tienda.com.ar"), None, None)
+            .unwrap();
+        assert_eq!(
+            store
+                .unresolved("https://www.tienda.com.ar")
+                .unwrap()
+                .as_deref(),
+            Some("op-ar")
+        );
+        assert_eq!(store.unresolved("https://otra.com.ar").unwrap(), None);
+
+        // Shared provider links isolate unrelated merchants while still blocking
+        // retries on the same payment link (ignoring query parameters).
+        store
+            .insert(&make_status("op-stripe"), "card", "Stripe A")
+            .unwrap();
+        store
+            .record_order(
+                "op-stripe",
+                Some("https://buy.stripe.com/test_merchant_a"),
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .unresolved("https://buy.stripe.com/test_merchant_a?prefilled_email=a@b.c")
+                .unwrap()
+                .as_deref(),
+            Some("op-stripe")
+        );
+        assert_eq!(
+            store
+                .unresolved("https://buy.stripe.com/test_merchant_b")
+                .unwrap(),
+            None
+        );
+
+        // PayPal and Mercado Pago also isolate distinct paths.
+        store.insert(&make_status("op-mp"), "card", "MP A").unwrap();
+        store
+            .record_order(
+                "op-mp",
+                Some("https://www.mercadopago.com.ar/checkout/v1/merchant-a"),
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .unresolved("https://www.mercadopago.com.ar/checkout/v1/merchant-a?x=1")
+                .unwrap()
+                .as_deref(),
+            Some("op-mp")
+        );
+        assert_eq!(
+            store
+                .unresolved("https://www.mercadopago.com.ar/checkout/v1/merchant-b")
+                .unwrap(),
+            None
+        );
     }
 }
