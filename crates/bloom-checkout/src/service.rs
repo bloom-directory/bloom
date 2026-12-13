@@ -379,8 +379,6 @@ struct SignIn {
     operation: String,
     secret_seen: bool,
     quiet: u8,
-    challenge_seen: bool,
-    challenge_quiet: u8,
 }
 
 /// A single-use card + CVC released by a one-passkey Checkout Bundle, scoped
@@ -1121,8 +1119,15 @@ impl CheckoutService {
             {
                 // Broker can hand over the one-time release while it still
                 // reports `prepared`; the `succeeded` reply then lacks it.
-                if receipt.is_some() {
-                    delivered = (receipt, output_aad);
+                // Never overwrite a sealed release with a later public receipt.
+                if receipt
+                    .as_ref()
+                    .is_some_and(|r| r.encrypted_browser_result.is_some())
+                    || delivered.0.is_none()
+                {
+                    if receipt.is_some() {
+                        delivered = (receipt, output_aad);
+                    }
                 }
                 match status.state {
                     CardOperationState::Succeeded => {
@@ -1415,6 +1420,11 @@ impl CheckoutService {
         if !shop_origin.starts_with("https://") {
             bail!("Checkout bundle requires an https:// shop page");
         }
+        if shared_provider_url(&shop_origin).is_some() {
+            bail!(
+                "Checkout bundle is not supported on shared payment provider pages; use ordinary payment approval instead"
+            );
+        }
         if let Some(operation_id) = self.store.unresolved(&shop_origin)? {
             return Err(Refusal::Blocked { operation_id }.into());
         }
@@ -1518,8 +1528,14 @@ impl CheckoutService {
                 .intake(json!({"method":"result","operation_id":operation_id}))
                 .await
             {
-                if receipt.is_some() {
-                    delivered = (receipt, output_aad);
+                if receipt
+                    .as_ref()
+                    .is_some_and(|r| r.encrypted_browser_result.is_some())
+                    || delivered.0.is_none()
+                {
+                    if receipt.is_some() {
+                        delivered = (receipt, output_aad);
+                    }
                 }
                 match status.state {
                     CardOperationState::Succeeded => {
@@ -2025,13 +2041,7 @@ impl CheckoutService {
         } else if sign_in.secret_seen && page["ready"] == true {
             sign_in.quiet += 1;
         }
-        if page["challenge"] == true {
-            sign_in.challenge_seen = true;
-            sign_in.challenge_quiet = 0;
-        } else if sign_in.challenge_seen && !sign_in.secret_seen && page["ready"] == true {
-            sign_in.challenge_quiet += 1;
-        }
-        sign_in.quiet >= 6 || sign_in.challenge_quiet >= 6
+        sign_in.quiet >= 6
     }
 
     async fn watch_outcome(&self, id: String) {
@@ -2757,7 +2767,8 @@ impl CheckoutService {
                         discovery.is_submit_point(&tab, x, y),
                     )
                     .await
-                    .map_err(|_| anyhow::anyhow!("Private page is still loading"))??;
+                    .map_err(|_| anyhow::anyhow!("Private page is still loading"))?
+                    .unwrap_or(None);
                     match payment {
                         Some(true) => {
                             let mut status = self.store.get(&operation_id)?;
@@ -2876,20 +2887,25 @@ impl CheckoutService {
                     )
                 };
                 if key == "Enter"
-                    && discovery
-                        .as_ref()
-                        .is_some_and(|d| d.facts_session == session)
+                    && let Some(discovery) =
+                        discovery.as_ref().filter(|d| d.facts_session == session)
+                    && tokio::time::timeout(
+                        Duration::from_secs(2),
+                        discovery.is_submit_point(&tab, 0.0, 0.0),
+                    )
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .flatten()
+                    .is_some()
                 {
                     let mut status = self.store.get(&operation_id)?;
                     if status.state != "needs_input" {
                         bail!("Payment was already attempted; do not submit it again");
                     }
-                    tokio::time::timeout(
-                        Duration::from_secs(2),
-                        discovery.as_ref().unwrap().recheck(&tab),
-                    )
-                    .await
-                    .map_err(|_| anyhow::anyhow!("Private page is still loading"))??;
+                    tokio::time::timeout(Duration::from_secs(2), discovery.recheck(&tab))
+                        .await
+                        .map_err(|_| anyhow::anyhow!("Private page is still loading"))??;
                     self.remember_before_submit(&operation_id, &tab).await;
                     {
                         let mut private = self.private.lock().await;
@@ -3018,17 +3034,17 @@ async fn tab_url(tab: &PrivateTab) -> Option<String> {
     info["targetInfo"]["url"].as_str().map(str::to_owned)
 }
 
-fn is_shared_payment_provider(host: &str) -> bool {
+fn is_path_keyed_provider(host: &str) -> bool {
+    host.trim_end_matches('.')
+        .eq_ignore_ascii_case("buy.stripe.com")
+}
+
+fn is_origin_keyed_provider(host: &str) -> bool {
     let host = host.trim_end_matches('.').to_ascii_lowercase();
-    if matches!(host.as_str(), "buy.stripe.com" | "checkout.stripe.com") {
-        return true;
-    }
-    if host == "paypal.com" || host.ends_with(".paypal.com") {
+    if host == "checkout.stripe.com" || host == "paypal.com" || host.ends_with(".paypal.com") {
         return true;
     }
     let labels: Vec<&str> = host.split('.').collect();
-    // Mercado Pago uses country-specific domains (mercadopago.com.ar,
-    // mercadopago.com.br, mercadopago.cl, www.mercadopago.com.mx, ...).
     labels
         .iter()
         .enumerate()
@@ -3041,64 +3057,45 @@ fn shared_provider_url(raw: &str) -> Option<String> {
         return None;
     }
     let host = url.host_str()?;
-    if !is_shared_payment_provider(host) {
-        return None;
-    }
     let origin = url.origin().ascii_serialization();
-    let path = url.path().trim_end_matches('/');
-    if path.is_empty() {
+    if is_path_keyed_provider(host) {
+        let path = url.path().trim_end_matches('/');
+        if path.is_empty() {
+            Some(origin)
+        } else {
+            Some(format!("{origin}{path}"))
+        }
+    } else if is_origin_keyed_provider(host) {
         Some(origin)
     } else {
-        Some(format!("{origin}{path}"))
+        None
     }
-}
-
-fn registrable_domain(host: &str) -> String {
-    let host = host.trim_end_matches('.').to_ascii_lowercase();
-    if host == "localhost" || host.parse::<std::net::IpAddr>().is_ok() {
-        return host;
-    }
-    let labels: Vec<&str> = host.split('.').filter(|l| !l.is_empty()).collect();
-    if labels.len() <= 2 {
-        return labels.join(".");
-    }
-    const TWO_PART_SUFFIXES: &[&str] = &[
-        "co.uk", "org.uk", "ac.uk", "com.ar", "com.br", "com.mx", "com.au", "net.au", "co.nz",
-        "co.jp", "com.co", "com.pe", "com.uy", "com.tr", "com.sg", "com.hk", "co.za", "co.in",
-        "com.tw", "co.kr", "com.cn", "com.my", "com.ph", "com.vn", "co.il", "co.id", "com.eg",
-        "com.sa", "com.ng", "com.ua", "com.pl", "com.es",
-    ];
-    let last_two = format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1]);
-    let keep = if TWO_PART_SUFFIXES.contains(&last_two.as_str()) && labels.len() >= 3 {
-        3
-    } else {
-        2
-    };
-    labels[labels.len() - keep..].join(".")
 }
 
 /// Normalizes a merchant URL or origin for the unresolved-payment shop block:
-/// - Merchant subdomains (`www.shop.example`, `checkout.shop.example`) share
-///   one block key with `shop.example` (registrable domain + scheme + port).
-/// - Shared payment providers (`buy.stripe.com`, `checkout.stripe.com`,
-///   PayPal, Mercado Pago) include the link path so an uncertain payment on
-///   one merchant's payment link does not block unrelated merchants.
-/// - Localhost/IP fixtures keep their exact host and port.
+/// - Exact host after removing a leading `www.` (+ scheme + port), so
+///   unrelated multi-tenant platform shops (`a.myshopify.com`, `b.myshopify.com`)
+///   and country-code domains (`a.com.ec`, `b.com.ec`) never collide.
+/// - Persistent payment links (`buy.stripe.com/<link>`) keep their path.
+/// - Session-path providers (`checkout.stripe.com`, PayPal, Mercado Pago) key
+///   by provider origin so a retry with a new session path is still blocked
+///   until the owner resolves the unknown payment.
 fn shop_block_key(raw: &str) -> Option<String> {
     let url = url::Url::parse(raw).ok()?;
     if !matches!(url.scheme(), "http" | "https") {
         return None;
     }
     let host = url.host_str()?;
-    if is_shared_payment_provider(host) {
-        return shared_provider_url(raw);
+    if let Some(provider_key) = shared_provider_url(raw) {
+        return Some(provider_key);
     }
-    let domain = registrable_domain(host);
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let normalized = host.strip_prefix("www.").unwrap_or(&host);
     let port = match url.port() {
         Some(port) => format!(":{port}"),
         None => String::new(),
     };
-    Some(format!("{}://{domain}{port}", url.scheme()))
+    Some(format!("{}://{normalized}{port}", url.scheme()))
 }
 
 fn hex_token(bytes: &[u8]) -> String {
@@ -6158,7 +6155,8 @@ mod tests {
             shop_text: None,
         };
 
-        // Uncertain payment on apex domain blocks www. and checkout. subdomains.
+        // Uncertain payment on apex domain blocks www. subdomain, while
+        // multi-tenant platform shops and distinct country-code domains stay isolated.
         store
             .insert(&make_status("op-merchant"), "card", "Order")
             .unwrap();
@@ -6172,33 +6170,34 @@ mod tests {
                 .as_deref(),
             Some("op-merchant")
         );
-        assert_eq!(
-            store
-                .unresolved("https://checkout.shop.example/pay")
-                .unwrap()
-                .as_deref(),
-            Some("op-merchant")
-        );
         assert_eq!(store.unresolved("https://other.example").unwrap(), None);
 
-        // Two-part public suffixes (.com.ar, .co.uk) do not collapse across merchants.
         store
-            .insert(&make_status("op-ar"), "card", "Order AR")
+            .insert(&make_status("op-shopify"), "card", "Shopify A")
             .unwrap();
         store
-            .record_order("op-ar", Some("https://tienda.com.ar"), None, None)
+            .record_order(
+                "op-shopify",
+                Some("https://store-a.myshopify.com"),
+                None,
+                None,
+            )
             .unwrap();
         assert_eq!(
-            store
-                .unresolved("https://www.tienda.com.ar")
-                .unwrap()
-                .as_deref(),
-            Some("op-ar")
+            store.unresolved("https://store-b.myshopify.com").unwrap(),
+            None
         );
-        assert_eq!(store.unresolved("https://otra.com.ar").unwrap(), None);
 
-        // Shared provider links isolate unrelated merchants while still blocking
-        // retries on the same payment link (ignoring query parameters).
+        store
+            .insert(&make_status("op-ec"), "card", "Order EC")
+            .unwrap();
+        store
+            .record_order("op-ec", Some("https://tienda-a.com.ec"), None, None)
+            .unwrap();
+        assert_eq!(store.unresolved("https://tienda-b.com.ec").unwrap(), None);
+
+        // Persistent buy.stripe.com payment links isolate unrelated merchants
+        // while still blocking retries on the same payment link.
         store
             .insert(&make_status("op-stripe"), "card", "Stripe A")
             .unwrap();
@@ -6224,28 +6223,26 @@ mod tests {
             None
         );
 
-        // PayPal and Mercado Pago also isolate distinct paths.
-        store.insert(&make_status("op-mp"), "card", "MP A").unwrap();
+        // Session-path providers (checkout.stripe.com, PayPal, Mercado Pago)
+        // block the whole provider origin so a retry with a new session path
+        // cannot bypass the duplicate-payment block.
+        store
+            .insert(&make_status("op-stripe-sess"), "card", "Stripe Session A")
+            .unwrap();
         store
             .record_order(
-                "op-mp",
-                Some("https://www.mercadopago.com.ar/checkout/v1/merchant-a"),
+                "op-stripe-sess",
+                Some("https://checkout.stripe.com/c/pay/cs_live_a"),
                 None,
                 None,
             )
             .unwrap();
         assert_eq!(
             store
-                .unresolved("https://www.mercadopago.com.ar/checkout/v1/merchant-a?x=1")
+                .unresolved("https://checkout.stripe.com/c/pay/cs_live_b")
                 .unwrap()
                 .as_deref(),
-            Some("op-mp")
-        );
-        assert_eq!(
-            store
-                .unresolved("https://www.mercadopago.com.ar/checkout/v1/merchant-b")
-                .unwrap(),
-            None
+            Some("op-stripe-sess")
         );
 
         // A bundle that submitted nothing never blocks the shop.

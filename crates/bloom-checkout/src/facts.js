@@ -130,6 +130,7 @@
     unclear = new Set([...count.keys()].filter(line => all(line) > count.get(line)));
     return lines.filter(line => !count.has(line) || unclear.has(line));
   };
+  const money = new RegExp(`(?:${currencyToken.source})\\s*\\d[\\d.,'’\\u00a0\\u202f ]*|\\d[\\d.,'’\\u00a0\\u202f ]*\\s*(?:${currencyToken.source})`, 'gu');
   const pageTotal = lines => {
     // A converted display total is not the charge. Gotogate labels the actual
     // charge separately; unclear or conflicting charge labels stay manual.
@@ -141,12 +142,30 @@
       const match = lines[i].match(amountLabel) || (amountLabel === label && quoted && lines[i].match(quoted));
       if (!match) continue;
       if (unclear.has(lines[i])) return null;
-      const rest = lines[i].slice(match[0].length).replace(/\([^)]*\)/g, '').replace(/^[\s:]+/, '');
+      const rawRest = lines[i].slice(match[0].length);
+      const parens = [...rawRest.matchAll(/\(([^)]*)\)/g)].map(m => m[1]);
+      if (parens.some(p => /\b(excl\.?|excluding|before\s+tax|sin\s+iva|ohne\s+mwst|hors\s+taxe)\b/i.test(p))) {
+        totalRefusal = 'conflicting_totals';
+        return null;
+      }
+      const parenCurrencies = parens.flatMap(p => [...p.matchAll(new RegExp(currencyToken.source, 'g'))].map(m => m[0]));
+      const rest = rawRest.replace(/\([^)]*\)/g, '').replace(/^[\s:]+/, '');
       // A price-breakdown heading has no amount of its own. Keep the actual
       // labelled totals below it, including their disagreement checks.
       if (!rest && ((/^total amount\s*:?$/i.test(lines[i]) && /^subtotal/i.test(lines[i + 1] || '')) ||
           (/^gesamtsumme\s*:?$/i.test(lines[i]) && /^zwischensumme/i.test(lines[i + 1] || '')))) continue;
-      if (!amountOnly(rest)) continue;
+      if (!amountOnly(rest)) {
+        if (!/\b(savings?|saved|discount|descuento|rabatt|remise|risparmio)\b/i.test(rest)) {
+          const inlineMoney = [...rest.matchAll(money)].map(m => parseAmount(parenCurrencies.length ? `${parenCurrencies[0]} ${m[0]}` : m[0])).filter(Boolean);
+          if (inlineMoney.length) {
+            amounts.push(...inlineMoney);
+          } else if (i + 1 < lines.length && amountOnly(lines[i + 1]) && /\d/.test(lines[i + 1])) {
+            const nextAmt = parseAmount(parenCurrencies.length ? `${parenCurrencies[0]} ${lines[i + 1]}` : lines[i + 1]);
+            if (nextAmt) amounts.push(nextAmt);
+          }
+        }
+        continue;
+      }
       const segment = [rest];
       // Take the amount from the next lines, then at most one currency line
       // after it (JetSMART: "Total", ":", "$371.805,17", "ARS").
@@ -162,7 +181,8 @@
         sawTotalWithoutAmount = true;
         continue;
       }
-      const amount = parseAmount(segment.join(' '));
+      const joined = segment.join(' ');
+      const amount = parseAmount(parenCurrencies.length ? `${parenCurrencies[0]} ${joined}` : joined);
       if (!amount) return null;
       amounts.push(amount);
     }
@@ -310,40 +330,54 @@
     installments = Number(installmentInputs[0].value.trim().match(/^(\d+)/)[1]);
   } else if (selectedCounts.size === 1) {
     installments = [...selectedCounts][0];
-  } else if (singleOneInstallment) {
-    installments = 1;
-  } else if (/installments?|cuotas?|parcelas?/i.test(text) && !shopifyCard) return {refusal:'installment_choice'};
+  } else if (/installments?|cuotas?|parcelas?|delbetalning|avbetalning|afbetaling|termijnen|raty|ratach|할부|ผ่อนชำระ/i.test(text) || (/分割|\d+\s*回払い|分期/.test(text) && !shopifyCard)) return {refusal:'installment_choice'};
   // The words a checkout uses to say it recurs, in the languages the rest of
-  // this reader already covers. A German page saying "Abonnement" is as plain
-  // as an English one saying "subscription".
-  const recurringWords = /\b(subscriptions?|recurring|auto(?:matic(?:ally)?)?[\s-]*renew(?:s|al|ing)?|renews|monthly|annually|yearly|weekly|memberships?|billed\s+every|suscripci[oó]n|abonnements?|abonament|abbonamento|assinatura|mensual(?:idad)?|mensuel(?:le)?|mensile|monatlich|j[äa]hrlich|anual|annuel(?:le)?|annuale)\b/iu.test(text) || /verl[äa]ngert sich automatisch/iu.test(text);
+  // this reader already covers plus common languages reached via quoted labels.
+  const recurringWords = /\b(subscriptions?|recurring|auto(?:matic(?:ally)?)?[\s-]*renew(?:s|al|ing)?|renews|monthly|annually|yearly|weekly|quarterly|fortnightly|biweekly|memberships?|billed\s+(?:every|quarterly|annually|yearly|monthly|weekly)|(?:every|alle|tous\s+les|cada)\s+\d+\s+(?:days?|weeks?|months?|years?|tage?|wochen?|monate?|jahre?|jours?|semaines?|mois|ans?|d[ií]as?|semanas?|mes(?:es)?|a[ñn]os?)|per\s+quarter|suscripci[oó]n|abonnements?|abonament|abbonamento|assinatura|mensual(?:idad)?|mensuel(?:le)?|mensile|monatlich|j[äa]hrlich|anual|annuel(?:le)?|annuale|prenumeration(?:er)?|m[åa]nad(?:svis)?|m[åa]nedlig|[åa]rlig(?:en)?|f[öo]rnyas|fornyes|maandelijks|jaarlijks|verlengt|subskrypcj[aęi]|odnawia|miesi[ęe]czn\w*|roczn\w*)\b/iu.test(text) || /verl[äa]ngert sich automatisch/iu.test(text) || /\/\s*\d+\s*(?:days?|weeks?|months?|years?|mo|yr)(?![\p{L}\p{N}])/iu.test(text) || /\/\s*(?:m[åa]n(?:ad)?|[åa]r)(?![\p{L}\p{N}])/iu.test(text) || /月額|年額|定期(?:購入|便|課金)?|自動更新|サブスク|毎月|毎週|毎年|订阅|訂閱|自动续费|自動續費|구독|정기|매월|매년|자동\s*갱신|รายเดือน|รายปี|ต่ออายุอัตโนมัติ/.test(text);
   // A trial price hides what a subscription really costs. Read the ongoing
   // price the page prints as "<amount> per <period>", and the day it starts
   // when the page writes a date no reader could take two ways. Anything less
   // clear stays unset: the review says only what the page is plain about.
   const periodWords = {month:'month',months:'month',monthly:'month',mo:'month',mes:'month',meses:'month',mensual:'month',monat:'month',monate:'month',monatlich:'month',mois:'month',mensuel:'month',mese:'month',mesi:'month',mensile:'month',
-    year:'year',years:'year',yearly:'year',annually:'year',annual:'year',yr:'year','año':'year','años':'year',anual:'year',jahr:'year',jahre:'year','jährlich':'year',an:'year',annuel:'year',anno:'year',anni:'year',annuale:'year',
+    year:'year',years:'year',yearly:'year',annually:'year',annual:'year',yr:'year','año':'year','años':'year',anual:'year',jahr:'year',jahre:'year','jährlich':'year',annuel:'year',anno:'year',anni:'year',annuale:'year',
     week:'week',weeks:'week',weekly:'week',semana:'week',semanal:'week',woche:'week','wöchentlich':'week',semaine:'week',settimana:'week',
     day:'day',days:'day',daily:'day','día':'day',dias:'day',diario:'day',tag:'day','täglich':'day',jour:'day',giorno:'day'};
-  const period = new RegExp(`^\\s*(?:\\/|per|every|each|a|an|al|por|pro|par|the|ogni)?\\s*(${Object.keys(periodWords).join('|')})(?![\\p{L}\\p{N}])`, 'iu');
-  const money = new RegExp(`(?:${currencyToken.source})\\s*\\d[\\d.,'’\\u00a0\\u202f ]*|\\d[\\d.,'’\\u00a0\\u202f ]*\\s*(?:${currencyToken.source})`, 'gu');
+  const period = new RegExp(`^\\s*(?:(?:\\/|per|every|each|a|an|al|por|pro|par|the|ogni)?\\s*(${Object.keys(periodWords).join('|')})|(?:\\/|par)\\s*(an))(?![\\p{L}\\p{N}])`, 'iu');
+  const isNonRecurringPeriodicLine = line =>
+    /\b(affirm|klarna|afterpay|clearpay|sezzle|zip|paypal\s+credit|starting\s+at|as\s+low\s+as|pay\s+in\s+\d)\b/i.test(line) ||
+    (/\b(car|rental|hire|hotel|parking|night)\b/i.test(line) && /\b(?:per|\/)\s*day\b/i.test(line));
+  const lineAt = index => {
+    const start = text.lastIndexOf('\n', index) + 1;
+    const end = text.indexOf('\n', index);
+    return text.slice(start, end === -1 ? text.length : end);
+  };
   const renewalPrice = () => {
     const found = new Map();
     for (const match of text.matchAll(money)) {
+      if (isNonRecurringPeriodicLine(lineAt(match.index))) continue;
       const after = text.slice(match.index + match[0].length, match.index + match[0].length + 24);
       const unit = after.match(period);
       if (!unit) continue;
+      const key = (unit[1] || '').toLowerCase();
+      const normalizedPeriod = unit[2] ? 'year' : periodWords[key];
       const priced = parseAmount(match[0]);
       if (!priced || !priced.total || priced.currency !== currency) continue;
-      found.set(`${priced.total}/${periodWords[unit[1].toLowerCase()]}`,
-        {renewal_minor: priced.total, renewal_period: periodWords[unit[1].toLowerCase()]});
+      found.set(`${priced.total}/${normalizedPeriod}`,
+        {renewal_minor: priced.total, renewal_period: normalizedPeriod});
     }
     // Two different ongoing prices on one page is a plan chooser, not a fact.
-    return found.size === 1 ? [...found.values()][0] : null;
+    if (found.size !== 1) return null;
+    const only = [...found.values()][0];
+    // "$10/month, billed annually" quotes a monthly equivalent, not the actual
+    // annual charge; refuse unless the renewal price uses the stated billing period.
+    if (/\bbilled\s+(?:annually|yearly)\b/i.test(text) && only.renewal_period !== 'year') return null;
+    if (/\bbilled\s+quarterly\b/i.test(text)) return null;
+    return only;
   };
   // Any price followed by a billing period, or a "Subscribe" payment button,
   // marks the charge as recurring so it is never approved as one-time.
   const periodicPrice = [...text.matchAll(money)].some(match => {
+    if (isNonRecurringPeriodicLine(lineAt(match.index))) return false;
     const after = text.slice(match.index + match[0].length, match.index + match[0].length + 24);
     return period.test(after);
   });

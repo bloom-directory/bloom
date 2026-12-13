@@ -281,8 +281,11 @@ The operation store is written before every irreversible step:
 - A reservation reference alone is not a successful purchase. `booked` needs
   the reference plus a merchant-reported purchase/payment confirmation or
   issued-ticket evidence. This remains page-derived evidence, not independent
-  bank settlement. An unresolved card or site payment blocks another payment
-  at its recorded shop origin, including a new operation ID. A take-over
+  bank settlement. An unresolved card or site payment blocks another payment at
+  the same shop (host ignoring leading `www.`, payment-link path for
+  `buy.stripe.com`, or provider origin for session-path providers such as
+  `checkout.stripe.com`, PayPal, and Mercado Pago), including a new operation
+  ID. A take-over
   request naming the earlier operation in `resolves` gets its own passkey
   approval so the person can inspect the shop or bank. Its Done closes the
   view; it never clears the earlier result or permits another payment. This
