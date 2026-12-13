@@ -82,7 +82,7 @@ jobs:
             cargo test -p bloom-it --test solana_multi_account -- --ignored --nocapture
       - name: Run the blockhash expiry and restage E2E
         run: |
-          cargo test -p bloom-it --test solana_restage -- --ignored --nocapture
+          cargo test -p bloom-it --test solana_restage -- --ignored --nocapture --test-threads=1
       - name: Validator log
         if: always()
         run: cat "$RUNNER_TEMP/validator.log" || true
