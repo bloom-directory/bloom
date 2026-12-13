@@ -361,13 +361,48 @@ impl CheckoutService {
         let login = matches!(target, Use::Login(..));
         let released = self.await_release(&operation).await;
         let _gate = self.action_gate.lock().await;
+        // Cancelled/declined/expired requests never released a password, so
+        // resume the agent's page instead of wiping it to blank.
+        let not_released = matches!(released, Some(None));
+        let timed_out = released.is_none();
+        let keep_only_cookies = login && !not_released;
         let outcome = match released {
-            None => {
-                self.set_state(&operation, "disclosure_unknown");
-                Ok(())
+            None | Some(None) => Ok(None),
+            Some(Some(delivered)) => self
+                .use_record(&operation, &tab, target, recipient, delivered)
+                .await
+                .map(Some),
+        };
+        // Return the browser BEFORE publishing the final status so an agent
+        // that reads `signed_in` and immediately browses does not see a paused
+        // browser.
+        let mut paused = false;
+        if keep_only_cookies {
+            let returned =
+                if self.browser.has_private_traveler_data() || self.browser.has_hidden_values() {
+                    self.browser.return_control().await
+                } else {
+                    self.browser.return_control_signed_in().await
+                };
+            if returned.is_err() {
+                paused = true;
             }
-            // A cancel already recorded its own state.
-            Some(None) => {
+        } else {
+            self.browser.resume().await;
+        }
+        match outcome {
+            Ok(Some(mut status)) => {
+                if paused {
+                    status.paused = true;
+                }
+                if let Err(error) = self.store.update(&status) {
+                    eprintln!("saved record status not updated: {error:#}");
+                    self.set_state(&operation, "disclosure_unknown");
+                }
+            }
+            Ok(None) if timed_out => self.set_state(&operation, "disclosure_unknown"),
+            Ok(None) if not_released => {
+                // A cancel already recorded its own state.
                 if self
                     .store
                     .get(&operation)
@@ -375,25 +410,15 @@ impl CheckoutService {
                 {
                     self.set_state(&operation, "failed_before_release");
                 }
-                Ok(())
             }
-            Some(Some(delivered)) => {
-                self.use_record(&operation, &tab, target, recipient, delivered)
-                    .await
+            Ok(None) => {}
+            Err(error) => {
+                eprintln!("saved record not used: {error:#}");
+                self.set_state(&operation, "disclosure_unknown");
             }
-        };
-        if let Err(error) = &outcome {
-            eprintln!("saved record not used: {error:#}");
-            self.set_state(&operation, "disclosure_unknown");
         }
-        // A login hands back only its cookies: every page that held the
-        // password closes. Filled details stay on the page for the agent.
-        if login {
-            if self.browser.return_control_signed_in().await.is_err() {
-                self.mark_paused(&operation);
-            }
-        } else {
-            self.browser.resume().await;
+        if paused {
+            self.mark_paused(&operation);
         }
     }
 
@@ -459,7 +484,7 @@ impl CheckoutService {
         target: Use,
         recipient: Recipient,
         delivered: saved::Delivered,
-    ) -> Result<()> {
+    ) -> Result<Status> {
         let mut status = self.store.consume(operation)?;
         let values = Self::open_release(operation, recipient, delivered)?;
         match target {
@@ -489,16 +514,19 @@ impl CheckoutService {
                 status.state = "details_filled".into();
             }
             Use::Login(world, origin, binding) => {
-                let (state, password_typed) =
+                let (state, username_typed, password_typed) =
                     sign_in(tab, world, &origin, &binding, &values).await?;
                 status.state = state.into();
-                status.filled_fields = vec!["username".into()];
+                status.filled_fields = Vec::new();
+                if username_typed {
+                    status.filled_fields.push("username".into());
+                }
                 if password_typed {
                     status.filled_fields.push("password".into());
                 }
             }
         }
-        self.store.update(&status)
+        Ok(status)
     }
 }
 
@@ -561,7 +589,7 @@ async fn sign_in(
     origin: &str,
     binding: &Digest32,
     values: &BTreeMap<String, zeroize::Zeroizing<String>>,
-) -> Result<(&'static str, bool)> {
+) -> Result<(&'static str, bool, bool)> {
     let value = |field| values.get(field).context("Login release incomplete");
     let step = |action: &str, text: Option<&str>| {
         format!(
@@ -586,9 +614,14 @@ async fn sign_in(
         }
         anyhow::Ok(())
     };
-    if run(tab, world, step("username", Some(value("username")?))).await? != json!("typed") {
-        bail!("Username box changed");
-    }
+    let username_typed = match run(tab, world, step("username", Some(value("username")?)))
+        .await?
+        .as_str()
+    {
+        Some("typed") => true,
+        Some("skipped") => false,
+        _ => bail!("Username box changed"),
+    };
     // A two-step sign-in shows the password box after the username.
     let mut world = world;
     if run(tab, world, step("has_password", None)).await? != json!(true) {
@@ -604,7 +637,7 @@ async fn sign_in(
                 break;
             }
             if tokio::time::Instant::now() >= deadline {
-                return Ok(("needs_input", false));
+                return Ok(("needs_input", username_typed, false));
             }
         }
     }
@@ -627,10 +660,10 @@ async fn sign_in(
             && check["result"]["value"]["ready"] == true
             && check["result"]["value"]["secret"] == false
         {
-            return Ok(("signed_in", true));
+            return Ok(("signed_in", username_typed, true));
         }
         if tokio::time::Instant::now() >= deadline {
-            return Ok(("needs_input", true));
+            return Ok(("needs_input", username_typed, true));
         }
     }
 }

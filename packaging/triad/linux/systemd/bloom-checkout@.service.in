@@ -30,10 +30,13 @@ ProtectKernelLogs=yes
 ProtectKernelModules=yes
 ProtectKernelTunables=yes
 RestrictRealtime=yes
+RestrictSUIDSGID=yes
 LockPersonality=yes
+RemoveIPC=yes
 CapabilityBoundingSet=
 AmbientCapabilities=
 LimitCORE=0
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 ReadWritePaths=/var/lib/bloom/%i/checkout /run/bloom/%i/checkout
 # Chromium needs network, executable memory, namespaces, and its /proc view.
 # Its launch-time filter separately blocks Crashpad memory inspection.

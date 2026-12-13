@@ -342,10 +342,18 @@ impl CheckoutService {
                 }
             }
             if tokio::time::Instant::now() >= deadline {
-                let _ = self
-                    .intake(json!({"method":"cancel","operation_id":operation}))
-                    .await;
-                return None;
+                let cancelled = matches!(
+                    self.intake(json!({"method":"cancel","operation_id":operation}))
+                        .await,
+                    Ok(IntakeResponse::Result {
+                        status: CardOperationStatus {
+                            state: CardOperationState::Cancelled,
+                            ..
+                        },
+                        ..
+                    })
+                );
+                return if cancelled { Some(None) } else { None };
             }
         }
     }
