@@ -5414,12 +5414,13 @@ impl WalletsHandler {
                         };
                         return Err(wrapped);
                     }
-                    if is_permanent_solana_confirm_error(&error) {
+                    if !matches!(error, HandlerError::Backend(_)) {
                         record_confirm_error(&entry_dir, wallet, &id, &error, None);
                     } else {
-                        // No watch is retrying (a Machine restart ended it,
-                        // or no approval was asked for yet), and the failure
-                        // may pass.
+                        // A backend failure (Broker or RPC, never a refusal
+                        // or an invalid entry) with no watch retrying it: a
+                        // Machine restart ended the watch, or no approval was
+                        // asked for yet. It may pass.
                         record_confirm_error_with_kind(
                             &entry_dir,
                             &id,
