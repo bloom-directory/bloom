@@ -1034,10 +1034,10 @@ fn forget_policy_ask(path: &VfsPath, bytes: &[u8]) {
     asked.retain(|(k, _)| *k != key);
 }
 
-fn is_expired_policy_status(doc: &Value) -> bool {
+fn is_retryable_policy_status(doc: &Value) -> bool {
     doc["ceremony_state"]
         .as_str()
-        .is_some_and(|s| s.eq_ignore_ascii_case("expired"))
+        .is_some_and(|s| s.eq_ignore_ascii_case("expired") || s.eq_ignore_ascii_case("failed"))
         || doc["status"]
             .as_str()
             .is_some_and(|s| s.eq_ignore_ascii_case("expired"))
@@ -1058,9 +1058,21 @@ fn policy_declined_error(
         .map(str::to_ascii_lowercase)
         .or_else(|| doc["status"].as_str().map(str::to_ascii_lowercase))
         .unwrap_or_else(|| "in an unknown state".to_owned());
-    WriteError::Handler(HandlerError::Refused(format!(
-        "policy not changed: the update is {state} (declined, expired, or the policy changed meanwhile); see {status_file}. Only write the policy again if the owner asks to retry."
-    )))
+    let message = match state.as_str() {
+        "cancelled" => format!(
+            "policy not changed: the update is cancelled (declined); see {status_file}. Only write the policy again if the owner asks to retry."
+        ),
+        "expired" => format!(
+            "policy not changed: the approval expired; see {status_file}. Write the policy again to request a new approval."
+        ),
+        "failed" => format!(
+            "policy not changed: the update failed; see {status_file}. Write the policy again to retry."
+        ),
+        _ => format!(
+            "policy not changed: the update is {state}; see {status_file}. Write the policy again to retry."
+        ),
+    };
+    WriteError::Handler(HandlerError::Refused(message))
 }
 
 async fn check_policy_declined(
@@ -1090,7 +1102,7 @@ async fn check_policy_declined(
         .ok()?;
         serde_json::from_slice::<Value>(&vfs.read(&failed_path).await.ok()?).ok()?
     };
-    if allow_expired && is_expired_policy_status(&failed) {
+    if allow_expired && is_retryable_policy_status(&failed) {
         forget_policy_ask(path, bytes);
         return None;
     }

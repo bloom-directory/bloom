@@ -5612,9 +5612,6 @@ async fn policy_update(endpoint: &ResolvedEndpoint, wallet: &str) -> Option<serd
     serde_json::from_slice(&ipc_read(endpoint, &path).await.ok()?).ok()
 }
 
-/// Write a wallet policy. A policy change needs the owner's approval: print
-/// the ceremony link the Machine answers with. A repeat of the same write
-/// waits there for the owner and installs the policy only if they approved.
 fn matching_awaiting_policy_update(
     code: i32,
     error_message: &str,
@@ -5631,6 +5628,9 @@ fn matching_awaiting_policy_update(
     })
 }
 
+/// Write a wallet policy. A policy change needs the owner's approval: print
+/// the ceremony link the Machine answers with. A repeat of the same write
+/// waits there for the owner and installs the policy only if they approved.
 async fn write_policy(
     endpoint: &ResolvedEndpoint,
     wallet: &str,

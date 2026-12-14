@@ -2724,21 +2724,26 @@ impl WalletsHandler {
                     "pending",
                     "failed",
                 )?;
-                let state = match status.state {
-                    bloom_broker_api::CeremonyState::Cancelled => "cancelled",
-                    bloom_broker_api::CeremonyState::Expired => "expired",
-                    bloom_broker_api::CeremonyState::Failed => "failed",
-                    _ => unreachable!(),
-                };
                 let status_file = format!(
                     "wallets/{wallet}/policy-updates/failed/{}/status.json",
                     projection.operation_id.as_str()
                 );
                 // Retired without committing; refuse so the caller does not
-                // mistake retirement for an installed policy.
-                Err(HandlerError::Refused(format!(
-                    "policy not changed: the update is {state} (declined, expired, or the policy changed meanwhile); see {status_file}. Only write the policy again if the owner asks to retry."
-                )))
+                // mistake retirement for an installed policy. Say "declined"
+                // only when the owner cancelled.
+                let message = match status.state {
+                    bloom_broker_api::CeremonyState::Cancelled => format!(
+                        "policy not changed: the update is cancelled (declined); see {status_file}. Only write the policy again if the owner asks to retry."
+                    ),
+                    bloom_broker_api::CeremonyState::Expired => format!(
+                        "policy not changed: the approval expired; see {status_file}. Write the policy again to request a new approval."
+                    ),
+                    bloom_broker_api::CeremonyState::Failed => format!(
+                        "policy not changed: the update failed; see {status_file}. Write the policy again to retry."
+                    ),
+                    _ => unreachable!(),
+                };
+                Err(HandlerError::Refused(message))
             }
             bloom_broker_api::CeremonyState::Completed => Err(HandlerError::backend(
                 "policy_update ceremony reported the wallet-registration-only COMPLETED state",
@@ -8583,10 +8588,18 @@ value = "0""#,
                 refused.contains(&format!("wallets/{}/policy-updates/failed/", f.wallet_name)),
                 "{refused}"
             );
-            assert!(
-                refused.contains("Only write the policy again if the owner asks to retry."),
-                "{refused}"
-            );
+            if matches!(terminal, bloom_broker_api::CeremonyState::Cancelled) {
+                assert!(
+                    refused.contains("Only write the policy again if the owner asks to retry."),
+                    "{refused}"
+                );
+            } else {
+                assert!(
+                    !refused.contains("Only write the policy again if the owner asks to retry."),
+                    "{refused}"
+                );
+                assert!(refused.contains("Write the policy again"), "{refused}");
+            }
             assert_eq!(broker.prepares.load(Ordering::SeqCst), 1);
 
             // Writing the same policy a third time opens a fresh approval.
