@@ -403,6 +403,16 @@ struct BundlePayload {
     >,
 }
 
+struct PendingBundle {
+    operation_id: String,
+    card_id: String,
+    shop_origin: String,
+    max_total_minor: u64,
+    currency: String,
+    recipient: Recipient,
+    capability: String,
+}
+
 pub struct CheckoutService {
     action_gate: AsyncMutex<()>,
     sign_in: Mutex<SignIn>,
@@ -1130,14 +1140,10 @@ impl CheckoutService {
                 // Broker can hand over the one-time release while it still
                 // reports `prepared`; the `succeeded` reply then lacks it.
                 // Never overwrite a sealed release with a later public receipt.
-                if receipt
-                    .as_ref()
-                    .is_some_and(|r| r.encrypted_browser_result.is_some())
-                    || delivered.0.is_none()
-                {
-                    if receipt.is_some() {
-                        delivered = (receipt, output_aad);
-                    }
+                if receipt.as_ref().is_some_and(|r| {
+                    r.encrypted_browser_result.is_some() || delivered.0.is_none()
+                }) {
+                    delivered = (receipt, output_aad);
                 }
                 match status.state {
                     CardOperationState::Succeeded => {
@@ -1505,19 +1511,17 @@ impl CheckoutService {
                     .lock()
                     .push((operation_id.clone(), capability.clone()));
                 let service = self.clone();
-                let op_id = operation_id.clone();
+                let bundle = PendingBundle {
+                    operation_id: operation_id.clone(),
+                    card_id,
+                    shop_origin,
+                    max_total_minor,
+                    currency,
+                    recipient,
+                    capability,
+                };
                 tokio::spawn(async move {
-                    service
-                        .finish_bundle(
-                            op_id,
-                            card_id,
-                            shop_origin,
-                            max_total_minor,
-                            currency,
-                            recipient,
-                            capability,
-                        )
-                        .await;
+                    service.finish_bundle(bundle).await;
                 });
                 Ok(serde_json::to_value(status)?)
             }
@@ -1538,16 +1542,16 @@ impl CheckoutService {
         }
     }
 
-    async fn finish_bundle(
-        self: Arc<Self>,
-        operation_id: String,
-        card_id: String,
-        shop_origin: String,
-        max_total_minor: u64,
-        currency: String,
-        recipient: Recipient,
-        capability: String,
-    ) {
+    async fn finish_bundle(self: Arc<Self>, bundle: PendingBundle) {
+        let PendingBundle {
+            operation_id,
+            card_id,
+            shop_origin,
+            max_total_minor,
+            currency,
+            recipient,
+            capability,
+        } = bundle;
         struct PendingBundleGuard {
             service: Arc<CheckoutService>,
             operation_id: String,
@@ -1576,14 +1580,10 @@ impl CheckoutService {
                 .intake(json!({"method":"result","operation_id":operation_id}))
                 .await
             {
-                if receipt
-                    .as_ref()
-                    .is_some_and(|r| r.encrypted_browser_result.is_some())
-                    || delivered.0.is_none()
-                {
-                    if receipt.is_some() {
-                        delivered = (receipt, output_aad);
-                    }
+                if receipt.as_ref().is_some_and(|r| {
+                    r.encrypted_browser_result.is_some() || delivered.0.is_none()
+                }) {
+                    delivered = (receipt, output_aad);
                 }
                 match status.state {
                     CardOperationState::Succeeded => {
