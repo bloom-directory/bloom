@@ -45,6 +45,7 @@ Representative paths, relative to the mount:
 | Wallet identity | `wallets/<wallet>/{kind,projection.json,accounts.json}` |
 | Account keys | `wallets/<wallet>/<n>/{account.json,address.evm,address.sol,public_key}` |
 | Account funds on every chain | `wallets/<wallet>/<n>/holdings.json` |
+| Account funds on one chain | `wallets/<wallet>/<n>/chains/<chain>/holdings.json` |
 | Solana account | `wallets/<wallet>/<n>/chains/<solana-chain>/{address,balance,balance.raw,balance.json}` |
 | Solana status | `status/chains/<chain>/{status.json,slot,block_height}` |
 

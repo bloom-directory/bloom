@@ -149,14 +149,14 @@ pub async fn write(
             Err(HandlerError::ApprovalPending(challenge))
                 if path.segments().last().is_some_and(|leaf| leaf == "send.tx") =>
             {
-                let challenge_doc = match VfsPath::parse(&format!("/{challenge}")) {
+                let url = match VfsPath::parse(&format!("/{challenge}")) {
                     Ok(challenge) => vfs.read(&challenge).await.ok(),
                     Err(_) => None,
                 }
                 .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok());
                 // Several bodies were staged: say so, or the caller
                 // checks each entry before asking the owner.
-                let staged = challenge_doc
+                let staged = url
                     .as_ref()
                     .and_then(|doc| doc["entries"].as_array())
                     .filter(|entries| entries.len() > 1)
@@ -166,14 +166,14 @@ pub async fn write(
                     .unwrap_or_default();
                 // Name the entry: `latest` is whatever was staged last,
                 // which another writer may have changed since.
-                let id = challenge_doc
+                let id = url
                     .as_ref()
                     .and_then(|doc| doc["entries"].as_array()?.last()?.as_str())
                     .and_then(|entry| entry.split_once(':'))
                     .map(|(_, id)| id.to_owned())
                     .or_else(|| challenge.rsplit('/').nth(1).map(str::to_owned))
                     .unwrap_or_default();
-                let mut entries: Vec<String> = challenge_doc
+                let mut entries: Vec<String> = url
                     .as_ref()
                     .and_then(|doc| doc["entries"].as_array())
                     .into_iter()
@@ -188,9 +188,7 @@ pub async fn write(
                 if let (Some(chain), true) = (chain, entries.is_empty()) {
                     entries.push(format!("{chain}:{id}"));
                 }
-                let url = challenge_doc
-                    .as_ref()
-                    .and_then(|doc| doc["ceremony_url"].as_str().map(str::to_owned));
+                let url = url.and_then(|doc| doc["ceremony_url"].as_str().map(str::to_owned));
                 let outbox = outbox_dir(path);
                 // Staging is not a failure: answer with what will be signed,
                 // so the caller need not read each plan before confirming.
