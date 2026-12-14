@@ -512,7 +512,6 @@ async fn petal_write_refused(
 /// - `.../drafts/<id>/{post,submit}` -> `.../receipts/<id>/receipt.json`
 /// - `.../onboard/<w>/<i>/{begin,continue}` -> `.../account/<w>/<i>/buying_power.json`
 /// - `.../trade/<w>/<i>/new` -> `.../trade/<w>/<i>/drafts/latest/plan.md`
-/// - `.../exchange/<w>/<i>/<action>.json` -> `.../exchange/<w>/<i>/last_response.json`
 async fn petal_submit_receipt(vfs: &Vfs, path: &VfsPath) -> Option<(bool, String)> {
     let segs = path.segments();
     let n = segs.len();
@@ -534,13 +533,6 @@ async fn petal_submit_receipt(vfs: &Vfs, path: &VfsPath) -> Option<(bool, String
         } else if n >= 5 && segs[n - 4] == "trade" && segs[n - 1] == "new" {
             let prefix = segs[..n - 1].join("/");
             (true, format!("/{prefix}/drafts/latest/plan.md"))
-        } else if n >= 5
-            && segs[n - 4] == "exchange"
-            && segs[n - 1] != "last_response.json"
-            && segs[n - 1].ends_with(".json")
-        {
-            let prefix = segs[..n - 1].join("/");
-            (false, format!("/{prefix}/last_response.json"))
         } else {
             return None;
         };
@@ -1771,9 +1763,6 @@ mod tests {
                     "/polymarket/trade/main/0/drafts/latest/plan.md" => {
                         Ok(b"# Draft 0001\nBuy 50 pUSD Yes\n".to_vec())
                     }
-                    "/hyperliquid/mainnet/exchange/main/0/last_response.json" => {
-                        Ok(br#"{"status":"ok","response":{"type":"order"}}"#.to_vec())
-                    }
                     other => Err(HandlerError::not_found(other)),
                 }
             }
@@ -1786,9 +1775,7 @@ mod tests {
                     | "/polymarket/trade/main/0/drafts/0001/submit"
                     | "/polymarket/onboard/main/0/begin"
                     | "/polymarket/onboard/main/0/continue"
-                    | "/polymarket/trade/main/0/new"
-                    | "/hyperliquid/mainnet/exchange/main/0/update_leverage.json"
-                    | "/hyperliquid/mainnet/exchange/main/0/order.json" => Ok(()),
+                    | "/polymarket/trade/main/0/new" => Ok(()),
                     other => Err(HandlerError::not_found(other)),
                 }
             }
@@ -1840,17 +1827,5 @@ mod tests {
             panic!("trade new must return Written::Staged with drafts/latest/plan.md when present");
         };
         assert!(plan.contains("# Draft 0001"), "{plan}");
-        for leaf in ["update_leverage.json", "order.json"] {
-            let path = VfsPath::parse(&format!(
-                "/petals/hyperliquid/mainnet/exchange/main/0/{leaf}"
-            ))
-            .unwrap();
-            let Ok(Written::Sent(resp)) =
-                write(&vfs, &path, b"{}", Duration::ZERO, &|| false, true).await
-            else {
-                panic!("exchange {leaf} must return last_response.json when present");
-            };
-            assert!(resp.contains("\"status\":\"ok\""), "{resp}");
-        }
     }
 }
