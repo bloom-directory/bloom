@@ -114,9 +114,15 @@ ceremony or the blockhash window closes, the approval reaches a terminal
 state, the entry leaves `pending/`, or a later confirm replaced the ceremony
 it watches. The moment the Broker reports the approval active it runs the
 same sign-and-broadcast path a repeated `confirm` would, so no signing or
-broadcast rule is bypassed; it only removes the agent's round trip. On a
-refusal it records `last_error.json` beside the entry, because it has no
-caller to report to. It writes that `confirm` through the router (`Vfs`),
+broadcast rule is bypassed; it only removes the agent's round trip. It has
+no caller to report to, so it records each failure in `last_error.json`
+beside the entry. A failure that may pass (Broker or the RPC briefly
+unavailable, a status it cannot read) is recorded as `retrying`, and the
+completer tries again on its next poll while the approval stays active. A
+refusal that stands (a policy limit, a declined or expired approval) stops
+it. When the watch ends with the entry still pending, the `retrying` record
+is rewritten as `stopped`, so it never promises a retry that will not come.
+It writes that `confirm` through the router (`Vfs`),
 which hands every mounted handler a non-owning `WeakVfs` when it is built, so
 Bloom's own confirm is journalled as a Machine effect and refused while the
 journal is unavailable, exactly like an agent's.
@@ -137,12 +143,16 @@ entry: `submitted.json` once the RPC accepted the transaction, or
 `sendTransaction`) or `submitted: "unknown"` (the request was made; only
 reconciliation by signature can settle it). A late confirm waits on the
 entry's operation lock for any broadcast still running, then succeeds only on
-`submitted.json` or a receipt, and otherwise fails with the recorded reason.
+a successful receipt or, before one, `submitted.json`. A failed receipt, or
+`unresolved.md` once the reconciler gives up on the signature, fails, as does
+any other recorded reason.
 An IPC confirm that was waiting on the approval applies the same test before
 reporting success. A repeated confirm while the owner has not yet approved
 is answered as still awaiting approval: Broker refuses to sign under an
-inactive approval, and the handler checks the approval's status before
-treating that refusal as a failure.
+inactive approval (`CLAIM_INVALID`), and the handler checks the approval's
+status before treating that refusal as a failure. If that status cannot be
+read, the answer says Bloom is still trying and not to stage the transfer
+again.
 
 The completer is in-memory state. A Machine restart ends every watch, and no
 watcher is started for entries already in `pending/`: an entry whose ceremony
