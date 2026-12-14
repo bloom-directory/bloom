@@ -267,6 +267,9 @@ async fn resolve_sent_elsewhere(
     path: &VfsPath,
     err: HandlerError,
 ) -> Result<(), HandlerError> {
+    if matches!(err, HandlerError::Invalid(_) | HandlerError::Refused(_)) {
+        return Err(err);
+    }
     match sent_elsewhere(vfs, path).await {
         SentElsewhere::Sent => Ok(()),
         SentElsewhere::OutcomeUnknown(sig) => Err(SentElsewhere::outcome_unknown_error(sig)),
@@ -505,7 +508,10 @@ pub async fn write_with_opener(
             )
             .await
         }
-        result => Ok(result?),
+        Err(err) => resolve_sent_elsewhere(vfs, path, err)
+            .await
+            .map_err(Into::into),
+        Ok(()) => Ok(()),
     };
     written?;
     if !reports {
@@ -2674,5 +2680,53 @@ mod tests {
             };
             assert!(report.contains("\"status\":\"filled\""), "{report}");
         }
+    }
+
+    #[tokio::test]
+    async fn direct_confirm_backend_error_reports_solana_outcome_unknown() {
+        struct AmbiguousBroadcast;
+
+        #[async_trait::async_trait]
+        impl Handler for AmbiguousBroadcast {
+            async fn lookup(&self, path: &VfsPath) -> Result<Entry, HandlerError> {
+                match path.to_string_path().as_str() {
+                    "/w/0/chains/solana-devnet/outbox/sent/tx-1"
+                    | "/w/0/chains/solana-devnet/outbox/sent/tx-1/broadcast_attempted.json" => {
+                        Ok(Entry::file("tx-1"))
+                    }
+                    other => Err(HandlerError::not_found(other)),
+                }
+            }
+            async fn read(&self, path: &VfsPath) -> Result<Vec<u8>, HandlerError> {
+                match path.to_string_path().as_str() {
+                    "/w/0/chains/solana-devnet/outbox/sent/tx-1/broadcast_attempted.json" => Ok(
+                        br#"{"schema":"bloom.solana-broadcast-attempt/1","signature":"5sigUnknown111"}"#
+                            .to_vec(),
+                    ),
+                    other => Err(HandlerError::not_found(other)),
+                }
+            }
+            async fn list(&self, _path: &VfsPath) -> Result<Vec<Entry>, HandlerError> {
+                Ok(vec![])
+            }
+            async fn write(&self, _path: &VfsPath, _data: &[u8]) -> Result<(), HandlerError> {
+                Err(HandlerError::Backend("rpc timeout".into()))
+            }
+        }
+
+        let vfs = Vfs::builder()
+            .mount("wallets", Arc::new(AmbiguousBroadcast))
+            .build();
+        let path = VfsPath::parse("/wallets/w/0/chains/solana-devnet/outbox/pending/tx-1/confirm")
+            .unwrap();
+        let Err(WriteError::Handler(HandlerError::Backend(msg))) =
+            write(&vfs, &path, b"y", Duration::ZERO, &|| false, false).await
+        else {
+            panic!("expected Backend outcome unknown error");
+        };
+        assert!(
+            msg.contains("broadcast outcome unknown") && msg.contains("5sigUnknown111"),
+            "expected outcome unknown with signature, got: {msg}"
+        );
     }
 }
