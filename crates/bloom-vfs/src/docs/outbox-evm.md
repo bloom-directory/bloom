@@ -11,7 +11,7 @@ send 0.25 ETH to 0x...
 {"kind":"raw","to":"0x...","data":"0x...","value":"0"}                  calldata you built
 ```
 
-One write can hold multiple bodies (one per line, no `#` comment lines) to stage and approve them together in order.
+A `send.tx` write can hold multiple bodies (one per line, no `#` comment lines) to stage and approve them together in order.
 
 `latest/` is that entry: `latest/plan.md` is what will be signed, and `y`
 written to `latest/confirm` waits for the approval, sends, and leaves
