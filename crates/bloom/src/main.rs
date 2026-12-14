@@ -5786,15 +5786,29 @@ async fn wallet_confirm(
             Ok(_) | Err((IPC_ERR_PERMISSION_DENIED | IPC_ERR_NOT_FOUND, _)),
             Some(ConfirmProjection::Restaged { replacement }),
         ) if !is_cancel => {
-            let account_flag = if account == 0 {
-                String::new()
-            } else {
-                format!(" --account {account}")
-            };
             println!(
                 "Restaged as {replacement}: the blockhash expired before the owner was asked, so the same transfer was staged again with a fresh one."
             );
-            println!("Next: bloom wallet confirm {wallet} {chain} {replacement}{account_flag}");
+            let replacement_retry = format!(
+                "bloom wallet confirm {wallet} {chain} {replacement}{}",
+                account_flag(account)
+            );
+            // Confirming the replacement usually opened its ceremony already;
+            // the owner can only approve it from that link, so it is printed
+            // here rather than left for a confirm that would wait on it unseen.
+            match confirm_projection(client_endpoint, &wallet, account, &chain, replacement).await {
+                Some(ConfirmProjection::Ceremony {
+                    url,
+                    expires_at_ms,
+                    petal_next,
+                }) => print_approval_pending(
+                    &url,
+                    expires_at_ms,
+                    petal_next.as_deref(),
+                    &replacement_retry,
+                ),
+                _ => println!("Next: {replacement_retry}"),
+            }
             EXIT_CODE_OVERRIDE.store(EXIT_APPROVAL_PENDING, std::sync::atomic::Ordering::SeqCst);
             Ok(())
         }
