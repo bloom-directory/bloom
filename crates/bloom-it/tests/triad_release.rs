@@ -5821,14 +5821,21 @@ preflight_linux_legacy_wallets '{home}' 1000 alice / false
 
     // 6. When installed Bloom is already >= 0.6.0, preflight rewords advice
     // rather than telling the user to migrate with v0.5.x before upgrading.
+    // Exercise the real linux_installed_bloom_at_least_060 check against a fake
+    // executable at <install_root>/usr/libexec/bloom/current/bloom (no stub).
+    let v060_root = directory.path().join("v060-root");
+    let v060_bin = v060_root.join("usr/libexec/bloom/current/bloom");
+    fs::create_dir_all(v060_bin.parent().unwrap()).unwrap();
+    fs::write(&v060_bin, "#!/bin/sh\necho 'bloom 0.6.0'\n").unwrap();
+    fs::set_permissions(&v060_bin, fs::Permissions::from_mode(0o755)).unwrap();
     let v060_harness = format!(
         r#"set -Eeuo pipefail
 {functions}
 linux_current_bloom_address() {{ return 1; }}
-linux_installed_bloom_at_least_060() {{ return 0; }}
-preflight_linux_legacy_wallets '{home}' 1000 alice / false
+preflight_linux_legacy_wallets '{home}' 1000 alice '{root}' false
 "#,
         home = migrated_home.display(),
+        root = v060_root.display(),
     );
     let v060_refused = Command::new("bash")
         .arg("-c")
@@ -5844,6 +5851,38 @@ preflight_linux_legacy_wallets '{home}' 1000 alice / false
     assert!(
         v060_stderr.contains("install Bloom v0.5.2, migrate, then upgrade"),
         "{v060_stderr}"
+    );
+
+    // 6b. When installed Bloom is v0.5.x at the same path, preflight keeps the
+    // standard v0.5.2 migration advice.
+    let v052_root = directory.path().join("v052-root");
+    let v052_bin = v052_root.join("usr/libexec/bloom/current/bloom");
+    fs::create_dir_all(v052_bin.parent().unwrap()).unwrap();
+    fs::write(&v052_bin, "#!/bin/sh\necho 'bloom 0.5.2'\n").unwrap();
+    fs::set_permissions(&v052_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    let v052_harness = format!(
+        r#"set -Eeuo pipefail
+{functions}
+linux_current_bloom_address() {{ return 1; }}
+preflight_linux_legacy_wallets '{home}' 1000 alice '{root}' false
+"#,
+        home = migrated_home.display(),
+        root = v052_root.display(),
+    );
+    let v052_refused = Command::new("bash")
+        .arg("-c")
+        .arg(v052_harness)
+        .output()
+        .unwrap();
+    assert_eq!(v052_refused.status.code(), Some(65), "{v052_refused:?}");
+    let v052_stderr = String::from_utf8_lossy(&v052_refused.stderr);
+    assert!(
+        !v052_stderr.contains("Installed Bloom is already v0.6.0+"),
+        "{v052_stderr}"
+    );
+    assert!(
+        v052_stderr.contains("Install Bloom v0.5.2, migrate those wallets, then upgrade"),
+        "{v052_stderr}"
     );
 
     // 7. Interrupted-upgrade recovery runs before the legacy-wallet preflight

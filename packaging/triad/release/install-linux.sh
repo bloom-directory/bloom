@@ -1485,10 +1485,13 @@ resolve_linux_login_home() {
 
 linux_installed_bloom_at_least_060() {
   local install_root="$1" bloom_bin version major minor
-  [[ "$install_root" == "/" ]] || return 1
-  bloom_bin="/usr/libexec/bloom/current/bin/bloom"
+  bloom_bin="${install_root%/}/usr/libexec/bloom/current/bloom"
   [[ -x "$bloom_bin" ]] || return 1
-  version="$(timeout 5 "$bloom_bin" --version 2>/dev/null || true)"
+  if command -v timeout >/dev/null 2>&1; then
+    version="$(timeout 5 "$bloom_bin" --version 2>/dev/null || true)"
+  else
+    version="$("$bloom_bin" --version 2>/dev/null || true)"
+  fi
   [[ "$version" =~ ([0-9]+)\.([0-9]+)\.[0-9]+ ]] || return 1
   major="${BASH_REMATCH[1]}"
   minor="${BASH_REMATCH[2]}"
