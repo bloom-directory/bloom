@@ -141,11 +141,12 @@ override them. Add `--mount DIR` only if the test concerns the kernel adapter.
 Linux mounts require a narrowly scoped noninteractive sudo rule for that exact
 mountpoint. VFS commands and services-only mode do not.
 
-When a Chromium is installed, the launcher also builds and starts Checkout,
-the shopping browser. It picks a free view port and on Linux uses Xvfb when
-installed. Xvfb runs in Checkout's own user and mount namespace, so it never
-touches the desktop's `/tmp/.X11-unix`. `--no-checkout` opts out, and
-`BLOOM_INTEGRATION_CHECKOUT_BIN` selects a prebuilt binary.
+Pass `--with-checkout` (or `--checkout-bin`, `--checkout-fixture-tls`, or
+`BLOOM_INTEGRATION_CHECKOUT_BIN`) to build and start Checkout, the shopping
+browser, when Chromium is installed. It picks a free view port and on Linux
+uses Xvfb when installed. Xvfb runs in Checkout's own user and mount namespace,
+so it never touches the desktop's `/tmp/.X11-unix`. `--no-checkout` forces
+Checkout off even when `BLOOM_INTEGRATION_CHECKOUT_BIN` is set.
 
 The launcher uses real protocol implementations and authenticated triad
 transport. The developer profile runs them under the same non-root login and

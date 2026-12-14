@@ -928,7 +928,7 @@ fn triad_developer_launcher_selects_ceremony_port_without_sibling_checkouts() {
             root.join("logs").to_str().unwrap(),
             "--ready-file",
             root.join("ready").to_str().unwrap(),
-            // Otherwise a host Chromium would make the launcher build Checkout.
+            // Keep Checkout off even if BLOOM_INTEGRATION_CHECKOUT_BIN is set.
             "--no-checkout",
         ]);
         for arg in extra {

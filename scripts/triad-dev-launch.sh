@@ -641,6 +641,10 @@ supervise_services() {
         die "$label exited while supervising triad services"
       fi
     done
+    if [ -n "$checkout_pid" ] && ! kill -0 "$checkout_pid" 2>/dev/null; then
+      tail -n 80 "${log_dir}/checkout.log" >&2 || true
+      die "checkout exited while supervising triad services"
+    fi
     sleep 0.25
   done
 }
