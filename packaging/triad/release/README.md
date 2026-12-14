@@ -331,14 +331,23 @@ sudo /usr/local/libexec/bloom/current/bloom-signer-migrate stage \
 /usr/local/bin/bloom wallet migrate-passkey "$HOME/.bloom/<wallet>.triad-migration-receipt.json"
 ```
 
-Alternatively, move the old keystore aside (`mv ~/.bloom/keystore ~/.bloom/keystore.v1.bak`),
-or bypass the preflight check by placing `--allow-unmigrated-v1-passkey`
-immediately after `install` (or `restore` on macOS):
+If the installer exits `65`, an agent must stop and ask the human before moving
+`~/.bloom/keystore` aside or passing `--allow-unmigrated-v1-passkey`. If the
+human no longer needs those wallets, they can move the old keystore aside
+(`mv ~/.bloom/keystore ~/.bloom/keystore.v1.bak`), or bypass the preflight check
+by placing `--allow-unmigrated-v1-passkey` immediately after `install` (or
+`restore` on macOS):
 
 ```sh
 install-linux.sh install --allow-unmigrated-v1-passkey / LOGIN_UID LOGIN_USER PAYLOAD_DIR
 install-macos.sh install --allow-unmigrated-v1-passkey / LOGIN_UID LOGIN_USER PAYLOAD_DIR
 ```
+
+Passing `--allow-unmigrated-v1-passkey` is permanent once upgraded v0.6.0+
+stores are opened: v0.6.0+ cannot migrate v1 passkey wallets, and state-schema
+upgrades refuse downgrading back to v0.5.x to migrate them later. Once Bloom
+v0.6.0+ is installed, subsequent repairs, re-enrollments, and 0.6.x upgrades
+skip this preflight check.
 
 `uninstall --retain-custody` removes runtime integration while preserving the
 exact service principals, private configuration, and custody state. `restore`

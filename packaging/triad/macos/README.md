@@ -137,15 +137,23 @@ sudo /usr/local/libexec/bloom/current/bloom-signer-migrate stage \
 /usr/local/bin/bloom wallet migrate-passkey "$HOME/.bloom/<wallet>.triad-migration-receipt.json"
 ```
 
-If you no longer need the legacy keystore, move it aside
+If `install-macos.sh` exits `65`, an agent must stop and ask the human before
+moving `~/.bloom/keystore` aside or passing `--allow-unmigrated-v1-passkey`. If
+the human no longer needs the legacy keystore, they can move it aside
 (`mv ~/.bloom/keystore ~/.bloom/keystore.v1.bak`). To bypass the preflight
-check without migrating or moving it, place `--allow-unmigrated-v1-passkey`
-immediately after `install` or `restore`:
+check without migrating or moving it, the human can place
+`--allow-unmigrated-v1-passkey` immediately after `install` or `restore`:
 
 ```sh
 install-macos.sh install --allow-unmigrated-v1-passkey / LOGIN_UID LOGIN_USER PAYLOAD_DIR
 install-macos.sh restore --allow-unmigrated-v1-passkey / LOGIN_UID LOGIN_USER PAYLOAD_DIR
 ```
+
+Passing `--allow-unmigrated-v1-passkey` is permanent once upgraded v0.6.0+
+stores are opened: v0.6.0+ cannot migrate v1 passkey wallets, and state-schema
+upgrades refuse downgrading back to v0.5.x to migrate them later. Once Bloom
+v0.6.0+ is installed, subsequent repairs, re-enrollments, and 0.6.x upgrades
+skip this preflight check.
 
 `uninstall --retain-custody / LOGIN_UID` removes launchd, packet-filter, and
 runtime integration while preserving service principals, identities, and

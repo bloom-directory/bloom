@@ -5688,7 +5688,11 @@ fn linux_installer_preflight_refuses_unmigrated_v1_passkey_and_skips_migrated() 
     let stderr = String::from_utf8_lossy(&refused.stderr);
     assert!(stderr.contains("pending"), "{stderr}");
     assert!(
-        stderr.contains("Install Bloom v0.5.2, migrate those wallets, then upgrade"),
+        stderr.contains("Migrate those wallets on Bloom v0.5.x before upgrading"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("permanent once upgraded stores are opened"),
         "{stderr}"
     );
     assert!(
@@ -5819,10 +5823,11 @@ preflight_linux_legacy_wallets '{home}' 1000 alice / false
         String::from_utf8_lossy(&migrated.stderr)
     );
 
-    // 6. When installed Bloom is already >= 0.6.0, preflight rewords advice
-    // rather than telling the user to migrate with v0.5.x before upgrading.
-    // Exercise the real linux_installed_bloom_at_least_060 check against a fake
-    // executable at <install_root>/usr/libexec/bloom/current/bloom (no stub).
+    // 6. When installed Bloom is already >= 0.6.0, preflight skips the v1
+    // passkey check so repairs, re-enrollments, and 0.6.x upgrades do not exit
+    // 65 again after an earlier override. Exercise the real
+    // linux_installed_bloom_at_least_060 check against a fake executable at
+    // <install_root>/usr/libexec/bloom/current/bloom (no stub).
     let v060_root = directory.path().join("v060-root");
     let v060_bin = v060_root.join("usr/libexec/bloom/current/bloom");
     fs::create_dir_all(v060_bin.parent().unwrap()).unwrap();
@@ -5832,29 +5837,24 @@ preflight_linux_legacy_wallets '{home}' 1000 alice / false
         r#"set -Eeuo pipefail
 {functions}
 linux_current_bloom_address() {{ return 1; }}
-preflight_linux_legacy_wallets '{home}' 1000 alice '{root}' false
+preflight_all_linux_legacy_wallets '{home}' 1000 alice '{root}' false
 "#,
         home = migrated_home.display(),
         root = v060_root.display(),
     );
-    let v060_refused = Command::new("bash")
+    let v060_skipped = Command::new("bash")
         .arg("-c")
         .arg(v060_harness)
         .output()
         .unwrap();
-    assert_eq!(v060_refused.status.code(), Some(65), "{v060_refused:?}");
-    let v060_stderr = String::from_utf8_lossy(&v060_refused.stderr);
     assert!(
-        v060_stderr.contains("Installed Bloom is already v0.6.0+"),
-        "{v060_stderr}"
-    );
-    assert!(
-        v060_stderr.contains("install Bloom v0.5.2, migrate, then upgrade"),
-        "{v060_stderr}"
+        v060_skipped.status.success(),
+        "already-0.6.0+ install must skip legacy v1 preflight: {}",
+        String::from_utf8_lossy(&v060_skipped.stderr)
     );
 
-    // 6b. When installed Bloom is v0.5.x at the same path, preflight keeps the
-    // standard v0.5.2 migration advice.
+    // 6b. When installed Bloom is v0.5.x at the same path, preflight still
+    // refuses with v0.5.x migration advice and warns the override is permanent.
     let v052_root = directory.path().join("v052-root");
     let v052_bin = v052_root.join("usr/libexec/bloom/current/bloom");
     fs::create_dir_all(v052_bin.parent().unwrap()).unwrap();
@@ -5877,11 +5877,11 @@ preflight_linux_legacy_wallets '{home}' 1000 alice '{root}' false
     assert_eq!(v052_refused.status.code(), Some(65), "{v052_refused:?}");
     let v052_stderr = String::from_utf8_lossy(&v052_refused.stderr);
     assert!(
-        !v052_stderr.contains("Installed Bloom is already v0.6.0+"),
+        v052_stderr.contains("Migrate those wallets on Bloom v0.5.x before upgrading"),
         "{v052_stderr}"
     );
     assert!(
-        v052_stderr.contains("Install Bloom v0.5.2, migrate those wallets, then upgrade"),
+        v052_stderr.contains("permanent once upgraded stores are opened"),
         "{v052_stderr}"
     );
 

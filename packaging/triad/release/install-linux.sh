@@ -1502,9 +1502,10 @@ preflight_linux_legacy_wallets() {
   local user_home="$1" uid="$2" user="$3" install_root="$4" allow="$5"
   local wallet_root wallet_dir kind_file kind wallet_name unmigrated=""
   [[ "$allow" == true ]] && return 0
+  linux_installed_bloom_at_least_060 "$install_root" && return 0
   wallet_root="$user_home/.bloom/keystore"
   if [[ -L "$wallet_root" ]]; then
-    echo "Legacy v1 keystore path is a symlink and cannot be verified safely: $wallet_root. Inspect or move it aside, or pass --allow-unmigrated-v1-passkey immediately after install. See install/install.md and packaging/triad/release/README.md (Upgrading from v0.5.x with legacy v1 passkey wallets)." >&2
+    echo "Legacy v1 keystore path is a symlink and cannot be verified safely: $wallet_root. Inspect or move it aside, or pass --allow-unmigrated-v1-passkey immediately after install (permanent once upgraded stores are opened; v0.5.x cannot reopen them). See install/install.md and packaging/triad/release/README.md (Upgrading from v0.5.x with legacy v1 passkey wallets)." >&2
     exit 65
   fi
   [[ -d "$wallet_root" ]] || return 0
@@ -1522,11 +1523,7 @@ preflight_linux_legacy_wallets() {
     unmigrated="${unmigrated:+$unmigrated, }$wallet_name"
   done
   if [[ -n "$unmigrated" ]]; then
-    if linux_installed_bloom_at_least_060 "$install_root"; then
-      echo "Unmigrated legacy v1 passkey wallet(s) found under $wallet_root: $unmigrated. Installed Bloom is already v0.6.0+ and cannot migrate v1 passkey wallets directly; move the old keystore aside, pass --allow-unmigrated-v1-passkey immediately after install, or install Bloom v0.5.2, migrate, then upgrade. See install/install.md and packaging/triad/release/README.md (Upgrading from v0.5.x with legacy v1 passkey wallets)." >&2
-    else
-      echo "Unmigrated legacy v1 passkey wallet(s) found under $wallet_root: $unmigrated. Install Bloom v0.5.2, migrate those wallets, then upgrade; or move the old keystore aside, or pass --allow-unmigrated-v1-passkey immediately after install. See install/install.md and packaging/triad/release/README.md (Upgrading from v0.5.x with legacy v1 passkey wallets)." >&2
-    fi
+    echo "Unmigrated legacy v1 passkey wallet(s) found under $wallet_root: $unmigrated. Migrate those wallets on Bloom v0.5.x before upgrading; or move the old keystore aside, or pass --allow-unmigrated-v1-passkey immediately after install (permanent once upgraded stores are opened; v0.5.x cannot reopen them). See install/install.md and packaging/triad/release/README.md (Upgrading from v0.5.x with legacy v1 passkey wallets)." >&2
     exit 65
   fi
 }
@@ -1535,6 +1532,7 @@ preflight_all_linux_legacy_wallets() {
   local target_home="$1" target_uid="$2" target_user="$3" install_root="$4" allow="$5"
   local record enrolled_uid enrolled_user enrolled_home
   [[ "$allow" == true ]] && return 0
+  linux_installed_bloom_at_least_060 "$install_root" && return 0
   preflight_linux_legacy_wallets "$target_home" "$target_uid" "$target_user" "$install_root" "$allow"
   for record in "$install_root/etc/bloom/enrollments"/*.json; do
     [[ -f "$record" && ! -L "$record" ]] || continue

@@ -480,7 +480,7 @@ preflight_legacy_wallets_for_login() {
   resolve_login_home
   wallet_root="$login_home/.bloom/keystore"
   if [[ -L "$wallet_root" ]]; then
-    die "Legacy v1 keystore path is a symlink and cannot be verified safely: $wallet_root. Inspect or move it aside, or pass --allow-unmigrated-v1-passkey immediately after install or restore. See install/install.md and packaging/triad/macos/README.md (Upgrading from v0.5.x with legacy v1 passkey wallets)."
+    die "Legacy v1 keystore path is a symlink and cannot be verified safely: $wallet_root. Inspect or move it aside, or pass --allow-unmigrated-v1-passkey immediately after install or restore (permanent once upgraded stores are opened; v0.5.x cannot reopen them). See install/install.md and packaging/triad/macos/README.md (Upgrading from v0.5.x with legacy v1 passkey wallets)."
   fi
   [[ -d "$wallet_root" ]] || return 0
   for wallet_dir in "$wallet_root"/*; do
@@ -497,11 +497,7 @@ preflight_legacy_wallets_for_login() {
     unmigrated="${unmigrated:+$unmigrated, }$wallet_name"
   done
   if [[ -n "$unmigrated" ]]; then
-    if macos_installed_bloom_at_least_060; then
-      die "Unmigrated legacy v1 passkey wallet(s) found under $wallet_root: $unmigrated. Installed Bloom is already v0.6.0+ and cannot migrate v1 passkey wallets directly; move the old keystore aside, pass --allow-unmigrated-v1-passkey immediately after install or restore, or install Bloom v0.5.2, migrate, then upgrade. See install/install.md and packaging/triad/macos/README.md (Upgrading from v0.5.x with legacy v1 passkey wallets)."
-    else
-      die "Unmigrated legacy v1 passkey wallet(s) found under $wallet_root: $unmigrated. Install Bloom v0.5.2, migrate those wallets, then upgrade; or move the old keystore aside, or pass --allow-unmigrated-v1-passkey immediately after install or restore. See install/install.md and packaging/triad/macos/README.md (Upgrading from v0.5.x with legacy v1 passkey wallets)."
-    fi
+    die "Unmigrated legacy v1 passkey wallet(s) found under $wallet_root: $unmigrated. Migrate those wallets on Bloom v0.5.x before upgrading; or move the old keystore aside, or pass --allow-unmigrated-v1-passkey immediately after install or restore (permanent once upgraded stores are opened; v0.5.x cannot reopen them). See install/install.md and packaging/triad/macos/README.md (Upgrading from v0.5.x with legacy v1 passkey wallets)."
   fi
 }
 
@@ -509,6 +505,7 @@ preflight_legacy_wallets() {
   local orig_uid="$login_uid" orig_user="$login_user" orig_home="${login_home:-}"
   local record enrolled_uid enrolled_user
   $allow_unmigrated_v1_passkey && return 0
+  macos_installed_bloom_at_least_060 && return 0
   preflight_legacy_wallets_for_login
   if [[ -n "${enrollments:-}" && -d "$enrollments" ]]; then
     for record in "$enrollments"/*.json; do

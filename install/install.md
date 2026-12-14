@@ -276,11 +276,19 @@ sudo /usr/local/libexec/bloom/current/bloom-signer-migrate stage \
 ```
 
 If the installer exits with status `65` because of unmigrated v1 passkey
-wallets and you no longer need them, move the old keystore directory aside
-instead (`mv ~/.bloom/keystore ~/.bloom/keystore.v1.bak`) and rerun the
-installer. Alternatively, pass `--allow-unmigrated-v1-passkey` immediately
-after `install` (or `restore` on macOS) inside the privileged install command
-above before its temporary directory is cleaned up.
+wallets or a symlinked `~/.bloom/keystore`, stop and ask the human how to
+proceed. Do not move `~/.bloom/keystore` aside or alter the privileged command
+on your own. After the human decides, they can:
+
+- migrate those wallets on Bloom v0.5.x first using the commands above,
+- move the old keystore directory aside (`mv ~/.bloom/keystore ~/.bloom/keystore.v1.bak`)
+  if they no longer need those wallets, then rerun the installer, or
+- run the privileged install command with `--allow-unmigrated-v1-passkey`
+  immediately after `install` (or `restore` on macOS). This override is
+  permanent once upgraded v0.6.0+ stores are opened: v0.6.0+ cannot migrate v1
+  passkey wallets, and state-schema upgrades prevent downgrading back to
+  v0.5.x to migrate them later. Once Bloom v0.6.0+ is installed, subsequent
+  repairs, re-enrollments, and 0.6.x upgrades skip this preflight check.
 
 The privileged step can run for several minutes. Besides installing the
 services, it prepares Bloom's hosted ceremony relay, which lets the human
