@@ -56,7 +56,8 @@ label.
 
 - Take a fresh snapshot after every action; refs expire. Pages load in
   stages: if a control is missing or the page changed, snapshot again before
-  calling it unavailable.
+  calling it unavailable. When `truncated` is `true`, the snapshot hit its
+  element cap and omitted later controls on the page.
 - `context` is the text around an element. Use it to tell apart identical
   buttons, such as fares on different flight cards or the same day in two
   months. Radio buttons and labels report `checked`.
@@ -175,7 +176,7 @@ bank charge.
 | `requested`, `preparing`, `awaiting_approval`, `release_started` | The request is in progress. Read status; do not submit another payment. |
 | `restart_cancelling` | Checkout restarted and is reconciling the old approval with Broker. Wait for a definite result; do not request another payment. Checkout remains unavailable while Broker cannot confirm the outcome. |
 | `filled`, `submitted` | Payment details were filled or a submission was attempted; neither proves payment. Bloom refuses another checkout at that shop. |
-| `needs_input` | The page wants more input; payment may already be submitted. The person finishes in the private view. Optional wallet signup can add fields: complete or decline it there. |
+| `needs_input` | For a payment, the page wants more input and payment may already be submitted; the person finishes in the private view (including completing or declining any optional wallet signup). For a saved login, the sign-in page is already closed; redo the login in a take-over. |
 | `partially_filled`, `disclosure_unknown`, `uncertain` | Unknown whether money moved; a decline shown by the merchant also ends here. Bloom refuses another checkout at that shop. A take-over with `"resolves": "<id>"` lets the person inspect it and lift the block by choosing "Confirmed / Paid" or "Failed / No charge"; clicking "Done (unsure)" keeps the block. |
 | `manual_required`, `human_control` | The person must continue in the private view. |
 | `failed_before_release`, `cancelled`, `expired`, `resolved` | The request has ended. Check its history before deciding what to do next. |

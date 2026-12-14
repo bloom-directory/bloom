@@ -485,6 +485,7 @@ impl CheckoutService {
     }
 
     async fn return_control(&self) -> Result<()> {
+        self.prune_expired_kept();
         self.saved.lock().take();
         self.browser.return_control().await
     }
@@ -495,6 +496,7 @@ impl CheckoutService {
         if self.browser.has_private_traveler_data() {
             return self.return_control().await;
         }
+        self.prune_expired_kept();
         self.saved.lock().take();
         self.browser.return_control_signed_in().await
     }
@@ -643,6 +645,7 @@ impl CheckoutService {
             // session, including one the person signed in to.
             Request::Browse { request } => self.browser.browse(request).await,
             Request::Status { operation_id } => {
+                self.prune_expired_kept();
                 let mut status = self.store.get(&operation_id)?;
                 if self.private.lock().await.as_ref().is_some_and(|checkout| {
                     checkout.operation_id == operation_id && checkout.approved
@@ -2227,6 +2230,7 @@ impl CheckoutService {
                 if matches!(mode, Mode::Card | Mode::Site)
                     && bloom_paid
                     && !self.browser.has_private_traveler_data()
+                    && !self.browser.has_hidden_values()
                     && let Some((text, url)) = top_page
                 {
                     let combined = if child_texts.is_empty() {
@@ -2910,13 +2914,13 @@ impl CheckoutService {
                         discovery.as_ref().filter(|d| d.facts_session == session)
                     && tokio::time::timeout(
                         Duration::from_secs(2),
-                        discovery.is_submit_point(&tab, 0.0, 0.0),
+                        discovery.is_submit_focused(&tab),
                     )
                     .await
                     .ok()
                     .and_then(|r| r.ok())
                     .flatten()
-                    .is_some()
+                        == Some(true)
                 {
                     let mut status = self.store.get(&operation_id)?;
                     if status.state != "needs_input" {
@@ -3394,6 +3398,64 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(limit), service.watch_outcome(id.into()))
             .await;
         assert_eq!(service.store.get(id).unwrap().state, want);
+    }
+
+    #[tokio::test]
+    async fn enter_in_non_submit_field_does_not_mark_payment_submitted() {
+        let page = r#"<form><div data-bloom-total-minor="1200" data-bloom-currency="USD">Total USD 12.00</div><input id="addr" name="address"><input autocomplete="cc-number"><input autocomplete="cc-exp"><input autocomplete="cc-csc"><button id="pay" type="button">Pay</button></form>"#;
+        let (service, id, token, server) =
+            watched_checkout(page, "needs_input", false, false).await;
+        {
+            let mut private = service.private.lock().await;
+            let checkout = private.as_mut().unwrap();
+            let discovery = crate::discovery::Discovery::read(&checkout.tab)
+                .await
+                .unwrap();
+            checkout.discovery = Some(discovery);
+            checkout
+                .tab
+                .cdp
+                .evaluate(
+                    &checkout.view_session,
+                    "document.getElementById('addr').focus()".into(),
+                )
+                .await
+                .unwrap();
+        }
+        service
+            .private_action(
+                &token,
+                ViewAction::Key {
+                    key: "Enter".into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(service.store.get(&id).unwrap().state, "needs_input");
+        {
+            let private = service.private.lock().await;
+            let checkout = private.as_ref().unwrap();
+            checkout
+                .tab
+                .cdp
+                .evaluate(
+                    &checkout.view_session,
+                    "document.getElementById('pay').focus()".into(),
+                )
+                .await
+                .unwrap();
+        }
+        service
+            .private_action(
+                &token,
+                ViewAction::Key {
+                    key: "Enter".into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(service.store.get(&id).unwrap().state, "submitted");
+        server.abort();
     }
 
     #[tokio::test]
