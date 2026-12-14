@@ -113,11 +113,19 @@ pub struct ParsedRequest {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum TomlMaxAmountUsd {
+    Int(i64),
+    Float(f64),
+    String(String),
+}
+
+#[derive(Debug, Deserialize)]
 struct TomlRequest {
     method: Option<String>,
     url: String,
     wallet: Option<String>,
-    max_amount_usd: Option<String>,
+    max_amount_usd: Option<TomlMaxAmountUsd>,
     #[serde(default)]
     headers: BTreeMap<String, String>,
     body: Option<TomlBody>,
@@ -149,8 +157,17 @@ pub fn parse_request(input: &str) -> Result<ParsedRequest, String> {
         && trimmed.contains('=')
         && let Ok(t) = toml::from_str::<TomlRequest>(trimmed)
     {
-        let max_amount_usd = match t.max_amount_usd.as_deref() {
-            Some(v) => Some(parse_max_amount_usd(v)?),
+        let max_amount_usd = match t.max_amount_usd {
+            Some(TomlMaxAmountUsd::Int(v)) => Some(parse_max_amount_usd(&v.to_string())?),
+            Some(TomlMaxAmountUsd::Float(v)) => {
+                if !v.is_finite() || v < 0.0 {
+                    return Err(format!(
+                        "invalid max_amount_usd '{v}': write a bare non-negative number like 0.05"
+                    ));
+                }
+                Some(v)
+            }
+            Some(TomlMaxAmountUsd::String(v)) => Some(parse_max_amount_usd(&v)?),
             None => None,
         };
         return Ok(ParsedRequest {
@@ -1094,5 +1111,20 @@ mod tests {
         assert!(err.contains("unknown request attribute"), "{err}");
         let parsed = crate::parse_request("GET https://api.example/x max_amount_usd=0.05").unwrap();
         assert_eq!(parsed.max_amount_usd, Some(0.05));
+
+        let parsed = crate::parse_request(
+            "method = \"POST\"\nurl = \"https://api.example/x\"\nmax_amount_usd = 0.05\n",
+        )
+        .unwrap();
+        assert_eq!(parsed.method, "POST");
+        assert_eq!(parsed.max_amount_usd, Some(0.05));
+
+        let parsed =
+            crate::parse_request("url = \"https://api.example/x\"\nmax_amount_usd = 5\n").unwrap();
+        assert_eq!(parsed.max_amount_usd, Some(5.0));
+
+        let err = crate::parse_request("url = \"https://api.example/x\"\nmax_amount_usd = -1\n")
+            .unwrap_err();
+        assert!(err.contains("invalid max_amount_usd"), "{err}");
     }
 }
