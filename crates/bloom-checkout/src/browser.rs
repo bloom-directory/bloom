@@ -58,8 +58,13 @@ pub struct Browser {
 
 const HIDDEN: &str = "[hidden]";
 
+fn percent_byte(hi: char, lo: char) -> Option<u8> {
+    Some((hi.to_digit(16)? as u8) << 4 | lo.to_digit(16)? as u8)
+}
+
 /// Replaces `secret` (letters and digits only) in `text`, also where the page
-/// wrote it with other characters between them (`12.345.678`, `12/345/678`).
+/// wrote it with other characters or percent-encoded separators between them
+/// (`12.345.678`, `12/345/678`, `12%2F345%2F678`).
 /// A value the page draws as an image or barcode is not text and stays.
 fn hide(text: &str, secret: &[char]) -> Option<String> {
     let chars: Vec<char> = text.chars().collect();
@@ -70,10 +75,25 @@ fn hide(text: &str, secret: &[char]) -> Option<String> {
         while matched < secret.len() && end < chars.len() {
             if same(chars[end], secret[matched]) {
                 matched += 1;
+                end += 1;
+            } else if chars[end] == '%'
+                && end + 2 < chars.len()
+                && let Some(byte) = percent_byte(chars[end + 1], chars[end + 2])
+            {
+                let decoded = byte as char;
+                if byte.is_ascii() && same(decoded, secret[matched]) {
+                    matched += 1;
+                    end += 3;
+                } else if matched > 0 && !byte.is_ascii_alphanumeric() {
+                    end += 3;
+                } else {
+                    break;
+                }
             } else if matched == 0 || chars[end].is_alphanumeric() {
                 break;
+            } else {
+                end += 1;
             }
-            end += 1;
         }
         if matched == secret.len() {
             out.push_str(HIDDEN);
@@ -134,7 +154,10 @@ impl Browser {
         if value.chars().count() < 6 {
             bail!("Value too short to hide from the agent");
         }
-        self.hidden.lock().unwrap().push(value.into());
+        let mut hidden = self.hidden.lock().unwrap();
+        if !hidden.iter().any(|existing| existing.as_str() == value) {
+            hidden.push(value.into());
+        }
         Ok(())
     }
 
@@ -834,6 +857,7 @@ impl Browser {
         // The pages that held saved traveler or hidden values are gone.
         self.private_traveler_used.store(false, Ordering::SeqCst);
         self.hidden_values_filled.store(false, Ordering::SeqCst);
+        self.hidden.lock().unwrap().clear();
         self.revoked.store(false, Ordering::SeqCst);
         Ok(())
     }
@@ -2511,5 +2535,48 @@ mod tests {
         }
         assert_eq!(snapshot["elements"][0]["value"], "[hidden]");
         server.abort();
+    }
+
+    #[test]
+    fn hide_masks_percent_encoded_separators() {
+        let secret: Vec<char> = "12345678".chars().collect();
+        assert_eq!(
+            hide("https://shop.test/pay?dni=12%2F345%2F678", &secret).as_deref(),
+            Some("https://shop.test/pay?dni=[hidden]")
+        );
+        assert_eq!(
+            hide("https://shop.test/pay?dni=12%2f345%2d678", &secret).as_deref(),
+            Some("https://shop.test/pay?dni=[hidden]")
+        );
+        assert_eq!(
+            hide("https://shop.test/pay?dni=12%20345%2E678", &secret).as_deref(),
+            Some("https://shop.test/pay?dni=[hidden]")
+        );
+        // %41 is ASCII 'A' (alphanumeric), not a separator.
+        assert_eq!(hide("https://shop.test/pay?id=12%41345678", &secret), None);
+    }
+
+    #[tokio::test]
+    async fn reset_shopping_clears_hidden_values_and_deduplicates() {
+        let root = tempfile::tempdir().unwrap();
+        let browser = Browser::launch(
+            &crate::test_chromium(),
+            &root.path().join("profile"),
+            &["--no-sandbox".into(), "--ignore-certificate-errors".into()],
+        )
+        .await
+        .unwrap();
+        browser.hide_from_agent("12-345-678").unwrap();
+        browser.hide_from_agent("12/345/678").unwrap();
+        assert_eq!(browser.hidden.lock().unwrap().len(), 1);
+        let mut value = json!({"url": "https://shop.test/?dni=12%2F345%2F678"});
+        assert!(browser.hide_value(&mut value));
+        assert_eq!(value["url"], "https://shop.test/?dni=[hidden]");
+
+        let _tab = browser.handoff().await.unwrap();
+        browser.return_control().await.unwrap();
+        assert!(browser.hidden.lock().unwrap().is_empty());
+        let mut after = json!({"text": "12345678"});
+        assert!(!browser.hide_value(&mut after));
     }
 }

@@ -105,6 +105,21 @@ fn record(
     std::fs::write(root.join(format!("{id}.json")), bytes)?;
     Ok(())
 }
+fn is_loopback_ceremony_url(raw: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    match parsed.host() {
+        Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
 /// Opens an approval page in the person's browser, once per link. The person
 /// may not be reading the agent's chat, and the link expires. Best effort:
 /// a computer without a desktop keeps the link in the status file only.
@@ -116,7 +131,7 @@ fn open_for_person(url: &str) {
         Ok(_) => false,
         Err(_) => !cfg!(debug_assertions),
     };
-    if !wanted || !(url.starts_with("http://") || url.starts_with("https://")) {
+    if !wanted || !is_loopback_ceremony_url(url) {
         return;
     }
     {
@@ -688,6 +703,32 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn loopback_ceremony_url_check_accepts_only_loopback_http_urls() {
+        for allowed in [
+            "http://127.0.0.1:18734/approve/abc",
+            "https://localhost:18734/approve/abc",
+            "http://[::1]:18734/approve/abc",
+            "http://LOCALHOST/approve",
+        ] {
+            assert!(is_loopback_ceremony_url(allowed), "should allow {allowed}");
+        }
+        for rejected in [
+            "https://evil.example/approve",
+            "http://127.0.0.1.evil.example/approve",
+            "http://localhost.evil.example/approve",
+            "http://127.0.0.1@evil.example/approve",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "not a url",
+        ] {
+            assert!(
+                !is_loopback_ceremony_url(rejected),
+                "should reject {rejected}"
+            );
         }
     }
 }

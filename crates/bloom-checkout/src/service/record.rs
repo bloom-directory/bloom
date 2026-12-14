@@ -442,6 +442,11 @@ impl CheckoutService {
 
     /// What the person released for this record on this site, if it covers
     /// every field of the form.
+    pub(crate) fn prune_expired_kept(&self) {
+        let now = tokio::time::Instant::now();
+        self.kept.lock().retain(|k| k.until > now);
+    }
+
     fn kept_values(
         &self,
         record_id: &str,

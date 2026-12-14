@@ -469,6 +469,7 @@ impl CheckoutService {
     }
 
     async fn return_control(&self) -> Result<()> {
+        self.prune_expired_kept();
         self.saved.lock().take();
         self.browser.return_control().await
     }
@@ -479,6 +480,7 @@ impl CheckoutService {
         if self.browser.has_private_traveler_data() {
             return self.return_control().await;
         }
+        self.prune_expired_kept();
         self.saved.lock().take();
         self.browser.return_control_signed_in().await
     }
@@ -625,6 +627,7 @@ impl CheckoutService {
             // session, including one the person signed in to.
             Request::Browse { request } => self.browser.browse(request).await,
             Request::Status { operation_id } => {
+                self.prune_expired_kept();
                 let mut status = self.store.get(&operation_id)?;
                 if self.private.lock().await.as_ref().is_some_and(|checkout| {
                     checkout.operation_id == operation_id && checkout.approved
@@ -1623,6 +1626,7 @@ impl CheckoutService {
                 if matches!(mode, Mode::Card | Mode::Site)
                     && bloom_paid
                     && !self.browser.has_private_traveler_data()
+                    && !self.browser.has_hidden_values()
                     && let Some((text, url)) = top_page
                     && let Ok(Some(shop)) = self.store.shop(&id)
                     && url::Url::parse(&url)
