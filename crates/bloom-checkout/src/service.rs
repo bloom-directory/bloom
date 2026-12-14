@@ -129,10 +129,9 @@ impl Store {
         // card was released. Restarting cannot turn that into proof of no charge.
         conn.execute("UPDATE operations SET state='uncertain',status=json_set(status,'$.state','uncertain','$.ceremony_url',NULL) WHERE state IN ('submitted','needs_input','not_submitted','declined','manual_required','human_control') AND kind NOT IN ('login','record')",[])?;
         conn.execute("UPDATE operations SET state='disclosure_unknown',status=json_set(status,'$.state','disclosure_unknown','$.ceremony_url',NULL) WHERE state IN ('release_started','filled','partially_filled')",[])?;
-        // A URL is not published until awaiting_approval is committed. No
-        // earlier request can have reached the person for approval.
-        conn.execute("UPDATE operations SET state='failed_before_release',status=json_set(status,'$.state','failed_before_release','$.ceremony_url',NULL) WHERE state IN ('requested','preparing')",[])?;
-        conn.execute("UPDATE operations SET state='restart_cancelling',status=json_set(status,'$.state','restart_cancelling','$.ceremony_url',NULL) WHERE state='awaiting_approval'",[])?;
+        // A request may have reached Broker before awaiting_approval was committed.
+        // Reconcile requested and preparing rows with Broker on startup as well.
+        conn.execute("UPDATE operations SET state='restart_cancelling',status=json_set(status,'$.state','restart_cancelling','$.ceremony_url',NULL) WHERE state IN ('requested','preparing','awaiting_approval')",[])?;
         conn.execute("UPDATE operations SET state='expired',status=json_set(status,'$.state','expired','$.ceremony_url',NULL) WHERE state='bundle_ready'",[])?;
         // This process owns a fresh browser; no earlier private view can pause it.
         conn.execute("UPDATE operations SET status=json_set(status,'$.paused',json('false')) WHERE json_extract(status,'$.paused')=1",[])?;
@@ -2948,7 +2947,7 @@ impl CheckoutService {
                     "Delete" => 46,
                     _ => bail!("Unsupported private key"),
                 };
-                let (tab, session, operation_id, discovery) = {
+                let (tab, session, operation_id, mode, discovery, already_submitted) = {
                     let private = self.private.lock().await;
                     let checkout = private.as_ref().context("No active private checkout")?;
                     authorize_view(checkout, token)?;
@@ -2956,31 +2955,61 @@ impl CheckoutService {
                         checkout.tab.clone(),
                         checkout.view_session.clone(),
                         checkout.operation_id.clone(),
+                        checkout.mode,
                         checkout.discovery.clone(),
+                        checkout.submitted || checkout.manual_submission,
                     )
                 };
-                if key == "Enter"
-                    && let Some(discovery) =
+                if key == "Enter" {
+                    let mut unmapped_payment_enter = false;
+                    if let Some(discovery) =
                         discovery.as_ref().filter(|d| d.facts_session == session)
-                    && tokio::time::timeout(
-                        Duration::from_secs(2),
-                        discovery.is_submit_focused(&tab),
-                    )
-                    .await
-                    .ok()
-                    .and_then(|r| r.ok())
-                    .flatten()
-                        == Some(true)
-                {
-                    let mut status = self.store.get(&operation_id)?;
-                    if status.state != "needs_input" {
-                        bail!("Payment was already attempted; do not submit it again");
-                    }
-                    tokio::time::timeout(Duration::from_secs(2), discovery.recheck(&tab))
-                        .await
-                        .map_err(|_| anyhow::anyhow!("Private page is still loading"))??;
-                    self.remember_before_submit(&operation_id, &tab).await;
                     {
+                        let payment = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            discovery.is_submit_focused(&tab),
+                        )
+                        .await
+                        .map_err(|_| anyhow::anyhow!("Private page is still loading"))?
+                        .unwrap_or(None);
+                        match payment {
+                            Some(true) => {
+                                let mut status = self.store.get(&operation_id)?;
+                                if status.state != "needs_input" {
+                                    bail!("Payment was already attempted; do not submit it again");
+                                }
+                                tokio::time::timeout(
+                                    Duration::from_secs(2),
+                                    discovery.recheck(&tab),
+                                )
+                                .await
+                                .map_err(|_| anyhow::anyhow!("Private page is still loading"))??;
+                                self.remember_before_submit(&operation_id, &tab).await;
+                                {
+                                    let mut private = self.private.lock().await;
+                                    let checkout = private
+                                        .as_mut()
+                                        .filter(|checkout| checkout.operation_id == operation_id)
+                                        .context("Private checkout changed")?;
+                                    authorize_view(checkout, token)?;
+                                    checkout.manual_submission = true;
+                                }
+                                status.state = "submitted".into();
+                                status.outcome = None;
+                                self.store.update(&status)?;
+                            }
+                            Some(false) => {}
+                            None => {
+                                unmapped_payment_enter = matches!(mode, Mode::Card | Mode::Site);
+                            }
+                        }
+                    } else if matches!(mode, Mode::Card | Mode::Site) {
+                        unmapped_payment_enter = true;
+                    }
+                    if unmapped_payment_enter {
+                        if !already_submitted {
+                            self.remember_before_submit(&operation_id, &tab).await;
+                        }
                         let mut private = self.private.lock().await;
                         let checkout = private
                             .as_mut()
@@ -2989,9 +3018,6 @@ impl CheckoutService {
                         authorize_view(checkout, token)?;
                         checkout.manual_submission = true;
                     }
-                    status.state = "submitted".into();
-                    status.outcome = None;
-                    self.store.update(&status)?;
                 }
                 for kind in ["keyDown", "keyUp"] {
                     tokio::time::timeout(
@@ -3505,6 +3531,167 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(service.store.get(&id).unwrap().state, "submitted");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn enter_with_earlier_submit_button_does_not_mark_payment_submitted() {
+        let page = r#"<form onsubmit="event.preventDefault();window.__submitter=event.submitter?.id"><div data-bloom-total-minor="1200" data-bloom-currency="USD">Total USD 12.00</div><input id="coupon" name="coupon"><button id="apply" type="submit">Apply</button><input autocomplete="cc-number"><input autocomplete="cc-exp"><input autocomplete="cc-csc"><button id="pay" type="submit">Pay</button></form>"#;
+        let (service, id, token, server) =
+            watched_checkout(page, "needs_input", false, false).await;
+        let (pay_x, pay_y) = {
+            let mut private = service.private.lock().await;
+            let checkout = private.as_mut().unwrap();
+            let discovery = crate::discovery::Discovery::read(&checkout.tab)
+                .await
+                .unwrap();
+            checkout.discovery = Some(discovery);
+            checkout
+                .tab
+                .cdp
+                .evaluate(
+                    &checkout.view_session,
+                    "document.getElementById('coupon').focus()".into(),
+                )
+                .await
+                .unwrap();
+            let rect = checkout
+                .tab
+                .cdp
+                .evaluate(
+                    &checkout.view_session,
+                    "(()=>{const r=document.getElementById('pay').getBoundingClientRect();return {x:r.left+r.width/2,y:r.top+r.height/2};})()".into(),
+                )
+                .await
+                .unwrap();
+            (rect["x"].as_f64().unwrap(), rect["y"].as_f64().unwrap())
+        };
+        service
+            .private_action(
+                &token,
+                ViewAction::Key {
+                    key: "Enter".into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(service.store.get(&id).unwrap().state, "needs_input");
+        assert!(
+            !service
+                .private
+                .lock()
+                .await
+                .as_ref()
+                .unwrap()
+                .manual_submission
+        );
+        // Pay remains clickable after pressing Enter in the earlier field.
+        service
+            .private_action(&token, ViewAction::Click { x: pay_x, y: pay_y })
+            .await
+            .unwrap();
+        assert_eq!(service.store.get(&id).unwrap().state, "submitted");
+        assert!(
+            service
+                .private
+                .lock()
+                .await
+                .as_ref()
+                .unwrap()
+                .manual_submission
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn enter_in_submit_form_field_records_submission_and_blocks_duplicate() {
+        let page = r#"<form onsubmit="event.preventDefault();window.__submitted=(window.__submitted||0)+1"><div data-bloom-total-minor="1200" data-bloom-currency="USD">Total USD 12.00</div><input id="addr" name="address"><input autocomplete="cc-number"><input autocomplete="cc-exp"><input autocomplete="cc-csc"><button id="pay" type="submit">Pay</button></form>"#;
+        let (service, id, token, server) =
+            watched_checkout(page, "needs_input", false, false).await;
+        {
+            let mut private = service.private.lock().await;
+            let checkout = private.as_mut().unwrap();
+            let discovery = crate::discovery::Discovery::read(&checkout.tab)
+                .await
+                .unwrap();
+            checkout.discovery = Some(discovery);
+            checkout
+                .tab
+                .cdp
+                .evaluate(
+                    &checkout.view_session,
+                    "document.getElementById('addr').focus()".into(),
+                )
+                .await
+                .unwrap();
+        }
+        service
+            .private_action(
+                &token,
+                ViewAction::Key {
+                    key: "Enter".into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(service.store.get(&id).unwrap().state, "submitted");
+        assert!(
+            service
+                .private
+                .lock()
+                .await
+                .as_ref()
+                .unwrap()
+                .manual_submission
+        );
+        let duplicate = service
+            .private_action(
+                &token,
+                ViewAction::Key {
+                    key: "Enter".into(),
+                },
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(duplicate.contains("already attempted"), "{duplicate}");
+        {
+            let private = service.private.lock().await;
+            let checkout = private.as_ref().unwrap();
+            assert_eq!(
+                checkout
+                    .tab
+                    .cdp
+                    .evaluate(&checkout.view_session, "window.__submitted || 0".into())
+                    .await
+                    .unwrap(),
+                json!(1)
+            );
+        }
+        server.abort();
+
+        // When no pay button is mapped (e.g. manual_required or cross-frame),
+        // Enter in a Card/Site private view still records manual_submission.
+        let (service, _id, token, server) =
+            watched_checkout("<form><input id='x'></form>", "needs_input", false, false).await;
+        service
+            .private_action(
+                &token,
+                ViewAction::Key {
+                    key: "Enter".into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            service
+                .private
+                .lock()
+                .await
+                .as_ref()
+                .unwrap()
+                .manual_submission
+        );
         server.abort();
     }
 
@@ -4280,15 +4467,26 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("state.db");
         let socket = directory.path().join("broker.sock");
-        let ids = ["a".repeat(64), "b".repeat(64), "c".repeat(64)];
+        let ids = [
+            "a".repeat(64),
+            "b".repeat(64),
+            "c".repeat(64),
+            "d".repeat(64),
+        ];
         let store = Store::open(&path).unwrap();
-        for id in &ids {
+        for (i, id) in ids.iter().enumerate() {
+            let initial_state = if i == 3 {
+                "preparing"
+            } else {
+                "awaiting_approval"
+            };
             store
                 .insert(
                     &Status {
                         operation_id: id.clone(),
-                        state: "awaiting_approval".into(),
-                        ceremony_url: Some("http://localhost/old".into()),
+                        state: initial_state.into(),
+                        ceremony_url: (initial_state == "awaiting_approval")
+                            .then(|| "http://localhost/old".into()),
                         filled_fields: vec![],
                         unfilled_fields: vec![],
                         outcome: None,
@@ -4350,6 +4548,7 @@ mod tests {
         // restart destroyed, so nothing was decrypted or typed.
         assert_eq!(store.get(&ids[1]).unwrap().state, "failed_before_release");
         assert_eq!(store.get(&ids[2]).unwrap().state, "failed_before_release");
+        assert_eq!(store.get(&ids[3]).unwrap().state, "failed_before_release");
         peer.abort();
     }
 

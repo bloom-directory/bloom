@@ -22,6 +22,9 @@ or `record_id` you create is a short name that starts with a letter (`home`).
   page's `origin`. Delete: `saved/delete.json`.
 - For each of these, read `<cards|saved>/operations/<operation_id>/ceremony.json`
   and send the person its URL.
+- If the card passkey is lost, existing saved cards and details cannot be
+  recovered; an administrator must reset the Signer card store before adding
+  them again.
 
 Every ceremony link expires after 15 minutes. Bloom opens each link in the
 person's browser when their computer has a desktop; send the link as well.
@@ -29,18 +32,6 @@ Do not ask the person to reply when done: read a request's `status.json`
 again. That read waits up to 25 s for the person and answers when the state
 changes; repeat it while the state is `awaiting_approval`. Request a link
 only while the person is present.
-
-If the card passkey is lost, existing saved cards and details cannot be
-recovered or replaced with a new passkey. An administrator can reset them:
-stop the login's Triad services and their activation sockets, then move
-`cards.sqlite3` and any `cards.sqlite3-journal` out of the Signer state
-directory before restarting the services. On Linux that directory is
-`/var/lib/bloom/<login-uid>/signer/`; on macOS it is
-`/private/var/db/bloom/<login-uid>/signer/`. This permanently discards all
-saved cards and details. It does not remove `signer.db` or wallet keys. Add
-them again with a new passkey. Keep the old encrypted files
-only if the person may recover the old passkey; never move them while Signer
-is running.
 
 ## Browse
 
