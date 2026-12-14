@@ -130,6 +130,23 @@ pub enum EngineError {
         last_valid_block_height: u64,
         current: u64,
     },
+    /// The cluster answering is not the one the transfer was staged on.
+    #[error("live cluster genesis {observed} differs from staged genesis {staged}")]
+    GenesisChanged { observed: String, staged: String },
+}
+
+impl EngineError {
+    /// Whether no retry of the same entry can succeed: its blockhash
+    /// expired, or the cluster is not the one it was staged on. Every other
+    /// error may be transient.
+    pub fn is_permanent(&self) -> bool {
+        matches!(
+            self,
+            Self::BlockhashExpired { .. }
+                | Self::GenesisChanged { .. }
+                | Self::Chain(SolanaRpcError::GenesisMismatch { .. })
+        )
+    }
 }
 
 /// Orchestrates the native SOL transfer lifecycle.
@@ -574,10 +591,10 @@ impl SolanaTransferEngine {
         );
         let observed_genesis = observed_genesis?;
         if observed_genesis != entry.staged.genesis_hash {
-            return Err(EngineError::Invalid(format!(
-                "live cluster genesis {} differs from staged genesis {}",
-                observed_genesis, entry.staged.genesis_hash
-            )));
+            return Err(EngineError::GenesisChanged {
+                observed: observed_genesis,
+                staged: entry.staged.genesis_hash.clone(),
+            });
         }
         let block_height = block_height?;
         let signature_b58 = self
