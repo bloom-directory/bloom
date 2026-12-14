@@ -4696,7 +4696,7 @@ mod tests {
 
     #[tokio::test]
     async fn bitcoin_portfolio_reports_spendable_sats_excluding_unconfirmed_incoming_and_locked_utxos()
-    {
+     {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         const BTC_ADDRESS: &str = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";

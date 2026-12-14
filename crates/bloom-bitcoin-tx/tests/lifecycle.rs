@@ -2406,11 +2406,8 @@ async fn stage_rejects_disagreeing_esplora_prev_tx() {
         );
         let tmp = tempfile::tempdir().unwrap();
         let outbox = BitcoinOutbox::new(tmp.path().join(".bitcoin-outbox")).unwrap();
-        let engine = BitcoinTransferEngine::with_backend(
-            client,
-            outbox.clone(),
-            Some(dummy_backend()),
-        );
+        let engine =
+            BitcoinTransferEngine::with_backend(client, outbox.clone(), Some(dummy_backend()));
         let pin = BitcoinAccountPin {
             wallet: "main".into(),
             chain: "bitcoin".into(),

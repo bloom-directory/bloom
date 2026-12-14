@@ -6101,19 +6101,23 @@ async fn account_addresses(
     limit: Duration,
 ) -> Vec<String> {
     let cap = limit.min(Duration::from_secs(2));
-    let mut out = Vec::new();
-    for file in ["address.evm", "address.sol", "address.btc"] {
-        if let Ok(path) = VfsPath::parse(&format!("/{wallet}/{account}/{file}"))
-            && let Ok(Ok(bytes)) = tokio::time::timeout(cap, tree.read(&path)).await
-            && let Ok(text) = std::str::from_utf8(&bytes)
-        {
-            let trimmed = text.trim();
-            if !trimmed.is_empty() {
-                out.push(trimmed.to_owned());
-            }
-        }
-    }
-    out
+    futures::future::join_all(
+        ["address.evm", "address.sol", "address.btc"]
+            .into_iter()
+            .map(|file| async move {
+                let path = VfsPath::parse(&format!("/{wallet}/{account}/{file}")).ok()?;
+                let bytes = tokio::time::timeout(cap, tree.read(&path))
+                    .await
+                    .ok()?
+                    .ok()?;
+                let trimmed = std::str::from_utf8(&bytes).ok()?.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            }),
+    )
+    .await
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 /// Where each account's balances and outboxes are, so a reader of `next.md`
