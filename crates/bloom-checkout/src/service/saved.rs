@@ -323,9 +323,10 @@ impl CheckoutService {
                 // Broker can hand over the one-time release while it still
                 // reports `prepared`; the `succeeded` reply then lacks it.
                 // Never overwrite a sealed release with a later public receipt.
-                if receipt.as_ref().is_some_and(|r| {
-                    r.encrypted_browser_result.is_some() || delivered.0.is_none()
-                }) {
+                if receipt
+                    .as_ref()
+                    .is_some_and(|r| r.encrypted_browser_result.is_some() || delivered.0.is_none())
+                {
                     delivered = (receipt, output_aad);
                 }
                 match status.state {
