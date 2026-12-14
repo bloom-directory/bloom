@@ -675,12 +675,14 @@ impl CheckoutService {
                     bail!("Description exceeds limit");
                 }
                 if !bundle_records.is_empty() {
+                    if bundle_records.len() > MAX_BUNDLE_RECORDS {
+                        bail!("A checkout bundle accepts at most {MAX_BUNDLE_RECORDS} records");
+                    }
                     let card_id = card_id.context("A checkout bundle requires card_id")?;
                     let max_total_minor = max_total_minor
                         .filter(|&v| v > 0)
                         .context("A checkout bundle requires a positive max_total_minor")?;
-                    let currency =
-                        currency.context("A checkout bundle requires a 3-letter currency")?;
+                    let currency = normalize_bundle_currency(currency.as_deref())?;
                     if record_id.is_some() || take_over || resolves.is_some() || !fields.is_empty()
                     {
                         return Err(Refusal::OneAction.into());
@@ -1613,6 +1615,9 @@ impl CheckoutService {
                                         });
                                     }
                                 }
+                                // Mark ready before publishing the kept card so a concurrent
+                                // take_kept_card marking `resolved` can never be overwritten.
+                                self.set_state(&operation_id, "bundle_ready");
                                 let replaced = self.kept_card.lock().replace(KeptCard {
                                     bundle_operation_id: operation_id.clone(),
                                     card_id,
@@ -1626,7 +1631,6 @@ impl CheckoutService {
                                 if let Some(old) = replaced {
                                     self.set_state(&old.bundle_operation_id, "expired");
                                 }
-                                self.set_state(&operation_id, "bundle_ready");
                             }
                             Err(err) => {
                                 eprintln!("checkout bundle consume failed: {err:#}");
@@ -1694,12 +1698,21 @@ pub enum ViewAction {
     },
 }
 
+const MAX_BUNDLE_RECORDS: usize = 8;
+
+fn normalize_bundle_currency(raw: Option<&str>) -> Result<String> {
+    let trimmed = raw
+        .map(str::trim)
+        .filter(|c| c.len() == 3 && c.bytes().all(|b| b.is_ascii_alphabetic()))
+        .context("A checkout bundle requires a 3-letter currency")?;
+    Ok(trimmed.to_ascii_uppercase())
+}
+
 #[derive(Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum HumanVerdict {
     Confirmed,
     NotCharged,
-    Unsure,
 }
 
 fn sanitize_order_id(raw: Option<String>) -> Option<String> {
@@ -6445,5 +6458,53 @@ mod tests {
             store.unresolved("https://clean-shop.example").unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn bundle_intake_normalizes_currency_and_caps_records() {
+        assert_eq!(normalize_bundle_currency(Some("usd")).unwrap(), "USD");
+        assert_eq!(normalize_bundle_currency(Some(" eur ")).unwrap(), "EUR");
+        assert_eq!(normalize_bundle_currency(Some("ARS")).unwrap(), "ARS");
+        for bad in [
+            None,
+            Some(""),
+            Some("us"),
+            Some("usdx"),
+            Some("123"),
+            Some("u$d"),
+        ] {
+            assert!(
+                normalize_bundle_currency(bad).is_err(),
+                "should reject currency {bad:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn bundle_intake_rejects_more_than_eight_records() {
+        let (service, _, _, server) =
+            watched_checkout("<p>Shop</p>", "needs_input", false, false).await;
+        let err = service
+            .request(Request::Checkout {
+                operation_id: "e".repeat(64),
+                card_id: Some("card_main".into()),
+                record_id: None,
+                fields: Default::default(),
+                username_ref: None,
+                words: Default::default(),
+                agent_description: "Bundle".into(),
+                take_over: false,
+                resolves: None,
+                bundle_records: (0..9).map(|i| format!("rec_{i}")).collect(),
+                max_total_minor: Some(5000),
+                currency: Some("usd".into()),
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("at most 8 records"),
+            "unexpected error: {err:#}"
+        );
+        server.abort();
     }
 }

@@ -724,6 +724,14 @@ impl Discovery {
                     json!({"type":"mouseMoved","x":x,"y":y}),
                 )
                 .await?;
+            if self
+                .is_submit_point(tab, x, y)
+                .await
+                .context(BeforeSubmit)?
+                != Some(true)
+            {
+                return Err(BeforeSubmit.into());
+            }
             tab.cdp
                 .call(
                     Some(&self.facts_session),
