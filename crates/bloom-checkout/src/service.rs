@@ -6568,6 +6568,132 @@ mod tests {
         server.abort();
     }
 
+    fn seed_kept_card(
+        service: &CheckoutService,
+        bundle_op: &str,
+        until: tokio::time::Instant,
+    ) {
+        let status = Status {
+            operation_id: bundle_op.into(),
+            state: "bundle_ready".into(),
+            ceremony_url: None,
+            filled_fields: vec![],
+            unfilled_fields: vec![],
+            outcome: None,
+            paused: false,
+            reason: None,
+            view_url: None,
+            shop_text: None,
+        };
+        service.store.insert(&status, "bundle", "Bundle").unwrap();
+        *service.kept_card.lock() = Some(KeptCard {
+            bundle_operation_id: bundle_op.into(),
+            card_id: "c1".into(),
+            origin: "https://shop.example".into(),
+            currency: "USD".into(),
+            max_total_minor: 5000,
+            card: serde_json::from_value(json!({
+                "number": "4242424242424242",
+                "cvc": "123",
+                "name": "Ada",
+                "expiry_month": 12,
+                "expiry_year": 2030,
+            }))
+            .unwrap(),
+            until,
+            view: (new_view_token(), None),
+        });
+    }
+
+    #[tokio::test]
+    async fn kept_card_accepts_equal_to_cap_once_and_rejects_replay() {
+        let (service, _browser, _url, server) = shopping_service("<h1>Cap</h1>").await;
+        let bundle_op = "1".repeat(64);
+        seed_kept_card(
+            &service,
+            &bundle_op,
+            tokio::time::Instant::now() + Duration::from_secs(900),
+        );
+        assert!(
+            service
+                .take_kept_card("c1", "https://shop.example", 5000, "USD")
+                .is_some()
+        );
+        assert_eq!(service.store.get(&bundle_op).unwrap().state, "resolved");
+        // Single-use: a second take with identical valid parameters fails.
+        assert!(
+            service
+                .take_kept_card("c1", "https://shop.example", 5000, "USD")
+                .is_none()
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn kept_card_rejects_currency_mismatch_and_expires_bundle() {
+        let (service, _browser, _url, server) = shopping_service("<h1>Currency</h1>").await;
+        let bundle_op = "2".repeat(64);
+        seed_kept_card(
+            &service,
+            &bundle_op,
+            tokio::time::Instant::now() + Duration::from_secs(900),
+        );
+        assert!(
+            service
+                .take_kept_card("c1", "https://shop.example", 4000, "EUR")
+                .is_none()
+        );
+        assert_eq!(service.store.get(&bundle_op).unwrap().state, "expired");
+        // Slot was cleared on mismatch.
+        assert!(
+            service
+                .take_kept_card("c1", "https://shop.example", 4000, "USD")
+                .is_none()
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn kept_card_rejects_origin_mismatch_without_expiring_original_shop() {
+        let (service, _browser, _url, server) = shopping_service("<h1>Origin</h1>").await;
+        let bundle_op = "3".repeat(64);
+        seed_kept_card(
+            &service,
+            &bundle_op,
+            tokio::time::Instant::now() + Duration::from_secs(900),
+        );
+        assert!(
+            service
+                .take_kept_card("c1", "https://other.example", 4000, "USD")
+                .is_none()
+        );
+        assert_eq!(service.store.get(&bundle_op).unwrap().state, "bundle_ready");
+        assert!(
+            service
+                .take_kept_card("c1", "https://shop.example", 4000, "USD")
+                .is_some()
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn kept_card_rejects_expired_bundle() {
+        let (service, _browser, _url, server) = shopping_service("<h1>Expiry</h1>").await;
+        let bundle_op = "4".repeat(64);
+        seed_kept_card(
+            &service,
+            &bundle_op,
+            tokio::time::Instant::now() - Duration::from_secs(1),
+        );
+        assert!(
+            service
+                .take_kept_card("c1", "https://shop.example", 4000, "USD")
+                .is_none()
+        );
+        assert_eq!(service.store.get(&bundle_op).unwrap().state, "expired");
+        server.abort();
+    }
+
     #[test]
     fn unresolved_shop_block_groups_merchant_subdomains_and_isolates_shared_providers() {
         let dir = tempfile::tempdir().unwrap();

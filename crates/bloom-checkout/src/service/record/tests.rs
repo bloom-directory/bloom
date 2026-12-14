@@ -326,13 +326,12 @@ async fn a_later_form_at_the_same_shop_needs_no_second_approval() {
         "given_name": "Aino",
         "family_name": "Virtanen",
         "postal_code": "00100",
-        "document_kind": "passport"
+        "email": "out-of-scope@example.com"
     });
     let (f, approve) = fixture(FORM, person, values).await;
     let fields = refs(&f.service, &[("given_name", "Etunimi")]).await;
     request(&f.service, fields, None).await.unwrap();
-    // One approval requests every agent-visible field plus document_number,
-    // excluding other document fields such as document_kind.
+    // One approval requests every saved field on the record for this shop visit.
     assert_eq!(
         f.scopes.lock().clone(),
         vec![vec![
@@ -342,17 +341,18 @@ async fn a_later_form_at_the_same_shop_needs_no_second_approval() {
             "postal_code",
             "country",
             "document_number",
+            "document_kind",
         ]]
     );
     approve.store(1, Ordering::SeqCst);
     assert_eq!(settled(&f.service).await.filled_fields, ["given_name"]);
-    // The fake Broker honored scope.fields, so document_kind was not released.
+    // The fake Broker honored scope.fields, so out-of-scope email was not released.
     assert!(
         !f.service
             .kept
             .lock()
             .iter()
-            .any(|k| k.values.contains_key("document_kind"))
+            .any(|k| k.values.contains_key("email"))
     );
     let asked = f.methods.lock().iter().filter(|m| *m == "record").count();
     let fields = refs(
