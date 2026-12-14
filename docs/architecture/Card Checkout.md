@@ -34,6 +34,18 @@ Adding or deleting a card is a custody ceremony (`cards/add.json`,
 are encrypted to Signer. The first card also enrolls the card passkey that
 every later checkout approval uses. Signer never persists a CVC.
 
+If the card passkey is lost, existing saved cards and travelers cannot be
+recovered or replaced with a new passkey. An administrator can reset them:
+stop the login's Triad services and their activation sockets, then move
+`cards.sqlite3` and any `cards.sqlite3-journal` out of the Signer state
+directory before restarting the services. On Linux that directory is
+`/var/lib/bloom/<login-uid>/signer/`; on macOS it is
+`/private/var/db/bloom/<login-uid>/signer/`. This permanently discards all
+saved cards and travelers. It does not remove `signer.db` or wallet keys. Add
+the cards and travelers again with a new passkey. Keep the old encrypted files
+only if the person may recover the old passkey; never move them while Signer
+is running.
+
 ## Checkout modes
 
 An agent writes `checkout/requests/<operation_id>/in.json`.

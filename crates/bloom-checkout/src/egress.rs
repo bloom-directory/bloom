@@ -253,19 +253,29 @@ fn public_v4(ip: Ipv4Addr) -> bool {
         || a >= 240)
 }
 
+const WELL_KNOWN_NAT64: Nat64Prefix = Nat64Prefix {
+    bytes: [0, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    len: 96,
+};
+const LOCAL_USE_NAT64_96: Nat64Prefix = Nat64Prefix {
+    bytes: [0, 0x64, 0xff, 0x9b, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    len: 96,
+};
+
 fn v6_reach(ip: Ipv6Addr, native: bool) -> Reach {
     if let Some(v4) = ip.to_ipv4_mapped() {
         return v4_reach(v4);
     }
-    let s = ip.segments();
     // NAT64 embeds an IPv4 address; judge that address. This covers the
     // well-known prefix 64:ff9b::/96 and the local-use 64:ff9b:1::/48
     // (RFC 8215) when it is used as a /96.
-    if s[0] == 0x64 && s[1] == 0xff9b && (s[2..6] == [0; 4] || (s[2] == 1 && s[3..6] == [0; 3])) {
-        let [a, b] = s[6].to_be_bytes();
-        let [c, d] = s[7].to_be_bytes();
-        return v4_reach(Ipv4Addr::new(a, b, c, d));
+    if let Some(v4) = [WELL_KNOWN_NAT64, LOCAL_USE_NAT64_96]
+        .iter()
+        .find_map(|prefix| prefix.embedded(ip))
+    {
+        return v4_reach(v4);
     }
+    let s = ip.segments();
     // Other lengths inside 64:ff9b:1::/48 put the IPv4 address elsewhere, so
     // refuse them rather than guess.
     if s[0] == 0x64 && s[1] == 0xff9b && s[2] == 1 {
