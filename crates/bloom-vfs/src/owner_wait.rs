@@ -652,6 +652,7 @@ async fn staged_plans(vfs: &Vfs, path: &VfsPath, entries: &[String]) -> String {
 struct HoldingsSnapshot {
     items: Vec<Value>,
     incomplete: bool,
+    error: Option<String>,
 }
 
 impl HoldingsSnapshot {
@@ -660,6 +661,7 @@ impl HoldingsSnapshot {
         Self {
             items: Vec::new(),
             incomplete: true,
+            error: None,
         }
     }
 }
@@ -717,22 +719,27 @@ async fn sent_report(
             ""
         };
         let note = if after.incomplete {
-            " (some tokens could not be read)"
+            match after.error.as_deref() {
+                Some(detail) => format!(" ({detail})"),
+                None => " (some tokens could not be read)".to_owned(),
+            }
         } else if before.incomplete {
             if before.items.is_empty() {
-                " (pre-send balances unavailable)"
+                " (pre-send balances unavailable)".to_owned()
             } else {
-                " (some pre-send balances could not be read)"
+                " (some pre-send balances could not be read)".to_owned()
             }
         } else {
-            ""
+            String::new()
         };
         if !changed.is_empty() {
             lines.push(format!("{chain} balances now{label}: {changed}{note}"));
         } else if after.incomplete {
-            lines.push(format!(
-                "{chain} balances now: some tokens could not be read"
-            ));
+            let detail = after
+                .error
+                .as_deref()
+                .unwrap_or("some tokens could not be read");
+            lines.push(format!("{chain} balances now: {detail}"));
         }
     }
     Some(lines.join("\n"))
@@ -756,10 +763,31 @@ async fn holdings(vfs: &Vfs, path: &VfsPath, chain: &str) -> Option<HoldingsSnap
         .filter(|holding| holding["chain"] == chain)
         .cloned()
         .collect();
+    let errors: Vec<String> = doc["errors"]
+        .as_object()
+        .map(|errors| {
+            errors
+                .iter()
+                .filter_map(|(k, v)| {
+                    let detail = v.as_str().filter(|s| !s.is_empty())?;
+                    if k == chain {
+                        Some(detail.to_owned())
+                    } else {
+                        Some(format!("{k}: {detail}"))
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     let incomplete = doc["errors"]
         .as_object()
         .is_some_and(|errors| !errors.is_empty());
-    Some(HoldingsSnapshot { items, incomplete })
+    let error = (!errors.is_empty()).then(|| errors.join("; "));
+    Some(HoldingsSnapshot {
+        items,
+        incomplete,
+        error,
+    })
 }
 
 /// Each holding as `display (+change)`, and a holding that is gone as
@@ -1262,6 +1290,7 @@ mod tests {
         let snap = |items: &[Value], incomplete| HoldingsSnapshot {
             items: items.to_vec(),
             incomplete,
+            error: None,
         };
         assert_eq!(
             changes(&snap(&before, false), &snap(&after, false)),
@@ -1800,6 +1829,7 @@ mod tests {
         let snap = |items: &[Value]| HoldingsSnapshot {
             items: items.to_vec(),
             incomplete: false,
+            error: None,
         };
         assert_eq!(
             changes(&snap(&before), &snap(&after)),
@@ -1900,10 +1930,7 @@ mod tests {
         };
         assert!(report.contains("tx-7:"), "{report}");
         assert!(report.contains("1 USDC (-1)"), "{report}");
-        assert!(
-            report.contains("(some tokens could not be read)"),
-            "{report}"
-        );
+        assert!(report.contains("(WETH: timeout)"), "{report}");
 
         // When the pre-send holdings snapshot times out / is unavailable, the
         // report flags that pre-send balances were unavailable instead of
@@ -1928,7 +1955,9 @@ mod tests {
                     "/w/0/chains/base/holdings.json" => {
                         let n = self.reads.fetch_add(1, Ordering::SeqCst);
                         if n == 0 {
-                            Err(HandlerError::Backend("rpc timeout".into()))
+                            tokio::time::sleep(BEFORE_HOLDINGS_TIMEOUT + Duration::from_millis(200))
+                                .await;
+                            Ok(br#"{"holdings":[],"errors":{}}"#.to_vec())
                         } else {
                             Ok(br#"{"holdings":[{"chain":"base","asset":"erc20","address":"0xA","symbol":"USDC","decimals":6,"raw":"1000000","display":"1 USDC"}],"errors":{}}"#.to_vec())
                         }
@@ -1949,11 +1978,20 @@ mod tests {
                 }),
             )
             .build();
+        let started = tokio::time::Instant::now();
         let Ok(Written::Sent(report8)) =
             write(&vfs8, &path8, b"y", Duration::from_secs(5), &|| false, true).await
         else {
             panic!("expected sent report");
         };
+        assert!(
+            started.elapsed() >= BEFORE_HOLDINGS_TIMEOUT,
+            "should wait for the pre-send snapshot cap"
+        );
+        assert!(
+            started.elapsed() < BEFORE_HOLDINGS_TIMEOUT + Duration::from_millis(1500),
+            "pre-send snapshot cap should bound slow reads"
+        );
         assert!(report8.contains("1 USDC"), "{report8}");
         assert!(
             report8.contains("(pre-send balances unavailable)"),

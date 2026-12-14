@@ -95,6 +95,7 @@ struct ChainHoldings {
     /// Symbols whose balance could not be read.
     unread: Vec<String>,
     timed_out: bool,
+    error: Option<String>,
 }
 
 /// Sorted account-owned nonces and the transaction hashes grouped by nonce.
@@ -762,7 +763,12 @@ impl WalletsHandler {
         holdings.extend(read.found);
         if !read.unread.is_empty() {
             let prefix = if read.timed_out { "timed out; " } else { "" };
-            let message = format!("{prefix}could not read {}", read.unread.join(", "));
+            let suffix = read
+                .error
+                .as_deref()
+                .map(|e| format!(": {e}"))
+                .unwrap_or_default();
+            let message = format!("{prefix}could not read {}{suffix}", read.unread.join(", "));
             errors.insert(chain.to_owned(), message.into());
         }
     }
@@ -844,7 +850,10 @@ impl WalletsHandler {
                     SOL_DECIMALS,
                     U256::from(lamports),
                 )),
-                Ok(Err(_)) => read.unread.push(SOL_SYMBOL.into()),
+                Ok(Err(error)) => {
+                    read.unread.push(SOL_SYMBOL.into());
+                    read.error = Some(error.to_string());
+                }
                 Err(_) => {
                     read.timed_out = true;
                     read.unread.push(SOL_SYMBOL.into());
