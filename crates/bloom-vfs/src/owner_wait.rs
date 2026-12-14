@@ -28,6 +28,8 @@ fn is_loopback_ceremony_url(url: &str) -> bool {
         && matches!(parsed.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
 }
 
+const BROWSER_OPEN_TIMEOUT: Duration = Duration::from_secs(2);
+
 async fn try_open_browser(opener: Option<&BrowserOpener>, url: &str) -> bool {
     if !is_loopback_ceremony_url(url) {
         return false;
@@ -36,9 +38,14 @@ async fn try_open_browser(opener: Option<&BrowserOpener>, url: &str) -> bool {
         return false;
     };
     let url = url.to_owned();
-    tokio::task::spawn_blocking(move || open(&url))
-        .await
-        .unwrap_or(false)
+    tokio::time::timeout(
+        BROWSER_OPEN_TIMEOUT,
+        tokio::task::spawn_blocking(move || open(&url)),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .unwrap_or(false)
 }
 
 /// How long a `bloom vfs` or MCP confirm waits for the owner's approval before it returns.
@@ -83,12 +90,12 @@ pub fn client_disables_browser_open() -> bool {
 /// headless or SSH sessions, when `BLOOM_NO_BROWSER` (`1`/`true`/`yes`) is
 /// set, or when the launcher fails to start.
 ///
-/// On Linux, prefers `systemd-run --user --property=KillMode=process --collect
+/// On Linux, uses `systemd-run --user --property=KillMode=process --collect
 /// --description=bloom-approval --quiet -- xdg-open <url>` so the browser runs
 /// in a transient user service inheriting the user manager's desktop session
 /// environment, keeps the URL out of the journal description, and is not killed
-/// when `xdg-open` exits. Falls back to plain `xdg-open` only when `DISPLAY` or
-/// `WAYLAND_DISPLAY` is present.
+/// when `xdg-open` exits. On non-systemd Linux desktops, returns `false` and
+/// leaves the printed link for the user.
 pub fn open_in_default_browser(url: &str) -> bool {
     if !is_loopback_ceremony_url(url) {
         return false;
@@ -114,29 +121,13 @@ pub fn open_in_default_browser(url: &str) -> bool {
             .stderr(std::process::Stdio::null())
             .status()
         {
-            Ok(status) if status.success() => return true,
+            Ok(status) if status.success() => true,
             Ok(status) => {
                 tracing::debug!(?status, "systemd-run failed to queue ceremony browser open");
+                false
             }
             Err(error) => {
                 tracing::debug!(%error, "systemd-run unavailable for ceremony browser open");
-            }
-        }
-        let has_display = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
-            || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
-        if !has_display {
-            return false;
-        }
-        match std::process::Command::new("xdg-open")
-            .arg(url)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-        {
-            Ok(_) => true,
-            Err(error) => {
-                tracing::debug!(%error, "xdg-open failed for ceremony browser open");
                 false
             }
         }
@@ -271,16 +262,22 @@ async fn sent_elsewhere(vfs: &Vfs, confirm: &VfsPath) -> SentElsewhere {
     }
 }
 
+async fn resolve_sent_elsewhere(
+    vfs: &Vfs,
+    path: &VfsPath,
+    err: HandlerError,
+) -> Result<(), HandlerError> {
+    match sent_elsewhere(vfs, path).await {
+        SentElsewhere::Sent => Ok(()),
+        SentElsewhere::OutcomeUnknown(sig) => Err(SentElsewhere::outcome_unknown_error(sig)),
+        SentElsewhere::NotSent => Err(err),
+    }
+}
+
 /// Repeat the confirm; an entry that reached `sent/` meanwhile is the send.
 async fn write_or_sent(vfs: &Vfs, path: &VfsPath, bytes: &[u8]) -> Result<(), HandlerError> {
     match vfs.write(path, bytes).await {
-        Err(err) => match sent_elsewhere(vfs, path).await {
-            SentElsewhere::Sent => Ok(()),
-            SentElsewhere::OutcomeUnknown(sig) if matches!(err, HandlerError::NotFound(_)) => {
-                Err(SentElsewhere::outcome_unknown_error(sig))
-            }
-            SentElsewhere::OutcomeUnknown(_) | SentElsewhere::NotSent => Err(err),
-        },
+        Err(err) => resolve_sent_elsewhere(vfs, path, err).await,
         Ok(()) => Ok(()),
     }
 }
@@ -1139,17 +1136,9 @@ async fn await_approval(
                     // The write waited on the entry lock while the other
                     // confirm signed, then found the entry in sent/.
                     Err(err) => {
-                        return match sent_elsewhere(vfs, path).await {
-                            SentElsewhere::Sent => Ok(()),
-                            SentElsewhere::OutcomeUnknown(sig)
-                                if matches!(err, HandlerError::NotFound(_)) =>
-                            {
-                                Err(SentElsewhere::outcome_unknown_error(sig).into())
-                            }
-                            SentElsewhere::OutcomeUnknown(_) | SentElsewhere::NotSent => {
-                                Err(err.into())
-                            }
-                        };
+                        return resolve_sent_elsewhere(vfs, path, err)
+                            .await
+                            .map_err(Into::into);
                     }
                     Ok(()) => return Ok(()),
                 }
@@ -1158,25 +1147,15 @@ async fn await_approval(
             // be signing with it. The write waits for its entry lock and
             // then reports where the entry went.
             "exhausted" => {
-                return match vfs.write(path, bytes).await {
-                    Err(err) => match sent_elsewhere(vfs, path).await {
-                        SentElsewhere::Sent => Ok(()),
-                        SentElsewhere::OutcomeUnknown(sig)
-                            if matches!(err, HandlerError::NotFound(_)) =>
-                        {
-                            Err(SentElsewhere::outcome_unknown_error(sig).into())
-                        }
-                        SentElsewhere::OutcomeUnknown(_) | SentElsewhere::NotSent => match err {
-                            HandlerError::PermissionDenied | HandlerError::ApprovalPending(_) => {
-                                let next = challenge["next"].as_str().unwrap_or_default();
-                                Err(WriteError::Approval(format!(
-                                    "permission denied: owner approval exhausted. {next} Details: {challenge_file}"
-                                )))
-                            }
-                            other => Err(other.into()),
-                        },
-                    },
+                return match write_or_sent(vfs, path, bytes).await {
                     Ok(()) => Ok(()),
+                    Err(HandlerError::PermissionDenied | HandlerError::ApprovalPending(_)) => {
+                        let next = challenge["next"].as_str().unwrap_or_default();
+                        Err(WriteError::Approval(format!(
+                            "permission denied: owner approval exhausted. {next} Details: {challenge_file}"
+                        )))
+                    }
+                    Err(other) => Err(other.into()),
                 };
             }
             "awaiting_ceremony" | "unknown" => retried_active = false,
@@ -2535,8 +2514,11 @@ mod tests {
                 }
                 Err(HandlerError::not_found(s))
             }
-            async fn write(&self, path: &VfsPath, _data: &[u8]) -> Result<(), HandlerError> {
-                Err(HandlerError::not_found(path.to_string_path()))
+            async fn write(&self, _path: &VfsPath, _data: &[u8]) -> Result<(), HandlerError> {
+                // Real Solana confirm maps OutboxError::StateMismatch to Backend.
+                Err(HandlerError::backend(
+                    "staged transfer 'tx-1' is in 'sent', not 'pending'",
+                ))
             }
         }
 

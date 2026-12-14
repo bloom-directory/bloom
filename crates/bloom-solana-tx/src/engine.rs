@@ -438,6 +438,16 @@ impl SolanaTransferEngine {
             .map_err(|e| EngineError::Invalid(format!("message base64: {e}")))?;
         validate_staged_message(&entry.staged, fee_payer, &message)?;
         validate_staged_account(&entry.staged, account_key_ref.as_ref())?;
+        // Reuse a verified recorded signature so a retry after signing (e.g.
+        // when a pre-transition RPC failed before moving to `sent/`) goes
+        // straight to broadcast instead of requesting a duplicate ceremony.
+        if let Some(signature_b58) = self.outbox.recorded_signature(&entry)?
+            && let Ok(raw) = bs58::decode(&signature_b58).into_vec()
+            && let Ok(signature) = <[u8; 64]>::try_from(raw)
+            && verify_signature(fee_payer, &message, &signature)
+        {
+            return Ok(SolanaSignOutcome::Signed { signature });
+        }
         let canonical_plan_facts = serde_jcs::to_vec(&entry.staged)
             .map_err(|e| EngineError::Invalid(format!("canonical plan facts: {e}")))?;
         let plan_facts_digest = Digest32::from_bytes(Sha256::digest(&canonical_plan_facts).into());
