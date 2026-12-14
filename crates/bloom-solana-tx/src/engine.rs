@@ -117,7 +117,7 @@ pub enum EngineError {
     #[error("chain: {0}")]
     Chain(#[from] SolanaRpcError),
     #[error("signing: {0}")]
-    Signer(String),
+    Signer(crate::signing::SolanaSignError),
     #[error("invalid transfer: {0}")]
     Invalid(String),
     /// The staged blockhash can no longer be included: the cluster's block
@@ -137,15 +137,19 @@ pub enum EngineError {
 
 impl EngineError {
     /// Whether no retry of the same entry can succeed: its blockhash
-    /// expired, or the cluster is not the one it was staged on. Every other
-    /// error may be transient.
+    /// expired, the cluster is not the one it was staged on, the entry
+    /// fails Bloom's own checks, or Broker refused in a way its retry
+    /// contract says stands. RPC and outbox errors, and a Broker refusal
+    /// it says to retry, may be transient.
     pub fn is_permanent(&self) -> bool {
-        matches!(
-            self,
+        match self {
             Self::BlockhashExpired { .. }
-                | Self::GenesisChanged { .. }
-                | Self::Chain(SolanaRpcError::GenesisMismatch { .. })
-        )
+            | Self::GenesisChanged { .. }
+            | Self::Invalid(_)
+            | Self::Chain(SolanaRpcError::GenesisMismatch { .. }) => true,
+            Self::Signer(error) => error.is_permanent(),
+            Self::Outbox(_) | Self::Chain(_) => false,
+        }
     }
 }
 

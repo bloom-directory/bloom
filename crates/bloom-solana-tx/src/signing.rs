@@ -40,6 +40,51 @@ pub enum SolanaSignOutcome {
     },
 }
 
+/// Why a sign attempt failed. Broker's refusal keeps its typed error, whose
+/// retry contract says whether asking again can succeed; every other failure
+/// is Bloom's own check of the request or of Broker's answer, and fails the
+/// same way however often it is asked.
+#[derive(Debug, Clone, thiserror::Error)]
+pub enum SolanaSignError {
+    #[error("{0}")]
+    Broker(bloom_broker_api::ProtocolError),
+    #[error("{0}")]
+    Local(String),
+}
+
+impl SolanaSignError {
+    /// Whether no retry of the same request can succeed. Broker answers
+    /// every refusal with a retry class: a refusal it says to retry (Broker
+    /// unavailable, backing off, a stale policy read, reconciliation under
+    /// way) may pass, and every other refusal stands, a policy limit
+    /// included.
+    pub fn is_permanent(&self) -> bool {
+        use bloom_broker_api::RetryClass as Retry;
+        match self {
+            Self::Broker(error) => !matches!(
+                error.retry,
+                Retry::SameOperation
+                    | Retry::AfterBackoff
+                    | Retry::AfterReread
+                    | Retry::AfterReconciliation
+            ),
+            Self::Local(_) => true,
+        }
+    }
+}
+
+impl From<String> for SolanaSignError {
+    fn from(error: String) -> Self {
+        Self::Local(error)
+    }
+}
+
+impl From<&str> for SolanaSignError {
+    fn from(error: &str) -> Self {
+        Self::Local(error.to_owned())
+    }
+}
+
 /// The full set of inputs to [`SolanaTransferSigner::sign_transfer`].
 ///
 /// Grouped into one request so the signing call cannot silently transpose the
@@ -129,7 +174,7 @@ impl SolanaTransferSigner {
     pub async fn sign_transfer(
         &self,
         request: SignTransferRequest<'_>,
-    ) -> Result<SolanaSignOutcome, String> {
+    ) -> Result<SolanaSignOutcome, SolanaSignError> {
         let SignTransferRequest {
             wallet_id,
             fee_payer,
@@ -237,7 +282,7 @@ impl SolanaTransferSigner {
             .broker
             .sign_exact_payload_recovering(request)
             .await
-            .map_err(|e| e.to_string())?
+            .map_err(SolanaSignError::Broker)?
         {
             ExactPayloadSignOutcome::ApprovalRequired(prepared) => {
                 Ok(SolanaSignOutcome::ApprovalRequired {

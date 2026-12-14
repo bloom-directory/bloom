@@ -5290,10 +5290,13 @@ impl WalletsHandler {
             Ok(ok) => Ok(ok),
             Err(error) => {
                 if entry_dir.is_dir() {
-                    if !is_permanent_solana_confirm_error(&error)
-                        && let Some(until) =
-                            self.solana_watched_until(wallet, chain, &id, &entry_dir)
-                    {
+                    let until = if is_permanent_solana_confirm_error(&error) {
+                        None
+                    } else {
+                        self.solana_still_trying_until(engine, wallet, chain, &id, &entry_dir)
+                            .await
+                    };
+                    if let Some(until) = until {
                         let guidance = format!(
                             "not sent yet; Bloom is still trying until {until}; do not stage it again; write cancel to stop it"
                         );
@@ -5314,19 +5317,49 @@ impl WalletsHandler {
         }
     }
 
-    fn solana_watched_until(
+    /// When Bloom's own watch stops trying to send the entry, if it is
+    /// still trying: a watch runs for the ceremony the challenge names, and
+    /// that approval can still sign (it is active, or it signed already and
+    /// the signature is recorded). A declined, expired or revoked approval
+    /// ends the watch at its next poll, so a confirm must not say otherwise.
+    async fn solana_still_trying_until(
         &self,
+        engine: &Arc<bloom_solana_tx::engine::SolanaTransferEngine>,
         wallet: &str,
         chain: &str,
         id: &str,
         entry_dir: &Path,
     ) -> Option<String> {
+        use bloom_broker_api::ApprovalLifecycleState as S;
         let challenge =
             std::fs::read(entry_dir.join(bloom_solana_tx::outbox::APPROVAL_CHALLENGE_FILE))
                 .ok()
                 .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())?;
         let approval_id = challenge.get("approval_id")?.as_str()?;
         if !self.solana_approval_watched(wallet, chain, id, approval_id) {
+            return None;
+        }
+        let state = self
+            .approval_status_for_wallet(wallet, approval_id)
+            .await
+            .ok()?
+            .state;
+        let can_sign = match state {
+            S::Active => true,
+            S::Exhausted => engine
+                .outbox()
+                .read_in_state(
+                    wallet,
+                    chain,
+                    id,
+                    bloom_solana_tx::outbox::SolanaOutboxState::Pending,
+                )
+                .ok()
+                .and_then(|entry| engine.outbox().recorded_signature(&entry).ok().flatten())
+                .is_some(),
+            _ => false,
+        };
+        if !can_sign {
             return None;
         }
         let expiry_ms = challenge.get("expiry_ms")?.as_u64()?;
@@ -5673,6 +5706,56 @@ impl WalletsHandler {
         approval_id: &str,
         deadline: tokio::time::Instant,
     ) {
+        let Some(reason) = self
+            .watch_solana_approval(engine, wallet, chain, account, id, approval_id, deadline)
+            .await
+        else {
+            return;
+        };
+        // A confirm that failed while this watch was retrying said "Bloom is
+        // still trying". Once the watch has given up, that would leave an
+        // agent waiting on nothing.
+        let Ok(entry) = engine.outbox().read_in_state(
+            wallet,
+            chain,
+            id,
+            bloom_solana_tx::outbox::SolanaOutboxState::Pending,
+        ) else {
+            return;
+        };
+        let Some(last) = std::fs::read(entry.dir.join(CONFIRM_ERROR_FILE))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        else {
+            return;
+        };
+        if last["kind"] != "retrying" {
+            return;
+        }
+        let failure = last["error"].as_str().unwrap_or_default();
+        record_confirm_error_with_kind(
+            &entry.dir,
+            id,
+            "stopped",
+            &format!("Bloom stopped trying to send this transfer: {reason}. Its last failure: {failure}"),
+            "Nothing was sent. Write confirm again to see where the transfer stands now, or write cancel to discard it.".to_owned(),
+        );
+    }
+
+    /// The watch itself. Returns why it ended without settling the entry
+    /// (the window closed, the approval can no longer sign), or `None` when
+    /// its own confirm decided the outcome or the entry moved on.
+    #[allow(clippy::too_many_arguments)]
+    async fn watch_solana_approval(
+        &self,
+        engine: &Arc<bloom_solana_tx::engine::SolanaTransferEngine>,
+        wallet: &str,
+        chain: &str,
+        account: u32,
+        id: &str,
+        approval_id: &str,
+        deadline: tokio::time::Instant,
+    ) -> Option<String> {
         use bloom_broker_api::ApprovalLifecycleState as S;
         loop {
             tokio::time::sleep(SOLANA_APPROVAL_POLL).await;
@@ -5684,7 +5767,7 @@ impl WalletsHandler {
                     reason = "ceremony or blockhash window closed",
                     "solana_outbox.approval_watch_ended"
                 );
-                return;
+                return Some("its approval window closed".to_owned());
             }
             // The entry left `pending/` (sent by a repeated confirm, cancelled
             // or swept): nothing left to complete.
@@ -5694,7 +5777,7 @@ impl WalletsHandler {
                 id,
                 bloom_solana_tx::outbox::SolanaOutboxState::Pending,
             ) else {
-                return;
+                return None;
             };
             // The challenge beside the entry names the ceremony being
             // watched. A later confirm that prepared a new one started its
@@ -5708,7 +5791,7 @@ impl WalletsHandler {
             .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
             .and_then(|challenge| challenge["approval_id"].as_str().map(str::to_owned));
             if watched.as_deref() != Some(approval_id) {
-                return;
+                return None;
             }
             let Ok(status) = self.approval_status_for_wallet(wallet, approval_id).await else {
                 // Broker unreachable for the moment: the deadline bounds this.
@@ -5733,7 +5816,10 @@ impl WalletsHandler {
                         state = ?state,
                         "solana_outbox.approval_watch_ended"
                     );
-                    return;
+                    return Some(format!(
+                        "its approval is {}",
+                        format!("{state:?}").to_lowercase()
+                    ));
                 }
             }
             // The confirm an agent would write, written through the
@@ -5744,12 +5830,12 @@ impl WalletsHandler {
                 router.and_then(|(prefix, router)| Some((prefix, router.upgrade()?)))
             else {
                 tracing::warn!(wallet, chain, id, "solana_outbox.send_on_approval_unrouted");
-                return;
+                return Some("Bloom could not route its own confirm".to_owned());
             };
             let Ok(confirm) = VfsPath::parse(&format!(
                 "/{prefix}/{wallet}/{account}/chains/{chain}/outbox/pending/{id}/confirm"
             )) else {
-                return;
+                return None;
             };
             match router.write(&confirm, b"y").await {
                 Ok(()) => {
@@ -5790,7 +5876,7 @@ impl WalletsHandler {
                     continue;
                 }
             }
-            return;
+            return None;
         }
     }
 
@@ -9684,6 +9770,13 @@ value = "0""#,
         /// Signs under an active approval that fail, as an overloaded
         /// Broker does, before one succeeds.
         transient_sign_failures: std::sync::atomic::AtomicUsize,
+        /// Every sign under an active approval is refused for a reason that
+        /// stands: a policy value limit.
+        permanent_refusal: std::sync::atomic::AtomicBool,
+        /// Every `signing.sign` request, refused or not.
+        sign_attempts: std::sync::atomic::AtomicUsize,
+        /// The owner declined the ceremony.
+        declined: std::sync::atomic::AtomicBool,
     }
 
     impl SolanaApprovingBroker {
@@ -9695,6 +9788,9 @@ value = "0""#,
                 approve_on_refusal: std::sync::atomic::AtomicBool::new(false),
                 active_reads_exhausted: std::sync::atomic::AtomicBool::new(false),
                 transient_sign_failures: std::sync::atomic::AtomicUsize::new(0),
+                permanent_refusal: std::sync::atomic::AtomicBool::new(false),
+                sign_attempts: std::sync::atomic::AtomicUsize::new(0),
+                declined: std::sync::atomic::AtomicBool::new(false),
             }
         }
         fn pubkey(&self) -> [u8; 32] {
@@ -9757,7 +9853,9 @@ value = "0""#,
                             bloom_broker_api::ApprovalPublicStatus {
                                 approval_id: request.id,
                                 wallet_id: token("alice"),
-                                state: if active
+                                state: if self.declined.load(std::sync::atomic::Ordering::SeqCst) {
+                                    bloom_broker_api::ApprovalLifecycleState::Cancelled
+                                } else if active
                                     && self
                                         .active_reads_exhausted
                                         .load(std::sync::atomic::Ordering::SeqCst)
@@ -9776,6 +9874,8 @@ value = "0""#,
                         ))
                     }
                     Req::SigningSign(request) => {
+                        self.sign_attempts
+                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         if !self.active() {
                             if self
                                 .approve_on_refusal
@@ -9788,9 +9888,18 @@ value = "0""#,
                                 "approval is not active",
                             ));
                         }
+                        if self
+                            .permanent_refusal
+                            .load(std::sync::atomic::Ordering::SeqCst)
+                        {
+                            return Err(bloom_broker_api::ProtocolError::new(
+                                bloom_broker_api::ProtocolErrorCode::LimitExceededValue,
+                                "lifetime value limit exceeded",
+                            ));
+                        }
                         if take_one(&self.transient_sign_failures) {
                             return Err(bloom_broker_api::ProtocolError::new(
-                                bloom_broker_api::ProtocolErrorCode::LimitExceededRate,
+                                bloom_broker_api::ProtocolErrorCode::ServiceUnavailable,
                                 "try again shortly",
                             ));
                         }
@@ -10727,12 +10836,244 @@ value = "0""#,
         assert!(is_permanent_solana_confirm_error(&solana_confirm_err(
             &changed
         )));
-        // The wording alone no longer decides: a transient error that
-        // mentions an expired blockhash is still retried.
-        let transient = EngineError::Signer("staged blockhash expired?".into());
+        // Broker's refusal is judged by the retry contract it carries, not
+        // its wording: one it says to retry is retried even if it mentions
+        // an expired blockhash, and a policy limit stands.
+        let broker = |code, message: &str| {
+            EngineError::Signer(bloom_solana_tx::signing::SolanaSignError::Broker(
+                bloom_broker_api::ProtocolError::new(code, message),
+            ))
+        };
+        let unavailable = broker(
+            bloom_broker_api::ProtocolErrorCode::ServiceUnavailable,
+            "staged blockhash expired?",
+        );
         assert!(!is_permanent_solana_confirm_error(&solana_confirm_err(
-            &transient
+            &unavailable
         )));
+        let limited = broker(
+            bloom_broker_api::ProtocolErrorCode::LimitExceededValue,
+            "try again shortly",
+        );
+        assert!(is_permanent_solana_confirm_error(&solana_confirm_err(
+            &limited
+        )));
+        // Bloom's own checks fail the same way on every try.
+        let invalid = EngineError::Invalid("recorded signature does not verify".into());
+        assert!(is_permanent_solana_confirm_error(&solana_confirm_err(
+            &invalid
+        )));
+    }
+
+    /// Broker refuses every sign under the owner's active approval for a
+    /// reason that stands (a policy value limit). Bloom's watch stops at the
+    /// first refusal instead of asking again every poll until its deadline,
+    /// and the entry says it was refused, not that Bloom is still trying.
+    #[tokio::test]
+    async fn bloom_stops_on_a_broker_refusal_that_stands() {
+        let SolanaCompleterFixture {
+            handler,
+            broker,
+            outbox,
+            id,
+            _tmp,
+            _solana_tmp,
+            _vfs,
+            ..
+        } = solana_completer_fixture(false).await;
+        let outbox_path = "/alice/0/chains/solana-devnet/outbox";
+        let confirm = VfsPath::parse(&format!("{outbox_path}/pending/{id}/confirm")).unwrap();
+        let _ = handler.write(&confirm, b"y").await.unwrap_err();
+        broker
+            .permanent_refusal
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        broker
+            .active
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::sleep(SOLANA_APPROVAL_POLL * 6).await;
+        assert!(
+            handler.solana_completers.lock().is_empty(),
+            "the watch stops on a refusal that stands"
+        );
+        // The first confirm only prepared the ceremony. Bloom's own confirm
+        // signs, is refused, signs once more to rule out a race, and stops.
+        assert_eq!(
+            broker
+                .sign_attempts
+                .load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "Bloom's sign and its one repeat, and nothing after"
+        );
+        let pending = outbox
+            .read_in_state(
+                "alice",
+                "solana-devnet",
+                &id,
+                bloom_solana_tx::outbox::SolanaOutboxState::Pending,
+            )
+            .unwrap();
+        let last_error: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(pending.dir.join(CONFIRM_ERROR_FILE)).unwrap())
+                .unwrap();
+        assert_eq!(last_error["kind"], "refused", "{last_error}");
+        assert!(
+            last_error["error"]
+                .as_str()
+                .unwrap()
+                .contains("LIMIT_EXCEEDED_VALUE"),
+            "{last_error}"
+        );
+        let error = handler.write(&confirm, b"y").await.unwrap_err();
+        assert!(matches!(error, HandlerError::Refused(_)), "{error:?}");
+        assert!(!error.to_string().contains("still trying"), "{error}");
+    }
+
+    /// The owner declined, and Broker's answer to the sign is one it says
+    /// to retry (here it is briefly unavailable). The approval can no longer
+    /// sign, so the confirm must not say that Bloom is still trying, and
+    /// the watch ends.
+    #[tokio::test]
+    async fn a_declined_approval_is_not_reported_as_retrying() {
+        let SolanaCompleterFixture {
+            handler,
+            broker,
+            outbox,
+            id,
+            _tmp,
+            _solana_tmp,
+            _vfs,
+            ..
+        } = solana_completer_fixture(false).await;
+        let outbox_path = "/alice/0/chains/solana-devnet/outbox";
+        let confirm = VfsPath::parse(&format!("{outbox_path}/pending/{id}/confirm")).unwrap();
+        let _ = handler.write(&confirm, b"y").await.unwrap_err();
+        broker
+            .transient_sign_failures
+            .store(usize::MAX, std::sync::atomic::Ordering::SeqCst);
+        broker
+            .active
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        broker
+            .declined
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let error = handler.write(&confirm, b"y").await.unwrap_err();
+        assert!(!error.to_string().contains("still trying"), "{error}");
+        tokio::time::sleep(SOLANA_APPROVAL_POLL * 3).await;
+        assert!(handler.solana_completers.lock().is_empty());
+        let pending = outbox
+            .read_in_state(
+                "alice",
+                "solana-devnet",
+                &id,
+                bloom_solana_tx::outbox::SolanaOutboxState::Pending,
+            )
+            .unwrap();
+        let last_error: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(pending.dir.join(CONFIRM_ERROR_FILE)).unwrap())
+                .unwrap();
+        assert_ne!(last_error["kind"], "retrying", "{last_error}");
+        assert_eq!(broker.signs.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// Bloom was retrying a send that failed for a moment, and said so;
+    /// then the owner's approval ended. The entry no longer says Bloom is
+    /// still trying once the watch has stopped.
+    #[tokio::test]
+    async fn a_retrying_note_does_not_outlive_the_watch() {
+        let SolanaCompleterFixture {
+            handler,
+            broker,
+            outbox,
+            id,
+            _tmp,
+            _solana_tmp,
+            _vfs,
+            ..
+        } = solana_completer_fixture(false).await;
+        let outbox_path = "/alice/0/chains/solana-devnet/outbox";
+        let confirm = VfsPath::parse(&format!("{outbox_path}/pending/{id}/confirm")).unwrap();
+        let _ = handler.write(&confirm, b"y").await.unwrap_err();
+        broker
+            .transient_sign_failures
+            .store(usize::MAX, std::sync::atomic::Ordering::SeqCst);
+        broker
+            .active
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let error = handler.write(&confirm, b"y").await.unwrap_err();
+        assert!(error.to_string().contains("still trying"), "{error}");
+        let last_error = |outbox: &bloom_solana_tx::outbox::SolanaOutbox| {
+            let pending = outbox
+                .read_in_state(
+                    "alice",
+                    "solana-devnet",
+                    &id,
+                    bloom_solana_tx::outbox::SolanaOutboxState::Pending,
+                )
+                .unwrap();
+            serde_json::from_slice::<serde_json::Value>(
+                &std::fs::read(pending.dir.join(CONFIRM_ERROR_FILE)).unwrap(),
+            )
+            .unwrap()
+        };
+        assert_eq!(last_error(&outbox)["kind"], "retrying");
+        broker
+            .declined
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::sleep(SOLANA_APPROVAL_POLL * 3).await;
+        assert!(handler.solana_completers.lock().is_empty());
+        let settled = last_error(&outbox);
+        assert_eq!(settled["kind"], "stopped", "{settled}");
+        assert!(
+            settled["error"]
+                .as_str()
+                .unwrap()
+                .contains("its approval is cancelled"),
+            "{settled}"
+        );
+        assert_eq!(broker.signs.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// A mount resolves a path one component at a time. After Bloom sends
+    /// the entry, `pending/<id>` must still resolve, as well as the
+    /// `confirm` in it, or a late confirm through it never arrives; listed,
+    /// it holds only that `confirm`.
+    #[tokio::test]
+    async fn a_sent_entrys_pending_directory_still_resolves_for_a_late_confirm() {
+        let SolanaCompleterFixture {
+            handler,
+            broker,
+            outbox,
+            id,
+            _tmp,
+            _solana_tmp,
+            _vfs,
+            ..
+        } = solana_completer_fixture(false).await;
+        let outbox_path = "/alice/0/chains/solana-devnet/outbox";
+        let dir = VfsPath::parse(&format!("{outbox_path}/pending/{id}")).unwrap();
+        let confirm = VfsPath::parse(&format!("{outbox_path}/pending/{id}/confirm")).unwrap();
+        let _ = handler.write(&confirm, b"y").await.unwrap_err();
+        broker
+            .active
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        await_solana_sent(&outbox, &id, bloom_solana_tx::outbox::SUBMISSION_FILE).await;
+        let entry = handler.lookup(&dir).await.unwrap();
+        assert_eq!(entry.kind, crate::handler::EntryKind::Dir, "{entry:?}");
+        assert!(handler.lookup(&confirm).await.is_ok());
+        let names: Vec<String> = handler
+            .list(&dir)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect();
+        assert_eq!(names, ["confirm"]);
+        handler.write(&confirm, b"y").await.unwrap();
+        assert_eq!(broker.signs.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // An id that was never staged is still not found.
+        let unknown =
+            VfsPath::parse(&format!("{outbox_path}/pending/{}", "0".repeat(id.len()))).unwrap();
+        assert!(handler.lookup(&unknown).await.is_err());
     }
 
     #[tokio::test]

@@ -2175,25 +2175,26 @@ impl WalletsHandler {
                     .ok_or_else(|| HandlerError::not_found(format!("outbox state '{state}'")))?;
                 Ok(Entry::dir(state))
             }
+            // A late confirm. Once Bloom sends the entry, `latest` follows it
+            // into `sent/` and `pending/<id>/` is gone, but a confirm written
+            // to either still has to reach the write, which answers with the
+            // send's outcome. A mount looks each component up before it
+            // writes, `pending/<id>` included; were either not found, the
+            // write would never arrive.
+            [state, id] if state == "pending" => {
+                let (entry, _) = self.solana_pending_or_sent_entry(wallet, family, chain, id)?;
+                Ok(Entry::dir(id).with_modified_ms(entry.staged.created_ms))
+            }
             [state, id] => {
                 let entry = self.solana_outbox_entry(wallet, family, chain, state, id)?;
                 Ok(Entry::dir(id).with_modified_ms(entry.staged.created_ms))
             }
-            // A late confirm. Once Bloom sends the entry, `latest` follows it
-            // into `sent/` and `pending/<id>/` is gone, but a confirm written
-            // to either still has to reach the write, which answers with the
-            // send's outcome. A mount looks the file up before it writes; were
-            // it not found, the write would never arrive.
-            [state, id, fname]
-                if fname == "confirm" && matches!(state.as_str(), "pending" | "sent") =>
-            {
-                let entry = match self.solana_outbox_entry(wallet, family, chain, state, id) {
-                    Ok(entry) => entry,
-                    Err(error) if state == "pending" => self
-                        .solana_outbox_entry(wallet, family, chain, "sent", id)
-                        .map_err(|_| error)?,
-                    Err(error) => return Err(error),
-                };
+            [state, id, fname] if fname == "confirm" && state == "pending" => {
+                let (entry, _) = self.solana_pending_or_sent_entry(wallet, family, chain, id)?;
+                Ok(Entry::writable_file(fname).with_modified_ms(entry.staged.created_ms))
+            }
+            [state, id, fname] if fname == "confirm" && state == "sent" => {
+                let entry = self.solana_outbox_entry(wallet, family, chain, state, id)?;
                 Ok(Entry::writable_file(fname).with_modified_ms(entry.staged.created_ms))
             }
             [state, id, fname] => {
@@ -2306,7 +2307,17 @@ impl WalletsHandler {
                 Ok(entries)
             }
             [state, id] => {
-                let entry = self.solana_outbox_entry(wallet, family, chain, state, id)?;
+                let entry = if state == "pending" {
+                    let (entry, moved) =
+                        self.solana_pending_or_sent_entry(wallet, family, chain, id)?;
+                    // Sent since: only the late `confirm` still resolves here.
+                    if moved {
+                        return Ok(vec![Entry::writable_file("confirm")]);
+                    }
+                    entry
+                } else {
+                    self.solana_outbox_entry(wallet, family, chain, state, id)?
+                };
                 let mut out = Vec::new();
                 if let Ok(read_dir) = std::fs::read_dir(&entry.dir) {
                     for item in read_dir.flatten() {
@@ -2362,6 +2373,25 @@ impl WalletsHandler {
             return Err(HandlerError::not_found(format!("outbox/{state}/{id}")));
         }
         Ok(entry)
+    }
+
+    /// `pending/<id>`, or the entry it became once Bloom sent it, for a late
+    /// confirm; `true` when it is in `sent/`. An id never in either is
+    /// reported with the `pending/` error.
+    fn solana_pending_or_sent_entry(
+        &self,
+        wallet: &str,
+        family: &FamilyKey,
+        chain: &str,
+        id: &str,
+    ) -> Result<(bloom_solana_tx::outbox::SolanaOutboxEntry, bool), HandlerError> {
+        match self.solana_outbox_entry(wallet, family, chain, "pending", id) {
+            Ok(entry) => Ok((entry, false)),
+            Err(error) => self
+                .solana_outbox_entry(wallet, family, chain, "sent", id)
+                .map(|entry| (entry, true))
+                .map_err(|_| error),
+        }
     }
 
     /// The Solana twin of `evm_latest_target`: fenced before the newest

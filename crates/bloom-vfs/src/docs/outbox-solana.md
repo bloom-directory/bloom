@@ -13,8 +13,10 @@ it approves is valid for about a minute of blocks (about 40 s on devnet), so
 the owner should approve promptly; a `confirm` written after Bloom has sent
 the entry, at `pending/<id>/` or `latest/`, answers with that send and sends
 nothing more. If Bloom restarts while the owner is approving, write `confirm`
-again. If Bloom's own send fails before the entry leaves `pending/`, it tries
-again while the approval lasts; `pending/<id>/last_error.json` says why.
+again. If Bloom's own send fails before the entry leaves `pending/` for a
+reason that may pass, such as Broker being briefly unavailable, it tries again
+while the approval lasts; a refusal that stands, such as a policy limit, stops
+it. `pending/<id>/last_error.json` says which.
 
 An entry moves to `sent/` just before its transaction is submitted.
 `sent/<id>/submitted.json` means the network accepted it. If sending stopped
