@@ -5224,6 +5224,10 @@ impl WalletsHandler {
             } => Err(HandlerError::backend(format!(
                 "sent/{id}: Bloom did not submit this transfer: {error}. It is signed and stays valid until block height {valid_until_block_height}, so do not stage it again before then: Bloom looks it up by signature and records receipt.json if it lands, or unresolved.md once it can no longer land. See `sent/{id}/{broadcast_error}`."
             ))),
+            Outcome::Unresolved => Err(HandlerError::backend(format!(
+                "sent/{id}: no configured RPC reports this transfer and its blockhash has expired, so it can no longer land. It may have landed unseen: look up its signature before paying again. See `sent/{id}/{}`.",
+                bloom_solana_tx::types::UNRESOLVED_FILE
+            ))),
             Outcome::Unknown { error } => {
                 let cause = error.map(|error| format!(" ({error})")).unwrap_or_default();
                 Err(HandlerError::backend(format!(
@@ -5516,9 +5520,27 @@ impl WalletsHandler {
                     // A failure after the entry moved to `sent/` is recorded
                     // there by the engine, in `broadcast_error.json` (and the
                     // transition already cleared `approval_challenge.json`).
-                    // A failure before the move leaves the entry in `pending/`
-                    // with its challenge intact so the approval watcher retries.
-                    Err(error) => Err(HandlerError::backend(error.to_string())),
+                    // The signed transaction may land, so this confirm
+                    // answers as a later one would: with whether anything was
+                    // submitted and not to stage it again, never with the bare
+                    // RPC error, which reads like a clean refusal. A failure
+                    // before the move leaves the entry in `pending/` with its
+                    // challenge intact so the approval watcher retries.
+                    Err(error) => {
+                        if engine
+                            .outbox()
+                            .read_in_state(
+                                wallet,
+                                chain,
+                                id,
+                                bloom_solana_tx::outbox::SolanaOutboxState::Sent,
+                            )
+                            .is_ok()
+                        {
+                            return self.solana_sent_answer(engine, wallet, id).await;
+                        }
+                        Err(HandlerError::backend(error.to_string()))
+                    }
                 }
             }
         }
@@ -10465,6 +10487,89 @@ value = "0""#,
                 .exists(),
             "the approval challenge is cleared once the entry moves to sent/"
         );
+    }
+
+    /// The confirm that itself signs and broadcasts, when the broadcast
+    /// fails after the entry moved to `sent/`, answers as a later confirm
+    /// does: the transfer is signed and may land, so do not stage it again.
+    /// The bare RPC error would read like a clean refusal.
+    #[tokio::test]
+    async fn the_confirm_whose_broadcast_fails_after_the_move_warns_against_restaging() {
+        let SolanaCompleterFixture {
+            handler,
+            broker,
+            outbox,
+            id,
+            _tmp,
+            _solana_tmp,
+            _vfs,
+            ..
+        } = solana_completer_fixture(true).await;
+        let outbox_path = "/alice/0/chains/solana-devnet/outbox";
+        let confirm = VfsPath::parse(&format!("{outbox_path}/pending/{id}/confirm")).unwrap();
+        let error = handler.write(&confirm, b"y").await.unwrap_err();
+        assert!(
+            matches!(error, HandlerError::ApprovalPending(_)),
+            "{error:?}"
+        );
+        // The owner approves just as this confirm reaches Broker, so this
+        // confirm signs and broadcasts, before Bloom's watch polls again.
+        broker
+            .approve_on_refusal
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let error = handler.write(&confirm, b"y").await.unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("did not submit")
+                && message.contains("simulation failed")
+                && message.contains("do not stage it again before then"),
+            "{message}"
+        );
+        let sent =
+            await_solana_sent(&outbox, &id, bloom_solana_tx::outbox::BROADCAST_ERROR_FILE).await;
+        assert!(
+            !sent
+                .dir
+                .join(bloom_solana_tx::outbox::SUBMISSION_FILE)
+                .exists()
+        );
+        assert_eq!(broker.signs.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// Once the reconciler marks a submitted transfer unresolved, a late
+    /// confirm no longer reports it as sent.
+    #[tokio::test]
+    async fn a_late_confirm_of_an_unresolved_transfer_says_so() {
+        let SolanaCompleterFixture {
+            handler,
+            broker,
+            outbox,
+            id,
+            _tmp,
+            _solana_tmp,
+            _vfs,
+            ..
+        } = solana_completer_fixture(false).await;
+        let outbox_path = "/alice/0/chains/solana-devnet/outbox";
+        let pending = VfsPath::parse(&format!("{outbox_path}/pending/{id}/confirm")).unwrap();
+        let _ = handler.write(&pending, b"y").await.unwrap_err();
+        broker
+            .active
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let sent = await_solana_sent(&outbox, &id, bloom_solana_tx::outbox::SUBMISSION_FILE).await;
+        handler.write(&pending, b"y").await.expect("submitted");
+        std::fs::write(
+            sent.dir.join(bloom_solana_tx::types::UNRESOLVED_FILE),
+            b"Unresolved",
+        )
+        .unwrap();
+        let error = handler.write(&pending, b"y").await.unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("can no longer land") && message.contains("unresolved.md"),
+            "{message}"
+        );
+        assert_eq!(broker.signs.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

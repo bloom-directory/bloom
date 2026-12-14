@@ -125,6 +125,11 @@ async fn sent_elsewhere(vfs: &Vfs, confirm: &VfsPath) -> bool {
             Err(_) => return false,
         }
     }
+    // Marked unresolved: no RPC reported it before its blockhash expired, so
+    // it is not known to be a send, and the confirm's own error says so.
+    if has(bloom_solana_tx::types::UNRESOLVED_FILE).await {
+        return false;
+    }
     has(bloom_solana_tx::outbox::SUBMISSION_FILE).await
 }
 
@@ -1458,6 +1463,18 @@ mod tests {
                 vec![
                     ("broadcast_attempted.json", SOLANA_ATTEMPT),
                     ("receipt.json", br#"{"outcome":"success"}"#),
+                ]
+            )
+            .await
+        );
+        // Marked unresolved by the reconciler: not known to be a send.
+        assert!(
+            !sent_elsewhere_with(
+                "solana",
+                vec![
+                    ("broadcast_attempted.json", SOLANA_ATTEMPT),
+                    ("submitted.json", br#"{"signature":"5sig"}"#),
+                    ("unresolved.md", b"Unresolved"),
                 ]
             )
             .await
