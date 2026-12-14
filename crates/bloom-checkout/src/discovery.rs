@@ -703,12 +703,7 @@ impl Discovery {
             .context("Payment submission result unavailable")
     }
 
-    /// Whether private-view coordinates point at the exact pay control that
-    /// discovery bound. Used to persist a manual retry before dispatching it.
-    /// Returns `Some(true)` when `(x, y)` hits the mapped pay button,
-    /// `Some(false)` when the pay button is mapped and `(x, y)` is elsewhere,
-    /// and `None` when the button is detached and cannot be re-found.
-    pub async fn is_submit_point(&self, tab: &PrivateTab, x: f64, y: f64) -> Result<Option<bool>> {
+    async fn ensure_pay_button_connected(&self, tab: &PrivateTab) -> Result<bool> {
         let connected = evaluate(
             tab,
             &self.facts_session,
@@ -716,27 +711,37 @@ impl Discovery {
             "(()=>!!globalThis.__bloomPayButton?.isConnected)()".into(),
         )
         .await?;
-        if connected != true {
-            let _ = run(
-                tab,
-                &self.facts_session,
-                self.main_world,
-                Script::Facts {
-                    fixture: fixture_totals(tab),
-                    words: &self.words,
-                },
-            )
-            .await;
-            let reconnected = evaluate(
-                tab,
-                &self.facts_session,
-                self.main_world,
-                "(()=>!!globalThis.__bloomPayButton?.isConnected)()".into(),
-            )
-            .await?;
-            if reconnected != true {
-                return Ok(None);
-            }
+        if connected == true {
+            return Ok(true);
+        }
+        let _ = run(
+            tab,
+            &self.facts_session,
+            self.main_world,
+            Script::Facts {
+                fixture: fixture_totals(tab),
+                words: &self.words,
+            },
+        )
+        .await;
+        let reconnected = evaluate(
+            tab,
+            &self.facts_session,
+            self.main_world,
+            "(()=>!!globalThis.__bloomPayButton?.isConnected)()".into(),
+        )
+        .await?;
+        Ok(reconnected == true)
+    }
+
+    /// Whether private-view coordinates point at the exact pay control that
+    /// discovery bound. Used to persist a manual retry before dispatching it.
+    /// Returns `Some(true)` when `(x, y)` hits the mapped pay button,
+    /// `Some(false)` when the pay button is mapped and `(x, y)` is elsewhere,
+    /// and `None` when the button is detached and cannot be re-found.
+    pub async fn is_submit_point(&self, tab: &PrivateTab, x: f64, y: f64) -> Result<Option<bool>> {
+        if !self.ensure_pay_button_connected(tab).await? {
+            return Ok(None);
         }
         let result = evaluate(
             tab,
@@ -745,6 +750,21 @@ impl Discovery {
             format!(
                 "(()=>{{const n=document.elementFromPoint({x},{y});return !!n&&(n===globalThis.__bloomPayButton||globalThis.__bloomPayButton?.contains(n));}})()"
             ),
+        )
+        .await?;
+        Ok(Some(result == true))
+    }
+
+    /// Whether keyboard focus is currently on the mapped pay control.
+    pub async fn is_submit_focused(&self, tab: &PrivateTab) -> Result<Option<bool>> {
+        if !self.ensure_pay_button_connected(tab).await? {
+            return Ok(None);
+        }
+        let result = evaluate(
+            tab,
+            &self.facts_session,
+            self.main_world,
+            "(()=>{const n=document.activeElement;return !!n&&(n===globalThis.__bloomPayButton||globalThis.__bloomPayButton?.contains(n));})()".into(),
         )
         .await?;
         Ok(Some(result == true))

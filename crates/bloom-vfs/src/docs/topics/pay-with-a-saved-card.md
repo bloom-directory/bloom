@@ -56,7 +56,8 @@ label.
 
 - Take a fresh snapshot after every action; refs expire. Pages load in
   stages: if a control is missing or the page changed, snapshot again before
-  calling it unavailable.
+  calling it unavailable. When `truncated` is `true`, the snapshot hit its
+  element cap and omitted later controls on the page.
 - `context` is the text around an element. Use it to tell apart identical
   buttons, such as fares on different flight cards or the same day in two
   months. Radio buttons and labels report `checked`.

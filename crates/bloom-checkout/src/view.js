@@ -9,6 +9,7 @@ let savedNotice = '';
 const sessionKey = 'bloom.checkout.session';
 let session = '';
 let frameUrl;
+let reconnectFailures = 0;
 // Saved-details controls appear only for records the person has.
 let hasSaved = false;
 document.getElementById('controls').disabled = true;
@@ -30,6 +31,7 @@ function closeView(message) {
   screen.hidden = true;
   screen.removeAttribute('src');
   if (frameUrl) { URL.revokeObjectURL(frameUrl); frameUrl = undefined; }
+  localStorage.removeItem(sessionKey);
 }
 screen.hidden = true;
 screen.addEventListener('load', () => { if (!closed) { screen.hidden = false; document.getElementById('controls').disabled = approvalBusy; } });
@@ -173,6 +175,7 @@ async function refresh() {
       return;
     }
     const state=await response.json();status.textContent=describe(state);
+    reconnectFailures = 0;
     document.getElementById('saved-tools').hidden = !state.can_use_saved || !hasSaved || Boolean(state.signing_in);
     const canStay = Boolean(state.can_stay_signed_in);
     staySignedIn = canStay && Boolean(state.stay_signed_in);
@@ -219,10 +222,13 @@ async function refresh() {
       if (previous) URL.revokeObjectURL(previous);
     }
   } catch (_) {
+    reconnectFailures += 1;
     screen.hidden = true;
     document.getElementById('controls').disabled = true;
-    status.textContent='Connection lost. Reconnecting; do not repeat a payment.';
-  } finally { if (!closed) setTimeout(refresh,800); }
+    status.textContent = reconnectFailures >= 10
+      ? 'Connection lost. If Bloom restarted, close this tab and check Bloom for the recorded outcome; do not repeat a payment.'
+      : 'Connection lost. Reconnecting; do not repeat a payment.';
+  } finally { if (!closed) setTimeout(refresh, reconnectFailures >= 10 ? 5000 : 800); }
 }
 async function openView() {
   try {
