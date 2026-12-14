@@ -120,6 +120,33 @@ pub enum EngineError {
     Signer(String),
     #[error("invalid transfer: {0}")]
     Invalid(String),
+    /// The staged blockhash can no longer be included: the cluster's block
+    /// height has passed its last valid height. Typed so a caller can tell
+    /// "stage it again" from every other refusal.
+    #[error(
+        "staged blockhash expired at block height {last_valid_block_height}; current block height is {current}; restage the transfer"
+    )]
+    BlockhashExpired {
+        last_valid_block_height: u64,
+        current: u64,
+    },
+    /// The cluster answering is not the one the transfer was staged on.
+    #[error("live cluster genesis {observed} differs from staged genesis {staged}")]
+    GenesisChanged { observed: String, staged: String },
+}
+
+impl EngineError {
+    /// Whether no retry of the same entry can succeed: its blockhash
+    /// expired, or the cluster is not the one it was staged on. Every other
+    /// error may be transient.
+    pub fn is_permanent(&self) -> bool {
+        matches!(
+            self,
+            Self::BlockhashExpired { .. }
+                | Self::GenesisChanged { .. }
+                | Self::Chain(SolanaRpcError::GenesisMismatch { .. })
+        )
+    }
 }
 
 /// Orchestrates the native SOL transfer lifecycle.
@@ -176,9 +203,10 @@ impl SolanaTransferEngine {
     ) -> Result<u64, EngineError> {
         let current = self.client.get_block_height().await?;
         if current > last_valid_block_height {
-            return Err(EngineError::Invalid(format!(
-                "staged blockhash expired at block height {last_valid_block_height}; current block height is {current}; restage the transfer"
-            )));
+            return Err(EngineError::BlockhashExpired {
+                last_valid_block_height,
+                current,
+            });
         }
         Ok(current)
     }
@@ -543,10 +571,10 @@ impl SolanaTransferEngine {
         );
         let observed_genesis = observed_genesis?;
         if observed_genesis != entry.staged.genesis_hash {
-            return Err(EngineError::Invalid(format!(
-                "live cluster genesis {} differs from staged genesis {}",
-                observed_genesis, entry.staged.genesis_hash
-            )));
+            return Err(EngineError::GenesisChanged {
+                observed: observed_genesis,
+                staged: entry.staged.genesis_hash.clone(),
+            });
         }
         let block_height = block_height?;
         let signature_b58 = self

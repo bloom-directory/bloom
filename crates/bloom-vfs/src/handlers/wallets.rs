@@ -3646,12 +3646,23 @@ fn format_utc_rfc3339_ms(ms: u64) -> String {
     )
 }
 
+/// An engine error from signing or broadcasting a Solana entry, as a
+/// confirm reports it. One that no retry can fix (the staged blockhash
+/// expired, or the cluster is not the one the entry was staged on) is a
+/// refusal by rule, so whoever retries, Bloom's own approval watch among
+/// them, tells it from a transient failure by its type and not its wording.
+fn solana_confirm_err(error: &bloom_solana_tx::engine::EngineError) -> HandlerError {
+    if error.is_permanent() {
+        HandlerError::Refused(error.to_string())
+    } else {
+        HandlerError::backend(error.to_string())
+    }
+}
+
+/// Whether a confirm failed for a reason no retry can fix; see
+/// [`solana_confirm_err`].
 fn is_permanent_solana_confirm_error(error: &HandlerError) -> bool {
-    let msg = error.to_string();
-    msg.contains("staged blockhash expired")
-        || msg.contains("BlockhashExpired")
-        || msg.contains("genesis mismatch")
-        || msg.contains("differs from staged genesis")
+    matches!(error, HandlerError::Refused(_))
 }
 
 fn write_atomic_json(path: &Path, value: &impl serde::Serialize) -> Result<(), HandlerError> {
@@ -5448,7 +5459,7 @@ impl WalletsHandler {
                     retried_active = true;
                     continue;
                 }
-                _ => return Err(HandlerError::backend(error.to_string())),
+                _ => return Err(solana_confirm_err(&error)),
             }
         };
         match signed {
@@ -5539,7 +5550,7 @@ impl WalletsHandler {
                         {
                             return self.solana_sent_answer(engine, wallet, id).await;
                         }
-                        Err(HandlerError::backend(error.to_string()))
+                        Err(solana_confirm_err(&error))
                     }
                 }
             }
@@ -9330,13 +9341,19 @@ value = "0""#,
         spawn_solana_node_with_failures(
             simulation_fails,
             std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)),
         )
         .await
     }
 
+    /// `block_height` is what `getBlockHeight` answers; the staged blockhash
+    /// is valid to height 100. No signature is ever reported, so once a test
+    /// moves the height past 100 the reconciler finds a sent transfer
+    /// unresolved.
     async fn spawn_solana_node_with_failures(
         simulation_fails: bool,
         transient_genesis_failures: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        block_height: std::sync::Arc<std::sync::atomic::AtomicU64>,
     ) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -9346,6 +9363,7 @@ value = "0""#,
                     break;
                 };
                 let transient_genesis_failures = transient_genesis_failures.clone();
+                let block_height = block_height.clone();
                 tokio::spawn(async move {
                     use tokio::io::{AsyncReadExt, AsyncWriteExt};
                     let mut buf = vec![0u8; 8192];
@@ -9373,7 +9391,12 @@ value = "0""#,
                                 r#"{{"context":{{"slot":1}},"value":{{"blockhash":"{blockhash}","lastValidBlockHeight":100}}}}"#
                             )
                         }
-                        "getBlockHeight" => "1".to_string(),
+                        "getBlockHeight" => block_height
+                            .load(std::sync::atomic::Ordering::SeqCst)
+                            .to_string(),
+                        "getSignatureStatuses" => {
+                            r#"{"context":{"slot":1},"value":[null]}"#.to_string()
+                        }
                         "getBalance" => r#"{"context":{"slot":1},"value":1500000000}"#.to_string(),
                         "getFeeForMessage" => r#"{"context":{"slot":1},"value":5000}"#.to_string(),
                         "simulateTransaction" if simulation_fails => {
@@ -9842,6 +9865,8 @@ value = "0""#,
         handler: WalletsHandler,
         broker: std::sync::Arc<SolanaApprovingBroker>,
         transient_genesis_failures: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        block_height: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        chains: bloom_solana::SolanaChainRegistry,
         outbox: bloom_solana_tx::outbox::SolanaOutbox,
         // Kept alive: the handler holds the router only weakly.
         _vfs: crate::router::Vfs,
@@ -9859,9 +9884,13 @@ value = "0""#,
         let f = (handler, wallet_addr);
         let transient_genesis_failures =
             std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let node =
-            spawn_solana_node_with_failures(simulation_fails, transient_genesis_failures.clone())
-                .await;
+        let block_height = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1));
+        let node = spawn_solana_node_with_failures(
+            simulation_fails,
+            transient_genesis_failures.clone(),
+            block_height.clone(),
+        )
+        .await;
         let broker = std::sync::Arc::new(SolanaApprovingBroker::new());
         let child_pubkey = broker.pubkey();
 
@@ -9881,6 +9910,8 @@ value = "0""#,
             expected_genesis_base58: Some("test-genesis".into()),
         })
         .unwrap();
+        let chains = bloom_solana::SolanaChainRegistry::new();
+        chains.add(client.clone());
         let signer = bloom_solana_tx::signing::SolanaTransferSigner::from_catalog(
             bloom_machine_client::MachineBrokerClient::new(broker.clone()),
             &solana_native_catalog(),
@@ -9938,6 +9969,8 @@ value = "0""#,
             handler,
             broker,
             transient_genesis_failures,
+            block_height,
+            chains,
             outbox,
             _vfs: vfs,
             audit,
@@ -10426,7 +10459,9 @@ value = "0""#,
         let outbox_path = "/alice/0/chains/solana-devnet/outbox";
         let pending = VfsPath::parse(&format!("{outbox_path}/pending/{id}/confirm")).unwrap();
         let _ = handler.write(&pending, b"y").await.unwrap_err();
-        transient_genesis_failures.store(1, std::sync::atomic::Ordering::SeqCst);
+        // Two failures: the agent's confirm below takes one, and Bloom's own
+        // first attempt takes the other, so only its retry can send.
+        transient_genesis_failures.store(2, std::sync::atomic::Ordering::SeqCst);
         broker
             .active
             .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -10544,6 +10579,9 @@ value = "0""#,
             handler,
             broker,
             outbox,
+            block_height,
+            chains,
+            audit,
             id,
             _tmp,
             _solana_tmp,
@@ -10558,11 +10596,22 @@ value = "0""#,
             .store(true, std::sync::atomic::Ordering::SeqCst);
         let sent = await_solana_sent(&outbox, &id, bloom_solana_tx::outbox::SUBMISSION_FILE).await;
         handler.write(&pending, b"y").await.expect("submitted");
-        std::fs::write(
-            sent.dir.join(bloom_solana_tx::types::UNRESOLVED_FILE),
-            b"Unresolved",
-        )
-        .unwrap();
+        // No RPC reports the signature, and the blockhash window closes: the
+        // reconciler marks the transfer unresolved and leaves submitted.json.
+        block_height.store(200, std::sync::atomic::Ordering::SeqCst);
+        bloom_solana_tx::reconcile::SolanaReconciler::new(outbox.clone(), chains, audit)
+            .tick()
+            .await;
+        assert!(
+            sent.dir
+                .join(bloom_solana_tx::types::UNRESOLVED_FILE)
+                .is_file()
+        );
+        assert!(
+            sent.dir
+                .join(bloom_solana_tx::outbox::SUBMISSION_FILE)
+                .is_file()
+        );
         let error = handler.write(&pending, b"y").await.unwrap_err();
         let message = error.to_string();
         assert!(
@@ -10570,6 +10619,120 @@ value = "0""#,
             "{message}"
         );
         assert_eq!(broker.signs.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// `latest/confirm` from IPC or MCP: the handler refuses the linked
+    /// name, which IPC answers by following `latest` (as a kernel mount does
+    /// itself) to `sent/<id>/confirm`. Through the router with the real
+    /// handler, that late confirm answers with the send and sends nothing.
+    #[tokio::test]
+    async fn a_late_confirm_through_latest_reaches_the_sent_entry() {
+        let SolanaCompleterFixture {
+            broker,
+            outbox,
+            id,
+            _tmp,
+            _solana_tmp,
+            _vfs: vfs,
+            ..
+        } = solana_completer_fixture(false).await;
+        let outbox_path = "/wallets/alice/0/chains/solana-devnet/outbox";
+        let pending = VfsPath::parse(&format!("{outbox_path}/pending/{id}/confirm")).unwrap();
+        let _ = vfs.write(&pending, b"y").await.unwrap_err();
+        broker
+            .active
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        await_solana_sent(&outbox, &id, bloom_solana_tx::outbox::SUBMISSION_FILE).await;
+
+        let linked = VfsPath::parse(&format!("{outbox_path}/latest/confirm")).unwrap();
+        let refused = vfs.write(&linked, b"y").await.unwrap_err();
+        assert!(
+            matches!(
+                refused,
+                HandlerError::PermissionDenied | HandlerError::NotFound(_)
+            ),
+            "IPC follows the link only after this refusal: {refused:?}"
+        );
+        let latest = vfs
+            .lookup(&VfsPath::parse(&format!("{outbox_path}/latest")).unwrap())
+            .await
+            .unwrap();
+        let target = latest.link_target.expect("latest is a link");
+        assert_eq!(target, format!("sent/{id}"));
+        let followed = VfsPath::parse(&format!("{outbox_path}/{target}/confirm")).unwrap();
+        assert_eq!(
+            vfs.lookup(&followed).await.unwrap().kind,
+            crate::handler::EntryKind::File
+        );
+        vfs.write(&followed, b"y")
+            .await
+            .expect("a late confirm answers with the send");
+        assert_eq!(broker.signs.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// Bloom's own confirm is a journalled write: while the journal refuses
+    /// mutations, the owner's approval sends nothing.
+    #[tokio::test]
+    async fn bloom_sends_nothing_while_the_journal_refuses_mutations() {
+        let SolanaCompleterFixture {
+            handler,
+            broker,
+            outbox,
+            audit,
+            id,
+            _tmp,
+            _solana_tmp,
+            _vfs,
+            ..
+        } = solana_completer_fixture(false).await;
+        let outbox_path = "/alice/0/chains/solana-devnet/outbox";
+        let pending = VfsPath::parse(&format!("{outbox_path}/pending/{id}/confirm")).unwrap();
+        let _ = handler.write(&pending, b"y").await.unwrap_err();
+        audit.latch_mutations("test: journal unavailable");
+        broker
+            .active
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        // Several polls of the watch, each refused before the handler.
+        tokio::time::sleep(SOLANA_APPROVAL_POLL * 4).await;
+        assert!(
+            outbox
+                .read_in_state(
+                    "alice",
+                    "solana-devnet",
+                    &id,
+                    bloom_solana_tx::outbox::SolanaOutboxState::Pending,
+                )
+                .is_ok(),
+            "the entry stays pending"
+        );
+        assert_eq!(broker.signs.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// An expired blockhash is a refusal by rule, typed so that Bloom's own
+    /// watch stops instead of retrying it until its deadline.
+    #[test]
+    fn a_permanent_engine_error_is_classified_by_type() {
+        use bloom_solana_tx::engine::EngineError;
+        let expired = EngineError::BlockhashExpired {
+            last_valid_block_height: 100,
+            current: 101,
+        };
+        assert!(is_permanent_solana_confirm_error(&solana_confirm_err(
+            &expired
+        )));
+        let changed = EngineError::GenesisChanged {
+            observed: "a".into(),
+            staged: "b".into(),
+        };
+        assert!(is_permanent_solana_confirm_error(&solana_confirm_err(
+            &changed
+        )));
+        // The wording alone no longer decides: a transient error that
+        // mentions an expired blockhash is still retried.
+        let transient = EngineError::Signer("staged blockhash expired?".into());
+        assert!(!is_permanent_solana_confirm_error(&solana_confirm_err(
+            &transient
+        )));
     }
 
     #[tokio::test]
