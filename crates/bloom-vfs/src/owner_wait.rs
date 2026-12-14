@@ -201,6 +201,7 @@ fn sent_entry_path(confirm: &VfsPath) -> Option<VfsPath> {
 enum SentElsewhere {
     NotSent,
     Sent,
+    SimulationFailed(Option<String>),
     OutcomeUnknown(Option<String>),
 }
 
@@ -213,6 +214,15 @@ impl SentElsewhere {
         HandlerError::Backend(format!(
             "broadcast outcome unknown{detail}; reconcile by signature before staging again"
         ))
+    }
+
+    fn simulation_failed_error(detail: Option<String>) -> HandlerError {
+        match detail {
+            Some(detail) if !detail.is_empty() => HandlerError::Backend(format!(
+                "transaction simulation failed before broadcast: {detail}"
+            )),
+            _ => HandlerError::Backend("transaction simulation failed before broadcast".to_owned()),
+        }
     }
 }
 
@@ -256,10 +266,25 @@ async fn sent_elsewhere(vfs: &Vfs, confirm: &VfsPath) -> SentElsewhere {
         return SentElsewhere::Sent;
     }
     if has(bloom_solana_tx::outbox::SUBMISSION_FILE).await || has("receipt.json").await {
-        SentElsewhere::Sent
-    } else {
-        SentElsewhere::OutcomeUnknown(attempt["signature"].as_str().map(str::to_owned))
+        return SentElsewhere::Sent;
     }
+    // Solana writes `simulation.json` in `sent/` before calling
+    // `sendTransaction`. A recorded `success: false` with no submission
+    // marker means the confirm failed pre-broadcast, not with an unknown
+    // broadcast outcome.
+    if let Some(sim_path) = leaf("simulation.json")
+        && let Ok(sim_bytes) = vfs.read(&sim_path).await
+        && let Ok(sim) = serde_json::from_slice::<Value>(&sim_bytes)
+        && sim["success"].as_bool() == Some(false)
+    {
+        let detail = match &sim["error"] {
+            Value::Null => None,
+            Value::String(s) => Some(s.clone()),
+            other => Some(other.to_string()),
+        };
+        return SentElsewhere::SimulationFailed(detail);
+    }
+    SentElsewhere::OutcomeUnknown(attempt["signature"].as_str().map(str::to_owned))
 }
 
 async fn resolve_sent_elsewhere(
@@ -272,6 +297,13 @@ async fn resolve_sent_elsewhere(
     }
     match sent_elsewhere(vfs, path).await {
         SentElsewhere::Sent => Ok(()),
+        SentElsewhere::SimulationFailed(detail) => match &err {
+            HandlerError::NotFound(_) => Err(SentElsewhere::simulation_failed_error(detail)),
+            HandlerError::Backend(msg) if msg.contains("is in 'sent'") => {
+                Err(SentElsewhere::simulation_failed_error(detail))
+            }
+            _ => Err(err),
+        },
         SentElsewhere::OutcomeUnknown(sig) => Err(SentElsewhere::outcome_unknown_error(sig)),
         SentElsewhere::NotSent => Err(err),
     }
@@ -1096,6 +1128,9 @@ async fn await_approval(
             }
             match sent_elsewhere(vfs, path).await {
                 SentElsewhere::Sent => return Ok(()),
+                SentElsewhere::SimulationFailed(detail) => {
+                    return Err(SentElsewhere::simulation_failed_error(detail).into());
+                }
                 SentElsewhere::OutcomeUnknown(sig) => {
                     return Err(SentElsewhere::outcome_unknown_error(sig).into());
                 }
@@ -1127,6 +1162,9 @@ async fn await_approval(
             "active" if retried_active => {
                 return match sent_elsewhere(vfs, path).await {
                     SentElsewhere::Sent => Ok(()),
+                    SentElsewhere::SimulationFailed(detail) => {
+                        Err(SentElsewhere::simulation_failed_error(detail).into())
+                    }
                     SentElsewhere::OutcomeUnknown(sig) => {
                         Err(SentElsewhere::outcome_unknown_error(sig).into())
                     }
@@ -2590,6 +2628,127 @@ mod tests {
         assert_eq!(
             check("solana", vec![("broadcast_attempted.json", b"{not-json")]).await,
             SentElsewhere::NotSent
+        );
+    }
+
+    #[tokio::test]
+    async fn solana_pre_broadcast_simulation_failure_is_not_outcome_unknown() {
+        struct SimFailedEntry {
+            files: Vec<(&'static str, &'static [u8])>,
+            write_err: &'static str,
+        }
+
+        #[async_trait::async_trait]
+        impl Handler for SimFailedEntry {
+            async fn lookup(&self, path: &VfsPath) -> Result<Entry, HandlerError> {
+                let s = path.to_string_path();
+                if s.ends_with("/outbox/sent/tx-1") {
+                    return Ok(Entry::dir("tx-1"));
+                }
+                if let Some((_, name)) = s.rsplit_once("/outbox/sent/tx-1/")
+                    && self.files.iter().any(|(k, _)| *k == name)
+                {
+                    return Ok(Entry::file(name));
+                }
+                Err(HandlerError::not_found(s))
+            }
+            async fn read(&self, path: &VfsPath) -> Result<Vec<u8>, HandlerError> {
+                let s = path.to_string_path();
+                if let Some((_, name)) = s.rsplit_once("/outbox/sent/tx-1/")
+                    && let Some((_, body)) = self.files.iter().find(|(k, _)| *k == name)
+                {
+                    return Ok((*body).to_vec());
+                }
+                Err(HandlerError::not_found(s))
+            }
+            async fn write(&self, _path: &VfsPath, _data: &[u8]) -> Result<(), HandlerError> {
+                Err(HandlerError::backend(self.write_err))
+            }
+        }
+
+        let solana_attempt =
+            br#"{"schema":"bloom.solana-broadcast-attempt/1","signature":"5sig123"}"#;
+        let sim_failed = br#"{"schema":"bloom.solana-simulation/1","block_height":1,"last_valid_block_height":2,"success":false,"error":{"InstructionError":[0,{"Custom":1}]}}"#;
+        let sim_ok = br#"{"schema":"bloom.solana-simulation/1","block_height":1,"last_valid_block_height":2,"success":true,"error":null}"#;
+        let sol_path =
+            VfsPath::parse("/wallets/w/0/chains/solana/outbox/pending/tx-1/confirm").unwrap();
+
+        // Direct confirm: engine moved entry to sent/, wrote simulation.json
+        // with success=false, and wallets.rs mapped EngineError::Invalid to
+        // HandlerError::Backend. Original simulation error must be preserved.
+        let vfs = Vfs::builder()
+            .mount(
+                "wallets",
+                Arc::new(SimFailedEntry {
+                    files: vec![
+                        ("broadcast_attempted.json", solana_attempt),
+                        ("simulation.json", sim_failed),
+                    ],
+                    write_err: "signed transaction simulation failed: {\"InstructionError\":[0,{\"Custom\":1}]}",
+                }),
+            )
+            .build();
+        assert_eq!(
+            sent_elsewhere(&vfs, &sol_path).await,
+            SentElsewhere::SimulationFailed(Some(
+                "{\"InstructionError\":[0,{\"Custom\":1}]}".to_owned()
+            ))
+        );
+        let err = write(&vfs, &sol_path, b"y", Duration::ZERO, &|| false, false)
+            .await
+            .unwrap_err();
+        let WriteError::Handler(HandlerError::Backend(msg)) = err else {
+            panic!("expected HandlerError::Backend from failed simulation");
+        };
+        assert!(
+            msg.contains("signed transaction simulation failed"),
+            "{msg}"
+        );
+        assert!(msg.contains("InstructionError"), "{msg}");
+        assert!(!msg.contains("outcome unknown"), "{msg}");
+
+        // Racing confirm seeing state mismatch reports pre-broadcast
+        // simulation failure instead of outcome unknown.
+        let racing_vfs = Vfs::builder()
+            .mount(
+                "wallets",
+                Arc::new(SimFailedEntry {
+                    files: vec![
+                        ("broadcast_attempted.json", solana_attempt),
+                        ("simulation.json", sim_failed),
+                    ],
+                    write_err: "staged transfer 'tx-1' is in 'sent', not 'pending'",
+                }),
+            )
+            .build();
+        let racing_err = write_or_sent(&racing_vfs, &sol_path, b"y")
+            .await
+            .unwrap_err();
+        let racing_msg = racing_err.to_string();
+        assert!(
+            racing_msg.contains("simulation failed before broadcast"),
+            "{racing_msg}"
+        );
+        assert!(racing_msg.contains("InstructionError"), "{racing_msg}");
+        assert!(!racing_msg.contains("outcome unknown"), "{racing_msg}");
+
+        // Simulation succeeded but sendTransaction left no submitted.json:
+        // still OutcomeUnknown.
+        let unknown_vfs = Vfs::builder()
+            .mount(
+                "wallets",
+                Arc::new(SimFailedEntry {
+                    files: vec![
+                        ("broadcast_attempted.json", solana_attempt),
+                        ("simulation.json", sim_ok),
+                    ],
+                    write_err: "rpc timeout",
+                }),
+            )
+            .build();
+        assert_eq!(
+            sent_elsewhere(&unknown_vfs, &sol_path).await,
+            SentElsewhere::OutcomeUnknown(Some("5sig123".to_owned()))
         );
     }
 
