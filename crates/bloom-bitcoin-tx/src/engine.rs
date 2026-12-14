@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -259,21 +259,26 @@ impl BitcoinTransferEngine {
         )?;
 
         // Fetch unique previous transactions for Broker's prev_tx verification,
-        // stripping SegWit witness bytes (txid is invariant) and enforcing
-        // Broker's 256 KiB RPC base64url string limit at stage time.
+        // validating txid, output value, and sender P2WPKH script before staging
+        // so a disagreeing Esplora fails early rather than after owner approval.
+        // Strip SegWit witness bytes (txid is invariant) and enforce Broker's
+        // 256 KiB RPC base64url string limit at stage time.
         const MAX_EVIDENCE_RAW_JSON_BYTES: usize = 196_608;
-        let mut seen_prev_txids: HashSet<String> = HashSet::new();
+        let mut prev_txs_by_txid: HashMap<String, bitcoin::Transaction> = HashMap::new();
         let mut prev_txs_hex = Vec::new();
         for inp in &built.inputs {
-            if seen_prev_txids.insert(inp.txid.clone()) {
+            if !prev_txs_by_txid.contains_key(&inp.txid) {
                 let raw = self
                     .client
                     .raw_tx_hex(&inp.txid)
                     .await
                     .map_err(|e| format!("failed to fetch prev_tx {}: {e}", inp.txid))?;
-                let stripped = crate::tx::strip_tx_witness_hex(&raw)?;
+                let (prev_tx, stripped) = crate::tx::parse_and_strip_prev_tx(&raw, &inp.txid)?;
+                prev_txs_by_txid.insert(inp.txid.clone(), prev_tx);
                 prev_txs_hex.push(stripped);
             }
+            let prev_tx = &prev_txs_by_txid[&inp.txid];
+            crate::tx::verify_prev_tx_output(prev_tx, inp, &pin.compressed_pubkey)?;
         }
         let evidence_json_len = serde_json::to_vec(&serde_json::json!({
             "unsigned_tx_hex": &built.unsigned_tx_hex,

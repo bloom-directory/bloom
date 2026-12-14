@@ -582,6 +582,61 @@ pub fn strip_tx_witness_hex(raw_hex: &str) -> Result<String, String> {
     Ok(serialize_hex(&tx))
 }
 
+/// Parse a raw previous transaction, verify its `txid` matches `expected_txid`,
+/// strip SegWit witness data, and return `(tx, stripped_hex)`.
+pub fn parse_and_strip_prev_tx(
+    raw_hex: &str,
+    expected_txid: &str,
+) -> Result<(Transaction, String), String> {
+    let mut tx: Transaction = deserialize_hex(raw_hex)
+        .map_err(|e| format!("invalid prev_tx hex for {expected_txid}: {e}"))?;
+    let actual_txid = tx.compute_txid().to_string();
+    if !actual_txid.eq_ignore_ascii_case(expected_txid) {
+        return Err(format!(
+            "Esplora prev_tx txid mismatch: requested {expected_txid}, got {actual_txid}"
+        ));
+    }
+    for input in &mut tx.input {
+        input.witness.clear();
+    }
+    let stripped = serialize_hex(&tx);
+    Ok((tx, stripped))
+}
+
+/// Verify that `prev_tx`'s output at `input.vout` exists, matches
+/// `input.value_sats`, and pays to the sender's P2WPKH script.
+pub fn verify_prev_tx_output(
+    prev_tx: &Transaction,
+    input: &BitcoinOutpoint,
+    sender_compressed_pubkey: &[u8; 33],
+) -> Result<(), String> {
+    let sender_pk = CompressedPublicKey::from_slice(sender_compressed_pubkey)
+        .map_err(|e| format!("invalid sender pubkey: {e}"))?;
+    let expected_script = ScriptBuf::new_p2wpkh(&sender_pk.wpubkey_hash());
+    let output = prev_tx.output.get(input.vout as usize).ok_or_else(|| {
+        format!(
+            "Esplora prev_tx {} has no output at vout {}",
+            input.txid, input.vout
+        )
+    })?;
+    if output.value.to_sat() != input.value_sats {
+        return Err(format!(
+            "Esplora UTXO value mismatch for {}:{}: UTXO list reported {} sats, prev_tx output has {} sats",
+            input.txid,
+            input.vout,
+            input.value_sats,
+            output.value.to_sat()
+        ));
+    }
+    if output.script_pubkey != expected_script {
+        return Err(format!(
+            "Esplora prev_tx {}:{} script_pubkey does not match sender P2WPKH script",
+            input.txid, input.vout
+        ));
+    }
+    Ok(())
+}
+
 /// Assemble a signed SegWit P2WPKH transaction from Signer's 65-byte `(r, s, v)`
 /// recoverable signatures. Returns `(signed_tx_hex, txid)`.
 pub fn assemble_signed_p2wpkh_tx(

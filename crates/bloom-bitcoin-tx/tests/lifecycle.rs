@@ -2258,3 +2258,188 @@ async fn all_sweep_fails_closed_when_evidence_exceeds_broker_wire_limit() {
         "oversized all-sweep must fail closed instead of silently trimming inputs: {err}"
     );
 }
+
+#[tokio::test]
+async fn stage_rejects_disagreeing_esplora_prev_tx() {
+    use bitcoin::hashes::Hash as _;
+
+    let sk = SigningKey::from_slice(&[0x33u8; 32]).unwrap();
+    let compressed_pubkey: [u8; 33] = sk
+        .verifying_key()
+        .to_sec1_point(true)
+        .as_bytes()
+        .try_into()
+        .unwrap();
+    let sender_addr = derive_p2wpkh_address(&compressed_pubkey).unwrap();
+    let sender_pk = CompressedPublicKey::from_slice(&compressed_pubkey).unwrap();
+    let sender_script = ScriptBuf::new_p2wpkh(&sender_pk.wpubkey_hash());
+
+    let other_sk = SigningKey::from_slice(&[0x44u8; 32]).unwrap();
+    let other_compressed: [u8; 33] = other_sk
+        .verifying_key()
+        .to_sec1_point(true)
+        .as_bytes()
+        .try_into()
+        .unwrap();
+    let other_pk = CompressedPublicKey::from_slice(&other_compressed).unwrap();
+    let other_script = ScriptBuf::new_p2wpkh(&other_pk.wpubkey_hash());
+
+    let make_tx = |nonce: u8, outputs: Vec<TxOut>| Transaction {
+        version: Version::TWO,
+        lock_time: LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: OutPoint {
+                txid: bitcoin::Txid::from_raw_hash(
+                    bitcoin::hashes::sha256d::Hash::from_slice(&[nonce; 32]).unwrap(),
+                ),
+                vout: 0,
+            },
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+            witness: Witness::new(),
+        }],
+        output: outputs,
+    };
+
+    // Case 1: UTXO list claims 200_000 sats, prev_tx output only has 150_000 sats.
+    let val_mismatch_tx = make_tx(
+        1,
+        vec![TxOut {
+            value: Amount::from_sat(150_000),
+            script_pubkey: sender_script.clone(),
+        }],
+    );
+    let val_mismatch_txid = val_mismatch_tx.compute_txid().to_string();
+
+    // Case 2: Esplora serves a different tx under the requested txid.
+    let wrong_tx = make_tx(
+        2,
+        vec![TxOut {
+            value: Amount::from_sat(200_000),
+            script_pubkey: sender_script.clone(),
+        }],
+    );
+    let fake_txid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned();
+
+    // Case 3: prev_tx output script_pubkey pays to a different P2WPKH key.
+    let script_mismatch_tx = make_tx(
+        3,
+        vec![TxOut {
+            value: Amount::from_sat(200_000),
+            script_pubkey: other_script,
+        }],
+    );
+    let script_mismatch_txid = script_mismatch_tx.compute_txid().to_string();
+
+    // Case 4: UTXO list references vout 1, but prev_tx only has 1 output.
+    let oob_vout_tx = make_tx(
+        4,
+        vec![TxOut {
+            value: Amount::from_sat(200_000),
+            script_pubkey: sender_script.clone(),
+        }],
+    );
+    let oob_vout_txid = oob_vout_tx.compute_txid().to_string();
+
+    let cases = [
+        (
+            "value mismatch",
+            val_mismatch_txid.clone(),
+            0u32,
+            200_000u64,
+            serialize_hex(&val_mismatch_tx),
+            "UTXO value mismatch",
+        ),
+        (
+            "txid mismatch",
+            fake_txid,
+            0u32,
+            200_000u64,
+            serialize_hex(&wrong_tx),
+            "prev_tx txid mismatch",
+        ),
+        (
+            "script mismatch",
+            script_mismatch_txid,
+            0u32,
+            200_000u64,
+            serialize_hex(&script_mismatch_tx),
+            "script_pubkey does not match sender P2WPKH script",
+        ),
+        (
+            "out-of-bounds vout",
+            oob_vout_txid,
+            1u32,
+            200_000u64,
+            serialize_hex(&oob_vout_tx),
+            "has no output at vout 1",
+        ),
+    ];
+
+    for (label, txid, vout, reported_value, raw_hex, expected_err) in cases {
+        let state = Arc::new(RwLock::new(MockEsploraState::default()));
+        {
+            let mut s = state.write();
+            s.raw_txs.insert(txid.clone(), raw_hex);
+            s.utxos_json = serde_json::json!([{
+                "txid": txid,
+                "vout": vout,
+                "status": {"confirmed": true, "block_height": 890100},
+                "value": reported_value
+            }])
+            .to_string();
+        }
+        let base_url = spawn_esplora(state).await;
+        let client = Arc::new(
+            BitcoinClient::new(BitcoinSpec {
+                name: "bitcoin".into(),
+                endpoints: vec![EndpointSpec {
+                    url: base_url,
+                    weight: 100,
+                    cu_per_sec: None,
+                    max_rps: None,
+                    http_only: true,
+                }],
+                expected_genesis_hex: Some(BITCOIN_MAINNET_GENESIS_HASH.into()),
+            })
+            .unwrap(),
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let outbox = BitcoinOutbox::new(tmp.path().join(".bitcoin-outbox")).unwrap();
+        let engine = BitcoinTransferEngine::with_backend(
+            client,
+            outbox.clone(),
+            Some(dummy_backend()),
+        );
+        let pin = BitcoinAccountPin {
+            wallet: "main".into(),
+            chain: "bitcoin".into(),
+            compressed_pubkey,
+            key_ref: dummy_key_ref(),
+        };
+
+        let err = engine
+            .stage(
+                &pin,
+                &BitcoinTransferIntent {
+                    to: sender_addr.clone(),
+                    amount: "100000 sats".into(),
+                    fee_rate: Some("5".into()),
+                    replaces_unresolved_id: None,
+                },
+            )
+            .await
+            .expect_err(&format!("{label} must fail at stage time"));
+        assert!(
+            err.contains(expected_err),
+            "{label}: expected error containing '{expected_err}', got: {err}"
+        );
+        let pending = outbox
+            .list_entries("main", "bitcoin", BitcoinOutboxState::Pending)
+            .unwrap();
+        assert!(
+            pending.is_empty(),
+            "{label}: failed stage must not leave a pending entry"
+        );
+    }
+}
