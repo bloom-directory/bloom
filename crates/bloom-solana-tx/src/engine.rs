@@ -759,6 +759,12 @@ impl SolanaTransferEngine {
                 }
             });
         }
+        // The reconciler gave up looking: an accepted submission whose
+        // signature no RPC reports once its blockhash expired is not known
+        // to be a send.
+        if entry.dir.join(crate::types::UNRESOLVED_FILE).is_file() {
+            return Ok(SolanaSentOutcome::Unresolved);
+        }
         if entry.dir.join(crate::outbox::SUBMISSION_FILE).is_file() {
             return Ok(SolanaSentOutcome::Submitted);
         }
@@ -807,6 +813,10 @@ pub enum SolanaSentOutcome {
     },
     /// It may have been submitted; reconciliation settles it by signature.
     Unknown { error: Option<String> },
+    /// No RPC reported it by the time its blockhash expired, so it can no
+    /// longer land, but it may have landed unseen: `unresolved.md` says how
+    /// to check before paying again.
+    Unresolved,
 }
 
 const SUBMISSION_SCHEMA: &str = "bloom.solana-submission/1";

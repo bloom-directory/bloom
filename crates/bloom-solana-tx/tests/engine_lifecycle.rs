@@ -531,6 +531,17 @@ async fn full_transfer_lifecycle_stage_sign_broadcast() {
         engine.sent_outcome("wallet", &staged.id).await.unwrap(),
         SolanaSentOutcome::Submitted
     );
+    // Once the reconciler marks it unresolved, an accepted submission is no
+    // longer reported as a send.
+    std::fs::write(
+        sent.dir.join(bloom_solana_tx::types::UNRESOLVED_FILE),
+        b"Unresolved",
+    )
+    .unwrap();
+    assert_eq!(
+        engine.sent_outcome("wallet", &staged.id).await.unwrap(),
+        SolanaSentOutcome::Unresolved
+    );
     // A finalized receipt decides: a transaction that failed on chain is not
     // a send, though the RPC accepted it.
     std::fs::write(
