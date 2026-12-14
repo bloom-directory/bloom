@@ -319,7 +319,21 @@ verify_payload() {
 }
 
 checkout_browser_available() {
-  ! $live || [[ -x "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" ]]
+  ! $live && return 0
+  local path mode
+  local -a parts=(
+    "/Applications/Google Chrome.app"
+    "/Applications/Google Chrome.app/Contents"
+    "/Applications/Google Chrome.app/Contents/MacOS"
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+  )
+  [[ -f "${parts[3]}" && -x "${parts[3]}" ]] || return 1
+  for path in "${parts[@]}"; do
+    [[ ! -L "$path" ]] || return 1
+    [[ "$(stat -f '%u:%Lp' "$path")" == 0:* ]] || return 1
+    mode="$(stat -f '%Lp' "$path")"
+    (( (8#$mode & 022) == 0 )) || return 1
+  done
 }
 
 render() {
@@ -1441,7 +1455,7 @@ case "$action" in
     [[ $# -eq 4 ]] || usage; root_and_uid "$1" "$2"; login_user="$3"; payload="$(cd "$4" && pwd -P)"
     $live && require_supported_macos "$(/usr/bin/sw_vers -productVersion)"
     if ! checkout_browser_available; then
-      echo "warning: Google Chrome is not installed; checkout will not start. Install it and rerun the installer to enable it." >&2
+      echo "warning: Google Chrome is missing or not root-owned and non-writable by group/others; checkout will not start. Install a root-owned copy and rerun the installer to enable it." >&2
     fi
     [[ "$login_user" =~ ^[a-z_][a-z0-9_-]*$ ]] || { echo "unsafe LOGIN_USER" >&2; exit 64; }
     $live && { lock_installer; [[ "$(id -u "$login_user")" == "$login_uid" ]] || die "LOGIN_USER does not match LOGIN_UID"; launchctl print "gui/$login_uid" >/dev/null 2>&1 || die "LOGIN_USER has no active GUI domain"; snapshot_live_payload; }
