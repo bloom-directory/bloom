@@ -81,7 +81,11 @@ async fn main() -> Result<()> {
             let dir = args.state.parent().context("State path has no directory")?;
             // Without a private display, run headless; never fall back to a host display.
             bloom_checkout::display::Display::start(xvfb, dir)
-                .inspect_err(|error| eprintln!("Running headless: {error:#}"))
+                .inspect_err(|error| {
+                    eprintln!(
+                        "warning: private Xvfb display unavailable, falling back to headless mode (some shops may reject headless browsers): {error:#}"
+                    )
+                })
                 .ok()
         }
         None => None,
