@@ -70,7 +70,7 @@ impl Browser {
         profile: &Path,
         test_flags: &[String],
     ) -> Result<Arc<Self>> {
-        Self::launch_on(executable, profile, test_flags, &[], Default::default()).await
+        Self::launch_on(executable, profile, test_flags, &[]).await
     }
 
     /// `display` holds the X display variables for a headed browser.
@@ -79,14 +79,13 @@ impl Browser {
         profile: &Path,
         test_flags: &[String],
         display: &[(&str, std::ffi::OsString)],
-        ipv6: crate::egress::Ipv6Routes,
     ) -> Result<Arc<Self>> {
         // Fixture merchants listen on loopback in tests and developer Triads.
         Self::launch_with_egress(
             executable,
             profile,
             test_flags,
-            crate::egress::policy(cfg!(any(test, feature = "triad-dev-harness")), ipv6),
+            crate::egress::policy(cfg!(any(test, feature = "triad-dev-harness"))),
             display,
         )
         .await
