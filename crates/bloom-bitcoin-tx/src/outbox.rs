@@ -394,18 +394,63 @@ impl BitcoinOutbox {
                 locked.insert((inp.txid.clone(), inp.vout));
             }
         }
-        for entry in self.list_entries(wallet, chain, BitcoinOutboxState::Sent)? {
-            if entry.status == BitcoinTxStatus::Superseded {
-                continue;
-            }
+        let sent_entries = self.list_entries(wallet, chain, BitcoinOutboxState::Sent)?;
+
+        // Collect inputs spent by finally confirmed entries (>= FINAL_CONFIRMATIONS).
+        // Shallow-confirmed winners (< FINAL_CONFIRMATIONS) can still reorg, so
+        // neither they nor the Superseded siblings they displaced may unlock yet.
+        let mut final_confirmed_ids: HashSet<String> = HashSet::new();
+        let mut final_confirmed_inputs: HashSet<(String, u32)> = HashSet::new();
+        for entry in &sent_entries {
             if entry.status == BitcoinTxStatus::Confirmed {
                 let is_final = matches!(
                     self.read_receipt(wallet, chain, &entry.id),
                     Ok(Some(receipt)) if receipt.confirmations >= FINAL_CONFIRMATIONS
                 );
                 if is_final {
+                    final_confirmed_ids.insert(entry.id.clone());
+                    for inp in &entry.inputs {
+                        final_confirmed_inputs.insert((inp.txid.clone(), inp.vout));
+                    }
+                }
+            }
+        }
+
+        // Identify Superseded entries whose confirming winner is final (or that
+        // descend from one). Only those may safely release their unique inputs.
+        let mut finally_superseded_ids: HashSet<String> = HashSet::new();
+        let mut finally_superseded_txids: HashSet<String> = HashSet::new();
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for entry in &sent_entries {
+                if entry.status != BitcoinTxStatus::Superseded
+                    || finally_superseded_ids.contains(&entry.id)
+                {
                     continue;
                 }
+                let displaced_by_final = entry
+                    .inputs
+                    .iter()
+                    .any(|inp| final_confirmed_inputs.contains(&(inp.txid.clone(), inp.vout)))
+                    || entry
+                        .parent_txids
+                        .iter()
+                        .any(|parent| finally_superseded_txids.contains(parent));
+                if displaced_by_final {
+                    finally_superseded_ids.insert(entry.id.clone());
+                    if let Some(txid) = &entry.txid {
+                        finally_superseded_txids.insert(txid.clone());
+                    }
+                    changed = true;
+                }
+            }
+        }
+
+        for entry in &sent_entries {
+            if final_confirmed_ids.contains(&entry.id) || finally_superseded_ids.contains(&entry.id)
+            {
+                continue;
             }
             if entry.status == BitcoinTxStatus::Unresolved
                 && exclude_unresolved_ids.contains(&entry.id)

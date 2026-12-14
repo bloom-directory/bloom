@@ -1020,6 +1020,16 @@ impl Config {
                     )));
                 }
             }
+            let valid_pin = spec
+                .expected_genesis_hex
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|pin| pin.len() == 64 && pin.bytes().all(|b| b.is_ascii_hexdigit()));
+            if !valid_pin {
+                return Err(ConfigError::Invalid(format!(
+                    "bitcoin chain '{key}' must configure a 64-hex expected_genesis_hex pin"
+                )));
+            }
         }
         // The Solana read registry, transfer engines, and outbox entries all
         // key a chain by its map entry, while the runtime registry is keyed
@@ -2508,5 +2518,29 @@ rpc_urls = ["https://mainnet.optimism.io"]
         std::fs::set_permissions(&managed, std::fs::Permissions::from_mode(0o755)).unwrap();
         saved.unwrap();
         assert!(Config::load(&path).unwrap().setup.complete);
+    }
+
+    #[test]
+    fn bitcoin_chain_requires_valid_genesis_pin() {
+        let mut cfg = Config::local_default();
+        cfg.bitcoin_chains
+            .get_mut("bitcoin")
+            .unwrap()
+            .expected_genesis_hex = None;
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("expected_genesis_hex"),
+            "unexpected error: {err}"
+        );
+
+        cfg.bitcoin_chains
+            .get_mut("bitcoin")
+            .unwrap()
+            .expected_genesis_hex = Some("not-a-64-hex-hash".to_owned());
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("expected_genesis_hex"),
+            "unexpected error: {err}"
+        );
     }
 }

@@ -1660,13 +1660,24 @@ async fn execute_machine_command(
                     fingerprint.as_deref(),
                 )
                 .map_err(|error| match error {
-                    bloom_solana_tx::AccountSelectionError::None { .. } => machine_error(
-                        MachineErrorKind::NotFound,
-                        format!(
-                            "wallet '{}' has no active {profile} account; only BIP-39 wallets have derived accounts",
-                            wallet_id.as_str(),
-                        ),
-                    ),
+                    bloom_solana_tx::AccountSelectionError::None { .. } => {
+                        let msg = if derivation_profile
+                            == bloom_broker_api::DerivationProfile::Bip84BitcoinSecp256k1V1
+                            && !accounts.accounts.is_empty()
+                        {
+                            format!(
+                                "wallet '{}' has no active {profile} account; backfill account 0 by writing {{\"request_id\":\"<id>\",\"bitcoin_only\":true}} to wallets/{}/new",
+                                wallet_id.as_str(),
+                                wallet_id.as_str(),
+                            )
+                        } else {
+                            format!(
+                                "wallet '{}' has no active {profile} account; only BIP-39 wallets have derived accounts",
+                                wallet_id.as_str(),
+                            )
+                        };
+                        machine_error(MachineErrorKind::NotFound, msg)
+                    }
                     bloom_solana_tx::AccountSelectionError::NoMatch { .. } => {
                         machine_error(MachineErrorKind::NotFound, error.to_string())
                     }

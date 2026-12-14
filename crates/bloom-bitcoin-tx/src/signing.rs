@@ -83,6 +83,7 @@ pub trait BitcoinSigningBackend: Send + Sync {
     /// Recover a completed signing result for a previous `signing_operation_id`
     /// when approval is already `Exhausted` or Broker reports an operation ID
     /// conflict after a lost response.
+    #[allow(clippy::type_complexity)]
     fn recover_signed_transfer<'a>(
         &'a self,
         _operation_id: OperationId,

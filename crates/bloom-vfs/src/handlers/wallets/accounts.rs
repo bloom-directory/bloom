@@ -711,15 +711,14 @@ impl WalletsHandler {
                     .balance_breakdown(wallet, chain, address)
                     .await
                     .map_err(HandlerError::backend)?;
-                let total_sats = breakdown
-                    .confirmed_sats
-                    .saturating_add(breakdown.unconfirmed_incoming_sats)
-                    .saturating_add(breakdown.unconfirmed_change_sats);
+                let spendable_sats = breakdown.spendable_sats;
                 match leaf.as_str() {
-                    "balance" => Ok(
-                        format!("{} BTC\n", bloom_bitcoin_tx::format_btc(total_sats)).into_bytes(),
-                    ),
-                    "balance.raw" => Ok(format!("{total_sats}\n").into_bytes()),
+                    "balance" => Ok(format!(
+                        "{} BTC\n",
+                        bloom_bitcoin_tx::format_btc(spendable_sats)
+                    )
+                    .into_bytes()),
+                    "balance.raw" => Ok(format!("{spendable_sats}\n").into_bytes()),
                     "balance.json" => {
                         let mut v = serde_json::to_vec_pretty(&breakdown).map_err(err_be)?;
                         v.push(b'\n');
@@ -1330,16 +1329,12 @@ impl WalletsHandler {
             .await
             {
                 Ok(Ok(breakdown)) => {
-                    let total_sats = breakdown
-                        .confirmed_sats
-                        .saturating_add(breakdown.unconfirmed_incoming_sats)
-                        .saturating_add(breakdown.unconfirmed_change_sats);
                     read.found.push(amount_fields(
                         chain,
                         "native",
                         "BTC",
                         8,
-                        U256::from(total_sats),
+                        U256::from(breakdown.spendable_sats),
                     ));
                 }
                 Ok(Err(err)) => return Err(HandlerError::backend(err)),

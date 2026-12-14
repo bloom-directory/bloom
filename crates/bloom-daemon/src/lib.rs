@@ -5811,6 +5811,7 @@ impl Daemon {
         // the same read registry the reconciler uses.
         let solana_chains = self.solana_chains.clone();
         let bitcoin_engines = self.bitcoin_engines.clone();
+        let bitcoin_pending_ttl_ms = self.config.stage_ttl.as_millis().min(u64::MAX as u128) as u64;
         let (tx, mut rx) = watch::channel(false);
         let interval = Duration::from_secs(60);
         let background_span = tracing::Span::current();
@@ -5883,8 +5884,10 @@ impl Daemon {
                             }
                         }
                         if let Some(engine) = bitcoin_engines.values().next() {
-                            const BITCOIN_PENDING_TTL_MS: u64 = 30 * 60 * 1_000;
-                            match engine.sweep_expired(now_ms as u64, BITCOIN_PENDING_TTL_MS).await {
+                            match engine
+                                .sweep_expired(now_ms as u64, bitcoin_pending_ttl_ms)
+                                .await
+                            {
                                 Ok(swept) if swept.is_empty() => {
                                     tracing::trace!("bitcoin_outbox.sweep_expired.empty")
                                 }

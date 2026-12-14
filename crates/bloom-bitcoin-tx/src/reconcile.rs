@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -98,8 +98,9 @@ impl BitcoinReconciler {
             }
         }
 
-        let entry_ids: Vec<String> = entries.into_iter().map(|e| e.id).collect();
-        for id in entry_ids {
+        let mut queue: VecDeque<String> = entries.into_iter().map(|e| e.id).collect();
+        let mut polled: HashSet<String> = HashSet::new();
+        while let Some(id) = queue.pop_front() {
             // Reload fresh from disk on every iteration so an entry superseded
             // by an earlier confirmed sibling in this pass is never overwritten.
             let Ok(mut entry) = self
@@ -109,6 +110,9 @@ impl BitcoinReconciler {
                 continue;
             };
             if entry.status == BitcoinTxStatus::Superseded {
+                continue;
+            }
+            if !polled.insert(id) {
                 continue;
             }
             let was_confirmed = entry.status == BitcoinTxStatus::Confirmed;
@@ -211,7 +215,8 @@ impl BitcoinReconciler {
                 Ok(Some(_unconfirmed)) => {
                     if was_confirmed {
                         // Shallow confirmation was reorged back into the mempool:
-                        // remove receipt.json and demote to Sent so inputs stay locked.
+                        // remove receipt.json, demote to Sent so inputs stay locked,
+                        // and restore any Superseded siblings so they are re-polled.
                         self.outbox
                             .remove_receipt(wallet, chain, &entry.id)
                             .map_err(|e| e.to_string())?;
@@ -220,6 +225,16 @@ impl BitcoinReconciler {
                         self.outbox
                             .save(BitcoinOutboxState::Sent, &entry, None)
                             .map_err(|e| e.to_string())?;
+                        let restored = self.restore_superseded_siblings(
+                            wallet,
+                            chain,
+                            &entry,
+                            &mut superseded_txids,
+                        )?;
+                        updated += restored.len();
+                        for restored_id in restored {
+                            queue.push_back(restored_id);
+                        }
                         self.client.invalidate_address_cache(&entry.sender_address);
                         updated += 1;
                     } else if was_unresolved {
@@ -239,11 +254,28 @@ impl BitcoinReconciler {
                 Ok(None) => {
                     if was_confirmed {
                         // Shallow confirmation disappeared (reorg + eviction):
-                        // remove receipt.json before attempting rebroadcast/unresolved.
+                        // remove receipt.json, demote before rebroadcast/unresolved,
+                        // and restore any Superseded siblings so they are re-polled.
                         self.outbox
                             .remove_receipt(wallet, chain, &entry.id)
                             .map_err(|e| e.to_string())?;
+                        entry.status = BitcoinTxStatus::Sent;
+                        entry.error = None;
+                        self.outbox
+                            .save(BitcoinOutboxState::Sent, &entry, None)
+                            .map_err(|e| e.to_string())?;
+                        let restored = self.restore_superseded_siblings(
+                            wallet,
+                            chain,
+                            &entry,
+                            &mut superseded_txids,
+                        )?;
+                        updated += restored.len();
+                        for restored_id in restored {
+                            queue.push_back(restored_id);
+                        }
                         self.client.invalidate_address_cache(&entry.sender_address);
+                        updated += 1;
                     }
                     // Always attempt idempotent rebroadcast of persisted signed
                     // bytes on 404 (both Sent and Unresolved, regardless of age
@@ -376,6 +408,105 @@ impl BitcoinReconciler {
         }
 
         Ok(updated)
+    }
+
+    /// Restore `Superseded` siblings that shared an input with a demoted
+    /// shallow-confirmed transfer (and any descendants superseded only because
+    /// of them) back to `Sent`, unless another still-`Confirmed` transfer still
+    /// spends one of their inputs.
+    fn restore_superseded_siblings(
+        &self,
+        wallet: &str,
+        chain: &str,
+        demoted: &StagedBitcoinTransfer,
+        superseded_txids: &mut HashSet<String>,
+    ) -> Result<Vec<String>, String> {
+        let demoted_inputs: HashSet<(String, u32)> = demoted
+            .inputs
+            .iter()
+            .map(|inp| (inp.txid.clone(), inp.vout))
+            .collect();
+        let all_sent = self
+            .outbox
+            .list_entries(wallet, chain, BitcoinOutboxState::Sent)
+            .map_err(|e| e.to_string())?;
+        let still_confirmed_inputs: HashSet<(String, u32)> = all_sent
+            .iter()
+            .filter(|e| e.id != demoted.id && e.status == BitcoinTxStatus::Confirmed)
+            .flat_map(|e| e.inputs.iter().map(|i| (i.txid.clone(), i.vout)))
+            .collect();
+
+        let mut restored_ids: Vec<String> = Vec::new();
+        let mut restored_id_set: HashSet<String> = HashSet::new();
+        let mut restored_txids: HashSet<String> = HashSet::new();
+
+        for mut other in all_sent.clone() {
+            if other.id == demoted.id || other.status != BitcoinTxStatus::Superseded {
+                continue;
+            }
+            let shares_demoted = other
+                .inputs
+                .iter()
+                .any(|inp| demoted_inputs.contains(&(inp.txid.clone(), inp.vout)));
+            let shares_still_confirmed = other
+                .inputs
+                .iter()
+                .any(|inp| still_confirmed_inputs.contains(&(inp.txid.clone(), inp.vout)));
+            if shares_demoted && !shares_still_confirmed {
+                other.status = BitcoinTxStatus::Sent;
+                other.error = None;
+                self.outbox
+                    .save(BitcoinOutboxState::Sent, &other, None)
+                    .map_err(|e| e.to_string())?;
+                if let Some(other_txid) = &other.txid {
+                    superseded_txids.remove(other_txid);
+                    restored_txids.insert(other_txid.clone());
+                }
+                restored_id_set.insert(other.id.clone());
+                restored_ids.push(other.id);
+            }
+        }
+
+        // Fixed-point restore of Superseded descendants whose parent was restored.
+        let mut changed = !restored_txids.is_empty();
+        while changed {
+            changed = false;
+            for mut other in all_sent.clone() {
+                if other.status != BitcoinTxStatus::Superseded
+                    || restored_id_set.contains(&other.id)
+                {
+                    continue;
+                }
+                let shares_still_confirmed = other
+                    .inputs
+                    .iter()
+                    .any(|inp| still_confirmed_inputs.contains(&(inp.txid.clone(), inp.vout)));
+                let has_restored_parent = other
+                    .parent_txids
+                    .iter()
+                    .any(|p| restored_txids.contains(p));
+                let has_superseded_parent = other
+                    .parent_txids
+                    .iter()
+                    .any(|p| superseded_txids.contains(p));
+                if has_restored_parent && !shares_still_confirmed && !has_superseded_parent {
+                    other.status = BitcoinTxStatus::Sent;
+                    other.error = None;
+                    self.outbox
+                        .save(BitcoinOutboxState::Sent, &other, None)
+                        .map_err(|e| e.to_string())?;
+                    if let Some(other_txid) = &other.txid {
+                        superseded_txids.remove(other_txid);
+                        restored_txids.insert(other_txid.clone());
+                    }
+                    restored_id_set.insert(other.id.clone());
+                    restored_ids.push(other.id);
+                    changed = true;
+                }
+            }
+        }
+
+        Ok(restored_ids)
     }
 
     fn mark_unresolved(

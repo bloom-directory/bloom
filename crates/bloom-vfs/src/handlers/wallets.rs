@@ -3777,10 +3777,20 @@ fn projected_family_address(
             }
         }
         bloom_broker_api::DerivationProfile::Bip84BitcoinSecp256k1V1 => {
-            if !first.address.starts_with("bc1q") {
-                return Err(integrity(
-                    "projected Bitcoin address must be a bc1q Bech32 address",
-                ));
+            let spki = account.canonical_public_key.decode();
+            let compressed =
+                bloom_bitcoin_tx::secp256k1_compressed_from_spki(&spki).map_err(|error| {
+                    integrity(&format!("invalid Bitcoin canonical public key: {error}"))
+                })?;
+            let derived =
+                bloom_bitcoin_tx::derive_p2wpkh_address(&compressed).map_err(|error| {
+                    integrity(&format!("failed to derive Bitcoin P2WPKH address: {error}"))
+                })?;
+            if first.address != derived {
+                return Err(integrity(&format!(
+                    "projected Bitcoin address '{}' does not match canonical P2WPKH address '{derived}'",
+                    first.address
+                )));
             }
         }
     }
@@ -6083,14 +6093,29 @@ mod tests {
                     bloom_broker_api::AddressEncoding::Base58,
                 )
             }
-            Profile::Bip84BitcoinSecp256k1V1 => (
-                KeySpec::Secp256k1,
-                bloom_broker_api::PublicKeyEncoding::Secp256k1SpkiDer,
-                vec![seed; 88],
-                "bitcoin",
-                "bip122:000000000019d6689c085ae165831e93",
-                bloom_broker_api::AddressEncoding::Bech32,
-            ),
+            Profile::Bip84BitcoinSecp256k1V1 => {
+                // Canonical BIP-84 test vector compressed pubkey for
+                // bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu wrapped in
+                // SubjectPublicKeyInfo DER for secp256k1.
+                let mut spki = vec![
+                    0x30, 0x36, 0x30, 0x10, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01,
+                    0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x0a, 0x03, 0x22, 0x00,
+                ];
+                spki.extend_from_slice(
+                    &hex::decode(
+                        "0330d54fd0dd420a6e5f8d3624f5f3482cae350f79d5f0753bf5beef9c2d91af3c",
+                    )
+                    .unwrap(),
+                );
+                (
+                    KeySpec::Secp256k1,
+                    bloom_broker_api::PublicKeyEncoding::Secp256k1SpkiDer,
+                    spki,
+                    "bitcoin",
+                    "bip122:000000000019d6689c085ae165831e93",
+                    bloom_broker_api::AddressEncoding::Bech32,
+                )
+            }
         };
         let fingerprint = Digest32::from_bytes(sha2::Sha256::digest(&spki).into());
         bloom_broker_api::DerivedAccountPublic {
@@ -14844,6 +14869,42 @@ value = "0""#,
                 names(&handler, "/alice/passkeys/enrollments").await.len(),
                 1
             );
+        }
+
+        #[test]
+        fn projected_bitcoin_address_must_match_canonical_p2wpkh_of_spki() {
+            let matching = derived_account(
+                bloom_broker_api::DerivationProfile::Bip84BitcoinSecp256k1V1,
+                "m/84'/0'/0'/0/0",
+                0x33,
+                "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu",
+            );
+            assert_eq!(
+                projected_family_address(&matching).unwrap(),
+                Some("bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu")
+            );
+
+            // Different valid P2WPKH bc1q address must fail integrity check.
+            let wrong_p2wpkh = derived_account(
+                bloom_broker_api::DerivationProfile::Bip84BitcoinSecp256k1V1,
+                "m/84'/0'/0'/0/0",
+                0x33,
+                "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+            );
+            let err = projected_family_address(&wrong_p2wpkh).unwrap_err();
+            assert!(
+                err.to_string().contains("does not match canonical P2WPKH"),
+                "unexpected error: {err}"
+            );
+
+            // P2WSH bc1q address must fail integrity check.
+            let p2wsh = derived_account(
+                bloom_broker_api::DerivationProfile::Bip84BitcoinSecp256k1V1,
+                "m/84'/0'/0'/0/0",
+                0x33,
+                "bc1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3qccfmv3",
+            );
+            assert!(projected_family_address(&p2wsh).is_err());
         }
     }
 }

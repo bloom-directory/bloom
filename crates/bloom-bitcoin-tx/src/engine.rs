@@ -17,8 +17,7 @@ use crate::tx::{
     parse_amount, parse_fee_rate, resolve_fee_rate_sat_vb, select_and_build_unsigned_tx,
 };
 use crate::types::{
-    BitcoinAmount, BitcoinBalanceBreakdown, BitcoinTransferIntent, BitcoinTxStatus,
-    StagedBitcoinTransfer,
+    BitcoinBalanceBreakdown, BitcoinTransferIntent, BitcoinTxStatus, StagedBitcoinTransfer,
 };
 
 pub struct BitcoinAccountPin {
@@ -141,6 +140,9 @@ impl BitcoinTransferEngine {
         pin: &BitcoinAccountPin,
         intent: &BitcoinTransferIntent,
     ) -> Result<(StagedBitcoinTransfer, String), String> {
+        if self.signer.is_none() {
+            return Err("Bitcoin transfer signer is not configured".to_owned());
+        }
         let _guard = self.lock.lock().await;
         let sender_address = derive_p2wpkh_address(&pin.compressed_pubkey)?;
         let amount = parse_amount(&intent.amount)?;
@@ -148,7 +150,7 @@ impl BitcoinTransferEngine {
 
         let genesis_hash = self
             .client
-            .genesis_hash()
+            .verify_genesis_live()
             .await
             .map_err(|e| e.to_string())?;
         let estimates = self
@@ -245,7 +247,7 @@ impl BitcoinTransferEngine {
             .own_unconfirmed_change_outpoints(&pin.wallet, &pin.chain)
             .map_err(|e| e.to_string())?;
 
-        let mut built = select_and_build_unsigned_tx(
+        let built = select_and_build_unsigned_tx(
             &pin.compressed_pubkey,
             &intent.to,
             amount,
@@ -260,67 +262,18 @@ impl BitcoinTransferEngine {
         // stripping SegWit witness bytes (txid is invariant) and enforcing
         // Broker's 256 KiB RPC base64url string limit at stage time.
         const MAX_EVIDENCE_RAW_JSON_BYTES: usize = 196_608;
-        let mut prev_tx_by_txid: std::collections::HashMap<String, String> =
-            std::collections::HashMap::new();
+        let mut seen_prev_txids: HashSet<String> = HashSet::new();
         let mut prev_txs_hex = Vec::new();
-        let mut fitting_input_count = 0usize;
-        let mut cumulative_prev_bytes = 0usize;
         for inp in &built.inputs {
-            let added_bytes = if prev_tx_by_txid.contains_key(&inp.txid) {
-                0
-            } else {
+            if seen_prev_txids.insert(inp.txid.clone()) {
                 let raw = self
                     .client
                     .raw_tx_hex(&inp.txid)
                     .await
                     .map_err(|e| format!("failed to fetch prev_tx {}: {e}", inp.txid))?;
                 let stripped = crate::tx::strip_tx_witness_hex(&raw)?;
-                let len = stripped.len() + 3; // JSON quotes + comma
-                prev_tx_by_txid.insert(inp.txid.clone(), stripped.clone());
                 prev_txs_hex.push(stripped);
-                len
-            };
-            let est_len = built.unsigned_tx_hex.len() + cumulative_prev_bytes + added_bytes + 64;
-            if est_len <= MAX_EVIDENCE_RAW_JSON_BYTES {
-                cumulative_prev_bytes += added_bytes;
-                fitting_input_count += 1;
-            } else if amount == BitcoinAmount::All && fitting_input_count > 0 {
-                break;
             }
-        }
-        if amount == BitcoinAmount::All
-            && fitting_input_count > 0
-            && fitting_input_count < built.inputs.len()
-        {
-            let dropped = built.inputs.len() - fitting_input_count;
-            let keep_keys: HashSet<(String, u32)> = built.inputs[..fitting_input_count]
-                .iter()
-                .map(|i| (i.txid.clone(), i.vout))
-                .collect();
-            let subset_utxos: Vec<_> = esplora_utxos
-                .iter()
-                .filter(|u| keep_keys.contains(&(u.txid.clone(), u.vout)))
-                .cloned()
-                .collect();
-            let prev_remaining = built.remaining_utxos;
-            built = select_and_build_unsigned_tx(
-                &pin.compressed_pubkey,
-                &intent.to,
-                amount,
-                fee_rate_sat_vb,
-                &subset_utxos,
-                &locked,
-                &own_change,
-                &required_conflict_groups,
-            )?;
-            built.remaining_utxos = prev_remaining + dropped;
-            let mut seen_kept = HashSet::new();
-            prev_txs_hex = built
-                .inputs
-                .iter()
-                .filter(|i| seen_kept.insert(i.txid.clone()))
-                .filter_map(|i| prev_tx_by_txid.get(&i.txid).cloned())
-                .collect();
         }
         let evidence_json_len = serde_json::to_vec(&serde_json::json!({
             "unsigned_tx_hex": &built.unsigned_tx_hex,
@@ -330,7 +283,7 @@ impl BitcoinTransferEngine {
         .len();
         if evidence_json_len > MAX_EVIDENCE_RAW_JSON_BYTES {
             return Err(format!(
-                "previous-transaction evidence ({evidence_json_len} bytes) exceeds Broker wire limit ({MAX_EVIDENCE_RAW_JSON_BYTES} bytes); split this into smaller sends (at most {fitting_input_count} inputs fit)"
+                "previous-transaction evidence ({evidence_json_len} bytes) exceeds Broker wire limit ({MAX_EVIDENCE_RAW_JSON_BYTES} bytes); split this into smaller sends"
             ));
         }
 
@@ -418,6 +371,20 @@ impl BitcoinTransferEngine {
             .outbox
             .load(wallet, chain, BitcoinOutboxState::Pending, id)
             .map_err(|e| e.to_string())?;
+
+        // Re-check live endpoint genesis against the configured pin and the
+        // staged entry's genesis hash before signing or broadcasting.
+        let live_genesis = self
+            .client
+            .verify_genesis_live()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !live_genesis.eq_ignore_ascii_case(&staged.genesis_hash) {
+            return Err(format!(
+                "live Bitcoin genesis '{live_genesis}' does not match staged genesis '{}'",
+                staged.genesis_hash
+            ));
+        }
 
         // Refuse to sign a replacement or transfer whose ancestor or inputs
         // are already spent by a Confirmed transfer in `sent/`.
@@ -712,6 +679,20 @@ impl BitcoinTransferEngine {
             .outbox
             .load(wallet, chain, BitcoinOutboxState::Pending, id)
             .map_err(|e| e.to_string())?;
+
+        // Re-check live endpoint genesis against the configured pin and the
+        // staged entry's genesis hash before signing or broadcasting.
+        let live_genesis = self
+            .client
+            .verify_genesis_live()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !live_genesis.eq_ignore_ascii_case(&staged.genesis_hash) {
+            return Err(format!(
+                "live Bitcoin genesis '{live_genesis}' does not match staged genesis '{}'",
+                staged.genesis_hash
+            ));
+        }
         if staged.signed_tx_hex.is_some() {
             return Err(format!(
                 "transfer '{id}' is already signed and cannot be cancelled"
@@ -792,16 +773,9 @@ pub fn render_plan_md(staged: &StagedBitcoinTransfer) -> String {
         staged.inputs.len(),
     );
     if staged.remaining_utxos > 0 {
-        let cap_reason = if staged.inputs.len() >= crate::tx::MAX_INPUTS {
-            format!("Sweep capped at {} inputs", crate::tx::MAX_INPUTS)
-        } else {
-            format!(
-                "Sweep capped at {} inputs by approval evidence size",
-                staged.inputs.len()
-            )
-        };
         out.push_str(&format!(
-            "- **Note:** {cap_reason}; **{}** smaller spendable UTXO(s) remain unspent.\n",
+            "- **Note:** Sweep capped at {} inputs; **{}** smaller spendable UTXO(s) remain unspent.\n",
+            crate::tx::MAX_INPUTS,
             staged.remaining_utxos
         ));
     }

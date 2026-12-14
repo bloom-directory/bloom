@@ -171,4 +171,25 @@ mod tests {
         let err = client.tip_height().await.unwrap_err();
         assert!(matches!(err, BitcoinError::GenesisMismatch { .. }));
     }
+
+    #[tokio::test]
+    async fn client_refuses_broadcast_and_genesis_verify_without_pin() {
+        let url = spawn_mock_esplora(BITCOIN_MAINNET_GENESIS_HASH).await;
+        let client = BitcoinClient::new(BitcoinSpec {
+            name: "bitcoin".into(),
+            endpoints: vec![EndpointSpec {
+                url,
+                weight: 100,
+                cu_per_sec: None,
+                max_rps: None,
+                http_only: true,
+            }],
+            expected_genesis_hex: None,
+        })
+        .unwrap();
+        let err = client.broadcast_tx("02000000").await.unwrap_err();
+        assert!(matches!(err, BitcoinError::MissingGenesisPin(_)));
+        let err = client.verify_genesis_live().await.unwrap_err();
+        assert!(matches!(err, BitcoinError::MissingGenesisPin(_)));
+    }
 }
