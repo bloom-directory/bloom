@@ -3668,10 +3668,13 @@ fn solana_confirm_err(error: &bloom_solana_tx::engine::EngineError) -> HandlerEr
     }
 }
 
-/// Whether Broker refused to sign because of the approval's own state
-/// (unknown, expired, or not active), which only that state can explain.
-/// Broker refuses a sign under an approval still awaiting the owner as
-/// `APPROVAL_REVOKED`. Bloom's own checks of Broker's answer are not
+/// Whether Broker's refusal to sign may be about the approval's own state
+/// (unknown, expired, revoked, or not active yet), which only that state
+/// can explain. Broker refuses a sign under an approval still awaiting the
+/// owner as `APPROVAL_INACTIVE`, which it reports as `CLAIM_INVALID`; that
+/// code also carries other authorization denials, which this cannot tell
+/// apart, so they are treated alike and only ever softened toward
+/// "do not stage it again". Bloom's own checks of Broker's answer are not
 /// Broker's refusal.
 fn refused_for_approval_state(error: &bloom_solana_tx::engine::EngineError) -> bool {
     use bloom_broker_api::ProtocolErrorCode as Code;
@@ -3681,7 +3684,10 @@ fn refused_for_approval_state(error: &bloom_solana_tx::engine::EngineError) -> b
             bloom_solana_tx::signing::SolanaSignError::Broker(refusal)
         ) if matches!(
             refusal.code,
-            Code::ApprovalNotFound | Code::ApprovalExpired | Code::ApprovalRevoked
+            Code::ApprovalNotFound
+                | Code::ApprovalExpired
+                | Code::ApprovalRevoked
+                | Code::ClaimInvalid
         )
     )
 }
@@ -10118,8 +10124,10 @@ value = "0""#,
                             {
                                 self.active.store(true, std::sync::atomic::Ordering::SeqCst);
                             }
+                            // What Broker answers: its authorization denies
+                            // `APPROVAL_INACTIVE`, reported as `CLAIM_INVALID`.
                             return Err(bloom_broker_api::ProtocolError::new(
-                                bloom_broker_api::ProtocolErrorCode::ApprovalNotFound,
+                                bloom_broker_api::ProtocolErrorCode::ClaimInvalid,
                                 "approval is not active",
                             ));
                         }
@@ -11585,6 +11593,18 @@ value = "0""#,
         let invalid = EngineError::Invalid("recorded signature does not verify".into());
         assert!(is_permanent_solana_confirm_error(&solana_confirm_err(
             &invalid
+        )));
+        // How Broker refuses a sign before the owner approves: only the
+        // approval's state explains it, unlike a policy limit or Bloom's own
+        // check.
+        let inactive = broker(
+            bloom_broker_api::ProtocolErrorCode::ClaimInvalid,
+            "approval is not active",
+        );
+        assert!(refused_for_approval_state(&inactive));
+        assert!(!refused_for_approval_state(&limited));
+        assert!(!refused_for_approval_state(&EngineError::Signer(
+            "Broker returned a signature that does not verify over the raw message".into()
         )));
     }
 
