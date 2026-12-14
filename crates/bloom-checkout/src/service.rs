@@ -675,12 +675,12 @@ impl CheckoutService {
                         .await;
                 }
                 if !fields.is_empty() || username_ref.is_some() {
-                    bail!("\"fields\" and \"username_ref\" need a record_id");
+                    return Err(Refusal::RecordFieldsNeedRecordId.into());
                 }
                 // A label is a few words with a letter, not page content.
                 for label in [&words.total_label, &words.pay_label].into_iter().flatten() {
                     if label.chars().count() > 60 || !label.chars().any(char::is_alphabetic) {
-                        bail!("\"total_label\" and \"pay_label\" are the page's own short labels");
+                        return Err(Refusal::InvalidPageLabels.into());
                     }
                 }
                 // Only the person can say an unknown payment did not go

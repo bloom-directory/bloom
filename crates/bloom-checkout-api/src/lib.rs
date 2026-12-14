@@ -199,6 +199,24 @@ pub enum Refusal {
     FieldRefused {
         detail: String,
     },
+    /// `record_id` is not a valid token.
+    InvalidRecordId,
+    /// The named saved record does not exist or could not be fetched.
+    RecordUnavailable,
+    /// `username_ref` was sent for a non-login record.
+    UsernameRefForLoginOnly,
+    /// `fields` was sent for a login record.
+    FieldsForDetailsOnly,
+    /// `fields` or `username_ref` was sent without `record_id`.
+    RecordFieldsNeedRecordId,
+    /// `total_label` or `pay_label` is too long or lacks letters.
+    InvalidPageLabels,
+    /// Broker rejected or could not prepare the approval request.
+    ApprovalUnavailable,
+    /// Cancel was requested for an operation not waiting for approval.
+    NotAwaitingApproval,
+    /// Broker did not confirm cancellation of the approval request.
+    CancelUnconfirmed,
 }
 
 impl std::fmt::Display for Refusal {
@@ -223,6 +241,31 @@ impl std::fmt::Display for Refusal {
                 f,
                 "{detail}. Snapshot again and map the field to a text box or list, or request a take-over"
             ),
+            Self::InvalidRecordId => f.write_str("Invalid record ID"),
+            Self::RecordUnavailable => {
+                f.write_str("Saved record unavailable; read saved/index.json")
+            }
+            Self::UsernameRefForLoginOnly => {
+                f.write_str("\"username_ref\" is for a saved login")
+            }
+            Self::FieldsForDetailsOnly => {
+                f.write_str("\"fields\" is for saved details; a login takes \"username_ref\"")
+            }
+            Self::RecordFieldsNeedRecordId => {
+                f.write_str("\"fields\" and \"username_ref\" need a record_id")
+            }
+            Self::InvalidPageLabels => {
+                f.write_str("\"total_label\" and \"pay_label\" are the page's own short labels")
+            }
+            Self::ApprovalUnavailable => {
+                f.write_str("Approval unavailable; the page is unchanged")
+            }
+            Self::NotAwaitingApproval => {
+                f.write_str("This request is no longer waiting for approval; read its status")
+            }
+            Self::CancelUnconfirmed => {
+                f.write_str("Approval may already have completed; cancellation is not confirmed")
+            }
         }
     }
 }

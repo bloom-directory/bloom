@@ -199,6 +199,15 @@ mod tests {
             Refusal::FieldRefused {
                 detail: "12:3 is not in the latest snapshot".into(),
             },
+            Refusal::InvalidRecordId,
+            Refusal::RecordUnavailable,
+            Refusal::UsernameRefForLoginOnly,
+            Refusal::FieldsForDetailsOnly,
+            Refusal::RecordFieldsNeedRecordId,
+            Refusal::InvalidPageLabels,
+            Refusal::ApprovalUnavailable,
+            Refusal::NotAwaitingApproval,
+            Refusal::CancelUnconfirmed,
         ] {
             let line = serde_json::to_string(&refusal).unwrap();
             assert_eq!(checkout_refusal(&line), Some(refusal.to_string()));

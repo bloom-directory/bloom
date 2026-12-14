@@ -31,6 +31,8 @@ struct Fixture {
     record: Arc<parking_lot::Mutex<Value>>,
     /// Methods the fake Broker received, in order.
     methods: Arc<parking_lot::Mutex<Vec<String>>>,
+    /// `scope.fields` arrays the fake Broker received on `record` requests.
+    scopes: Arc<parking_lot::Mutex<Vec<Vec<String>>>>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 impl Drop for Fixture {
@@ -78,7 +80,13 @@ async fn fixture(
     let listener = tokio::net::UnixListener::bind(&socket).unwrap();
     let approve = Arc::new(AtomicU8::new(0));
     let methods = Arc::new(parking_lot::Mutex::new(vec![]));
-    let (signal, seen, rec) = (approve.clone(), methods.clone(), record.clone());
+    let scopes = Arc::new(parking_lot::Mutex::new(vec![]));
+    let (signal, seen, seen_scopes, rec) = (
+        approve.clone(),
+        methods.clone(),
+        scopes.clone(),
+        record.clone(),
+    );
     let broker = tokio::spawn(async move {
         let mut prepared = Value::Null;
         loop {
@@ -93,11 +101,31 @@ async fn fixture(
             let response = match method.as_str() {
                 "record_info" => json!({"kind":"record","record":rec.lock().clone()}),
                 "record" => {
+                    let fields = request["scope"]["fields"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|v| v.as_str().unwrap().to_owned())
+                        .collect::<Vec<_>>();
+                    seen_scopes.lock().push(fields);
                     prepared = request.clone();
                     json!({"kind":"prepared","ceremony_url":"http://localhost:28735/review"})
                 }
                 "result" if signal.load(Ordering::SeqCst) == 1 => {
-                    super::super::saved::tests::sealed(&prepared, &values)
+                    let allowed: std::collections::HashSet<&str> = prepared["scope"]["fields"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect();
+                    let scoped: serde_json::Map<String, Value> = values
+                        .as_object()
+                        .unwrap()
+                        .iter()
+                        .filter(|(k, _)| allowed.contains(k.as_str()))
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect();
+                    super::super::saved::tests::sealed(&prepared, &Value::Object(scoped))
                 }
                 "result" if signal.load(Ordering::SeqCst) == 2 => status("cancelled"),
                 "result" => status("prepared"),
@@ -117,6 +145,7 @@ async fn fixture(
         origin,
         record,
         methods,
+        scopes,
         tasks: vec![server, broker],
     };
     (fixture, approve)
@@ -284,12 +313,38 @@ async fn a_document_number_is_typed_but_hidden_from_the_agent() {
 /// the same record at once, with no second approval.
 #[tokio::test]
 async fn a_later_form_at_the_same_shop_needs_no_second_approval() {
-    let values = json!({"given_name":"Aino","family_name":"Virtanen","postal_code":"00100"});
+    let values = json!({
+        "given_name": "Aino",
+        "family_name": "Virtanen",
+        "postal_code": "00100",
+        "document_kind": "passport"
+    });
     let (f, approve) = fixture(FORM, person, values).await;
     let fields = refs(&f.service, &[("given_name", "Etunimi")]).await;
     request(&f.service, fields, None).await.unwrap();
+    // One approval requests every agent-visible field plus document_number,
+    // excluding other document fields such as document_kind.
+    assert_eq!(
+        f.scopes.lock().clone(),
+        vec![vec![
+            "given_name",
+            "family_name",
+            "address_line1",
+            "postal_code",
+            "country",
+            "document_number",
+        ]]
+    );
     approve.store(1, Ordering::SeqCst);
     assert_eq!(settled(&f.service).await.filled_fields, ["given_name"]);
+    // The fake Broker honored scope.fields, so document_kind was not released.
+    assert!(
+        !f.service
+            .kept
+            .lock()
+            .iter()
+            .any(|k| k.values.contains_key("document_kind"))
+    );
     let asked = f.methods.lock().iter().filter(|m| *m == "record").count();
     let fields = refs(
         &f.service,
@@ -792,4 +847,79 @@ async fn a_saved_login_is_refused_when_hidden_values_are_present() {
         .to_string();
     assert!(error.contains("take-over"), "{error}");
     assert_eq!(f.methods.lock().clone(), ["record_info"]);
+}
+
+#[tokio::test]
+async fn record_refusals_cross_the_socket_with_their_specific_error_text() {
+    let (f, _) = fixture(FORM, person, json!({})).await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(
+        dir.path(),
+        std::os::unix::fs::PermissionsExt::from_mode(0o710),
+    )
+    .unwrap();
+    let api_socket = dir.path().join("checkout.sock");
+    let uid = unsafe { libc::geteuid() };
+    let server = tokio::spawn({
+        let service = f.service.clone();
+        let path = api_socket.clone();
+        async move {
+            let _ = crate::service::serve_api(service, &path, uid).await;
+        }
+    });
+    for _ in 0..50 {
+        if api_socket.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let send = |req: Value| {
+        let path = api_socket.clone();
+        async move {
+            let stream = tokio::net::UnixStream::connect(&path).await.unwrap();
+            let (reader, mut writer) = stream.into_split();
+            let mut bytes = serde_json::to_vec(&req).unwrap();
+            bytes.push(b'\n');
+            writer.write_all(&bytes).await.unwrap();
+            let mut line = String::new();
+            BufReader::new(reader).read_line(&mut line).await.unwrap();
+            serde_json::from_str::<Refusal>(&line).unwrap()
+        }
+    };
+
+    let bad_id = send(json!({
+        "method": "checkout",
+        "operation_id": OP,
+        "record_id": "BAD ID",
+        "fields": {},
+        "agent_description": "Bad record ID"
+    }))
+    .await;
+    assert_eq!(bad_id.to_string(), "Invalid record ID");
+
+    let wrong_arg = send(json!({
+        "method": "checkout",
+        "operation_id": OP,
+        "record_id": "me",
+        "fields": {},
+        "username_ref": "1:0",
+        "agent_description": "Login arg on person"
+    }))
+    .await;
+    assert_eq!(wrong_arg.to_string(), "\"username_ref\" is for a saved login");
+
+    let missing_record_id = send(json!({
+        "method": "checkout",
+        "operation_id": OP,
+        "fields": {"given_name": "1:0"},
+        "agent_description": "Fields without record_id"
+    }))
+    .await;
+    assert_eq!(
+        missing_record_id.to_string(),
+        "\"fields\" and \"username_ref\" need a record_id"
+    );
+
+    server.abort();
 }

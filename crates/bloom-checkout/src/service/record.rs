@@ -98,7 +98,7 @@ impl CheckoutService {
         username_ref: Option<String>,
         agent_description: String,
     ) -> Result<Value> {
-        Token::new(&record_id).map_err(|_| anyhow::anyhow!("Invalid record ID"))?;
+        Token::new(&record_id).map_err(|_| Refusal::InvalidRecordId)?;
         if self.private.lock().await.is_some() {
             return Err(Refusal::PrivateViewBusy.into());
         }
@@ -107,10 +107,12 @@ impl CheckoutService {
         }
         let record = match self
             .intake(json!({"method":"record_info","record_id":record_id}))
-            .await?
+            .await
         {
-            IntakeResponse::Record { record } if record.record_id.as_str() == record_id => record,
-            _ => bail!("Saved record unavailable; read saved/index.json"),
+            Ok(IntakeResponse::Record { record }) if record.record_id.as_str() == record_id => {
+                record
+            }
+            _ => return Err(Refusal::RecordUnavailable.into()),
         };
         let (refs, mut wanted) = match record.kind {
             RecordKind::Person | RecordKind::Item if username_ref.is_none() => {
@@ -122,10 +124,10 @@ impl CheckoutService {
                 (username_ref.into_iter().collect::<Vec<_>>(), vec![])
             }
             RecordKind::Person | RecordKind::Item => {
-                bail!("\"username_ref\" is for a saved login")
+                return Err(Refusal::UsernameRefForLoginOnly.into());
             }
             RecordKind::Login => {
-                bail!("\"fields\" is for saved details; a login takes \"username_ref\"")
+                return Err(Refusal::FieldsForDetailsOnly.into());
             }
         };
         let (tab, bound) = self.browser.handoff_with(&refs).await?;
@@ -270,7 +272,7 @@ impl CheckoutService {
                 let _ = self
                     .intake(json!({"method":"cancel","operation_id":operation_id}))
                     .await;
-                bail!("Approval unavailable; the page is unchanged");
+                return Err(Refusal::ApprovalUnavailable.into());
             };
             Ok(Some(Prepared::Ask(target, recipient, ceremony_url)))
         }
@@ -341,7 +343,7 @@ impl CheckoutService {
     pub(super) async fn cancel_record(&self, operation_id: &str) -> Result<Value> {
         let mut status = self.store.get(operation_id)?;
         if status.state != "awaiting_approval" {
-            bail!("This request is no longer waiting for approval; read its status");
+            return Err(Refusal::NotAwaitingApproval.into());
         }
         let response = self
             .intake(json!({"method":"cancel","operation_id":operation_id}))
@@ -356,7 +358,7 @@ impl CheckoutService {
                 ..
             }
         ) {
-            bail!("Approval may already have completed; cancellation is not confirmed");
+            return Err(Refusal::CancelUnconfirmed.into());
         }
         status.state = "cancelled".into();
         status.ceremony_url = None;
