@@ -339,9 +339,17 @@ pub fn parse(input: &str) -> Result<RawIntent, ParseError> {
             .collect();
         if non_empty.len() > 1 && non_empty.iter().any(|(_, l)| opens(l)) {
             let start = if non_empty[0].1.starts_with("send ") {
-                // If line 1 is an incomplete `send` that line 2 continues,
-                // don't blame line 2 for not opening a new body.
-                if non_empty[0].1.split_whitespace().count() < 4 {
+                // Skip continuation lines of a wrapped `send` (`to ...`,
+                // `on ...`, `--...`) so shell parse errors on those lines
+                // are not hidden behind "is not a transaction body".
+                let continues_send = |line: &str| {
+                    line.starts_with("to ") || line.starts_with("on ") || line.starts_with("--")
+                };
+                let mut idx = 1;
+                while idx < non_empty.len() && continues_send(non_empty[idx].1) {
+                    idx += 1;
+                }
+                if idx == 1 && non_empty[0].1.split_whitespace().count() < 4 {
                     let combined = format!("{} {}", non_empty[0].1, non_empty[1].1);
                     if ShellIntent::parse(&combined).is_ok() {
                         2
@@ -349,7 +357,7 @@ pub fn parse(input: &str) -> Result<RawIntent, ParseError> {
                         return None;
                     }
                 } else {
-                    0
+                    idx
                 }
             } else {
                 0
@@ -1117,6 +1125,14 @@ usd_value_hint = "42.5""#,
         assert!(
             !err.to_string().contains("line 2 is not a transaction body"),
             "{err}"
+        );
+
+        let wrapped_bad_flag =
+            "send 1 USDC\nto 0x1111111111111111111111111111111111111111\non base --foo";
+        let err = parse(wrapped_bad_flag).unwrap_err();
+        assert!(
+            !err.to_string().contains("is not a transaction body"),
+            "wrapped send should surface shell error, got: {err}"
         );
     }
 }
