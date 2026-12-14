@@ -367,15 +367,17 @@ CLOB orders under `polymarket.order.poly1271` the same way. Naming a
 `fee_asset` on any of those would deny most of that venue's legitimate
 traffic.
 
-A builder-coded order is the one claim shape that declares a fee, so it signs
-under its own class through a dedicated route. Enrollment catalogues the single
-class in the table below, with the asset named there — the table is the source
-of that asset, not the Petal's manifest — and Broker then counts the declared
-fee against the approval's value limits instead of refusing it.
+Fee-bearing operations sign under their own classes (a Hyperliquid builder-coded
+order through a dedicated route; Pump.fun Solana writes under their four
+Solana classes). Enrollment catalogues the classes in the table below, with the
+asset named there — the table is the source of that asset, not the Petal's
+manifest — and Broker then counts the declared fee against the approval's value
+limits instead of refusing it.
 
 | Fee-bearing class | Fee asset | Fee-free sibling |
 |---|---|---|
 | `hyperliquid.builder_order` | `hyperliquid` / `usdc` | `hyperliquid.order`, `hyperliquid.agent_action` |
+| `pumpfun.buy`, `pumpfun.sell`, `pumpfun.close_token_account`, `pumpfun.launch` | `solana` / `native` | none (every Pump.fun Solana write pays a Solana network fee) |
 
 Polymarket's builder-code class is deliberately not catalogued. Its fee cannot
 be bounded from what the owner signs: CLOB V2 removed `feeRateBps`, so the
@@ -384,6 +386,9 @@ off-chain on the builder's profile with no per-user approval. Cataloguing it
 would have Broker count a fee nothing can check. Hyperliquid's is catalogued
 because its fee *is* derivable from the signed order: bloom-broker#131 computes
 Broker's own bound from each leg's limit price and size and refuses a claim
+declaring less. Pump.fun's four Solana classes are catalogued for the same
+reason: Broker computes the Solana network fee bound from the signed message's
+required-signature count and compute-budget instructions and refuses a claim
 declaring less.
 
 Derivable is the precondition; bounded is the requirement. A declared fee that
