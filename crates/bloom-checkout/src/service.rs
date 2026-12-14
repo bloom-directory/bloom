@@ -420,6 +420,9 @@ pub struct CheckoutService {
     kept: Mutex<Vec<record::Kept>>,
     /// Single-use card released by a Checkout Bundle for one shop purchase.
     kept_card: Mutex<Option<KeptCard>>,
+    /// View capabilities for bundles awaiting Broker approval / `finish_bundle`
+    /// publication so an immediate `/claim` from `app.js` waits for `kept_card`.
+    pending_bundles: Mutex<Vec<(String, String)>>,
     broker_socket: PathBuf,
     broker_uid: u32,
     pub view_port: u16,
@@ -534,6 +537,7 @@ impl CheckoutService {
             completed: Mutex::new(None),
             kept: Mutex::new(Vec::new()),
             kept_card: Mutex::new(None),
+            pending_bundles: Mutex::new(Vec::new()),
             broker_socket,
             broker_uid,
             view_port,
@@ -680,8 +684,10 @@ impl CheckoutService {
                     }
                     let card_id = card_id.context("A checkout bundle requires card_id")?;
                     let max_total_minor = max_total_minor
-                        .filter(|&v| v > 0)
-                        .context("A checkout bundle requires a positive max_total_minor")?;
+                        .filter(|&v| v > 0 && v <= MAX_BUNDLE_TOTAL_MINOR)
+                        .context(
+                            "A checkout bundle requires a positive max_total_minor within the safe display limit",
+                        )?;
                     let currency = normalize_bundle_currency(currency.as_deref())?;
                     if record_id.is_some() || take_over || resolves.is_some() || !fields.is_empty()
                     {
@@ -1496,6 +1502,9 @@ impl CheckoutService {
                 status.state = "awaiting_approval".into();
                 status.ceremony_url = Some(ceremony_url);
                 self.store.update(&status)?;
+                self.pending_bundles
+                    .lock()
+                    .push((operation_id.clone(), capability.clone()));
                 let service = self.clone();
                 let op_id = operation_id.clone();
                 tokio::spawn(async move {
@@ -1540,6 +1549,22 @@ impl CheckoutService {
         recipient: Recipient,
         capability: String,
     ) {
+        struct PendingBundleGuard {
+            service: Arc<CheckoutService>,
+            operation_id: String,
+        }
+        impl Drop for PendingBundleGuard {
+            fn drop(&mut self) {
+                self.service
+                    .pending_bundles
+                    .lock()
+                    .retain(|(id, _)| id != &self.operation_id);
+            }
+        }
+        let _pending_guard = PendingBundleGuard {
+            service: self.clone(),
+            operation_id: operation_id.clone(),
+        };
         let deadline = tokio::time::Instant::now() + APPROVAL_RESULT_WAIT;
         let mut delivered = (None, None);
         loop {
@@ -1699,6 +1724,8 @@ pub enum ViewAction {
 }
 
 const MAX_BUNDLE_RECORDS: usize = 8;
+/// JavaScript `Number.MAX_SAFE_INTEGER`, matching Broker's `checked_bundle_cap`.
+const MAX_BUNDLE_TOTAL_MINOR: u64 = 9_007_199_254_740_991;
 
 fn normalize_bundle_currency(raw: Option<&str>) -> Result<String> {
     let trimmed = raw
@@ -2439,7 +2466,7 @@ impl CheckoutService {
     }
 
     pub async fn private_claim(&self, token: &str, previous: Option<&str>) -> Result<String> {
-        for _ in 0..20 {
+        for _ in 0..40 {
             {
                 let mut private = self.private.lock().await;
                 let Some(checkout) = private.as_mut() else {
@@ -2459,6 +2486,16 @@ impl CheckoutService {
                                 );
                             }
                         }
+                    }
+                    if self
+                        .pending_bundles
+                        .lock()
+                        .iter()
+                        .any(|(_, capability)| same_token(capability, token))
+                    {
+                        drop(private);
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
                     }
                     let mut completed = self.completed.lock();
                     let completed = completed.as_mut().context("No private checkout")?;
@@ -2512,7 +2549,7 @@ impl CheckoutService {
                     return Ok(session);
                 }
             }
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
         bail!("Private checkout approval not complete")
     }

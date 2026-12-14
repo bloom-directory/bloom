@@ -903,9 +903,9 @@ async fn bundle_falls_through_for_subscription_installments_and_quoted_labels() 
         ),
         (
             "quoted_total_label",
-            format!("<p>Zwischenwert USD 4.00</p><p>Endwert USD 90.00</p>{CARD_INPUTS}"),
+            format!("<p>Zwischenwert USD 3.00</p><p>Endwert USD 4.00</p>{CARD_INPUTS}"),
             bloom_checkout_api::PageWords {
-                total_label: Some("Zwischenwert".into()),
+                total_label: Some("Endwert".into()),
                 pay_label: None,
             },
         ),
@@ -1095,4 +1095,81 @@ async fn a_saved_login_is_refused_when_hidden_values_are_present() {
         .to_string();
     assert!(error.contains("take-over"), "{error}");
     assert_eq!(f.methods.lock().clone(), ["record_info"]);
+}
+
+#[tokio::test]
+async fn bundle_private_claim_waits_for_finish_bundle_to_publish_kept_card() {
+    let html = format!("<p>Total USD 4.00</p>{CARD_INPUTS}");
+    let (f, approve) = fixture(&html, person, bundle_payload()).await;
+    let bundle_op = "a".repeat(64);
+    approve.store(0, Ordering::SeqCst);
+    let reply = f
+        .service
+        .request(Request::Checkout {
+            operation_id: bundle_op.clone(),
+            card_id: Some("c1".into()),
+            record_id: None,
+            fields: BTreeMap::new(),
+            username_ref: None,
+            words: Default::default(),
+            agent_description: "Bundle claim race".into(),
+            take_over: false,
+            resolves: None,
+            bundle_records: vec!["me".into()],
+            max_total_minor: Some(500),
+            currency: Some("USD".into()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(reply["state"], "awaiting_approval");
+    let token = f
+        .service
+        .pending_bundles
+        .lock()
+        .iter()
+        .find(|(id, _)| id == &bundle_op)
+        .map(|(_, cap)| cap.clone())
+        .expect("pending bundle capability recorded");
+    // An unrelated token fails immediately instead of waiting on the pending bundle.
+    let unrelated = f
+        .service
+        .private_claim("unrelated-token", None)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(unrelated.contains("No private checkout"), "{unrelated}");
+    // Approve the bundle and immediately claim the view token before finish_bundle's
+    // 300ms poll publishes kept_card (simulating app.js opening challenge_url on approval).
+    approve.store(1, Ordering::SeqCst);
+    let session = f.service.private_claim(&token, None).await.unwrap();
+    let state = f.service.private_state(&session).await.unwrap();
+    assert_eq!(state["state"], "bundle_ready");
+    assert!(f.service.pending_bundles.lock().is_empty());
+}
+
+#[tokio::test]
+async fn bundle_rejects_max_total_minor_above_js_safe_integer() {
+    let html = format!("<p>Total USD 4.00</p>{CARD_INPUTS}");
+    let (f, _) = fixture(&html, person, bundle_payload()).await;
+    let err = f
+        .service
+        .request(Request::Checkout {
+            operation_id: "e".repeat(64),
+            card_id: Some("c1".into()),
+            record_id: None,
+            fields: BTreeMap::new(),
+            username_ref: None,
+            words: Default::default(),
+            agent_description: "Unsafe cap".into(),
+            take_over: false,
+            resolves: None,
+            bundle_records: vec!["me".into()],
+            max_total_minor: Some(9_007_199_254_740_992),
+            currency: Some("USD".into()),
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("max_total_minor"), "{err}");
+    assert!(f.methods.lock().is_empty());
 }
