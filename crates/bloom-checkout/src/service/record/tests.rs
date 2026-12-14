@@ -907,7 +907,10 @@ async fn record_refusals_cross_the_socket_with_their_specific_error_text() {
         "agent_description": "Login arg on person"
     }))
     .await;
-    assert_eq!(wrong_arg.to_string(), "\"username_ref\" is for a saved login");
+    assert_eq!(
+        wrong_arg.to_string(),
+        "\"username_ref\" is for a saved login"
+    );
 
     let missing_record_id = send(json!({
         "method": "checkout",
