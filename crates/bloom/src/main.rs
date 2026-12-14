@@ -7150,12 +7150,14 @@ mod tests {
 /// message produced by `bloom_vfs::owner_wait::ask_owner`, so `bloom vfs write`
 /// prints the same clean `Approval required:` prompt and exits 3 like `policy.json`.
 fn petal_approval_pending(message: &str) -> Option<(&str, bool)> {
-    let rest = message.split_once("Owner approval link: ")?.1;
+    let rest = message
+        .split_once(bloom_vfs::owner_wait::PETAL_APPROVAL_LINK_PREFIX)?
+        .1;
     let url = rest.split_whitespace().next()?.trim_end_matches('.');
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return None;
     }
-    let waits = rest.contains("it waits for their approval, then sends");
+    let waits = rest.contains(bloom_vfs::owner_wait::PETAL_APPROVAL_WAITS_HINT);
     Some((url, waits))
 }
 
