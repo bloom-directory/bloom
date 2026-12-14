@@ -304,6 +304,16 @@ pub trait Handler: Send + Sync {
         false
     }
 
+    /// Whether a write to `path` is an outbox `cancel` that only moves a
+    /// local entry and signs nothing, so the plain IPC and mount write lanes
+    /// may forward it. The handler that owns the chain answers from its own
+    /// chain registry, never from the chain's name. Default: `false`, which
+    /// keeps the write behind the lanes' signer guard.
+    fn is_local_outbox_cancel(&self, path: &VfsPath) -> bool {
+        let _ = path;
+        false
+    }
+
     /// Called once the router this handler is mounted in at `prefix` is
     /// built. A handler that starts writes of its own, away from any
     /// caller's request, keeps `router` to run them through the router's

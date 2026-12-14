@@ -170,7 +170,7 @@ fn blake3_like_hash(bytes: &[u8]) -> u64 {
     h
 }
 
-fn mount_write_path_uses_wallet_signer(path: &VfsPath) -> bool {
+fn mount_write_path_uses_wallet_signer(vfs: &Vfs, path: &VfsPath) -> bool {
     let segs = path.segments();
     match segs {
         [
@@ -187,13 +187,13 @@ fn mount_write_path_uses_wallet_signer(path: &VfsPath) -> bool {
             && chains == "chains"
             && outbox == "outbox"
             && pending == "pending"
-            // `cancel` reaches the handler like `confirm`: an EVM cancel is
-            // gated there by the owner's Broker approval, a Solana cancel is a
-            // local outbox transition that signs nothing, and the CLI already
-            // reaches the same handler without this lane. Only `replace`
-            // stays out, since the mount cannot carry its fee-repair body
-            // through the IPC admission check.
-            && action == "replace" =>
+            // Matches the plain IPC write lane: `replace` and an EVM
+            // `cancel` sign a replacement transaction, so they stay out. A
+            // cancel the chain's handler reports as a local move that signs
+            // nothing (a Solana cancel) reaches it, decided from the
+            // handler's chain registry rather than the chain's name.
+            && (action == "replace"
+                || (action == "cancel" && !vfs.is_local_outbox_cancel(path))) =>
         {
             true
         }
@@ -1078,7 +1078,7 @@ impl BloomFs {
     /// `drop_stale_buffer` on a later read of the same path.
     async fn flush_path(&self, path: &VfsPath) -> FsResult<()> {
         if let Some(bytes) = self.take_complete_buffer(path) {
-            if mount_write_path_uses_wallet_signer(path) {
+            if mount_write_path_uses_wallet_signer(&self.vfs, path) {
                 return Err(FsError::PermissionDenied);
             }
             trace!(path = %path.to_string_path(), bytes = bytes.len(), "mount.adapter.flush");
@@ -1627,7 +1627,7 @@ impl FileSystem for BloomFs {
         };
 
         if let Some(payload) = complete_payload {
-            if mount_write_path_uses_wallet_signer(&path) {
+            if mount_write_path_uses_wallet_signer(&self.vfs, &path) {
                 return Err(FsError::PermissionDenied);
             }
             if let Some(error) = self.replay_failed_write(&path, &payload) {
@@ -1703,7 +1703,7 @@ impl FileSystem for BloomFs {
         })?;
         let parent_path = Self::path_of(parent);
         let child = parent_path.join(&decoded);
-        if mount_write_path_uses_wallet_signer(&child) {
+        if mount_write_path_uses_wallet_signer(&self.vfs, &child) {
             return Err(FsError::PermissionDenied);
         }
         self.vfs.write(&child, &[]).await.map_err(map_err)?;
@@ -1797,7 +1797,7 @@ impl OpenSupport<BloomHandle> for BloomFs {
             }
         };
         self.vfs.prepare_write_open(&path).await.map_err(map_err)?;
-        if mount_write_path_uses_wallet_signer(&path) {
+        if mount_write_path_uses_wallet_signer(&self.vfs, &path) {
             return Err(FsError::PermissionDenied);
         }
         Ok(())
@@ -2493,8 +2493,41 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(1));
     }
 
+    /// A `wallets` mount whose chain registry says which chains are Solana:
+    /// `my-cluster` is a Solana cluster with a custom name, and `solana-evm`
+    /// (like `polygon`) is an EVM chain whose name merely looks like Solana.
+    struct ChainRegistryWallets;
+
+    #[async_trait]
+    impl Handler for ChainRegistryWallets {
+        async fn lookup(&self, path: &VfsPath) -> Result<Entry, HandlerError> {
+            Err(HandlerError::NotFound(path.to_string_path()))
+        }
+
+        // Not the guard's permission-denied, so a forwarded write is told
+        // apart from a guarded one.
+        async fn write(&self, path: &VfsPath, _data: &[u8]) -> Result<(), HandlerError> {
+            Err(HandlerError::NotFound(path.to_string_path()))
+        }
+
+        fn is_local_outbox_cancel(&self, path: &VfsPath) -> bool {
+            matches!(
+                path.segments(),
+                [_, _, _, chain, _, _, _, action]
+                    if action == "cancel" && matches!(chain.as_str(), "my-cluster" | "solana-devnet")
+            )
+        }
+    }
+
+    fn registry_vfs() -> Vfs {
+        Vfs::builder()
+            .mount("wallets", Arc::new(ChainRegistryWallets))
+            .build()
+    }
+
     #[test]
     fn mount_classifier_forwards_handler_owned_sealed_approval_writes() {
+        let vfs = registry_vfs();
         // Handler-owned Sealed Approval actions must reach the VFS handler, not
         // be denied at the mount signer lane. Broker remains authoritative.
         for path in [
@@ -2504,13 +2537,13 @@ mod tests {
             "/wallets/minnow/sealed-approvals/approval-id/revoke",
             "/wallets/minnow/sealed-approvals/revoke_all",
             "/requests/pending/req_1/confirm",
-            // Cancel reaches the handler as confirm does; a Solana cancel is
-            // a local transition and an EVM one is gated by Broker there.
-            "/wallets/minnow/0/chains/polygon/outbox/pending/0001/cancel",
+            // A cancel the chain's handler calls local signs nothing and
+            // reaches it, whatever the chain is named.
             "/wallets/minnow/0/chains/solana-devnet/outbox/pending/sol-1/cancel",
+            "/wallets/minnow/0/chains/my-cluster/outbox/pending/sol-2/cancel",
         ] {
             let p = VfsPath::parse(path).unwrap();
-            assert!(!mount_write_path_uses_wallet_signer(&p), "{path}");
+            assert!(!mount_write_path_uses_wallet_signer(&vfs, &p), "{path}");
         }
         // Truly raw signer lanes remain denied at the mount lane.
         for path in [
@@ -2518,9 +2551,13 @@ mod tests {
             "/wallets/minnow/sign/hash",
             "/wallets/minnow/sign/typed_data",
             "/wallets/minnow/0/chains/polygon/outbox/pending/0001/replace",
+            // An EVM cancel signs a same-nonce replacement, as on the IPC
+            // lane, even on a chain an operator named `solana-*`.
+            "/wallets/minnow/0/chains/polygon/outbox/pending/0001/cancel",
+            "/wallets/minnow/0/chains/solana-evm/outbox/pending/0001/cancel",
         ] {
             let p = VfsPath::parse(path).unwrap();
-            assert!(mount_write_path_uses_wallet_signer(&p), "{path}");
+            assert!(mount_write_path_uses_wallet_signer(&vfs, &p), "{path}");
         }
     }
 

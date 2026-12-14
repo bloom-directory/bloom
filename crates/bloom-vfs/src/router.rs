@@ -230,6 +230,21 @@ impl Vfs {
         h.is_read_side_effecting(&rest)
     }
 
+    /// Whether `path` is an outbox `cancel` its handler reports as a local
+    /// move that signs nothing; see [`Handler::is_local_outbox_cancel`].
+    /// `false` for paths outside any registered handler, so the write lanes
+    /// keep guarding them.
+    pub fn is_local_outbox_cancel(&self, path: &VfsPath) -> bool {
+        let Some(head) = path.first() else {
+            return false;
+        };
+        let Some(h) = self.handlers.get(head) else {
+            return false;
+        };
+        let rest = path.shift();
+        h.is_local_outbox_cancel(&rest)
+    }
+
     /// Whether `path` is a small asynchronous command sink. Returns false for
     /// unknown paths and ordinary writable files.
     pub fn is_async_write_command(&self, path: &VfsPath) -> bool {

@@ -1578,7 +1578,7 @@ impl IpcServer {
         context: &IpcOperationContext,
     ) -> Result<Written, WriteError> {
         let path = parse_path(params)?;
-        if write_path_uses_wallet_signer(&path) && !is_fee_repair_write(&path, params) {
+        if write_path_uses_wallet_signer(&self.vfs, &path) && !is_fee_repair_write(&path, params) {
             return Err(HandlerError::PermissionDenied.into());
         }
         let bytes = parse_write_bytes(params)?;
@@ -1598,7 +1598,7 @@ impl IpcServer {
     /// race while preserving the existing VFS protocol.
     async fn do_write_with_lookup(&self, params: &Value) -> Result<Value, HandlerError> {
         let path = parse_path(params)?;
-        if write_path_uses_wallet_signer(&path) && !is_fee_repair_write(&path, params) {
+        if write_path_uses_wallet_signer(&self.vfs, &path) && !is_fee_repair_write(&path, params) {
             return Err(HandlerError::PermissionDenied);
         }
         let bytes = parse_write_bytes(params)?;
@@ -2188,14 +2188,15 @@ fn is_fee_repair_write(path: &VfsPath, params: &Value) -> bool {
             .all(|key| fields.get(*key).is_some_and(Value::is_string))
 }
 
-fn write_path_uses_wallet_signer(path: &VfsPath) -> bool {
+fn write_path_uses_wallet_signer(vfs: &Vfs, path: &VfsPath) -> bool {
     let segs = path.segments();
     match segs {
         // Wallet outbox confirm reaches the VFS handler: the tx engine's
         // central authorization evaluator decides whether policy permits
-        // autonomous execution or needs fresh review. Solana and Bitcoin
-        // cancels are local outbox transitions that sign nothing, so they
-        // also reach their VFS handlers directly.
+        // autonomous execution or needs fresh review. A cancel the chain's
+        // handler reports as a local outbox transition that signs nothing (a
+        // Solana cancel) also reaches it directly; the handler answers from
+        // its chain registry, never from the chain's name.
         //
         // EVM cancel and replace consume a signer and are not fully covered by
         // the outbox-confirm review-hash marker flow, so they stay out of the
@@ -2216,7 +2217,7 @@ fn write_path_uses_wallet_signer(path: &VfsPath) -> bool {
             && outbox == "outbox"
             && pending == "pending"
             && (action == "replace"
-                || (action == "cancel" && !cancel_is_local_outbox_move(chain))) =>
+                || (action == "cancel" && !vfs.is_local_outbox_cancel(path))) =>
         {
             true
         }
@@ -2235,15 +2236,6 @@ fn write_path_uses_wallet_signer(path: &VfsPath) -> bool {
         // Broker rather than consuming Machine-held authority.
         _ => false,
     }
-}
-
-/// Non-EVM outbox cancels (Solana and Bitcoin) move a local pending entry
-/// without signing an on-chain cancellation transaction.
-fn cancel_is_local_outbox_move(chain: &str) -> bool {
-    chain == "solana"
-        || chain.starts_with("solana-")
-        || chain == "bitcoin"
-        || chain.starts_with("bitcoin-")
 }
 
 fn parse_path(params: &Value) -> Result<VfsPath, HandlerError> {
@@ -4183,15 +4175,48 @@ summary = "Demo app used by IPC tests."
         );
     }
 
+    /// A `wallets` mount whose chain registry says which chains are Solana:
+    /// `my-cluster` is a Solana cluster with a custom name, and `solana-evm`
+    /// (like `polygon`) is an EVM chain whose name merely looks like Solana.
+    struct ChainRegistryWallets;
+
+    #[async_trait::async_trait]
+    impl Handler for ChainRegistryWallets {
+        async fn lookup(&self, path: &VfsPath) -> Result<Entry, HandlerError> {
+            Err(HandlerError::NotFound(path.to_string_path()))
+        }
+
+        // Not the guard's permission-denied, so a forwarded write is told
+        // apart from a guarded one.
+        async fn write(&self, path: &VfsPath, _data: &[u8]) -> Result<(), HandlerError> {
+            Err(HandlerError::NotFound(path.to_string_path()))
+        }
+
+        fn is_local_outbox_cancel(&self, path: &VfsPath) -> bool {
+            matches!(
+                path.segments(),
+                [_, _, _, chain, _, _, _, action]
+                    if action == "cancel" && matches!(chain.as_str(), "my-cluster" | "solana-devnet")
+            )
+        }
+    }
+
+    fn registry_vfs() -> Vfs {
+        Vfs::builder()
+            .mount("wallets", Arc::new(ChainRegistryWallets))
+            .build()
+    }
+
     #[test]
     fn plain_ipc_write_rejects_signer_consuming_paths() {
+        let vfs = registry_vfs();
         for path in [
             "/wallets/minnow/sign/message",
             "/wallets/minnow/sign/hash",
             "/wallets/minnow/sign/typed_data",
         ] {
             let p = VfsPath::parse(path).unwrap();
-            assert!(write_path_uses_wallet_signer(&p), "{path}");
+            assert!(write_path_uses_wallet_signer(&vfs, &p), "{path}");
         }
 
         for path in [
@@ -4202,10 +4227,10 @@ summary = "Demo app used by IPC tests."
             "/wallets/minnow/sealed-approvals/approval-1/revoke",
             "/wallets/minnow/0/chains/polygon/outbox/new.tx",
             "/wallets/minnow/0/chains/polygon/outbox/pending/0001/confirm",
-            // Solana and Bitcoin cancels sign nothing and reach their VFS handlers directly.
+            // A cancel the chain's handler calls local signs nothing and
+            // reaches it directly, whatever the chain is named.
             "/wallets/minnow/0/chains/solana-devnet/outbox/pending/sol-1/cancel",
-            "/wallets/minnow/0/chains/bitcoin/outbox/pending/btc-1/cancel",
-            "/wallets/minnow/0/chains/bitcoin-testnet4/outbox/pending/btc-2/cancel",
+            "/wallets/minnow/0/chains/my-cluster/outbox/pending/sol-2/cancel",
             // Paid-request confirm reaches its Broker exact-signing handler.
             "/requests/latest/confirm",
             "/requests/req_123/confirm",
@@ -4214,16 +4239,21 @@ summary = "Demo app used by IPC tests."
             "/requests/pending/req_123/cancel",
         ] {
             let p = VfsPath::parse(path).unwrap();
-            assert!(!write_path_uses_wallet_signer(&p), "{path}");
+            assert!(!write_path_uses_wallet_signer(&vfs, &p), "{path}");
         }
 
         for path in [
             "/wallets/minnow/0/chains/polygon/outbox/pending/0001/cancel",
             "/wallets/minnow/0/chains/polygon/outbox/pending/0001/replace",
-            "/wallets/minnow/0/chains/bitcoin/outbox/pending/btc-1/replace",
+            "/wallets/minnow/0/chains/my-cluster/outbox/pending/sol-2/replace",
+            // An EVM chain an operator named `solana-*` signs its cancel.
+            "/wallets/minnow/0/chains/solana-evm/outbox/pending/0001/cancel",
+            // No handler vouches for these, so they stay guarded.
+            "/wallets/minnow/0/chains/bitcoin/outbox/pending/btc-1/cancel",
+            "/wallets/minnow/0/chains/solana-mainnet/outbox/pending/sol-1/cancel",
         ] {
             let p = VfsPath::parse(path).unwrap();
-            assert!(write_path_uses_wallet_signer(&p), "{path}");
+            assert!(write_path_uses_wallet_signer(&vfs, &p), "{path}");
         }
     }
 
@@ -4231,7 +4261,7 @@ summary = "Demo app used by IPC tests."
     /// `cancel` signs nothing and reaches the handler.
     #[tokio::test]
     async fn raw_ipc_write_guards_evm_cancel_and_replace_but_forwards_solana_cancel() {
-        let server = IpcServer::new(vfs(), "0", vec![]);
+        let server = IpcServer::new(registry_vfs(), "0", vec![]);
         let write = |chain: &str, action: &str| {
             server.dispatch(Request {
                 jsonrpc: "2.0".into(),
@@ -4245,12 +4275,19 @@ summary = "Demo app used by IPC tests."
         };
         assert_eq!(write("base", "replace").await.error.unwrap().code, -32007);
         assert_eq!(write("base", "cancel").await.error.unwrap().code, -32007);
-        let solana_cancel = write("solana-devnet", "cancel").await;
-        assert_ne!(
-            solana_cancel.error.map(|error| error.code),
-            Some(-32007),
-            "Solana cancel must reach the handler"
+        assert_eq!(
+            write("solana-evm", "cancel").await.error.unwrap().code,
+            -32007,
+            "an EVM chain named solana-* must stay guarded"
         );
+        for chain in ["solana-devnet", "my-cluster"] {
+            let solana_cancel = write(chain, "cancel").await;
+            assert_ne!(
+                solana_cancel.error.map(|error| error.code),
+                Some(-32007),
+                "{chain}: a Solana cancel must reach the handler"
+            );
+        }
     }
 
     #[test]
