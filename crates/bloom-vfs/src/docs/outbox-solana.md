@@ -6,6 +6,10 @@ Write one JSON body to `send.tx` to send SOL:
 {"destination":"<address>","lamports":10000000}
 ```
 
+`solana-devnet` moves test SOL with no value; a real payment goes on
+`solana-mainnet`. With no network named, use the chain the account holds SOL
+on, and ask if both hold some.
+
 The write asks the owner and gives their approval link. Then write `y` to
 the `confirm` it names: it sends once they have approved. Writing `cancel`
 there discards the entry. The approval page stays open 90 s, but the message
