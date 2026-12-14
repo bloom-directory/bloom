@@ -2519,6 +2519,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn enter_with_earlier_submit_button_does_not_mark_payment_submitted() {
+        let page = r#"<form onsubmit="event.preventDefault();window.__submitter=event.submitter?.id"><div data-bloom-total-minor="1200" data-bloom-currency="USD">Total USD 12.00</div><input id="coupon" name="coupon"><button id="apply" type="submit">Apply</button><input autocomplete="cc-number"><input autocomplete="cc-exp"><input autocomplete="cc-csc"><button id="pay" type="submit">Pay</button></form>"#;
+        let (service, id, token, server) =
+            watched_checkout(page, "needs_input", false, false).await;
+        let (pay_x, pay_y) = {
+            let mut private = service.private.lock().await;
+            let checkout = private.as_mut().unwrap();
+            let discovery = crate::discovery::Discovery::read(&checkout.tab)
+                .await
+                .unwrap();
+            checkout.discovery = Some(discovery);
+            checkout
+                .tab
+                .cdp
+                .evaluate(
+                    &checkout.view_session,
+                    "document.getElementById('coupon').focus()".into(),
+                )
+                .await
+                .unwrap();
+            let rect = checkout
+                .tab
+                .cdp
+                .evaluate(
+                    &checkout.view_session,
+                    "(()=>{const r=document.getElementById('pay').getBoundingClientRect();return {x:r.left+r.width/2,y:r.top+r.height/2};})()".into(),
+                )
+                .await
+                .unwrap();
+            (rect["x"].as_f64().unwrap(), rect["y"].as_f64().unwrap())
+        };
+        service
+            .private_action(
+                &token,
+                ViewAction::Key {
+                    key: "Enter".into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(service.store.get(&id).unwrap().state, "needs_input");
+        assert!(
+            !service
+                .private
+                .lock()
+                .await
+                .as_ref()
+                .unwrap()
+                .manual_submission
+        );
+        // Pay remains clickable after pressing Enter in the earlier field.
+        service
+            .private_action(&token, ViewAction::Click { x: pay_x, y: pay_y })
+            .await
+            .unwrap();
+        assert_eq!(service.store.get(&id).unwrap().state, "submitted");
+        assert!(
+            service
+                .private
+                .lock()
+                .await
+                .as_ref()
+                .unwrap()
+                .manual_submission
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn enter_in_submit_form_field_records_submission_and_blocks_duplicate() {
         let page = r#"<form onsubmit="event.preventDefault();window.__submitted=(window.__submitted||0)+1"><div data-bloom-total-minor="1200" data-bloom-currency="USD">Total USD 12.00</div><input id="addr" name="address"><input autocomplete="cc-number"><input autocomplete="cc-exp"><input autocomplete="cc-csc"><button id="pay" type="submit">Pay</button></form>"#;
         let (service, id, token, server) =

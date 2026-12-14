@@ -713,7 +713,7 @@ impl Discovery {
 
     /// Whether pressing Enter at the current keyboard focus can submit the
     /// mapped payment control (either directly focused or via HTML implicit
-    /// submission inside its form).
+    /// submission when the mapped payment control is the form's default button).
     pub async fn is_submit_focused(&self, tab: &PrivateTab) -> Result<Option<bool>> {
         if !self.ensure_pay_button_connected(tab).await? {
             return Ok(None);
@@ -722,7 +722,7 @@ impl Discovery {
             tab,
             &self.facts_session,
             self.main_world,
-            "(()=>{const pay=globalThis.__bloomPayButton,n=document.activeElement;if(!n)return false;if(n===pay||pay?.contains(n))return true;const form=pay?.form||pay?.closest?.('form');if(!form||n.form!==form||n.tagName!=='INPUT')return false;if(['button','checkbox','file','hidden','image','radio','range','reset','submit'].includes(n.type))return false;const controls=[...form.elements];if(controls.some(e=>!e.disabled&&(e.type==='submit'||(e.tagName==='INPUT'&&e.type==='image'))))return true;const textInputs=controls.filter(e=>e.tagName==='INPUT'&&!['button','checkbox','file','hidden','image','radio','range','reset','submit'].includes(e.type));return textInputs.length===1;})()".into(),
+            "(()=>{const pay=globalThis.__bloomPayButton,n=document.activeElement;if(!n)return false;if(n===pay||pay?.contains(n))return true;const form=pay?.form||pay?.closest?.('form');if(!form||n.form!==form||n.tagName!=='INPUT')return false;if(['button','checkbox','file','hidden','image','radio','range','reset','submit'].includes(n.type))return false;const isSubmit=e=>e.type==='submit'||(e.tagName==='INPUT'&&e.type==='image');const root=form.getRootNode?.()||document;const submits=[...root.querySelectorAll('button,input')].filter(e=>e.form===form&&isSubmit(e));if(submits.length)return !submits[0].disabled&&submits[0]===pay;const textInputs=[...form.elements].filter(e=>e.tagName==='INPUT'&&!['button','checkbox','file','hidden','image','radio','range','reset','submit'].includes(e.type));return textInputs.length===1;})()".into(),
         )
         .await?;
         Ok(Some(result == true))
