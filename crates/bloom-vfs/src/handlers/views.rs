@@ -105,7 +105,7 @@ pub struct ViewsHandler {
     /// the transfer engines is readable but cannot stage, and the pages only
     /// read. Absent it, Solana rows simply do not appear.
     solana: Option<bloom_solana::SolanaChainRegistry>,
-    bitcoin: Option<bloom_bitcoin::BitcoinChainRegistry>,
+    bitcoin: Option<BTreeMap<String, Arc<bloom_bitcoin_tx::BitcoinTransferEngine>>>,
     /// Recent successful native-balance reads, shared by cloned handlers.
     /// Values are re-priced on each render; only the observed quantity is
     /// retained, and every fallback is disclosed in the page's coverage data.
@@ -139,10 +139,13 @@ impl ViewsHandler {
         self
     }
 
-    /// Attach the read-only Bitcoin Esplora registry so the portfolio page
-    /// includes native BTC balances alongside EVM and Solana.
-    pub fn with_bitcoin_reads(mut self, chains: bloom_bitcoin::BitcoinChainRegistry) -> Self {
-        self.bitcoin = Some(chains);
+    /// Attach the Bitcoin transfer engines so the portfolio page reports the
+    /// same spendable BTC balance as `holdings.json` and `chains/bitcoin/balance`.
+    pub fn with_bitcoin_reads(
+        mut self,
+        engines: BTreeMap<String, Arc<bloom_bitcoin_tx::BitcoinTransferEngine>>,
+    ) -> Self {
+        self.bitcoin = Some(engines);
         self
     }
 
@@ -433,11 +436,11 @@ impl ViewsHandler {
                     account,
                     address,
                 } => {
-                    let Some(registry) = &self.bitcoin else {
+                    let Some(engines) = &self.bitcoin else {
                         continue;
                     };
                     for chain in self.bitcoin_chain_names() {
-                        let Some(client) = registry.get(&chain) else {
+                        let Some(engine) = engines.get(&chain).cloned() else {
                             continue;
                         };
                         reads.push(NetworkRead {
@@ -449,7 +452,7 @@ impl ViewsHandler {
                             label: "Bitcoin".to_owned(),
                             symbol: "BTC".to_owned(),
                             kind: NetworkReadKind::Bitcoin {
-                                client,
+                                engine,
                                 address: address.clone(),
                             },
                         });
@@ -601,13 +604,10 @@ impl ViewsHandler {
     }
 
     fn bitcoin_chain_names(&self) -> Vec<String> {
-        let mut chains = self
-            .bitcoin
+        self.bitcoin
             .as_ref()
-            .map(|registry| registry.names())
-            .unwrap_or_default();
-        chains.sort();
-        chains
+            .map(|engines| engines.keys().cloned().collect())
+            .unwrap_or_default()
     }
 
     /// Value what can be valued. A native asset is priced only on a chain
@@ -1572,7 +1572,7 @@ enum NetworkReadKind {
         address: String,
     },
     Bitcoin {
-        client: Arc<bloom_bitcoin::BitcoinClient>,
+        engine: Arc<bloom_bitcoin_tx::BitcoinTransferEngine>,
         address: String,
     },
 }
@@ -1642,16 +1642,18 @@ impl NetworkRead {
                     value: None,
                 })
             }
-            NetworkReadKind::Bitcoin { client, address } => {
-                let utxos = match client.address_utxos(address).await {
-                    Ok(utxos) => utxos,
+            NetworkReadKind::Bitcoin { engine, address } => {
+                let breakdown = match engine
+                    .balance_breakdown(&self.wallet, &self.chain, address)
+                    .await
+                {
+                    Ok(breakdown) => breakdown,
                     Err(error) => {
                         tracing::debug!(chain = %self.chain, error = %error, "views.bitcoin_balance_unavailable");
                         return None;
                     }
                 };
-                let sats: u64 = utxos.iter().map(|u| u.value).sum();
-                let quantity = bloom_bitcoin_tx::format_btc(sats);
+                let quantity = bloom_bitcoin_tx::format_btc(breakdown.spendable_sats);
                 let amount = quantity.parse::<f64>().unwrap_or(0.0);
                 Some(Holding {
                     label: self.label.clone(),
@@ -4690,5 +4692,176 @@ mod tests {
         );
         assert!(html.contains("Sent · no hash recorded"), "{html}");
         assert!(html.contains("Activity coverage incomplete"), "{html}");
+    }
+
+    #[tokio::test]
+    async fn bitcoin_portfolio_reports_spendable_sats_excluding_unconfirmed_incoming_and_locked_utxos()
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const BTC_ADDRESS: &str = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
+        let confirmed_txid = "11".repeat(32);
+        let locked_txid = "22".repeat(32);
+        let unconfirmed_txid = "33".repeat(32);
+
+        // Mock Esplora returning 3 UTXOs:
+        // - 100_000 sats confirmed & unlocked (spendable)
+        // - 200_000 sats confirmed & locked by a pending outbox transfer (not spendable)
+        // - 500_000 sats unconfirmed incoming (not spendable)
+        let utxos_json = format!(
+            r#"[
+              {{"txid":"{confirmed_txid}","vout":0,"status":{{"confirmed":true,"block_height":800000}},"value":100000}},
+              {{"txid":"{locked_txid}","vout":1,"status":{{"confirmed":true,"block_height":800001}},"value":200000}},
+              {{"txid":"{unconfirmed_txid}","vout":0,"status":{{"confirmed":false}},"value":500000}}
+            ]"#
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let (content_type, body) = if req.contains("GET /block-height/0 ") {
+                    ("text/plain", bloom_proto::BITCOIN_MAINNET_GENESIS_HASH)
+                } else {
+                    ("application/json", utxos_json.as_str())
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len(),
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        });
+
+        let fixture = fixture();
+        let mut projection = fixture
+            .handler
+            .projections
+            .list_wallets()
+            .await
+            .unwrap()
+            .remove(0);
+        projection.accounts = bloom_broker_api::WalletAccountsPublic {
+            wallet_id: bloom_broker_api::Token::new("alice").unwrap(),
+            seed_profile: bloom_broker_api::WalletSeedProfile::Bip39MulticurveV1,
+            accounts: vec![bloom_broker_api::DerivedAccountPublic {
+                key_ref: bloom_broker_api::KeyRef {
+                    backend: bloom_broker_api::Token::new("test").unwrap(),
+                    backend_instance: bloom_broker_api::Token::new("projection").unwrap(),
+                    locator: "alice/bitcoin-0".into(),
+                    key_spec: bloom_broker_api::KeySpec::Secp256k1,
+                    public_key_fingerprint: bloom_broker_api::Digest32::from_bytes([9; 32]),
+                    derivation: None,
+                },
+                wallet_seed_profile: bloom_broker_api::WalletSeedProfile::Bip39MulticurveV1,
+                derivation_profile: bloom_broker_api::DerivationProfile::Bip84BitcoinSecp256k1V1,
+                path: "m/84'/0'/0'/0/0".into(),
+                canonical_public_key: bloom_broker_api::Base64UrlBytes::from_bytes(&[2; 33]),
+                public_key_encoding: bloom_broker_api::PublicKeyEncoding::Secp256k1SpkiDer,
+                public_key_fingerprint: bloom_broker_api::Digest32::from_bytes([9; 32]),
+                supported_crypto_suites: vec![
+                    bloom_broker_api::CryptoSuite::Secp256k1Keccak256Recoverable,
+                ],
+                chain_projections: vec![bloom_broker_api::ChainAccountProjection {
+                    chain_family: bloom_broker_api::Token::new("bitcoin").unwrap(),
+                    caip2: "bip122:000000000019d6689c085ae165831e93".into(),
+                    caip10: format!("bip122:000000000019d6689c085ae165831e93:{BTC_ADDRESS}"),
+                    address: BTC_ADDRESS.to_owned(),
+                    address_encoding: bloom_broker_api::AddressEncoding::Bech32,
+                }],
+                lifecycle: bloom_broker_api::AccountLifecycleState::Active,
+            }],
+        };
+
+        let btc_outbox_dir = tempfile::tempdir().unwrap();
+        let btc_outbox =
+            bloom_bitcoin_tx::BitcoinOutbox::new(btc_outbox_dir.path().join(".bitcoin-outbox"))
+                .unwrap();
+        btc_outbox
+            .save(
+                bloom_bitcoin_tx::BitcoinOutboxState::Pending,
+                &bloom_bitcoin_tx::StagedBitcoinTransfer {
+                    id: "tx-locked".into(),
+                    wallet: "alice".into(),
+                    chain: "bitcoin".into(),
+                    sender_address: BTC_ADDRESS.into(),
+                    sender_compressed_pubkey_hex: "02".repeat(33),
+                    account_key_ref: projection.accounts.accounts[0].key_ref.clone(),
+                    to: BTC_ADDRESS.into(),
+                    amount_sats: 190_000,
+                    change_sats: 0,
+                    change_vout: None,
+                    fee_sats: 10_000,
+                    fee_rate_sat_vb: 10,
+                    estimated_vbytes: 141,
+                    inputs: vec![bloom_bitcoin_tx::BitcoinOutpoint {
+                        txid: locked_txid,
+                        vout: 1,
+                        value_sats: 200_000,
+                    }],
+                    unsigned_tx_hex: String::new(),
+                    prev_txs_hex: Vec::new(),
+                    preimage_sha256s_hex: Vec::new(),
+                    genesis_hash: bloom_proto::BITCOIN_MAINNET_GENESIS_HASH.into(),
+                    ancestor_depth: 0,
+                    parent_txids: Vec::new(),
+                    remaining_utxos: 1,
+                    replaces_unresolved_id: None,
+                    status: bloom_bitcoin_tx::BitcoinTxStatus::Pending,
+                    txid: None,
+                    signed_tx_hex: None,
+                    approval_id: None,
+                    approval_ceremony_url: None,
+                    approval_issued_at_ms: None,
+                    approval_expires_at_ms: None,
+                    approval_attempt: 0,
+                    created_at_ms: 1,
+                    broadcast_at_ms: None,
+                    error: None,
+                },
+                None,
+            )
+            .unwrap();
+
+        let client = Arc::new(
+            bloom_bitcoin::BitcoinClient::new(bloom_proto::BitcoinSpec {
+                name: "bitcoin".into(),
+                endpoints: vec![bloom_proto::EndpointSpec {
+                    url: base_url,
+                    weight: 100,
+                    cu_per_sec: None,
+                    max_rps: None,
+                    http_only: true,
+                }],
+                expected_genesis_hex: Some(bloom_proto::BITCOIN_MAINNET_GENESIS_HASH.into()),
+            })
+            .unwrap(),
+        );
+        let engine = Arc::new(bloom_bitcoin_tx::BitcoinTransferEngine::new(
+            client, btc_outbox, None,
+        ));
+        let mut bitcoin_engines = BTreeMap::new();
+        bitcoin_engines.insert("bitcoin".into(), engine);
+
+        let handler = ViewsHandler::new(
+            crate::test_support::wallet_projection_reader_from(projection),
+            ChainRegistry::default(),
+            bloom_prices::PricesClient::with_base_url("http://127.0.0.1:1"),
+            fixture.handler.outbox,
+        )
+        .with_bitcoin_reads(bitcoin_engines);
+
+        let portfolio = handler.portfolio().await;
+        let btc = portfolio
+            .holdings
+            .iter()
+            .find(|h| h.chain == "bitcoin" && h.symbol == "BTC")
+            .expect("bitcoin holding must be present");
+        assert_eq!(
+            btc.quantity, "0.00100000",
+            "portfolio must report spendable_sats (100_000 sats = 0.001 BTC), not raw UTXO sum (800_000 sats)"
+        );
     }
 }

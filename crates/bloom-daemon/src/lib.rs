@@ -5373,7 +5373,7 @@ impl Daemon {
                     )
                     .with_address_book(address_book_arc.clone())
                     .with_solana_reads(solana_chain_registry.clone())
-                    .with_bitcoin_reads(bitcoin_chain_registry.clone()),
+                    .with_bitcoin_reads(bitcoin_engines.clone()),
                 ) as _,
             )
             .mount("outbox", central_outbox_handler.clone() as _)
