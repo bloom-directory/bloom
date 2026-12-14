@@ -999,6 +999,29 @@ fn cap_message(mut message: String) -> String {
 /// Placeholder for a link a guest put in its error text.
 const LINK_WITHHELD: &str = "[link withheld]";
 
+/// What stands where a guest message too long to show whole was cut. Both
+/// ends are kept: Machine reads an id such as `action_id` from the end of a
+/// refusal to add the owner's approval link and wait for it.
+const CUT: &str = " [...] ";
+
+/// `message` cut to `limit` bytes if it is longer, keeping its start and its
+/// end, on char boundaries, around `CUT`.
+fn keep_ends(message: String, limit: usize) -> String {
+    if message.len() <= limit {
+        return message;
+    }
+    let half = (limit - CUT.len()) / 2;
+    let mut head = half;
+    while !message.is_char_boundary(head) {
+        head -= 1;
+    }
+    let mut tail = message.len() - half;
+    while !message.is_char_boundary(tail) {
+        tail += 1;
+    }
+    format!("{}{CUT}{}", &message[..head], &message[tail..])
+}
+
 /// Make a guest's error text safe to show. The text is agent-facing prose
 /// the Petal chose, printed raw by the CLI and copied into IPC and MCP
 /// answers, and Machine may add a ceremony link after it. So the text is
@@ -1012,7 +1035,9 @@ const LINK_WITHHELD: &str = "[link withheld]";
 /// `evil.example/c` cannot be told from prose, so it stays.
 fn sanitize_guest_message(message: String) -> String {
     let mut ascii = String::new();
-    for c in cap_message(message).chars() {
+    // Escapes and placeholders make the text longer, so it is cut after
+    // cleaning. This bound only limits the work.
+    for c in keep_ends(message, 4 * MAX_WRITE_ERROR_BYTES).chars() {
         match c {
             c if c.is_control() => ascii.push(' '),
             '`' | '\u{2018}' | '\u{2019}' => ascii.push('\''),
@@ -1026,6 +1051,9 @@ fn sanitize_guest_message(message: String) -> String {
     }
     let chars: Vec<char> = ascii.chars().collect();
     let mut out = String::new();
+    // Where each piece of `out` starts: a character, or a placeholder that a
+    // cut must not split.
+    let mut starts = Vec::new();
     let mut i = 0;
     while i < chars.len() {
         let mut one = [0; 4];
@@ -1034,15 +1062,44 @@ fn sanitize_guest_message(message: String) -> String {
         } else {
             (&*chars[i].encode_utf8(&mut one), i + 1)
         };
-        // Escapes and placeholders make the text longer: stop at the cap
-        // rather than cut a placeholder in half.
-        if out.len() + piece.len() > MAX_WRITE_ERROR_BYTES {
-            break;
-        }
+        starts.push(out.len());
         out.push_str(piece);
         i = next;
     }
-    out
+    if out.len() <= MAX_WRITE_ERROR_BYTES {
+        return out;
+    }
+    // Too long: keep the start and the end around `CUT`. The end starts at a
+    // space or punctuation, not a letter, digit or slash, so the text after
+    // `CUT` cannot begin a link the whole text did not have, and not inside a
+    // `\u{…}` escape. Without such a piece in reach, keep only the start, as
+    // long as fits.
+    let budget = MAX_WRITE_ERROR_BYTES - CUT.len();
+    let head = starts
+        .iter()
+        .copied()
+        .take_while(|&s| s <= budget / 2)
+        .last();
+    let tail = starts.iter().copied().find(|&s| {
+        let first = out.as_bytes()[s];
+        out.len() - s <= budget - head.unwrap_or(0)
+            && !first.is_ascii_alphanumeric()
+            && !matches!(first, b'/' | b'\\' | b'}')
+            && !(first == b'{' && out[..s].ends_with('u'))
+    });
+    match (head, tail) {
+        (Some(head), Some(tail)) => format!("{}{CUT}{}", &out[..head], &out[tail..]),
+        _ => {
+            let end = starts
+                .iter()
+                .copied()
+                .take_while(|&s| s <= MAX_WRITE_ERROR_BYTES)
+                .last()
+                .unwrap_or(0);
+            out.truncate(end);
+            out
+        }
+    }
 }
 
 /// Where a link that starts at `start` ends, if one does, in text already
@@ -1468,6 +1525,59 @@ mod tests {
             panic!("expected Denied");
         };
         assert_eq!(reason.len(), "hl Petal: ``".len() + MAX_WRITE_ERROR_BYTES);
+    }
+
+    #[test]
+    fn a_long_refusal_keeps_the_action_id_at_its_end() {
+        // Machine reads the action id from the end of a refusal to add the
+        // owner's approval link. Escaped non-ASCII text grows past the cap,
+        // and the cut keeps both ends, so the id survives.
+        let sent = format!(
+            "{} approval required for exchange: {{\"action_id\":\"a1\",\"expires_ms\":9}}",
+            "\u{E9}".repeat(800)
+        );
+        let shown = sanitize_guest_message(sent);
+        assert!(shown.len() <= MAX_WRITE_ERROR_BYTES, "{}", shown.len());
+        assert!(shown.starts_with(r"\u{e9}"), "{shown}");
+        assert!(shown.contains(CUT), "{shown}");
+        assert!(
+            shown.ends_with(r#"{"action_id":"a1","expires_ms":9}"#),
+            "{shown}"
+        );
+        // So does raw text longer than the cap.
+        let sent = format!(
+            "{} {{\"action_id\":\"a2\"}}",
+            "x".repeat(5 * MAX_WRITE_ERROR_BYTES)
+        );
+        let shown = sanitize_guest_message(sent);
+        assert!(shown.len() <= MAX_WRITE_ERROR_BYTES, "{}", shown.len());
+        assert!(shown.ends_with(r#"{"action_id":"a2"}"#), "{shown}");
+        // Wherever the cut falls, the text after it begins no link and no
+        // half escape. `xhttps:evil.example/c` is no link, but cut before its
+        // `h` it would read as one; each length here moves the cut a byte.
+        let mut cuts = 0;
+        for after in 2010..2050 {
+            let sent = format!(
+                "{}xhttps:evil.example/c{}",
+                "\u{E9}".repeat(1000),
+                "b".repeat(after)
+            );
+            let shown = sanitize_guest_message(sent);
+            assert!(shown.len() <= MAX_WRITE_ERROR_BYTES, "{}", shown.len());
+            // Past the `.`, no space or punctuation is in reach: only the
+            // start is kept.
+            if let Some((_, end)) = shown.split_once(CUT) {
+                assert!(
+                    !end.starts_with(|c: char| c.is_ascii_alphanumeric() || "/\\{}".contains(c)),
+                    "{end}"
+                );
+                cuts += 1;
+            }
+            assert!(!shown.contains(LINK_WITHHELD), "{shown}");
+            // Cleaning it again finds nothing new to withhold.
+            assert_eq!(sanitize_guest_message(shown.clone()), shown);
+        }
+        assert!(cuts > 20, "{cuts}");
     }
 
     use std::sync::Arc;
