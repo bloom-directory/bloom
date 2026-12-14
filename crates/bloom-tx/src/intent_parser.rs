@@ -338,7 +338,23 @@ pub fn parse(input: &str) -> Result<RawIntent, ParseError> {
             .filter(|(_, l)| !l.is_empty())
             .collect();
         if non_empty.len() > 1 && non_empty.iter().any(|(_, l)| opens(l)) {
-            non_empty
+            let start = if non_empty[0].1.starts_with("send ") {
+                // If line 1 is an incomplete `send` that line 2 continues,
+                // don't blame line 2 for not opening a new body.
+                if non_empty[0].1.split_whitespace().count() < 4 {
+                    let combined = format!("{} {}", non_empty[0].1, non_empty[1].1);
+                    if ShellIntent::parse(&combined).is_ok() {
+                        2
+                    } else {
+                        return None;
+                    }
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+            non_empty[start..]
                 .iter()
                 .find(|(_, l)| !opens(l))
                 .map(|(line, _)| *line)
@@ -1085,6 +1101,21 @@ usd_value_hint = "42.5""#,
         let err = parse(&format!("\n{json}\n\n# trailing note")).unwrap_err();
         assert!(
             err.to_string().contains("line 4 is not a transaction body"),
+            "{err}"
+        );
+
+        let wrapped_trailing =
+            "send 1 USDC\nto 0x1111111111111111111111111111111111111111\n# trailing comment";
+        let err = parse(wrapped_trailing).unwrap_err();
+        assert!(
+            err.to_string().contains("line 3 is not a transaction body"),
+            "{err}"
+        );
+
+        let wrapped_shell_err = "send 1 USDC\nfrom 0x1111111111111111111111111111111111111111";
+        let err = parse(wrapped_shell_err).unwrap_err();
+        assert!(
+            !err.to_string().contains("line 2 is not a transaction body"),
             "{err}"
         );
     }

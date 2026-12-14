@@ -3754,8 +3754,7 @@ impl ipc::BatchConfirmationService for CanonicalBatchConfirmation {
                     );
                 }
                 let map_refusal = |error: bloom_vfs::HandlerError| match error {
-                    bloom_vfs::HandlerError::Refused(message)
-                    | bloom_vfs::HandlerError::Denied(message) => {
+                    bloom_vfs::HandlerError::Refused(message) => {
                         bloom_tx::tx_engine::BatchConfirmError::Refused(message)
                     }
                     other => bloom_tx::tx_engine::BatchConfirmError::Failed(other.to_string()),
