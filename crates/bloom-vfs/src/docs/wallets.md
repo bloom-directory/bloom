@@ -48,6 +48,11 @@ endpoint), not that it will land. Solana submission requires a valid pinned
 genesis; the default `solana-mainnet` and `solana-devnet` configurations
 include it, so a transfer can be rehearsed on devnet with free SOL.
 
+Devnet SOL is test SOL with no value: `solana-devnet` is for rehearsal, and a
+real payment goes on `solana-mainnet`. When a transfer names no network, use
+the Solana chain the account holds SOL on, and ask if both hold some. Never
+report a devnet transfer as a payment.
+
 ## Creating a wallet
 
 Writing a petname to `wallets/new` requests asynchronous passkey registration;

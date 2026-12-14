@@ -3092,6 +3092,63 @@ fn wallet_confirm_reports_a_restaged_expired_entry() {
     stop_ipc_server(server, server_thread);
 }
 
+/// Confirming the replacement opens its ceremony, so the CLI must print that
+/// link: a confirm of the replacement would otherwise wait on an approval the
+/// owner was never shown.
+#[test]
+fn wallet_confirm_gives_the_replacements_approval_link() {
+    let home = fresh_home();
+    let expires = (std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis()
+        + 90_000) as u64;
+    let mut files = std::collections::HashMap::new();
+    files.insert(
+        "/alice/2/chains/solana-devnet/outbox/failed/sol-0001/restage_advice.json".to_string(),
+        b"{\"schema\":\"bloom.solana-restage-advice/1\",\"reason\":\"blockhash_expired\",\"replacement_id\":\"sol-0002\"}".to_vec(),
+    );
+    files.insert(
+        "/alice/2/chains/solana-devnet/outbox/pending/sol-0002/approval_challenge.json"
+            .to_string(),
+        format!(
+            "{{\"schema\":\"bloom.solana-approval-challenge/1\",\"state\":\"awaiting_ceremony\",\"ceremony_url\":\"http://localhost:18734/c/replacement\",\"expiry_ms\":{expires}}}"
+        )
+        .into_bytes(),
+    );
+    let handler = Arc::new(ServingHandler {
+        files,
+        write_error: HandlerError::ApprovalPending(
+            "wallets/alice/2/chains/solana-devnet/outbox/pending/sol-0002/approval_challenge.json"
+                .into(),
+        ),
+    });
+    let vfs = bloom_vfs::Vfs::builder().mount("wallets", handler).build();
+    let (server, server_thread) = spawn_ipc_server(home.path(), vfs);
+
+    bloom_cmd(home.path())
+        .args([
+            "wallet",
+            "confirm",
+            "alice",
+            "solana-devnet",
+            "sol-0001",
+            "--account",
+            "2",
+        ])
+        .assert()
+        .code(3)
+        .stdout(predicate::str::contains("Restaged as sol-0002"))
+        .stdout(predicate::str::contains(
+            "Approval required: http://localhost:18734/c/replacement",
+        ))
+        .stdout(predicate::str::contains(
+            "Next: bloom wallet confirm alice solana-devnet sol-0002 --account 2 (waits",
+        ));
+
+    stop_ipc_server(server, server_thread);
+}
+
 /// If confirming the replacement failed for an unrelated reason (e.g. Broker or
 /// RPC backend error), the error must propagate instead of being masked as
 /// approval-pending restage guidance.
