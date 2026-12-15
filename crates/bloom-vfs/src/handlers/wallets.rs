@@ -5891,9 +5891,10 @@ impl WalletsHandler {
     /// Watch one Solana approval and confirm its entry the moment the Broker
     /// reports it active.
     ///
-    /// Two clocks run here. The ceremony stays open for the approval TTL
-    /// (`SIGN_TTL_MS`, 90 s), but the message it approves is valid for about
-    /// 150 blocks: roughly a minute on mainnet-beta, about 40 s on devnet. The
+    /// Two clocks run here, and they end together. The message the owner
+    /// approves is valid for about 150 blocks: roughly a minute on
+    /// mainnet-beta, about 40 s on devnet. The ceremony closes when that
+    /// blockhash is estimated to expire, and never after 90 s. The
     /// signing and broadcast that follow the owner's approval therefore
     /// cannot wait for an agent to notice the approval and write `confirm`
     /// again: by then the blockhash has often expired, and the owner is asked
