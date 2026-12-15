@@ -3146,6 +3146,75 @@ fn wallet_confirm_gives_the_replacements_approval_link() {
     stop_ipc_server(server, server_thread);
 }
 
+/// A repeat confirm of the retired entry, once its replacement went out,
+/// answers with that send and its receipt, not "approval pending".
+#[test]
+fn wallet_confirm_of_a_retired_entry_reports_its_sent_replacement() {
+    let home = fresh_home();
+    let mut files = std::collections::HashMap::new();
+    files.insert(
+        "/alice/0/chains/solana-devnet/outbox/failed/sol-0001/restage_advice.json".to_string(),
+        b"{\"schema\":\"bloom.solana-restage-advice/1\",\"reason\":\"blockhash_expired\",\"replacement_id\":\"sol-0002\"}".to_vec(),
+    );
+    files.insert(
+        "/alice/0/chains/solana-devnet/outbox/sent/sol-0002/broadcast_attempted.json".to_string(),
+        b"{\"signature\":\"5SigSigSig\"}".to_vec(),
+    );
+    files.insert(
+        "/alice/0/chains/solana-devnet/outbox/sent/sol-0002/receipt.json".to_string(),
+        b"{\"outcome\":\"success\",\"signature\":\"5SigSigSig\",\"confirmation_status\":\"finalized\"}\n".to_vec(),
+    );
+    let handler = Arc::new(ServingHandler {
+        files,
+        write_error: HandlerError::NotFound("pending/sol-0001".into()),
+    });
+    let vfs = bloom_vfs::Vfs::builder().mount("wallets", handler).build();
+    let (server, server_thread) = spawn_ipc_server(home.path(), vfs);
+
+    bloom_cmd(home.path())
+        .args(["wallet", "confirm", "alice", "solana-devnet", "sol-0001"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Restaged as sol-0002"))
+        .stdout(predicate::str::contains("Already broadcast: 5SigSigSig"))
+        .stdout(predicate::str::contains("outbox/sent/sol-0002"))
+        .stdout(predicate::str::contains("Next:").not());
+
+    stop_ipc_server(server, server_thread);
+}
+
+/// One whose replacement failed is a failure to report, not a wait.
+#[test]
+fn wallet_confirm_of_a_retired_entry_reports_its_failed_replacement() {
+    let home = fresh_home();
+    let mut files = std::collections::HashMap::new();
+    files.insert(
+        "/alice/0/chains/solana-devnet/outbox/failed/sol-0001/restage_advice.json".to_string(),
+        b"{\"schema\":\"bloom.solana-restage-advice/1\",\"reason\":\"blockhash_expired\",\"replacement_id\":\"sol-0002\"}".to_vec(),
+    );
+    files.insert(
+        "/alice/0/chains/solana-devnet/outbox/failed/sol-0002/intent.json".to_string(),
+        b"{\"status\":\"expired\"}".to_vec(),
+    );
+    let handler = Arc::new(ServingHandler {
+        files,
+        write_error: HandlerError::NotFound("pending/sol-0001".into()),
+    });
+    let vfs = bloom_vfs::Vfs::builder().mount("wallets", handler).build();
+    let (server, server_thread) = spawn_ipc_server(home.path(), vfs);
+
+    bloom_cmd(home.path())
+        .args(["wallet", "confirm", "alice", "solana-devnet", "sol-0001"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(
+            "sol-0002, which replaced sol-0001, did not go out",
+        ))
+        .stderr(predicate::str::contains("outbox/failed/sol-0002/"));
+
+    stop_ipc_server(server, server_thread);
+}
+
 /// If confirming the replacement failed for an unrelated reason (e.g. Broker or
 /// RPC backend error), the error must propagate instead of being masked as
 /// approval-pending restage guidance.

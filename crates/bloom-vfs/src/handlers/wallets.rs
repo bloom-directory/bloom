@@ -3692,6 +3692,27 @@ fn refused_for_approval_state(error: &bloom_solana_tx::engine::EngineError) -> b
     )
 }
 
+/// A failure confirming the entry an inline restage staged in place of
+/// `retired`, saying which entry the caller must confirm from now on. An
+/// approval still pending already names the replacement's challenge.
+fn naming_the_replacement(error: HandlerError, retired: &str, replacement: &str) -> HandlerError {
+    let context = |message: String| {
+        format!(
+            "{retired} expired before the owner was asked and was staged again as {replacement}; \
+             confirming {replacement} failed: {message}; write confirm to pending/{replacement}/, \
+             not to {retired}"
+        )
+    };
+    match error {
+        HandlerError::Backend(message) => HandlerError::Backend(context(message)),
+        HandlerError::Invalid(message) => HandlerError::Invalid(context(message)),
+        HandlerError::Refused(message) => HandlerError::Refused(context(message)),
+        HandlerError::Denied(message) => HandlerError::Denied(context(message)),
+        HandlerError::NotFound(message) => HandlerError::NotFound(context(message)),
+        other => other,
+    }
+}
+
 /// Whether a confirm failed for a reason no retry can fix; see
 /// [`solana_confirm_err`]. Only a backend or I/O failure (Broker or the RPC
 /// briefly unavailable) may pass, and an approval still pending is a wait.
@@ -5222,6 +5243,11 @@ impl WalletsHandler {
                     .read_restageable(wallet, chain, id)
                     .map_err(solana_outbox_err)?;
                 require_pinned(&expired.staged, id)?;
+                // Staging checks the destination against the policy; the
+                // policy may have changed since, so a restage checks again
+                // rather than stage what Broker would refuse.
+                self.solana_destination_preflight(wallet, &expired.staged.destination, true)
+                    .await?;
                 let child = self
                     .resolve_solana_child(
                         wallet,
@@ -5659,8 +5685,12 @@ impl WalletsHandler {
                             .unwrap_or_default(),
                         address: Some(&replacement.fee_payer),
                     };
+                    let replacement_id = replacement.id.clone();
                     let replacement =
                         self.solana_pending_entry(engine, wallet, chain, &replacement.id, &pinned)?;
+                    // This entry is retired; a failure confirming its
+                    // replacement must name the entry to confirm next, or
+                    // the caller sees only that this one is gone.
                     return Box::pin(self.confirm_solana_entry(
                         wallet,
                         chain,
@@ -5669,7 +5699,8 @@ impl WalletsHandler {
                         replacement,
                         false,
                     ))
-                    .await;
+                    .await
+                    .map_err(|error| naming_the_replacement(error, id, &replacement_id));
                 }
                 // Another confirm (Bloom's own, on the owner's approval) sent
                 // or moved the entry while this one waited for its lock.
@@ -10054,6 +10085,9 @@ value = "0""#,
         /// Broker answers a sign with a signature by another key, which
         /// Bloom's own check of the answer rejects.
         bad_signature: std::sync::atomic::AtomicBool,
+        /// Preparing a ceremony fails, as it does while Broker is briefly
+        /// unavailable.
+        prepare_fails: std::sync::atomic::AtomicBool,
     }
 
     impl SolanaApprovingBroker {
@@ -10070,6 +10104,7 @@ value = "0""#,
                 declined: std::sync::atomic::AtomicBool::new(false),
                 status_failures: std::sync::atomic::AtomicUsize::new(0),
                 bad_signature: std::sync::atomic::AtomicBool::new(false),
+                prepare_fails: std::sync::atomic::AtomicBool::new(false),
             }
         }
         fn pubkey(&self) -> [u8; 32] {
@@ -10113,6 +10148,14 @@ value = "0""#,
                                 bloom_broker_api::CryptoSuite::Ed25519Message,
                             ],
                         }))
+                    }
+                    Req::SealedApprovalPrepare(_)
+                        if self.prepare_fails.load(std::sync::atomic::Ordering::SeqCst) =>
+                    {
+                        Err(bloom_broker_api::ProtocolError::new(
+                            bloom_broker_api::ProtocolErrorCode::ServiceUnavailable,
+                            "try again shortly",
+                        ))
                     }
                     Req::SealedApprovalPrepare(bloom_broker_api::ApprovalPrepareRequest {
                         terms,
@@ -10672,6 +10715,112 @@ value = "0""#,
             broker.signs.load(std::sync::atomic::Ordering::SeqCst),
             0,
             "a ceremony was prepared; nothing was signed"
+        );
+    }
+
+    /// The inline restage retired the entry the caller confirmed. If asking
+    /// the owner for its replacement then fails, the error names the
+    /// replacement, so the caller confirms that instead of staging the
+    /// transfer a third time.
+    #[tokio::test]
+    async fn a_failed_confirm_of_an_inline_replacement_names_it() {
+        let height = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1));
+        let node = spawn_solana_node_with_height(height.clone()).await;
+        let broker = std::sync::Arc::new(SolanaApprovingBroker::new());
+        let (projection, _, _) =
+            bip39_projection_with_solana_account0(Address::repeat_byte(0x11), &broker.pubkey());
+        let (handler, outbox, _tmp) =
+            solana_handler_with_projection(projection, node, broker.clone());
+        let outbox_path = "/alice/0/chains/solana-devnet/outbox";
+        handler
+            .write(
+                &VfsPath::parse(&format!("{outbox_path}/new.tx")).unwrap(),
+                serde_json::to_vec(&serde_json::json!({
+                    "destination": bs58::encode([0xbbu8; 32]).into_string(),
+                    "lamports": 1_000_000
+                }))
+                .unwrap()
+                .as_slice(),
+            )
+            .await
+            .unwrap();
+        let pending = bloom_solana_tx::outbox::SolanaOutboxState::Pending;
+        let expired_id = outbox
+            .list("alice", "solana-devnet", pending)
+            .unwrap()
+            .remove(0);
+        height.store(200, std::sync::atomic::Ordering::SeqCst);
+        broker
+            .prepare_fails
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let error = handler
+            .write(
+                &VfsPath::parse(&format!("{outbox_path}/pending/{expired_id}/confirm")).unwrap(),
+                b"y",
+            )
+            .await
+            .unwrap_err();
+        let replacement_id = outbox
+            .list("alice", "solana-devnet", pending)
+            .unwrap()
+            .remove(0);
+        assert_ne!(replacement_id, expired_id);
+        let message = error.to_string();
+        assert!(
+            message.contains(&format!("staged again as {replacement_id}"))
+                && message.contains(&format!("write confirm to pending/{replacement_id}/")),
+            "{message}"
+        );
+    }
+
+    /// A restage checks the destination against the policy as staging does:
+    /// the policy may have dropped it since, and Broker would refuse it.
+    #[tokio::test]
+    async fn a_restage_rechecks_the_destination() {
+        let height = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1));
+        let node = spawn_solana_node_with_height(height.clone()).await;
+        let broker = std::sync::Arc::new(SolanaApprovingBroker::new());
+        let (fixed, _, _) =
+            bip39_projection_with_solana_account0(Address::repeat_byte(0x11), &broker.pubkey());
+        let value = fixed.get_wallet(&token("alice")).await.unwrap();
+        let swappable = Arc::new(SwappableProjection(parking_lot::RwLock::new(value.clone())));
+        let (handler, outbox, _tmp) =
+            solana_handler_with_projection(swappable.clone(), node, broker.clone());
+        let outbox_path = "/alice/0/chains/solana-devnet/outbox";
+        handler
+            .write(
+                &VfsPath::parse(&format!("{outbox_path}/new.tx")).unwrap(),
+                serde_json::to_vec(&serde_json::json!({
+                    "destination": bs58::encode([0xbbu8; 32]).into_string(),
+                    "lamports": 1_000_000
+                }))
+                .unwrap()
+                .as_slice(),
+            )
+            .await
+            .unwrap();
+        let pending = bloom_solana_tx::outbox::SolanaOutboxState::Pending;
+        let id = outbox
+            .list("alice", "solana-devnet", pending)
+            .unwrap()
+            .remove(0);
+        height.store(200, std::sync::atomic::Ordering::SeqCst);
+        *swappable.0.write() = with_solana_destinations(value, &[[0xccu8; 32]]);
+        let error = handler
+            .write(
+                &VfsPath::parse(&format!("{outbox_path}/pending/{id}/restage")).unwrap(),
+                b"y",
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, HandlerError::Invalid(message) if message.contains("not allowed by the wallet policy")),
+            "{error:?}"
+        );
+        assert_eq!(
+            outbox.list("alice", "solana-devnet", pending).unwrap(),
+            vec![id],
+            "nothing is staged in its place"
         );
     }
 
