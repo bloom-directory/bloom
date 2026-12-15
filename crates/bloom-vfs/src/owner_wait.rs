@@ -1078,8 +1078,10 @@ async fn await_batch(
             || cancelled()
             || tokio::time::Instant::now() >= deadline
         {
+            let confirm = path.to_string_path();
+            let confirm = confirm.trim_start_matches('/');
             return Err(WriteError::Approval(format!(
-                "permission denied: owner approval required: {url} . Write y to confirm-batch: it waits for their approval, then sends."
+                "permission denied: owner approval required: {url} . Write y to {confirm}: it waits for their approval, then sends."
             )));
         }
         // Each attempt is an audited request, so poll less often than a
@@ -1204,6 +1206,15 @@ async fn await_approval(
                     Err(other) => Err(other.into()),
                 };
             }
+            // A decline on EVM: the write reports it and discards a staged
+            // entry, so the caller is never invited to ask again for a dead
+            // one. Solana does not discard on confirm, so fall through to the
+            // state arm below.
+            "cancelled"
+                if challenge["schema"].as_str() != Some("bloom.solana-approval-challenge/1") =>
+            {
+                return Ok(vfs.write(path, bytes).await?);
+            }
             "awaiting_ceremony" | "unknown" => retried_active = false,
             state => {
                 let next = challenge["next"].as_str().unwrap_or_default();
@@ -1289,6 +1300,119 @@ pub async fn await_receipt(
     Err(absent)
 }
 
+/// The action each policy write last answered "approval required" for, so a
+/// repeat after the owner declined it reports the decline instead of minting
+/// a second ceremony. Bounded to 32 entries with FIFO eviction (same bound as
+/// `PETAL_ASKED`) to keep daemon memory bounded.
+type PolicyAskKey = (String, [u8; 32]);
+static POLICY_ASKED: std::sync::Mutex<Vec<(PolicyAskKey, String)>> =
+    std::sync::Mutex::new(Vec::new());
+
+fn policy_ask_key(path: &VfsPath, bytes: &[u8]) -> PolicyAskKey {
+    use sha2::Digest as _;
+    (path.to_string_path(), sha2::Sha256::digest(bytes).into())
+}
+
+fn last_policy_ask(path: &VfsPath, bytes: &[u8]) -> Option<String> {
+    let key = policy_ask_key(path, bytes);
+    let asked = POLICY_ASKED.lock().unwrap_or_else(|e| e.into_inner());
+    asked
+        .iter()
+        .find(|(k, _)| *k == key)
+        .map(|(_, a)| a.clone())
+}
+
+fn record_policy_ask(path: &VfsPath, bytes: &[u8], action: &str) {
+    let key = policy_ask_key(path, bytes);
+    let mut asked = POLICY_ASKED.lock().unwrap_or_else(|e| e.into_inner());
+    asked.retain(|(k, _)| *k != key);
+    if asked.len() >= 32 {
+        asked.remove(0);
+    }
+    asked.push((key, action.to_owned()));
+}
+
+fn forget_policy_ask(path: &VfsPath, bytes: &[u8]) {
+    let key = policy_ask_key(path, bytes);
+    let mut asked = POLICY_ASKED.lock().unwrap_or_else(|e| e.into_inner());
+    asked.retain(|(k, _)| *k != key);
+}
+
+fn is_retryable_policy_status(doc: &Value) -> bool {
+    doc["ceremony_state"]
+        .as_str()
+        .is_some_and(|s| s.eq_ignore_ascii_case("expired") || s.eq_ignore_ascii_case("failed"))
+        || doc["status"]
+            .as_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("expired"))
+}
+
+fn policy_declined_error(
+    path: &VfsPath,
+    bytes: &[u8],
+    wallet: &str,
+    id: &str,
+    doc: &Value,
+) -> WriteError {
+    forget_policy_ask(path, bytes);
+    let status_file = format!("wallets/{wallet}/policy-updates/failed/{id}/status.json");
+    let state = doc["ceremony_state"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .or_else(|| doc["status"].as_str().map(str::to_ascii_lowercase))
+        .unwrap_or_else(|| "in an unknown state".to_owned());
+    let message = match state.as_str() {
+        "cancelled" => format!(
+            "policy not changed: the update is cancelled (declined); see {status_file}. Only write the policy again if the owner asks to retry."
+        ),
+        "expired" => format!(
+            "policy not changed: the approval expired; see {status_file}. Write the policy again to request a new approval."
+        ),
+        "failed" => format!(
+            "policy not changed: the update failed; see {status_file}. Write the policy again to retry."
+        ),
+        _ => format!(
+            "policy not changed: the update is {state}; see {status_file}. Write the policy again to retry."
+        ),
+    };
+    WriteError::Handler(HandlerError::Refused(message))
+}
+
+async fn check_policy_declined(
+    vfs: &Vfs,
+    wallet: &str,
+    path: &VfsPath,
+    bytes: &[u8],
+    id: &str,
+    latest: Option<&Value>,
+    allow_expired: bool,
+) -> Option<WriteError> {
+    const ACTIVE: &[&str] = &[
+        "awaiting_custody",
+        "prepare_pending",
+        "ready_to_commit",
+        "confirmed",
+    ];
+    let failed = if let Some(now) = latest.filter(|u| u["action_id"].as_str() == Some(id)) {
+        if matches!(now["status"].as_str(), Some(s) if ACTIVE.contains(&s)) {
+            return None;
+        }
+        now.clone()
+    } else {
+        let failed_path = VfsPath::parse(&format!(
+            "/wallets/{wallet}/policy-updates/failed/{id}/status.json"
+        ))
+        .ok()?;
+        serde_json::from_slice::<Value>(&vfs.read(&failed_path).await.ok()?).ok()?
+    };
+    if allow_expired && is_retryable_policy_status(&failed) {
+        forget_policy_ask(path, bytes);
+        return None;
+    }
+    Some(policy_declined_error(path, bytes, wallet, id, &failed))
+}
+
 /// A policy change needs the owner's approval, and the write alone reports
 /// that as a bare "permission denied". The first write answers with the
 /// ceremony link; a repeat of it waits for the owner, as a repeated confirm
@@ -1305,15 +1429,45 @@ async fn write_policy(
     let status_file = format!("wallets/{wallet}/policy-updates/latest/status.json");
     let status_path = VfsPath::parse(&format!("/{status_file}"))
         .map_err(|e| HandlerError::invalid(e.to_string()))?;
+    let read_status = |file: String| async move {
+        let p = VfsPath::parse(&format!("/{file}")).ok()?;
+        serde_json::from_slice::<Value>(&vfs.read(&p).await.ok()?).ok()
+    };
     let update =
         || async { serde_json::from_slice::<Value>(&vfs.read(&status_path).await.ok()?).ok() };
-    let waiting_before = update()
-        .await
+    let confirmed_file =
+        |id: &str| format!("wallets/{wallet}/policy-updates/confirmed/{id}/status.json");
+    let before = update().await;
+    if let Some(prev_id) = last_policy_ask(path, bytes) {
+        if let Some(err) =
+            check_policy_declined(vfs, wallet, path, bytes, &prev_id, before.as_ref(), true).await
+        {
+            return Err(err);
+        }
+        if before.as_ref().is_some_and(|now| {
+            now["action_id"].as_str() == Some(prev_id.as_str())
+                && matches!(
+                    now["status"].as_str(),
+                    Some("ready_to_commit" | "confirmed")
+                )
+        }) {
+            forget_policy_ask(path, bytes);
+        }
+    }
+    let waiting_before = before
         .filter(|update| update["status"] == WAITING)
-        .map(|update| update["action_id"].clone());
+        .and_then(|update| update["action_id"].as_str().map(str::to_owned));
     let denied = match vfs.write(path, bytes).await {
         Err(denied @ (HandlerError::PermissionDenied | HandlerError::ApprovalPending(_))) => denied,
-        written => return Ok(written?),
+        Ok(()) => {
+            forget_policy_ask(path, bytes);
+            return Ok(());
+        }
+        Err(err @ HandlerError::Refused(_)) => {
+            forget_policy_ask(path, bytes);
+            return Err(err.into());
+        }
+        Err(err) => return Err(err.into()),
     };
     let asked = update().await;
     // The owner approved between the write and this read.
@@ -1321,19 +1475,53 @@ async fn write_policy(
         .as_ref()
         .is_some_and(|update| update["status"] == "ready_to_commit")
     {
+        forget_policy_ask(path, bytes);
         return Ok(vfs.write(path, bytes).await?);
     }
-    let Some(asked) = asked.filter(|update| update["status"] == WAITING) else {
+    let Some(asked) = asked
+        .as_ref()
+        .filter(|update| update["status"] == WAITING)
+        .cloned()
+    else {
+        if let Some(prev_id) = last_policy_ask(path, bytes)
+            && let Some(err) =
+                check_policy_declined(vfs, wallet, path, bytes, &prev_id, asked.as_ref(), false)
+                    .await
+        {
+            return Err(err);
+        }
+        forget_policy_ask(path, bytes);
         return Err(denied.into());
     };
-    if waiting_before.as_ref() == Some(&asked["action_id"]) {
+    if let Some(asked_id) = asked["action_id"].as_str()
+        && waiting_before.as_deref() == Some(asked_id)
+    {
         let deadline = tokio::time::Instant::now() + wait;
         while tokio::time::Instant::now() < deadline && !cancelled() {
             tokio::time::sleep(APPROVAL_POLL).await;
             let Some(now) = update().await else {
+                if let Some(err) =
+                    check_policy_declined(vfs, wallet, path, bytes, asked_id, None, false).await
+                {
+                    return Err(err);
+                }
+                if read_status(confirmed_file(asked_id)).await.is_some() {
+                    forget_policy_ask(path, bytes);
+                    return Ok(());
+                }
                 continue;
             };
             if now["action_id"] != asked["action_id"] {
+                if let Some(err) =
+                    check_policy_declined(vfs, wallet, path, bytes, asked_id, None, false).await
+                {
+                    return Err(err);
+                }
+                if read_status(confirmed_file(asked_id)).await.is_some() {
+                    forget_policy_ask(path, bytes);
+                    return Ok(());
+                }
+                forget_policy_ask(path, bytes);
                 return Err(WriteError::Approval(format!(
                     "permission denied: another policy update replaced this one; read {status_file}"
                 )));
@@ -1341,15 +1529,21 @@ async fn write_policy(
             return match now["status"].as_str() {
                 // prepare_pending: Broker has not opened the ceremony yet.
                 Some(WAITING | "prepare_pending") => continue,
-                Some("confirmed") => Ok(()),
+                Some("confirmed") => {
+                    forget_policy_ask(path, bytes);
+                    Ok(())
+                }
                 // Approved: the same bytes written again install the policy.
-                Some("ready_to_commit") => Ok(vfs.write(path, bytes).await?),
-                status => Err(WriteError::Approval(format!(
-                    "permission denied: policy not changed: the update is {} (declined, expired, or the policy changed meanwhile); see {status_file}",
-                    status.unwrap_or("in an unknown state")
-                ))),
+                Some("ready_to_commit") => {
+                    forget_policy_ask(path, bytes);
+                    Ok(vfs.write(path, bytes).await?)
+                }
+                _ => Err(policy_declined_error(path, bytes, wallet, asked_id, &now)),
             };
         }
+    }
+    if let Some(id) = asked["action_id"].as_str() {
+        record_policy_ask(path, bytes, id);
     }
     let url = asked["ceremony_url"].as_str().unwrap_or_default();
     Err(WriteError::Approval(format!(
@@ -1371,6 +1565,8 @@ mod tests {
     struct PolicyUpdate {
         writes: AtomicUsize,
         approved: std::sync::atomic::AtomicBool,
+        declined: std::sync::atomic::AtomicBool,
+        decline_on_second_write: std::sync::atomic::AtomicBool,
         installed: AtomicUsize,
     }
 
@@ -1383,6 +1579,21 @@ mod tests {
             if self.writes.load(Ordering::SeqCst) == 0 {
                 return Err(HandlerError::not_found(p.to_string_path()));
             }
+            let path = p.to_string_path();
+            if self.declined.load(Ordering::SeqCst) {
+                // In production, a declined policy update moves out of `pending/`
+                // (so `latest/status.json` returns NotFound) into `failed/<id>/status.json`.
+                if path.ends_with("/policy-updates/failed/a1/status.json") {
+                    return Ok(
+                        br#"{"status":"failed","state":"failed","action_id":"a1","ceremony_state":"CANCELLED","ceremony_url":null}"#
+                            .to_vec(),
+                    );
+                }
+                return Err(HandlerError::not_found(path));
+            }
+            if !path.ends_with("/policy-updates/latest/status.json") {
+                return Err(HandlerError::not_found(path));
+            }
             let status = if self.approved.load(Ordering::SeqCst) {
                 "ready_to_commit"
             } else {
@@ -1394,7 +1605,14 @@ mod tests {
             .into_bytes())
         }
         async fn write(&self, _p: &VfsPath, _data: &[u8]) -> Result<(), HandlerError> {
-            self.writes.fetch_add(1, Ordering::SeqCst);
+            let n = self.writes.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 2 && self.decline_on_second_write.load(Ordering::SeqCst) {
+                self.declined.store(true, Ordering::SeqCst);
+                return Err(HandlerError::Refused(
+                    "policy not changed: the update is cancelled (declined, expired, or the policy changed meanwhile); see wallets/dave-decline-race/policy-updates/failed/a1/status.json. Only write the policy again if the owner asks to retry."
+                        .into(),
+                ));
+            }
             if !self.approved.load(Ordering::SeqCst) {
                 return Err(HandlerError::PermissionDenied);
             }
@@ -2833,6 +3051,48 @@ mod tests {
         assert!(!env_disables_browser_open(None, false));
     }
 
+    /// A cancelled Solana challenge is identified by its schema, not by the
+    /// chain name starting with `solana`: a custom chain name carrying
+    /// `bloom.solana-approval-challenge/1` must report the decline without
+    /// rewriting `confirm`.
+    #[tokio::test]
+    async fn cancelled_solana_challenge_checks_schema_not_chain_name() {
+        #[derive(Default)]
+        struct SolanaCancelled {
+            writes: AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl Handler for SolanaCancelled {
+            async fn lookup(&self, p: &VfsPath) -> Result<Entry, HandlerError> {
+                Ok(Entry::file(p.segments().last().unwrap()))
+            }
+            async fn read(&self, p: &VfsPath) -> Result<Vec<u8>, HandlerError> {
+                match p.to_string_path().as_str() {
+                    "/w/0/chains/svm-custom/outbox/pending/tx-1/approval_challenge.json" => Ok(
+                        br#"{"schema":"bloom.solana-approval-challenge/1","state":"cancelled","next":"Restage if you still want to send."}"#
+                            .to_vec(),
+                    ),
+                    other => Err(HandlerError::not_found(other)),
+                }
+            }
+            async fn write(&self, _p: &VfsPath, _data: &[u8]) -> Result<(), HandlerError> {
+                self.writes.fetch_add(1, Ordering::SeqCst);
+                Err(HandlerError::PermissionDenied)
+            }
+        }
+        let wallet = Arc::new(SolanaCancelled::default());
+        let vfs = Vfs::builder().mount("wallets", wallet.clone()).build();
+        let path =
+            VfsPath::parse("/wallets/w/0/chains/svm-custom/outbox/pending/tx-1/confirm").unwrap();
+        let Err(WriteError::Approval(msg)) =
+            write(&vfs, &path, b"y", Duration::from_secs(5), &|| false, true).await
+        else {
+            panic!("cancelled Solana challenge must return WriteError::Approval");
+        };
+        assert!(msg.contains("owner approval cancelled"), "{msg}");
+        assert_eq!(wallet.writes.load(Ordering::SeqCst), 1);
+    }
+
     #[tokio::test]
     async fn petal_draft_submit_includes_receipt_json() {
         struct SubmitPetal;
@@ -2933,6 +3193,419 @@ mod tests {
         assert!(
             msg.contains("broadcast outcome unknown") && msg.contains("5sigUnknown111"),
             "expected outcome unknown with signature, got: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn declined_policy_write_reports_decline_without_reasking() {
+        let wallet = Arc::new(PolicyUpdate::default());
+        let vfs = Vfs::builder().mount("wallets", wallet.clone()).build();
+        let path = VfsPath::parse("/wallets/bob/policy.json").unwrap();
+        let wait = Duration::from_secs(5);
+
+        let Err(WriteError::Approval(first)) =
+            write(&vfs, &path, b"{\"add\":1}", wait, &|| false, true).await
+        else {
+            panic!("first write should ask for approval");
+        };
+        assert!(first.contains("http://localhost/c/policy"), "{first}");
+        assert_eq!(wallet.writes.load(Ordering::SeqCst), 1);
+
+        // Owner declines between write 1 and write 2: `latest/status.json`
+        // disappears and `failed/a1/status.json` holds the declined status.
+        wallet.declined.store(true, Ordering::SeqCst);
+        let Err(WriteError::Handler(HandlerError::Refused(second))) =
+            write(&vfs, &path, b"{\"add\":1}", wait, &|| false, true).await
+        else {
+            panic!("second write should report decline as refusal");
+        };
+        assert!(second.contains("cancelled"), "{second}");
+        assert!(
+            second.contains("wallets/bob/policy-updates/failed/a1/status.json"),
+            "{second}"
+        );
+        assert!(
+            second.contains("Only write the policy again if the owner asks to retry."),
+            "{second}"
+        );
+        assert_eq!(
+            wallet.writes.load(Ordering::SeqCst),
+            1,
+            "must not mint a second ceremony after decline"
+        );
+
+        // Declining mid-wait (during the second write's poll loop) also reports
+        // the decline immediately instead of timing out when `latest/` empties.
+        let mid_wallet = Arc::new(PolicyUpdate::default());
+        let mid_vfs = Vfs::builder().mount("wallets", mid_wallet.clone()).build();
+        let mid_path = VfsPath::parse("/wallets/carol/policy.json").unwrap();
+        assert!(
+            write(&mid_vfs, &mid_path, b"{\"add\":2}", wait, &|| false, true)
+                .await
+                .is_err()
+        );
+        let decliner = mid_wallet.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(APPROVAL_POLL).await;
+            decliner.declined.store(true, Ordering::SeqCst);
+        });
+        let started = tokio::time::Instant::now();
+        let Err(WriteError::Handler(HandlerError::Refused(mid_err))) =
+            write(&mid_vfs, &mid_path, b"{\"add\":2}", wait, &|| false, true).await
+        else {
+            panic!("mid-wait decline should return HandlerError::Refused");
+        };
+        assert!(started.elapsed() < wait, "should not wait until deadline");
+        assert!(mid_err.contains("cancelled"), "{mid_err}");
+        assert!(
+            mid_err.contains("wallets/carol/policy-updates/failed/a1/status.json"),
+            "{mid_err}"
+        );
+        assert!(
+            mid_err.contains("Only write the policy again if the owner asks to retry."),
+            "{mid_err}"
+        );
+
+        // Declining during `vfs.write()` (between the pre-write `before` read
+        // and the post-write `latest/status.json` read) causes `wallets.rs` to
+        // retire the request and return `HandlerError::Refused`; `write_policy`
+        // propagates that refusal and forgets the tracked ask.
+        let race_wallet = Arc::new(PolicyUpdate::default());
+        race_wallet
+            .decline_on_second_write
+            .store(true, Ordering::SeqCst);
+        let race_vfs = Vfs::builder().mount("wallets", race_wallet.clone()).build();
+        let race_path = VfsPath::parse("/wallets/dave-decline-race/policy.json").unwrap();
+        assert!(
+            write(
+                &race_vfs,
+                &race_path,
+                b"{\"add\":\"race-sentinel\"}",
+                wait,
+                &|| false,
+                true,
+            )
+            .await
+            .is_err()
+        );
+        let Err(WriteError::Handler(HandlerError::Refused(race_err))) = write(
+            &race_vfs,
+            &race_path,
+            b"{\"add\":\"race-sentinel\"}",
+            wait,
+            &|| false,
+            true,
+        )
+        .await
+        else {
+            panic!("decline during vfs.write() should propagate HandlerError::Refused");
+        };
+        assert!(race_err.contains("cancelled"), "{race_err}");
+        assert!(
+            race_err.contains("wallets/dave-decline-race/policy-updates/failed/a1/status.json"),
+            "{race_err}"
+        );
+        assert!(
+            race_err.contains("Only write the policy again if the owner asks to retry."),
+            "{race_err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn check_policy_declined_returns_none_when_latest_and_failed_are_absent() {
+        let wallet = Arc::new(PolicyUpdate::default());
+        let vfs = Vfs::builder().mount("wallets", wallet).build();
+        let path = VfsPath::parse("/wallets/erin/policy.json").unwrap();
+
+        let result =
+            check_policy_declined(&vfs, "erin", &path, b"{\"add\":3}", "a1", None, true).await;
+        assert!(
+            result.is_none(),
+            "empty latest/ with no failed/<id>/status.json must be treated as timeout, not decline"
+        );
+    }
+
+    #[tokio::test]
+    async fn temporary_write_error_keeps_policy_ask_so_decline_is_still_reported() {
+        #[derive(Default)]
+        struct TransientErrorPolicy {
+            writes: AtomicUsize,
+            fail_transient: std::sync::atomic::AtomicBool,
+            declined: std::sync::atomic::AtomicBool,
+        }
+
+        #[async_trait::async_trait]
+        impl Handler for TransientErrorPolicy {
+            async fn lookup(&self, p: &VfsPath) -> Result<Entry, HandlerError> {
+                Ok(Entry::file(p.segments().last().unwrap()))
+            }
+            async fn read(&self, p: &VfsPath) -> Result<Vec<u8>, HandlerError> {
+                if self.writes.load(Ordering::SeqCst) == 0 {
+                    return Err(HandlerError::not_found(p.to_string_path()));
+                }
+                let path = p.to_string_path();
+                if self.declined.load(Ordering::SeqCst) {
+                    if path.ends_with("/policy-updates/failed/a1/status.json") {
+                        return Ok(
+                            br#"{"status":"failed","action_id":"a1","ceremony_state":"CANCELLED","ceremony_url":null}"#
+                                .to_vec(),
+                        );
+                    }
+                    return Err(HandlerError::not_found(path));
+                }
+                if path.ends_with("/policy-updates/latest/status.json") {
+                    return Ok(
+                        br#"{"status":"awaiting_custody","action_id":"a1","ceremony_url":"http://localhost/c/p1"}"#
+                            .to_vec(),
+                    );
+                }
+                Err(HandlerError::not_found(path))
+            }
+            async fn write(&self, _p: &VfsPath, _data: &[u8]) -> Result<(), HandlerError> {
+                self.writes.fetch_add(1, Ordering::SeqCst);
+                if self.fail_transient.load(Ordering::SeqCst) {
+                    return Err(HandlerError::backend("POLICY_COORDINATION_BUSY"));
+                }
+                Err(HandlerError::PermissionDenied)
+            }
+        }
+
+        let wallet = Arc::new(TransientErrorPolicy::default());
+        let vfs = Vfs::builder().mount("wallets", wallet.clone()).build();
+        let path = VfsPath::parse("/wallets/frank-transient/policy.json").unwrap();
+        let body = b"{\"add\":\"transient\"}";
+        let wait = Duration::from_secs(5);
+
+        let Err(WriteError::Approval(first)) =
+            write(&vfs, &path, body, wait, &|| false, true).await
+        else {
+            panic!("first write should ask for approval");
+        };
+        assert!(first.contains("http://localhost/c/p1"), "{first}");
+
+        // Second write hits a temporary backend error (e.g. POLICY_COORDINATION_BUSY).
+        wallet.fail_transient.store(true, Ordering::SeqCst);
+        let Err(WriteError::Handler(HandlerError::Backend(_))) =
+            write(&vfs, &path, body, wait, &|| false, true).await
+        else {
+            panic!("transient error should propagate");
+        };
+        assert_eq!(wallet.writes.load(Ordering::SeqCst), 2);
+
+        // Owner declines a1 while the caller retries after the transient error.
+        wallet.fail_transient.store(false, Ordering::SeqCst);
+        wallet.declined.store(true, Ordering::SeqCst);
+        let Err(WriteError::Handler(HandlerError::Refused(third))) =
+            write(&vfs, &path, body, wait, &|| false, true).await
+        else {
+            panic!("retry after transient error must report decline instead of re-asking");
+        };
+        assert!(third.contains("cancelled"), "{third}");
+        assert_eq!(
+            wallet.writes.load(Ordering::SeqCst),
+            2,
+            "must not call vfs.write again after decline"
+        );
+    }
+
+    #[tokio::test]
+    async fn expired_policy_ask_is_forgotten_and_next_write_starts_fresh_ceremony() {
+        #[derive(Default)]
+        struct ExpiringPolicy {
+            writes: AtomicUsize,
+            expired: std::sync::atomic::AtomicBool,
+        }
+
+        #[async_trait::async_trait]
+        impl Handler for ExpiringPolicy {
+            async fn lookup(&self, p: &VfsPath) -> Result<Entry, HandlerError> {
+                Ok(Entry::file(p.segments().last().unwrap()))
+            }
+            async fn read(&self, p: &VfsPath) -> Result<Vec<u8>, HandlerError> {
+                let n = self.writes.load(Ordering::SeqCst);
+                if n == 0 {
+                    return Err(HandlerError::not_found(p.to_string_path()));
+                }
+                let path = p.to_string_path();
+                if self.expired.load(Ordering::SeqCst) {
+                    if path.ends_with("/policy-updates/failed/a1/status.json") {
+                        return Ok(
+                            br#"{"status":"failed","action_id":"a1","ceremony_state":"EXPIRED","ceremony_url":null}"#
+                                .to_vec(),
+                        );
+                    }
+                    if n >= 2 && path.ends_with("/policy-updates/latest/status.json") {
+                        return Ok(
+                            br#"{"status":"awaiting_custody","action_id":"a2","ceremony_url":"http://localhost/c/p2"}"#
+                                .to_vec(),
+                        );
+                    }
+                    return Err(HandlerError::not_found(path));
+                }
+                if path.ends_with("/policy-updates/latest/status.json") {
+                    return Ok(
+                        br#"{"status":"awaiting_custody","action_id":"a1","ceremony_url":"http://localhost/c/p1"}"#
+                            .to_vec(),
+                    );
+                }
+                Err(HandlerError::not_found(path))
+            }
+            async fn write(&self, _p: &VfsPath, _data: &[u8]) -> Result<(), HandlerError> {
+                self.writes.fetch_add(1, Ordering::SeqCst);
+                Err(HandlerError::PermissionDenied)
+            }
+        }
+
+        let wallet = Arc::new(ExpiringPolicy::default());
+        let vfs = Vfs::builder().mount("wallets", wallet.clone()).build();
+        let path = VfsPath::parse("/wallets/grace-expired/policy.json").unwrap();
+        let body = b"{\"add\":\"expired\"}";
+        let wait = Duration::from_secs(5);
+
+        let Err(WriteError::Approval(first)) =
+            write(&vfs, &path, body, wait, &|| false, true).await
+        else {
+            panic!("first write should ask for approval");
+        };
+        assert!(first.contains("http://localhost/c/p1"), "{first}");
+
+        // First ceremony expires; next write forgets a1 and opens fresh ceremony a2.
+        wallet.expired.store(true, Ordering::SeqCst);
+        let Err(WriteError::Approval(second)) =
+            write(&vfs, &path, body, wait, &|| false, true).await
+        else {
+            panic!("expired policy write should open a fresh ceremony instead of refusing");
+        };
+        assert!(second.contains("http://localhost/c/p2"), "{second}");
+        assert_eq!(wallet.writes.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn replaced_policy_update_checks_failed_and_confirmed_before_reporting_replacement() {
+        #[derive(Default)]
+        struct ReplacedPolicy {
+            writes: AtomicUsize,
+            // 0 = awaiting a1, 1 = latest is a2 + a1 failed, 2 = latest is a2 + a1 confirmed
+            phase: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl Handler for ReplacedPolicy {
+            async fn lookup(&self, p: &VfsPath) -> Result<Entry, HandlerError> {
+                Ok(Entry::file(p.segments().last().unwrap()))
+            }
+            async fn read(&self, p: &VfsPath) -> Result<Vec<u8>, HandlerError> {
+                if self.writes.load(Ordering::SeqCst) == 0 {
+                    return Err(HandlerError::not_found(p.to_string_path()));
+                }
+                let path = p.to_string_path();
+                match self.phase.load(Ordering::SeqCst) {
+                    0 => {
+                        if path.ends_with("/policy-updates/latest/status.json") {
+                            return Ok(
+                                br#"{"status":"awaiting_custody","action_id":"a1","ceremony_url":"http://localhost/c/p1"}"#
+                                    .to_vec(),
+                            );
+                        }
+                    }
+                    1 => {
+                        if path.ends_with("/policy-updates/latest/status.json") {
+                            return Ok(
+                                br#"{"status":"awaiting_custody","action_id":"a2","ceremony_url":"http://localhost/c/p2"}"#
+                                    .to_vec(),
+                            );
+                        }
+                        if path.ends_with("/policy-updates/failed/a1/status.json") {
+                            return Ok(
+                                br#"{"status":"failed","action_id":"a1","ceremony_state":"CANCELLED","ceremony_url":null}"#
+                                    .to_vec(),
+                            );
+                        }
+                    }
+                    2 => {
+                        if path.ends_with("/policy-updates/latest/status.json") {
+                            return Ok(
+                                br#"{"status":"awaiting_custody","action_id":"a2","ceremony_url":"http://localhost/c/p2"}"#
+                                    .to_vec(),
+                            );
+                        }
+                        if path.ends_with("/policy-updates/confirmed/a1/status.json") {
+                            return Ok(
+                                br#"{"status":"confirmed","action_id":"a1","ceremony_state":"SUCCEEDED"}"#
+                                    .to_vec(),
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+                Err(HandlerError::not_found(path))
+            }
+            async fn write(&self, _p: &VfsPath, _data: &[u8]) -> Result<(), HandlerError> {
+                self.writes.fetch_add(1, Ordering::SeqCst);
+                Err(HandlerError::PermissionDenied)
+            }
+        }
+
+        let wait = Duration::from_secs(5);
+
+        // Case 1: a1 declined and a2 took over latest/ during the wait.
+        let failed_wallet = Arc::new(ReplacedPolicy::default());
+        let failed_vfs = Vfs::builder()
+            .mount("wallets", failed_wallet.clone())
+            .build();
+        let failed_path = VfsPath::parse("/wallets/heidi-replaced-fail/policy.json").unwrap();
+        let failed_body = b"{\"add\":\"replaced-fail\"}";
+        assert!(
+            write(
+                &failed_vfs,
+                &failed_path,
+                failed_body,
+                wait,
+                &|| false,
+                true
+            )
+            .await
+            .is_err()
+        );
+        let switcher = failed_wallet.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(APPROVAL_POLL).await;
+            switcher.phase.store(1, Ordering::SeqCst);
+        });
+        let Err(WriteError::Handler(HandlerError::Refused(err))) = write(
+            &failed_vfs,
+            &failed_path,
+            failed_body,
+            wait,
+            &|| false,
+            true,
+        )
+        .await
+        else {
+            panic!("a1 declined before a2 replaced latest/ must report the decline");
+        };
+        assert!(err.contains("cancelled"), "{err}");
+
+        // Case 2: a1 confirmed and a2 took over latest/ during the wait.
+        let ok_wallet = Arc::new(ReplacedPolicy::default());
+        let ok_vfs = Vfs::builder().mount("wallets", ok_wallet.clone()).build();
+        let ok_path = VfsPath::parse("/wallets/ivan-replaced-ok/policy.json").unwrap();
+        let ok_body = b"{\"add\":\"replaced-ok\"}";
+        assert!(
+            write(&ok_vfs, &ok_path, ok_body, wait, &|| false, true)
+                .await
+                .is_err()
+        );
+        let switcher = ok_wallet.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(APPROVAL_POLL).await;
+            switcher.phase.store(2, Ordering::SeqCst);
+        });
+        assert!(
+            write(&ok_vfs, &ok_path, ok_body, wait, &|| false, true)
+                .await
+                .is_ok(),
+            "a1 confirmed before a2 replaced latest/ must return Ok"
         );
     }
 }
