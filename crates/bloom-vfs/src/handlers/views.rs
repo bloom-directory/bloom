@@ -2598,7 +2598,7 @@ fn explorer_address_link(chain_id: Option<u64>, address: &str) -> String {
 
 /// Recognize common test network names. Unknown names do not establish an
 /// environment; callers must not label the remaining networks as mainnets.
-fn is_test_network(chain: &str) -> bool {
+pub(crate) fn is_test_network(chain: &str) -> bool {
     let name = chain.to_ascii_lowercase();
     ["devnet", "testnet", "sepolia", "holesky", "anvil", "local"]
         .iter()

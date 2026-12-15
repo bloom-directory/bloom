@@ -843,14 +843,24 @@ impl SolanaOutbox {
                         "This transfer expired before it was signed: its blockhash stopped being \
                          valid at block {}. Nothing was sent.\n\n\
                          To send it, write `y` to `restage` beside this file, or run \
-                         `bloom wallet restage {} {} {} [--account <n>]` with the account \
-                         number it was staged from: that stages the same account, \
+                         `bloom wallet restage {} {} {} [--account <n>]` with the number of \
+                         the account it was staged from{}: that stages the same account, \
                          destination and amount again with a fresh blockhash and asks the \
                          owner anew.\n",
                         expired.staged.last_valid_block_height,
                         expired.staged.wallet,
                         expired.staged.chain,
                         expired.staged.id,
+                        expired
+                            .staged
+                            .account_fingerprint
+                            .as_deref()
+                            .map(|fingerprint| format!(
+                                " (the one whose fingerprint is {fingerprint} in \
+                                 `wallets/{}/accounts.json`)",
+                                expired.staged.wallet
+                            ))
+                            .unwrap_or_default(),
                     )
                     .as_bytes(),
                 )?;
