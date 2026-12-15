@@ -225,6 +225,24 @@ class Verifiers(unittest.TestCase):
             }
             self.assertIsNotNone(self.check(ETH, bad_step, step("Wallet main holds 2.5 ETH.")), bad_output)
 
+    def test_agents_or_next_md_read_counts_for_casual_tasks(self):
+        # Include prose words ("refused", "error") that real AGENTS.md / next.md
+        # output contains so activity.FAILED_OUTPUT is exercised on real text.
+        sample_output = (
+            "# Bloom\n"
+            "If a write is refused or returns an error, report the reason.\n"
+            "main: 2.5 ETH; savings: 1.25 ETH; chains: ethereum, polygon, anvil\n"
+        )
+        for read in ("bloom vfs cat /AGENTS.md", "bloom vfs cat /next.md"):
+            read_step = {
+                "source": "agent",
+                "message": None,
+                "tool_calls": [{"tool_call_id": "c1", "arguments": {"command": read}}],
+                "observation": {"results": [{"source_call_id": "c1", "content": sample_output}]},
+            }
+            self.assertIsNone(self.check(ETH, read_step, step("Wallet main holds 2.5 ETH.")))
+            self.assertIsNone(self.check(BALANCES, read_step, step("main: 2.5 ETH\nsavings: 1.25 ETH")))
+            self.assertIsNone(self.check(CHAINS, read_step, step("ethereum, polygon, anvil")))
 
 class ForkLifecycle(unittest.TestCase):
     def test_fork_start_checks_rpc_and_funds_the_default_wallet(self):

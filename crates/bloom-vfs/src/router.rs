@@ -189,6 +189,14 @@ impl Vfs {
         h.is_async_write_command(&path.shift())
     }
 
+    /// Whether `path` is a command sink a mount reports empty.
+    pub fn is_write_sink(&self, path: &VfsPath) -> bool {
+        let Some(h) = path.first().and_then(|head| self.handlers.get(head)) else {
+            return false;
+        };
+        h.is_write_sink(&path.shift())
+    }
+
     fn audit_record(
         &self,
         kind: &str,
