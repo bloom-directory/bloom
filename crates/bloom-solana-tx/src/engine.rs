@@ -55,15 +55,20 @@ const SIGN_TTL_MS: u64 = 90_000;
 /// approval that ends before it starts.
 const MIN_APPROVAL_MS: u128 = 5_000;
 
-/// Conservative estimate of Solana's per-slot duration, used only to turn a
-/// block-height-denominated blockhash validity window into a wall-clock
-/// expiry. Solana's target slot time; real slot times are frequently at or
-/// above this under load, so converting at this rate slightly
-/// *underestimates* how long the blockhash actually stays valid — erring
-/// toward reaping a stage a little early rather than letting one that has
-/// truly gone stale linger, which was the actual bug (Fix D,
-/// PLAN-SOLANA-PR-FIXES.md).
-const APPROX_SLOT_MS: u128 = 400;
+/// Bounds on the time per block Bloom uses to turn a blockhash's remaining
+/// blocks into a wall-clock expiry: for the owner's approval window and the
+/// sweep that retires a stale stage. Bloom measures the cluster's recent slot
+/// time; a block takes at least one slot, so the estimate errs short, closing
+/// an approval or reaping a stage a little early rather than late. Mainnet
+/// runs at about 400 ms a slot, devnet nearer 240 ms (150 blocks there last
+/// about 40 s, not a minute). The ceiling keeps the estimate short of a slow
+/// sample; the floor guards against a nonsense one.
+const MAX_SLOT_MS: u128 = 400;
+const MIN_SLOT_MS: u128 = 100;
+/// Used when the cluster's samples cannot be read: short enough for devnet,
+/// so an approval never outlives its blockhash; on mainnet it closes the
+/// page early, at about 37 s of a minute.
+const FALLBACK_SLOT_MS: u128 = 250;
 
 /// A native SOL transfer intent as supplied by the write surface
 /// (`wallets/<wallet>/<index>/chains/<chain>/outbox/new.tx`).
@@ -239,7 +244,19 @@ impl SolanaTransferEngine {
             .require_fresh_blockhash(last_valid_block_height)
             .await?;
         Ok(now_ms
-            + u128::from(last_valid_block_height.saturating_sub(current_height)) * APPROX_SLOT_MS)
+            + u128::from(last_valid_block_height.saturating_sub(current_height))
+                * self.ms_per_block().await)
+    }
+
+    /// Bloom's estimate of the cluster's time per block; see [`MAX_SLOT_MS`].
+    async fn ms_per_block(&self) -> u128 {
+        match self.client.recent_ms_per_slot().await {
+            Ok(ms) => u128::from(ms).clamp(MIN_SLOT_MS, MAX_SLOT_MS),
+            Err(error) => {
+                tracing::debug!(%error, chain = %self.chain, "solana_engine.slot_time_unread");
+                FALLBACK_SLOT_MS
+            }
+        }
     }
 
     /// Stage a native transfer: fetch a recent blockhash, build the canonical
@@ -392,8 +409,12 @@ impl SolanaTransferEngine {
                 "only an expired failed transfer can be restaged".into(),
             ));
         }
+        // Expired, or too close to it to ask the owner: `sign` refuses to
+        // open a ceremony then, so restage must accept what it refused.
         let current = self.client.get_block_height().await?;
-        if current <= entry.staged.last_valid_block_height {
+        let left_ms = u128::from(entry.staged.last_valid_block_height.saturating_sub(current))
+            * self.ms_per_block().await;
+        if current <= entry.staged.last_valid_block_height && left_ms >= MIN_APPROVAL_MS {
             return Err(EngineError::Invalid(format!(
                 "staged blockhash remains valid through block {}; current block height is {current}",
                 entry.staged.last_valid_block_height
@@ -525,7 +546,7 @@ impl SolanaTransferEngine {
                     .staged
                     .last_valid_block_height
                     .saturating_sub(current_height),
-            ) * APPROX_SLOT_MS;
+            ) * self.ms_per_block().await;
         // Too little time left to ask the owner: stage it again instead. A
         // sign under an approval the owner already gave goes ahead, with a
         // request that lives long enough to be answered; broadcast re-checks
