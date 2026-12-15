@@ -3693,9 +3693,16 @@ fn refused_for_approval_state(error: &bloom_solana_tx::engine::EngineError) -> b
 }
 
 /// Whether a confirm failed for a reason no retry can fix; see
-/// [`solana_confirm_err`].
+/// [`solana_confirm_err`]. Only a backend or I/O failure (Broker or the RPC
+/// briefly unavailable) may pass, and an approval still pending is a wait.
+/// Anything else, such as an account that no longer resolves or input Bloom
+/// rejects, fails the same way on every try, so Bloom's watch stops on it
+/// instead of retrying until its deadline.
 fn is_permanent_solana_confirm_error(error: &HandlerError) -> bool {
-    matches!(error, HandlerError::Refused(_))
+    !matches!(
+        error,
+        HandlerError::Backend(_) | HandlerError::Io(_) | HandlerError::ApprovalPending(_)
+    )
 }
 
 fn write_atomic_json(path: &Path, value: &impl serde::Serialize) -> Result<(), HandlerError> {
@@ -5412,13 +5419,20 @@ impl WalletsHandler {
                             &error.to_string(),
                             guidance.clone(),
                         );
-                        let wrapped = match error {
-                            HandlerError::Backend(message) => {
-                                HandlerError::Backend(format!("{message}; {guidance}"))
-                            }
-                            other => HandlerError::backend(format!("{other}; {guidance}")),
-                        };
-                        return Err(wrapped);
+                        // The watch may have ended after the check above and
+                        // taken back its promise before this record landed.
+                        // It releases its registration before doing that, so
+                        // one no longer registered now means this record is
+                        // the last word: replace it with the plain one below.
+                        if self.solana_challenge_watched(wallet, chain, &id, &entry_dir) {
+                            let wrapped = match error {
+                                HandlerError::Backend(message) => {
+                                    HandlerError::Backend(format!("{message}; {guidance}"))
+                                }
+                                other => HandlerError::backend(format!("{other}; {guidance}")),
+                            };
+                            return Err(wrapped);
+                        }
                     }
                     if !matches!(error, HandlerError::Backend(_)) {
                         record_confirm_error(&entry_dir, wallet, &id, &error, None);
@@ -5450,6 +5464,24 @@ impl WalletsHandler {
     /// otherwise. A status that cannot be read ends nothing: the watch
     /// keeps polling through it and may still send, so the confirm keeps
     /// warning against staging the transfer again.
+    /// Whether a completer is watching the approval named in the entry's
+    /// `approval_challenge.json`.
+    fn solana_challenge_watched(
+        &self,
+        wallet: &str,
+        chain: &str,
+        id: &str,
+        entry_dir: &Path,
+    ) -> bool {
+        std::fs::read(entry_dir.join(bloom_solana_tx::outbox::APPROVAL_CHALLENGE_FILE))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .and_then(|challenge| challenge["approval_id"].as_str().map(str::to_owned))
+            .is_some_and(|approval_id| {
+                self.solana_approval_watched(wallet, chain, id, &approval_id)
+            })
+    }
+
     async fn solana_still_trying_until(
         &self,
         engine: &Arc<bloom_solana_tx::engine::SolanaTransferEngine>,
@@ -5900,7 +5932,6 @@ impl WalletsHandler {
             key,
         };
         runtime.spawn(async move {
-            let _registration = registration;
             handler
                 .complete_solana_approval(
                     &engine,
@@ -5910,6 +5941,7 @@ impl WalletsHandler {
                     &id,
                     &approval_id,
                     deadline,
+                    registration,
                 )
                 .await;
         });
@@ -5925,11 +5957,16 @@ impl WalletsHandler {
         id: &str,
         approval_id: &str,
         deadline: tokio::time::Instant,
+        registration: SolanaWatchRegistration,
     ) {
-        let Some(reason) = self
+        let reason = self
             .watch_solana_approval(engine, wallet, chain, account, id, approval_id, deadline)
-            .await
-        else {
+            .await;
+        // Unregister first: a confirm that records "retrying" after this
+        // checks the watch again and replaces its own record, and one that
+        // recorded before it is rewritten below. Either way none survives.
+        drop(registration);
+        let Some(reason) = reason else {
             return;
         };
         // A confirm that failed while this watch was retrying said "Bloom is
@@ -5979,6 +6016,7 @@ impl WalletsHandler {
         deadline: tokio::time::Instant,
     ) -> Option<String> {
         use bloom_broker_api::ApprovalLifecycleState as S;
+        let mut recovery_tried = false;
         loop {
             tokio::time::sleep(SOLANA_APPROVAL_POLL).await;
             if tokio::time::Instant::now() >= deadline {
@@ -6030,6 +6068,12 @@ impl WalletsHandler {
                 S::Prepared | S::AwaitingCeremony => continue,
                 S::Active => {}
                 S::Exhausted if has_recorded_sig => {}
+                // Broker used the approval, yet Bloom holds no signature: the
+                // sign's answer was lost. A confirm asks Broker again by the
+                // transfer's operation id, which returns the signature it
+                // made rather than signing anew, so Bloom writes that confirm
+                // once, as an agent would. A refusal stops the watch.
+                S::Exhausted if !recovery_tried => recovery_tried = true,
                 state => {
                     tracing::info!(
                         wallet,
@@ -11137,6 +11181,40 @@ value = "0""#,
         assert_eq!(broker.signs.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
+    /// Broker used the approval but Bloom never received the signature (the
+    /// sign's answer was lost): the approval reads `Exhausted` with nothing
+    /// recorded. Bloom's watch asks Broker once more, which returns the
+    /// signature it made, and sends, instead of handing the agent a recovery
+    /// it would have to race the blockhash for.
+    #[tokio::test]
+    async fn the_watch_recovers_a_signature_broker_made_but_bloom_lost() {
+        let SolanaCompleterFixture {
+            handler,
+            broker,
+            outbox,
+            id,
+            _tmp,
+            _solana_tmp,
+            _vfs,
+            ..
+        } = solana_completer_fixture(false).await;
+        let outbox_path = "/alice/0/chains/solana-devnet/outbox";
+        let confirm = VfsPath::parse(&format!("{outbox_path}/pending/{id}/confirm")).unwrap();
+        let error = handler.write(&confirm, b"y").await.unwrap_err();
+        assert!(
+            matches!(error, HandlerError::ApprovalPending(_)),
+            "{error:?}"
+        );
+        broker
+            .active_reads_exhausted
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        broker
+            .active
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        await_solana_sent(&outbox, &id, bloom_solana_tx::outbox::SUBMISSION_FILE).await;
+        assert_eq!(broker.signs.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
     /// A confirm written after Bloom sent the entry answers with the send
     /// and sends nothing, whichever path it takes: `pending/<id>/confirm`
     /// (which a mount must still find), or `latest/confirm`, which follows
@@ -11594,6 +11672,23 @@ value = "0""#,
         assert!(is_permanent_solana_confirm_error(&solana_confirm_err(
             &invalid
         )));
+        // So does anything the handler rejects before signing, such as an
+        // account that no longer resolves; only a backend or I/O failure may
+        // pass, and an approval still pending is a wait.
+        for stands in [
+            HandlerError::invalid("account 0 is ambiguous"),
+            HandlerError::not_found("pending/sol-1"),
+            HandlerError::PermissionDenied,
+        ] {
+            assert!(is_permanent_solana_confirm_error(&stands), "{stands:?}");
+        }
+        for passes in [
+            HandlerError::backend("Broker unavailable"),
+            HandlerError::Io(std::io::Error::other("disk busy")),
+            HandlerError::ApprovalPending("pending/sol-1/approval_challenge.json".into()),
+        ] {
+            assert!(!is_permanent_solana_confirm_error(&passes), "{passes:?}");
+        }
         // How Broker refuses a sign before the owner approves: only the
         // approval's state explains it, unlike a policy limit or Bloom's own
         // check.
