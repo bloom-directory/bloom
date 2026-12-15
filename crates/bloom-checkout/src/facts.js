@@ -137,6 +137,7 @@
     const chargeLabel = /^el precio se cobrar[aá] en(?![\p{L}\p{N}])/iu;
     const amountLabel = lines.some(line => chargeLabel.test(line)) ? chargeLabel : label;
     const amounts = [];
+    let sawTotalWithoutAmount = false;
     let usedQuoted = false;
     for (let i = 0; i < lines.length; i++) {
       const builtIn = lines[i].match(amountLabel);
@@ -178,13 +179,17 @@
         segment.push(lines[j]);
         if (priced) break;
       }
-      if (/\d/.test(segment.join(' ')) === false) { totalRefusal = 'total_without_amount'; return null; }
+      if (/\d/.test(segment.join(' ')) === false) {
+        if (rest) { totalRefusal = 'total_without_amount'; return null; }
+        sawTotalWithoutAmount = true;
+        continue;
+      }
       const joined = segment.join(' ');
       const amount = parseAmount(parenCurrencies.length ? `${parenCurrencies[0]} ${joined}` : joined);
       if (!amount) return null;
       amounts.push(amount);
     }
-    if (!amounts.length) { totalRefusal = 'total_not_found'; return null; }
+    if (!amounts.length) { totalRefusal = sawTotalWithoutAmount ? 'total_without_amount' : 'total_not_found'; return null; }
     if (amounts.some(a => a.total !== amounts[0].total || a.currency !== amounts[0].currency)) { totalRefusal = 'conflicting_totals'; return null; }
     // A quoted label is supplied by the agent and may name a subtotal. Accept
     // it only when no visible amount in the same currency on the page is larger.
@@ -323,7 +328,10 @@
     if (!found) return {refusal:totalRefusal};
     ({total,currency} = found);
   }
-  const selectors = [...document.querySelectorAll('select')].filter(e => visible(e) && /installment|cuotas|parcelas/i.test([e.name,e.id,e.labels?.[0]?.innerText].join(' ')));
+  const selectors = [...document.querySelectorAll('select')].filter(e => visible(e) && /installment|cuotas?|parcelas?/i.test([e.name,e.id,e.labels?.[0]?.innerText].join(' ')));
+  const installmentInputs = [...document.querySelectorAll('input')].filter(e => visible(e) && e.type !== 'hidden'
+    && /installment|cuotas?|parcelas?/i.test([e.name,e.id,e.placeholder,e.getAttribute('aria-label'),e.labels?.[0]?.innerText].join(' '))
+    && /^\d+\s*(?:x\b|installments?\b|cuotas?\b|parcelas?\b|$)/i.test((e.value || '').trim()));
   const selectedInstallments = [...text.matchAll(/\b(?:you selected|selected|seleccionaste|seleccionado|seleccionada|escolheu)\s+(\d+)\s*(?:x|installments?|cuotas?|parcelas?)\b/giu)]
     .map(match => Number(match[1]));
   const selectedCounts = new Set(selectedInstallments);
@@ -334,14 +342,16 @@
     && document.querySelector('input#basic-creditCards[name=basic]')?.checked === true
     && [...document.querySelectorAll('input[name=basic]:checked')].length === 1;
   let installments = 1;
-  if (selectors.length > 1 || selectedCounts.size > 1) return {refusal:'installment_choice'};
+  if (selectors.length > 1 || installmentInputs.length > 1 || selectedCounts.size > 1) return {refusal:'installment_choice'};
   if (selectors.length === 1) {
-    const match = selectors[0].selectedOptions[0]?.text.match(/^(\d+)\s*(?:x|installments?|cuotas|parcelas)\b/i);
+    const match = selectors[0].selectedOptions[0]?.text.match(/^(\d+)\s*(?:x|installments?|cuotas?|parcelas?)\b/i);
     if (!match) return {refusal:'installment_choice'};
     installments = Number(match[1]);
+  } else if (installmentInputs.length === 1) {
+    installments = Number(installmentInputs[0].value.trim().match(/^(\d+)/)[1]);
   } else if (selectedCounts.size === 1) {
     installments = [...selectedCounts][0];
-  } else if ((/installments?|cuotas|parcelas|delbetalning|avbetalning|afbetaling|termijnen|raty|ratach|할부|ผ่อนชำระ/i.test(text) || /分割|\d+\s*回払い|分期/.test(text)) && !shopifyCard) return {refusal:'installment_choice'};
+  } else if ((/installments?|cuotas?|parcelas?|delbetalning|avbetalning|afbetaling|termijnen|raty|ratach|할부|ผ่อนชำระ/i.test(text) || /分割|\d+\s*回払い|分期/.test(text)) && !shopifyCard) return {refusal:'installment_choice'};
   // The words a checkout uses to say it recurs, in the languages the rest of
   // this reader already covers plus common languages reached via quoted labels.
   const recurringWords = /(?<![\p{L}\p{N}])(subscriptions?|recurring|auto(?:matic(?:ally)?)?[\s-]*renew(?:s|al|ing)?|renews|monthly|annually|yearly|weekly|quarterly|fortnightly|biweekly|memberships?|billed\s+(?:every|quarterly|annually|yearly|monthly|weekly)|(?:every|alle|tous\s+les|cada)\s+\d+\s+(?:days?|weeks?|months?|years?|tage?|wochen?|monate?|jahre?|jours?|semaines?|mois|ans?|d[ií]as?|semanas?|mes(?:es)?|a[ñn]os?)|per\s+quarter|suscripci[oó]n|abonnements?|abonament|abbonamento|assinatura|mensual(?:idad)?|mensuel(?:le)?|mensile|monatlich|j[äa]hrlich|anual|annuel(?:le)?|annuale|prenumeration(?:er)?|m[åa]nad(?:svis)?|m[åa]nedlig|[åa]rlig(?:en)?|f[öo]rnyas|fornyes|maandelijks|jaarlijks|verlengt|subskrypcj[aęi]|odnawia|miesi[ęe]czn\w*|roczn\w*)(?![\p{L}\p{N}])/iu.test(text) || /verl[äa]ngert sich automatisch/iu.test(text) || /\/\s*\d+\s*(?:days?|weeks?|months?|years?|mo|yr)(?![\p{L}\p{N}])/iu.test(text) || /\/\s*(?:m[åa]n(?:ad)?|[åa]r)(?![\p{L}\p{N}])/iu.test(text) || /月額|年額|定期(?:購入|便|課金)?|自動更新|サブスク|毎月|毎週|毎年|订阅|訂閱|自动续费|自動續費|구독|정기|매월|매년|자동\s*갱신|รายเดือน|รายปี|ต่ออายุอัตโนมัติ/.test(text);

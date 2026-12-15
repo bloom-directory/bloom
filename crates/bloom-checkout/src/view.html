@@ -61,17 +61,22 @@ button:hover{background:var(--soft)}
 <img id="screen" tabindex="0" alt="Bloom's browser. Click to use it, then type." hidden>
 </div>
 <section class="tools" id="saved-tools" aria-label="Saved details" hidden>
-<p id="traveler-row" hidden><label>Saved details <select id="saved-traveler"><option value="">Choose saved details</option></select></label>
-<button type="button" id="fill-traveler">Fill details</button></p>
+<p id="traveler-row" hidden><label>Saved details <select id="saved-traveler"></select></label>
+<button type="button" id="fill-traveler" class="primary">Fill details</button></p>
 <div id="card-row" hidden>
-<p><label>Card <select id="saved-card"><option value="">Choose a saved card</option></select></label></p>
-<p><label><input type="checkbox" id="unpaid-checked"> I checked the shop's order or my bank: this order has not been paid.</label></p>
-<p><button type="button" id="pay-saved">Pay with saved card</button></p>
+<p><label>Card <select id="saved-card"></select></label></p>
+<p><label><input type="checkbox" id="unpaid-checked"> I confirmed this order is not paid yet.</label></p>
+<p><button type="button" id="pay-saved" class="primary">Pay with saved card</button></p>
 </div>
 <p id="saved-status" role="status" aria-live="polite"></p>
 <a id="saved-approval" target="_blank" rel="noopener noreferrer" hidden>Review approval</a>
 </section>
 <div class="footer">
+<div id="verdict-row" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;width:100%" hidden>
+<input type="text" id="verdict-code" maxlength="32" placeholder="Booking / order code (optional)" aria-label="Booking or order code">
+<button type="button" id="verdict-confirmed" class="primary">Confirmed / Paid</button>
+<button type="button" id="verdict-failed">Failed / No charge</button>
+</div>
 <button type="button" id="finish" class="primary">Close</button>
 <div class="notes">
 <label id="stay-row" class="stay-toggle" hidden><input type="checkbox" id="stay-signed-in"> Keep me signed in after closing</label>

@@ -169,12 +169,14 @@ impl Cdp {
                 if let Some(frame) = frames.iter_mut().find(|(known, _, _, _)| known == id) {
                     frame.2 = session.clone();
                 }
-                let tree = self
-                    .call(Some(&session), "Page.getFrameTree", json!({}))
-                    .await;
+                let tree = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    self.call(Some(&session), "Page.getFrameTree", json!({})),
+                )
+                .await;
                 let tree = match tree {
-                    Ok(tree) => tree,
-                    Err(error) => {
+                    Ok(Ok(tree)) => tree,
+                    Ok(Err(error)) => {
                         // A navigation can detach the cached OOPIF session while
                         // retaining its target. Fail this observation closed and
                         // attach anew on the caller's next observation.
@@ -188,6 +190,12 @@ impl Cdp {
                             .await;
                         return Err(error);
                     }
+                    Err(_) => {
+                        // Skip unresponsive third-party/tracking OOPIFs instead of
+                        // stalling the entire page snapshot for 30s.
+                        attached.insert(id.to_owned());
+                        continue;
+                    }
                 };
                 tree_frames(&tree["frameTree"], &session, Some(parent), &mut frames);
                 attached.insert(id.to_owned());
@@ -198,27 +206,40 @@ impl Cdp {
         }
         let mut contexts = Vec::new();
         for (frame_id, url, session, parent_id) in frames {
-            let isolated = self
-                .call(
-                    Some(&session),
-                    "Page.createIsolatedWorld",
-                    json!({
-                        "frameId":frame_id,"worldName":world_name,"grantUniveralAccess":false
-                    }),
-                )
-                .await?;
+            let is_root = parent_id.is_none();
+            let isolated_call = self.call(
+                Some(&session),
+                "Page.createIsolatedWorld",
+                json!({
+                    "frameId":frame_id,"worldName":world_name,"grantUniveralAccess":false
+                }),
+            );
+            let isolated = if is_root {
+                isolated_call.await?
+            } else {
+                match tokio::time::timeout(Duration::from_secs(2), isolated_call).await {
+                    Ok(Ok(v)) => v,
+                    _ => continue,
+                }
+            };
             let world = isolated["executionContextId"]
                 .as_i64()
                 .context("Missing frame context")?;
             // Frame-tree URLs may be empty while an OOPIF is already loaded.
             // Read identity from this exact isolated document, never guess its URL.
-            let identity = self
-                .call(
-                    Some(&session),
-                    "Runtime.evaluate",
-                    json!({"contextId":world,"expression":"location.href","returnByValue":true}),
-                )
-                .await?;
+            let identity_call = self.call(
+                Some(&session),
+                "Runtime.evaluate",
+                json!({"contextId":world,"expression":"location.href","returnByValue":true}),
+            );
+            let identity = if is_root {
+                identity_call.await?
+            } else {
+                match tokio::time::timeout(Duration::from_secs(2), identity_call).await {
+                    Ok(Ok(v)) => v,
+                    _ => continue,
+                }
+            };
             let url = identity["result"]["value"]
                 .as_str()
                 .unwrap_or(&url)

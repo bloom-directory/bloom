@@ -336,10 +336,17 @@ impl Browser {
                 let mut elements = Vec::new();
                 let mut text = String::new();
                 let mut url = String::new();
+                let mut checkout_platform: Option<String> = None;
+                let mut blocked_reason: Option<String> = None;
                 for (position, frame) in contexts.into_iter().enumerate() {
                     let parsed = url::Url::parse(&frame.url)?;
                     if !matches!(parsed.scheme(), "http" | "https") && frame.url != "about:blank" {
                         if position == 0 {
+                            if parsed.scheme() == "chrome-error" {
+                                bail!(
+                                    "The site returned a browser error or blocked automated access"
+                                );
+                            }
                             bail!("Only ordinary shopping documents can be observed");
                         }
                         continue;
@@ -353,6 +360,18 @@ impl Browser {
                     let snapshot = &result["result"]["value"];
                     if position == 0 {
                         url = snapshot["url"].as_str().unwrap_or("").into();
+                        checkout_platform = snapshot["platform"].as_str().map(str::to_string);
+                        blocked_reason = snapshot["blocked_reason"].as_str().map(str::to_string);
+                    } else if checkout_platform.is_none()
+                        && let Some(host) = parsed.host_str()
+                    {
+                        if host.ends_with(".stripe.com") || host == "js.stripe.com" {
+                            checkout_platform = Some("stripe".into());
+                        } else if host.ends_with(".shopifycs.com")
+                            || host.ends_with(".shopifyinc.com")
+                        {
+                            checkout_platform = Some("shopify".into());
+                        }
                     }
                     let projected = snapshot["elements"]
                         .as_array()
@@ -417,6 +436,12 @@ impl Browser {
                     }
                 }
                 let mut snapshot = json!({"url":url,"text":text,"elements":elements});
+                if let Some(platform) = checkout_platform {
+                    snapshot["checkout_platform"] = json!(platform);
+                }
+                if let Some(reason) = blocked_reason {
+                    snapshot["blocked_reason"] = json!(reason);
+                }
                 self.hide_value(&mut snapshot);
                 if let Some(text) = snapshot["text"].as_str() {
                     let cut: String = text.chars().take(30000).collect();
@@ -493,10 +518,30 @@ impl Browser {
         self.origin(&tab).await
     }
 
-    #[cfg(test)]
     pub(crate) async fn shopping_scope(&self) -> Result<(String, String)> {
         let tab = self.tab.lock().await;
         Ok((journey_context(&tab), self.origin(&tab).await?))
+    }
+
+    pub(crate) async fn order_details_for_session(&self, session: &str) -> (Option<String>, Value) {
+        if self.has_private_traveler_data() || self.has_hidden_values() {
+            return (None, json!([]));
+        }
+        // The agent can open the approval link. A value Bloom hides from the
+        // agent is replaced in the fields, and a page that may show one is
+        // not pictured.
+        let mut fields = crate::discovery::order_fields_session(&self.cdp, session).await;
+        let preview = if self.hide_value(&mut fields) {
+            None
+        } else {
+            crate::discovery::order_preview_session(&self.cdp, session).await
+        };
+        (preview, fields)
+    }
+
+    pub(crate) async fn shopping_order_details(&self) -> (Option<String>, Value) {
+        let session = self.tab.lock().await.session.clone();
+        self.order_details_for_session(&session).await
     }
 
     pub(crate) async fn shopping_url(&self) -> Result<String> {
@@ -508,7 +553,6 @@ impl Browser {
         Ok(info["targetInfo"]["url"].as_str().unwrap_or("").to_owned())
     }
 
-    #[cfg(test)]
     async fn origin(&self, tab: &Tab) -> Result<String> {
         let info = self
             .cdp
@@ -575,6 +619,73 @@ impl Browser {
                 bail!("payment requires approval");
             }
             bail!("Shopping document changed; request a new snapshot");
+        }
+        if response["result"]["value"]["state"] == "click_point"
+            && let (Some(x), Some(y)) = (
+                response["result"]["value"]["x"].as_f64(),
+                response["result"]["value"]["y"].as_f64(),
+            )
+        {
+            self.cdp
+                .call(
+                    Some(&tab.session),
+                    "Input.dispatchMouseEvent",
+                    json!({"type":"mouseMoved","x":x,"y":y}),
+                )
+                .await?;
+            let point_arg = serde_json::to_string(&json!({"x": x, "y": y}).to_string())?;
+            let guard_expr = format!(
+                "({})({index},\"guard_click\",{point_arg})",
+                crate::scripts::prepare(include_str!("act.js"))
+            );
+            // Re-run payment and hit-target guard right before mousePressed in
+            // case layout shifted or hover mutated the element under (x, y).
+            let pre_guard = self
+                .cdp
+                .call(
+                    Some(&binding.session),
+                    "Runtime.evaluate",
+                    json!({"contextId":world,"expression":guard_expr,"returnByValue":true}),
+                )
+                .await?;
+            if let Some(details) = pre_guard.get("exceptionDetails") {
+                return Err(click_guard_error(details));
+            }
+            self.cdp
+                .call(
+                    Some(&tab.session),
+                    "Input.dispatchMouseEvent",
+                    json!({"type":"mousePressed","x":x,"y":y,"button":"left","buttons":1,"clickCount":1}),
+                )
+                .await?;
+            // Re-run payment and hit-target guard after mousePressed in case
+            // mousedown mutated or shifted a payment button under (x, y).
+            let guard_resp = self
+                .cdp
+                .call(
+                    Some(&binding.session),
+                    "Runtime.evaluate",
+                    json!({"contextId":world,"expression":guard_expr,"returnByValue":true}),
+                )
+                .await?;
+            if let Some(details) = guard_resp.get("exceptionDetails") {
+                let _ = self
+                    .cdp
+                    .call(
+                        Some(&tab.session),
+                        "Input.dispatchMouseEvent",
+                        json!({"type":"mouseReleased","x":0,"y":0,"button":"left","buttons":0,"clickCount":1}),
+                    )
+                    .await;
+                return Err(click_guard_error(details));
+            }
+            self.cdp
+                .call(
+                    Some(&tab.session),
+                    "Input.dispatchMouseEvent",
+                    json!({"type":"mouseReleased","x":x,"y":y,"button":"left","buttons":0,"clickCount":1}),
+                )
+                .await?;
         }
         // Every action invalidates refs, including same-document replacement.
         tab.generation += 1;
@@ -919,6 +1030,23 @@ async fn attach_tab(cdp: &Cdp, context: String, target: String, generation: u64)
     })
 }
 
+fn click_guard_error(details: &Value) -> anyhow::Error {
+    let reason = details["exception"]["description"]
+        .as_str()
+        .or_else(|| details["text"].as_str())
+        .unwrap_or("");
+    if reason
+        .lines()
+        .next()
+        .unwrap_or("")
+        .contains("payment requires approval")
+    {
+        anyhow::anyhow!("payment requires approval")
+    } else {
+        anyhow::anyhow!("Shopping document changed; request a new snapshot")
+    }
+}
+
 fn shopping_url(url: &str) -> Result<url::Url> {
     let parsed = url::Url::parse(url).context("Invalid browsing URL")?;
     if !matches!(parsed.scheme(), "http" | "https")
@@ -964,7 +1092,6 @@ fn fit_snapshot(snapshot: &mut Value, budget: usize) {
     }
 }
 
-#[cfg(test)]
 fn journey_context(tab: &Tab) -> String {
     format!("{}:{}", tab.context, tab.journey)
 }
@@ -2502,6 +2629,160 @@ mod tests {
         assert!(browser.browse(BrowseRequest::Snapshot).await.is_ok());
         fixture.abort();
         // Retained profile is evidence; no recursive removal.
+    }
+
+    #[tokio::test]
+    async fn snapshot_reports_checkout_platform_and_waf_blocks() {
+        let (shopify_url, s1) = crate::discovery::tests::fixture(
+            "<html><head><link rel=\"preconnect\" href=\"https://cdn.shopify.com\"></head><body><h1>Store</h1></body></html>".into(),
+        )
+        .await;
+        let (cf_url, s2) = crate::discovery::tests::fixture(
+            "<html><head><title>Just a moment...</title></head><body><h1>Verify you are human</h1></body></html>".into(),
+        )
+        .await;
+        let (waf_url, s3) = crate::discovery::tests::fixture(
+            "<html><head><title>403 Forbidden</title></head><body><h1>Access Denied</h1></body></html>".into(),
+        )
+        .await;
+        let root = tempfile::tempdir().unwrap().keep();
+        let browser = Browser::launch(
+            &crate::test_chromium(),
+            &root.join("profile"),
+            &["--no-sandbox".into(), "--ignore-certificate-errors".into()],
+        )
+        .await
+        .unwrap();
+
+        browser
+            .browse(BrowseRequest::Open { url: shopify_url })
+            .await
+            .unwrap();
+        let shopify = browser.browse(BrowseRequest::Snapshot).await.unwrap();
+        assert_eq!(shopify["checkout_platform"], "shopify");
+        assert!(shopify.get("blocked_reason").is_none());
+
+        browser
+            .browse(BrowseRequest::Open { url: cf_url })
+            .await
+            .unwrap();
+        let cf = browser.browse(BrowseRequest::Snapshot).await.unwrap();
+        assert_eq!(cf["blocked_reason"], "cloudflare_challenge");
+        assert!(cf.get("checkout_platform").is_none());
+
+        browser
+            .browse(BrowseRequest::Open { url: waf_url })
+            .await
+            .unwrap();
+        let waf = browser.browse(BrowseRequest::Snapshot).await.unwrap();
+        assert_eq!(waf["blocked_reason"], "waf_blocked");
+        s1.abort();
+        s2.abort();
+        s3.abort();
+    }
+
+    #[tokio::test]
+    async fn shopping_order_details_skips_preview_and_fields_after_hidden_values() {
+        let (url, server) =
+            crate::discovery::tests::fixture("<label>City <input value='Salta'></label>".into())
+                .await;
+        let root = tempfile::tempdir().unwrap().keep();
+        let browser = Browser::launch(
+            &crate::test_chromium(),
+            &root.join("profile"),
+            &["--no-sandbox".into(), "--ignore-certificate-errors".into()],
+        )
+        .await
+        .unwrap();
+        browser.browse(BrowseRequest::Open { url }).await.unwrap();
+        let (preview, fields) = browser.shopping_order_details().await;
+        assert!(preview.is_some());
+        assert!(fields.to_string().contains("Salta"), "{fields}");
+
+        browser.remember_hidden_values();
+        let (preview, fields) = browser.shopping_order_details().await;
+        assert!(preview.is_none());
+        assert_eq!(fields, json!([]));
+
+        browser.return_control().await.unwrap();
+        assert!(!browser.has_hidden_values());
+
+        // Even after hidden_values_filled is cleared, a non-empty hidden list
+        // must still hide values in fields and drop the screenshot.
+        browser.hide_from_agent("44556677").unwrap();
+        let (url2, server2) = crate::discovery::tests::fixture(
+            "<label>Tax ID <input value='44.556.677'></label>".into(),
+        )
+        .await;
+        browser
+            .browse(BrowseRequest::Open { url: url2 })
+            .await
+            .unwrap();
+        let (preview, fields) = browser.shopping_order_details().await;
+        assert!(
+            preview.is_none(),
+            "preview must be dropped when hidden list is non-empty"
+        );
+        assert!(fields.to_string().contains("[hidden]"), "{fields}");
+        assert!(!fields.to_string().contains("44556677"), "{fields}");
+        assert!(!fields.to_string().contains("44.556.677"), "{fields}");
+        server2.abort();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn coordinate_click_blocks_layout_shift_onto_pay_button() {
+        let (url, server) = crate::discovery::tests::fixture(
+            r#"<html><body>
+            <button id='next' style='width:120px;height:40px'>Continue</button>
+            <button id='pay' style='position:fixed;display:none;z-index:99'
+              onclick='document.title="CHARGED"'>Pay now</button>
+            <script>
+              const next = document.getElementById('next');
+              const pay = document.getElementById('pay');
+              next.addEventListener('mousemove', () => {
+                const r = next.getBoundingClientRect();
+                pay.style.left = r.left + 'px';
+                pay.style.top = r.top + 'px';
+                pay.style.width = r.width + 'px';
+                pay.style.height = r.height + 'px';
+                pay.style.display = 'block';
+              });
+            </script>
+            </body></html>"#
+                .into(),
+        )
+        .await;
+        let root = tempfile::tempdir().unwrap().keep();
+        let browser = Browser::launch(
+            &crate::test_chromium(),
+            &root.join("profile"),
+            &["--no-sandbox".into(), "--ignore-certificate-errors".into()],
+        )
+        .await
+        .unwrap();
+        browser.browse(BrowseRequest::Open { url }).await.unwrap();
+        let snap = browser.browse(BrowseRequest::Snapshot).await.unwrap();
+        let next_ref = snap["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["label"] == "Continue")
+            .unwrap()["ref"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let err = browser
+            .browse(BrowseRequest::Click {
+                element_ref: next_ref,
+            })
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("payment requires approval"), "{err}");
+        let after = browser.browse(BrowseRequest::Snapshot).await.unwrap();
+        assert_ne!(after["title"], "CHARGED");
+        server.abort();
     }
 
     #[tokio::test]

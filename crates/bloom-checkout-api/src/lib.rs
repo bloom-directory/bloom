@@ -27,6 +27,7 @@ pub struct PageWords {
 
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "method", rename_all = "snake_case", deny_unknown_fields)]
+#[allow(clippy::large_enum_variant)]
 pub enum Request {
     Browse {
         request: BrowseRequest,
@@ -62,6 +63,15 @@ pub enum Request {
         /// or permits another payment at the shop.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         resolves: Option<String>,
+        /// One-passkey bundle: authorize releasing these saved person/item
+        /// records AND `card_id` for the current shop origin up to
+        /// `max_total_minor` in `currency`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        bundle_records: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_total_minor: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        currency: Option<String>,
     },
     Status {
         operation_id: String,
@@ -224,7 +234,7 @@ impl std::fmt::Display for Refusal {
         match self {
             Self::Blocked { operation_id } => write!(
                 f,
-                "{operation_id}: payment result unknown. Bloom will not pay at this shop again. To let the person check that payment, request a take-over with \"resolves\": \"{operation_id}\"; it does not lift this block"
+                "{operation_id}: payment result unknown. Bloom will not pay at this shop again until the person confirms the outcome. Request a take-over with \"resolves\": \"{operation_id}\" so the person can mark it Confirmed / Paid or Failed / No charge"
             ),
             Self::FormErrors => f.write_str("The page shows form errors; fix them before payment"),
             Self::IdUsed => f.write_str("Operation ID already used; check its status"),

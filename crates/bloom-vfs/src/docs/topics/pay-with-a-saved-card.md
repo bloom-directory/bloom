@@ -55,6 +55,10 @@ label.
 - Links carry `href` (no query or fragment): read a document link instead of
   clicking it. If a popup closes or downloads a file, shopping continues on the
   remaining page; take a new snapshot.
+- `blocked_reason`, when present on a snapshot (for example
+  `cloudflare_challenge` or `waf_blocked`), indicates the page is showing a bot
+  or WAF block; use a take-over so the person can pass it. `checkout_platform`,
+  when present, names a detected storefront platform such as `shopify`.
 
 ## Saved details and logins
 
@@ -88,7 +92,10 @@ code: the sign-in page is closed, so do the whole sign-in in a take-over.
 If the shop is not listed, ask the person once whether to
 save it (`saved/save.json` with the page's origin); otherwise use a take-over.
 
-Use a take-over for passport fields, codes and unlisted logins.
+Document metadata (`document_kind`, `document_country`, `document_expiry`, and its
+`.day`/`.month`/`.year` parts) can also be filled from a saved person record and
+remains agent-visible on the page. Use a take-over when passport or ID details must
+stay strictly private, and for codes and unlisted logins.
 
 ## Pay
 
@@ -109,6 +116,18 @@ Use a take-over for passport fields, codes and unlisted logins.
 4. To pay with the shop's own saved payment method, omit `card_id`. When
    Bloom can read the total and one pay button, it clicks it once after
    approval; otherwise the person logs in and pays in the private view.
+5. **One-passkey Checkout Bundle**: when a shop needs both saved details and a
+   card payment, you can request a single approval before filling forms by
+   writing `checkout/requests/<id>/in.json` with `card_id`, `bundle_records`
+   (list of saved `record_id`s, up to 8; no logins), `max_total_minor`,
+   `currency`, and `agent_description`. Once approved (`state` becomes
+   `bundle_ready`), those records fill without another prompt on the same
+   origin, and the subsequent card payment request uses the kept card without a
+   second passkey for up to 15 minutes when the page total is in `currency`, at
+   or below `max_total_minor`, one-time (not a subscription or installments),
+   and read without agent-quoted `total_label` or `pay_label`. Otherwise Bloom
+   drops the kept card (if over cap or wrong currency) and falls through to the
+   ordinary payment approval ceremony.
 
 Bloom fills cards only into known payment providers (Stripe, Shopify, Adyen,
 Braintree, Yuno and others) or a listed merchant's own page. Anything else,
@@ -139,19 +158,20 @@ or details. Complete merchant interactions in that approved private session.
 
 ## Results and recovery
 
-`status.json` `state` reports what the merchant showed; Bloom has not seen the
-bank charge.
+`status.json` `state` reports what the merchant showed or what the person confirmed;
+Bloom has not seen the bank charge.
 
 | State | Meaning and next step |
 | --- | --- |
 | `details_filled` | Saved details are on the page. Continue there. |
+| `bundle_ready` | One-passkey bundle approved. Fill the bundled saved details and request the card payment within 15 minutes; the bundle row becomes `resolved` on use or `expired` on timeout, restart, or cap fallback. |
 | `signed_in` | The saved login worked. Reopen the shop. |
-| `booked`, `paid` | Merchant reported success. `outcome.order_id` is the code shown; for flights it is not proof of a ticket. |
+| `booked`, `paid` | Merchant reported success, or the person clicked "Confirmed / Paid" in the private view (`outcome.source` is `"human-confirmed"`). `outcome.order_id` is the code shown or entered; for flights it is not proof of a ticket. |
 | `requested`, `preparing`, `awaiting_approval`, `release_started` | The request is in progress. Read status; do not submit another payment. |
 | `restart_cancelling` | Checkout restarted and is reconciling the old approval with Broker. Wait for a definite result; do not request another payment. Checkout remains unavailable while Broker cannot confirm the outcome. |
 | `filled`, `submitted` | Payment details were filled or a submission was attempted; neither proves payment. Bloom refuses another checkout at that shop. |
 | `needs_input` | For a payment, the page wants more input and payment may already be submitted; the person finishes in the private view (including completing or declining any optional wallet signup). For a saved login, the sign-in page is already closed; redo the login in a take-over. |
-| `partially_filled`, `disclosure_unknown`, `uncertain` | Unknown whether money moved; a decline shown by the merchant also ends here. Bloom refuses another checkout at that shop. A take-over with `"resolves": "<id>"` lets the person inspect it; Done alone does not clear uncertainty or permit a duplicate attempt. |
+| `partially_filled`, `disclosure_unknown`, `uncertain` | Unknown whether money moved; a decline shown by the merchant also ends here. Bloom refuses another checkout at that shop. A take-over with `"resolves": "<id>"` lets the person inspect it and lift the block by choosing "Confirmed / Paid" or "Failed / No charge"; clicking "Done (unsure)" keeps the block. |
 | `manual_required`, `human_control` | The person must continue in the private view. |
 | `failed_before_release`, `cancelled`, `expired`, `resolved` | The request has ended. Check its history before deciding what to do next. |
 
