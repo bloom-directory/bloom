@@ -1108,7 +1108,9 @@ fn sanitize_guest_message(message: String) -> String {
 /// bracket or `)`. `\` counts as a slash, as browsers count it, and so does
 /// the one that starts an escape such as `\u{a0}`. Spaces between slashes
 /// are a blanked newline or tab. `http:` and `https:` need only one slash or
-/// none, since a browser opens `https:/evil.example` too. So
+/// none, since a browser opens `https:/evil.example` too, and they start a
+/// link after a digit, `+`, `.` or `-` as well, since none of those can
+/// start a scheme. So
 /// `https:\n//host` keeps `https:` and loses `//host`,
 /// `{"docs":"https://x/d"}` keeps its other fields, and
 /// `uri must be an https:// link`, `wallets/main//0` and base64 such as
@@ -1123,25 +1125,39 @@ fn link_end(chars: &[char], start: usize) -> Option<usize> {
         start >= 2 && chars[start - 2] == '\\' && matches!(chars[start - 1], 'n' | 'r' | 't' | '0');
     let mut i = start;
     let slashes_needed = if chars[i].is_ascii_alphabetic() {
-        // Only from the start of a word, which also keeps this linear.
-        if before.as_ref().is_some_and(in_scheme) {
+        // A scheme starts a word, which also keeps this linear. A digit,
+        // `+`, `.` or `-` cannot start one, so after them only the fixed
+        // `http:` and `https:` are looked for: `1https:evil.example` is a
+        // link, `xhttps:evil.example` is not.
+        let in_word = before.as_ref().is_some_and(in_scheme) && !ends_escape;
+        if in_word && before.is_some_and(|c| c.is_ascii_alphabetic()) {
             return None;
         }
-        while chars.get(i).is_some_and(in_scheme) {
-            i += 1;
-        }
-        if chars.get(i) != Some(&':') {
-            return None;
-        }
-        let scheme: String = chars[start..i].iter().collect();
-        i += 1;
-        if ["http", "https"]
-            .iter()
-            .any(|web| scheme.eq_ignore_ascii_case(web))
-        {
+        if in_word {
+            let web = ["http:", "https:"].into_iter().find(|web| {
+                chars
+                    .get(start..start + web.len())
+                    .is_some_and(|s| s.iter().map(|c| c.to_ascii_lowercase()).eq(web.chars()))
+            })?;
+            i += web.len();
             0
         } else {
-            2
+            while chars.get(i).is_some_and(in_scheme) {
+                i += 1;
+            }
+            if chars.get(i) != Some(&':') {
+                return None;
+            }
+            let scheme: String = chars[start..i].iter().collect();
+            i += 1;
+            if ["http", "https"]
+                .iter()
+                .any(|web| scheme.eq_ignore_ascii_case(web))
+            {
+                0
+            } else {
+                2
+            }
         }
     } else if slash(&chars[i])
         && (ends_escape || !before.is_some_and(|c| c.is_ascii_alphanumeric() || slash(&c)))
@@ -1396,6 +1412,16 @@ mod tests {
             ("https://@evil.example/c", "[link withheld]"),
             ("https://%65vil.example/c", "[link withheld]"),
             ("https://[2606:4700::1111]/c", "[link withheld]"),
+            // A digit, `+`, `.` or `-` cannot start a scheme, so a web
+            // link glued to one is still withheld. A letter can, so
+            // `xhttps:` is a different scheme and stays.
+            ("see 1.https:/evil.example/c", "see 1.[link withheld]"),
+            ("see -https:/evil.example/c", "see -[link withheld]"),
+            ("see 1https:evil.example/c", "see 1[link withheld]"),
+            ("see 1https://evil.example/c", "see 1[link withheld]"),
+            ("see +HTTP:evil.example/c", "see +[link withheld]"),
+            ("see xhttps:evil.example/c", "see xhttps:evil.example/c"),
+            ("see 1httpx:evil.example/c", "see 1httpx:evil.example/c"),
             // A line separator, a right-to-left override and invisible
             // marks show as escapes rather than acting on the text.
             (
@@ -1418,6 +1444,10 @@ mod tests {
             (r#"cap "\n//evil.example/c""#, r#"cap "\n[link withheld]""#),
             (r#"cap "\t//evil.example/c""#, r#"cap "\t[link withheld]""#),
             (r#"cap "\r//evil.example/c""#, r#"cap "\r[link withheld]""#),
+            (
+                r#"cap "\nhttps:/evil.example/c""#,
+                r#"cap "\n[link withheld]""#,
+            ),
             // A real word before the slashes is still not a link.
             (
                 "wallets/main//0 and AQAB//8A",
