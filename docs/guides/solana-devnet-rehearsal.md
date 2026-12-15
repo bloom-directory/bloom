@@ -134,7 +134,8 @@ Then try the other order: stage, wait until the blockhash has expired but
 before the sweep runs (about 70 s), and write `y` to `pending/<id>/confirm`.
 Nothing was approved or signed, so the confirm stages the transfer again
 itself and answers with the replacement's approval link; `bloom wallet
-confirm` prints `Restaged as <replacement>` and the confirm to run next.
+confirm` prints `Restaged as <replacement>` and the replacement's approval
+link.
 
 The replacement is a fresh entry with the same account, destination and
 amount and a new blockhash. It needs its own approval: confirm it as in

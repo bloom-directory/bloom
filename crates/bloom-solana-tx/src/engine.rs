@@ -49,6 +49,12 @@ struct SimulationArtifact<'a> {
 /// (see pm#58 and bloom#259 for the decoupling designs).
 const SIGN_TTL_MS: u64 = 90_000;
 
+/// The shortest approval Bloom asks an owner for. A blockhash with less
+/// estimated time left than this is treated as expired before a ceremony
+/// opens: the owner could not approve in time, and Broker rejects an
+/// approval that ends before it starts.
+const MIN_APPROVAL_MS: u128 = 5_000;
+
 /// Conservative estimate of Solana's per-slot duration, used only to turn a
 /// block-height-denominated blockhash validity window into a wall-clock
 /// expiry. Solana's target slot time; real slot times are frequently at or
@@ -125,7 +131,7 @@ pub enum EngineError {
     /// height has passed its last valid height. Typed so a caller can tell
     /// "stage it again" from every other refusal.
     #[error(
-        "staged blockhash expired at block height {last_valid_block_height}; current block height is {current}; restage the transfer"
+        "staged blockhash expired, or expires too soon to ask the owner: it is valid until block height {last_valid_block_height}, and the current block height is {current}; restage the transfer"
     )]
     BlockhashExpired {
         last_valid_block_height: u64,
@@ -543,7 +549,18 @@ impl SolanaTransferEngine {
                     .last_valid_block_height
                     .saturating_sub(current_height),
             ) * APPROX_SLOT_MS;
-        let expires_at_ms = (now_ms + u128::from(SIGN_TTL_MS)).min(blockhash_expires_ms);
+        // Too little time left to ask the owner: stage it again instead. A
+        // sign under an approval the owner already gave goes ahead, with a
+        // request that lives long enough to be answered; broadcast re-checks
+        // the live height.
+        if approval_id.is_none() && blockhash_expires_ms < now_ms + MIN_APPROVAL_MS {
+            return Err(EngineError::BlockhashExpired {
+                last_valid_block_height: entry.staged.last_valid_block_height,
+                current: current_height,
+            });
+        }
+        let expires_at_ms = (now_ms + u128::from(SIGN_TTL_MS))
+            .min(blockhash_expires_ms.max(now_ms + MIN_APPROVAL_MS));
         let canonical_plan_facts = serde_jcs::to_vec(&entry.staged)
             .map_err(|e| EngineError::Invalid(format!("canonical plan facts: {e}")))?;
         let plan_facts_digest = Digest32::from_bytes(Sha256::digest(&canonical_plan_facts).into());
