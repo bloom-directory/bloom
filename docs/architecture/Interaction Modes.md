@@ -127,6 +127,13 @@ approval locally, mints local authorization state, or caches a decrypted
 signer. A foreground `bloom vfs` operation uses this same helper rather than a
 second authorization protocol.
 
+Foreground IPC clients (`bloom`, `bloom vfs`, and MCP) opt into loopback
+browser auto-open by default on `write` requests unless `BLOOM_NO_BROWSER`
+(`1`/`true`/`yes`) or an SSH session (`SSH_CONNECTION`/`SSH_TTY`) is set in
+the client environment. Machine opens only loopback `http://` ceremony URLs
+(never `https://` relay links): on Linux via `systemd-run --user ... xdg-open`
+(skipping non-systemd desktops) and on macOS via `open`.
+
 ## Mounted VFS
 
 Mounted writes may originate from agents, editors, shell tools, or unrelated

@@ -165,12 +165,7 @@ impl SolanaTransferEngine {
         last_valid_block_height: u64,
     ) -> Result<u64, EngineError> {
         let current = self.client.get_block_height().await?;
-        if current > last_valid_block_height {
-            return Err(EngineError::Invalid(format!(
-                "staged blockhash expired at block height {last_valid_block_height}; current block height is {current}; restage the transfer"
-            )));
-        }
-        Ok(current)
+        check_fresh_blockhash(current, last_valid_block_height)
     }
 
     /// Stage a native transfer: fetch a recent blockhash, build the canonical
@@ -234,13 +229,7 @@ impl SolanaTransferEngine {
             self.client.get_block_height(),
         );
         let blockhash = blockhash_res?;
-        let current_height = height_res?;
-        if current_height > blockhash.last_valid_block_height {
-            return Err(EngineError::Invalid(format!(
-                "staged blockhash expired at block height {}; current block height is {current_height}; restage the transfer",
-                blockhash.last_valid_block_height
-            )));
-        }
+        let current_height = check_fresh_blockhash(height_res?, blockhash.last_valid_block_height)?;
         let blockhash_bytes: [u8; 32] = bs58::decode(&blockhash.blockhash)
             .into_vec()
             .map_err(|e| EngineError::Invalid(format!("blockhash base58: {e}")))?
@@ -277,6 +266,10 @@ impl SolanaTransferEngine {
             }
             None => {}
         }
+        // Turn the fetched blockhash's `last_valid_block_height` into a
+        // wall-clock expiry so a staged-but-abandoned transfer is eventually
+        // reaped by the sweep guard instead of lingering forever (the sweep's
+        // `!= 0` guard treats `expires_ms: 0` as "never expires").
         let expires_ms = now_ms
             + u128::from(
                 blockhash
@@ -609,6 +602,15 @@ impl SolanaTransferEngine {
         }
         Ok(submitted)
     }
+}
+
+fn check_fresh_blockhash(current: u64, last_valid_block_height: u64) -> Result<u64, EngineError> {
+    if current > last_valid_block_height {
+        return Err(EngineError::Invalid(format!(
+            "staged blockhash expired at block height {last_valid_block_height}; current block height is {current}; restage the transfer"
+        )));
+    }
+    Ok(current)
 }
 
 /// The signing key must be the exact derived child the transfer was staged

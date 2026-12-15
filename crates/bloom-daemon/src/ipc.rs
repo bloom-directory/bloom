@@ -940,8 +940,8 @@ impl IpcServer {
         self
     }
 
-    /// Open new approval ceremonies in the owner's default browser and wait
-    /// immediately to sign and broadcast once approved.
+    /// Open new loopback approval ceremonies in the owner's default browser
+    /// when a client opts in via `"open_browser": true`.
     pub fn with_browser_opener(mut self, opener: BrowserOpener) -> Self {
         self.browser_opener = Some(opener);
         self

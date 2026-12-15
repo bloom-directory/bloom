@@ -86,9 +86,10 @@ pub fn client_disables_browser_open() -> bool {
 
 /// Open a loopback ceremony URL in the user's default browser when a local
 /// desktop session is available. Never opens `https://` hosted relay links
-/// (opening one consumes its one-use capability token). Returns `false` in
-/// headless or SSH sessions, when `BLOOM_NO_BROWSER` (`1`/`true`/`yes`) is
-/// set, or when the launcher fails to start.
+/// (opening one consumes its one-use capability token). Callers are expected
+/// to gate on [`client_disables_browser_open`] on the client side so a daemon
+/// started from an SSH or tmux session does not silently suppress local
+/// requests. Returns `false` when the launcher fails to start.
 ///
 /// On Linux, uses `systemd-run --user --property=KillMode=process --collect
 /// --description=bloom-approval --quiet -- xdg-open <url>` so the browser runs
@@ -98,9 +99,6 @@ pub fn client_disables_browser_open() -> bool {
 /// leaves the printed link for the user.
 pub fn open_in_default_browser(url: &str) -> bool {
     if !is_loopback_ceremony_url(url) {
-        return false;
-    }
-    if client_disables_browser_open() {
         return false;
     }
     #[cfg(target_os = "linux")]
@@ -224,6 +222,15 @@ impl SentElsewhere {
             _ => HandlerError::Backend("transaction simulation failed before broadcast".to_owned()),
         }
     }
+
+    fn resolve(self) -> Option<Result<(), HandlerError>> {
+        match self {
+            Self::Sent => Some(Ok(())),
+            Self::SimulationFailed(detail) => Some(Err(Self::simulation_failed_error(detail))),
+            Self::OutcomeUnknown(sig) => Some(Err(Self::outcome_unknown_error(sig))),
+            Self::NotSent => None,
+        }
+    }
 }
 
 /// Whether another confirm already signed this entry and moved it to
@@ -298,7 +305,6 @@ async fn resolve_sent_elsewhere(
         return Err(err);
     }
     match sent_elsewhere(vfs, path).await {
-        SentElsewhere::Sent => Ok(()),
         SentElsewhere::SimulationFailed(detail) => match &err {
             HandlerError::NotFound(_) => Err(SentElsewhere::simulation_failed_error(detail)),
             HandlerError::Backend(msg) if msg.contains("is in 'sent'") => {
@@ -306,8 +312,7 @@ async fn resolve_sent_elsewhere(
             }
             _ => Err(err),
         },
-        SentElsewhere::OutcomeUnknown(sig) => Err(SentElsewhere::outcome_unknown_error(sig)),
-        SentElsewhere::NotSent => Err(err),
+        outcome => outcome.resolve().unwrap_or(Err(err)),
     }
 }
 
@@ -1131,14 +1136,22 @@ async fn await_approval(
                 return Err(denied.into());
             }
             match sent_elsewhere(vfs, path).await {
-                SentElsewhere::Sent => return Ok(()),
-                SentElsewhere::SimulationFailed(detail) => {
-                    return Err(SentElsewhere::simulation_failed_error(detail).into());
+                // Another confirm may have moved the Solana entry into `sent/`
+                // and still be simulating or awaiting `sendTransaction`. Poll
+                // until the deadline for `submitted.json`, `receipt.json`, or a
+                // failed `simulation.json` before reporting OutcomeUnknown.
+                SentElsewhere::OutcomeUnknown(_)
+                    if !cancelled() && tokio::time::Instant::now() < deadline =>
+                {
+                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    tokio::time::sleep(APPROVAL_POLL.min(remaining)).await;
+                    continue;
                 }
-                SentElsewhere::OutcomeUnknown(sig) => {
-                    return Err(SentElsewhere::outcome_unknown_error(sig).into());
+                outcome => {
+                    if let Some(res) = outcome.resolve() {
+                        return res.map_err(Into::into);
+                    }
                 }
-                SentElsewhere::NotSent => {}
             }
             return Ok(write_or_sent(vfs, path, bytes).await?);
         };
@@ -1164,16 +1177,11 @@ async fn await_approval(
         }
         match state {
             "active" if retried_active => {
-                return match sent_elsewhere(vfs, path).await {
-                    SentElsewhere::Sent => Ok(()),
-                    SentElsewhere::SimulationFailed(detail) => {
-                        Err(SentElsewhere::simulation_failed_error(detail).into())
-                    }
-                    SentElsewhere::OutcomeUnknown(sig) => {
-                        Err(SentElsewhere::outcome_unknown_error(sig).into())
-                    }
-                    SentElsewhere::NotSent => Err(HandlerError::PermissionDenied.into()),
-                };
+                return sent_elsewhere(vfs, path)
+                    .await
+                    .resolve()
+                    .unwrap_or(Err(HandlerError::PermissionDenied))
+                    .map_err(Into::into);
             }
             "active" => {
                 retried_active = true;
@@ -3192,6 +3200,106 @@ mod tests {
         };
         assert!(
             msg.contains("broadcast outcome unknown") && msg.contains("5sigUnknown111"),
+            "expected outcome unknown with signature, got: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn vanished_challenge_waits_for_inflight_solana_broadcast() {
+        // Phase 0: challenge awaiting ceremony.
+        // Phase 1: challenge vanished; entry moved to sent/ with
+        //          broadcast_attempted.json, broadcast still in flight.
+        // Phase 2: submitted.json written; broadcast succeeded.
+        struct InFlightBroadcast {
+            phase: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl Handler for InFlightBroadcast {
+            async fn lookup(&self, path: &VfsPath) -> Result<Entry, HandlerError> {
+                let phase = self.phase.load(Ordering::SeqCst);
+                match path.to_string_path().as_str() {
+                    "/w/0/chains/solana-devnet/outbox/sent/tx-1"
+                    | "/w/0/chains/solana-devnet/outbox/sent/tx-1/broadcast_attempted.json"
+                        if phase >= 1 =>
+                    {
+                        Ok(Entry::file("tx-1"))
+                    }
+                    "/w/0/chains/solana-devnet/outbox/sent/tx-1/submitted.json" if phase >= 2 => {
+                        Ok(Entry::file("submitted.json"))
+                    }
+                    other => Err(HandlerError::not_found(other)),
+                }
+            }
+            async fn read(&self, path: &VfsPath) -> Result<Vec<u8>, HandlerError> {
+                let phase = self.phase.load(Ordering::SeqCst);
+                match path.to_string_path().as_str() {
+                    "/w/0/chains/solana-devnet/outbox/pending/tx-1/approval_challenge.json"
+                        if phase == 0 =>
+                    {
+                        Ok(br#"{"approval_id":"appr-1","state":"awaiting_ceremony","ceremony_url":"http://127.0.0.1:18734/c/appr-1"}"#.to_vec())
+                    }
+                    "/w/0/chains/solana-devnet/outbox/sent/tx-1/broadcast_attempted.json"
+                        if phase >= 1 =>
+                    {
+                        Ok(br#"{"schema":"bloom.solana-broadcast-attempt/1","signature":"5sigInFlight"}"#.to_vec())
+                    }
+                    other => Err(HandlerError::not_found(other)),
+                }
+            }
+            async fn list(&self, _path: &VfsPath) -> Result<Vec<Entry>, HandlerError> {
+                Ok(vec![])
+            }
+            async fn write(&self, _path: &VfsPath, _data: &[u8]) -> Result<(), HandlerError> {
+                Err(HandlerError::ApprovalPending("waiting".into()))
+            }
+        }
+
+        // Case 1: another confirm moves the entry to sent/ and finishes
+        // writing submitted.json before our deadline -> Ok.
+        let handler = Arc::new(InFlightBroadcast {
+            phase: AtomicUsize::new(0),
+        });
+        let vfs = Vfs::builder().mount("wallets", handler.clone()).build();
+        let path = VfsPath::parse("/wallets/w/0/chains/solana-devnet/outbox/pending/tx-1/confirm")
+            .unwrap();
+        let switcher = handler.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            switcher.phase.store(1, Ordering::SeqCst);
+            tokio::time::sleep(APPROVAL_POLL + Duration::from_millis(100)).await;
+            switcher.phase.store(2, Ordering::SeqCst);
+        });
+        let res = write(&vfs, &path, b"y", Duration::from_secs(3), &|| false, false).await;
+        assert!(
+            matches!(res, Ok(Written::Done)),
+            "in-flight Solana broadcast that writes submitted.json must return Ok"
+        );
+
+        // Case 2: submitted.json never appears before deadline -> OutcomeUnknown.
+        let stuck = Arc::new(InFlightBroadcast {
+            phase: AtomicUsize::new(0),
+        });
+        let stuck_vfs = Vfs::builder().mount("wallets", stuck.clone()).build();
+        let switcher = stuck.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            switcher.phase.store(1, Ordering::SeqCst);
+        });
+        let Err(WriteError::Handler(HandlerError::Backend(msg))) = write(
+            &stuck_vfs,
+            &path,
+            b"y",
+            APPROVAL_POLL + Duration::from_millis(200),
+            &|| false,
+            false,
+        )
+        .await
+        else {
+            panic!("stuck broadcast without submitted.json must report OutcomeUnknown at deadline");
+        };
+        assert!(
+            msg.contains("broadcast outcome unknown") && msg.contains("5sigInFlight"),
             "expected outcome unknown with signature, got: {msg}"
         );
     }
