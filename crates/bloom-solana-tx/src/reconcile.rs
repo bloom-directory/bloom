@@ -23,10 +23,19 @@ use crate::types::{
 
 /// How often sent transfers are polled. A Solana transfer is confirmed within
 /// a second or two of landing and final about 13 s later; polling every five
-/// seconds keeps `confirmation.json` and the receipt close behind the cluster
-/// at the cost of one `getSignatureStatuses` call per tick, batched over
-/// every unreconciled entry.
+/// seconds keeps `confirmation.json` and the receipt close behind the cluster.
+/// Each tick makes one `getSignatureStatuses` call per chain, batched over its
+/// unreconciled entries, and at most one `getBlockHeight`.
 const POLL_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Signatures per `getSignatureStatuses` call; the RPC accepts up to 256.
+const STATUS_BATCH: usize = 256;
+
+/// An entry already marked unresolved is asked of every endpoint only once
+/// in this many ticks (about a minute). It can no longer land, so the probe
+/// only looks for a landing the RPC history missed, and probing on every
+/// tick would multiply the load on public endpoints indefinitely.
+const UNRESOLVED_PROBE_EVERY: u64 = 12;
 
 /// Polls sent transfers and records their on-chain outcome.
 pub struct SolanaReconciler {
@@ -34,6 +43,7 @@ pub struct SolanaReconciler {
     chains: SolanaChainRegistry,
     interval: Duration,
     audit: Arc<AuditLog>,
+    ticks: std::sync::atomic::AtomicU64,
 }
 
 impl SolanaReconciler {
@@ -43,6 +53,7 @@ impl SolanaReconciler {
             chains,
             interval: POLL_INTERVAL,
             audit,
+            ticks: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -62,26 +73,60 @@ impl SolanaReconciler {
                 return 0;
             }
         };
+        let probe_unresolved = self
+            .ticks
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            % UNRESOLVED_PROBE_EVERY
+            == 0;
+        let mut by_chain: std::collections::BTreeMap<String, Vec<_>> = Default::default();
+        for entry in entries.into_iter().filter(|entry| !entry.mined) {
+            by_chain.entry(entry.chain.clone()).or_default().push(entry);
+        }
         let mut updated = 0;
-        for entry in entries {
-            if entry.mined {
-                continue;
-            }
-            let Some(chain) = self.chains.get(&entry.chain) else {
+        for (chain_name, entries) in by_chain {
+            let Some(chain) = self.chains.get(&chain_name) else {
                 continue;
             };
-            match self.reconcile_one(&chain, &entry).await {
-                Ok(Some(receipt)) => {
-                    tracing::info!(
-                        id = %entry.id,
-                        chain = %entry.chain,
-                        outcome = %receipt.outcome,
-                        "solana_reconcile.mined"
-                    );
-                    updated += 1;
+            let mut height = None;
+            for batch in entries.chunks(STATUS_BATCH) {
+                let signatures: Vec<String> =
+                    batch.iter().map(|entry| entry.signature.clone()).collect();
+                let statuses = match chain.get_signature_statuses(&signatures).await {
+                    Ok(statuses) if statuses.len() == batch.len() => statuses,
+                    Ok(statuses) => {
+                        tracing::warn!(
+                            chain = %chain_name,
+                            asked = batch.len(),
+                            answered = statuses.len(),
+                            "solana_reconcile.status_count_mismatch"
+                        );
+                        continue;
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, chain = %chain_name, "solana_reconcile.failed");
+                        continue;
+                    }
+                };
+                for (entry, status) in batch.iter().zip(statuses) {
+                    match self
+                        .reconcile_one(&chain, entry, status, &mut height, probe_unresolved)
+                        .await
+                    {
+                        Ok(Some(receipt)) => {
+                            tracing::info!(
+                                id = %entry.id,
+                                chain = %entry.chain,
+                                outcome = %receipt.outcome,
+                                "solana_reconcile.mined"
+                            );
+                            updated += 1;
+                        }
+                        Ok(None) => {} // not seen on-chain yet; leave unreconciled
+                        Err(e) => {
+                            tracing::warn!(error = %e, id = %entry.id, "solana_reconcile.failed")
+                        }
+                    }
                 }
-                Ok(None) => {} // not seen on-chain yet; leave unreconciled
-                Err(e) => tracing::warn!(error = %e, id = %entry.id, "solana_reconcile.failed"),
             }
         }
         updated
@@ -103,26 +148,49 @@ impl SolanaReconciler {
         tx
     }
 
-    /// Reconcile a single sent entry. `Ok(None)` means "not seen yet" — the
-    /// entry stays unreconciled for a later tick.
+    /// Reconcile a single sent entry from the `status` the tick's batched
+    /// call observed. `Ok(None)` means "not seen yet" — the entry stays
+    /// unreconciled for a later tick. `height` caches the chain's block
+    /// height for the rest of the tick.
     async fn reconcile_one(
         &self,
         chain: &SolanaClient,
         entry: &crate::types::SolanaSentEntry,
+        status: Option<bloom_solana::SignatureStatus>,
+        height: &mut Option<u64>,
+        probe_unresolved: bool,
     ) -> Result<Option<SolanaReceipt>, OutboxError> {
-        let statuses = chain
-            .get_signature_statuses(std::slice::from_ref(&entry.signature))
-            .await
-            .map_err(|e| OutboxError::Other(e.to_string()))?;
-        let Some(Some(status)) = statuses.into_iter().next() else {
+        let Some(status) = status else {
+            // An entry already marked unresolved can no longer land; look
+            // for a landing the RPC history missed only now and then.
+            if !probe_unresolved
+                && self
+                    .outbox
+                    .read_in_state(
+                        &entry.wallet,
+                        &entry.chain,
+                        &entry.id,
+                        crate::outbox::SolanaOutboxState::Sent,
+                    )
+                    .is_ok_and(|sent| sent.dir.join(UNRESOLVED_FILE).exists())
+            {
+                return Ok(None);
+            }
             // The failover path observed `null`. That is one endpoint's
             // absence: a lagging peer can miss a signature another endpoint
             // finalized. Once the validity window has closed, ask every
             // configured endpoint for an observation.
-            let current_height = chain
-                .get_block_height()
-                .await
-                .map_err(|error| OutboxError::Other(error.to_string()))?;
+            let current_height = match *height {
+                Some(current) => current,
+                None => {
+                    let current = chain
+                        .get_block_height()
+                        .await
+                        .map_err(|error| OutboxError::Other(error.to_string()))?;
+                    *height = Some(current);
+                    current
+                }
+            };
             if current_height <= entry.last_valid_block_height {
                 return Ok(None);
             }
@@ -266,6 +334,11 @@ This entry stays in `sent` as a record.\n",
         };
         let bytes = serde_json::to_vec_pretty(&receipt)?;
         self.project_receipt(entry, &bytes)?;
+        // Bring the non-final view up to the final one, so a reader of
+        // `confirmation.json` alone never sees `processed` beside a receipt.
+        if let Err(error) = self.write_confirmation(entry, status) {
+            tracing::debug!(%error, id = %entry.id, "solana_reconcile.final_confirmation_failed");
+        }
         Ok(Some(receipt))
     }
 

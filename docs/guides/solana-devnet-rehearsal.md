@@ -147,7 +147,7 @@ no ceremony. From the mount, over IPC or from the CLI:
 
 ```sh
 printf 'y' > pending/<id>/cancel
-: > pending/<id>/cancel                            # refused: an empty body never cancels
+: > pending/<id>/cancel                            # does nothing: an empty body never cancels
 bloom wallet cancel <wallet> solana-devnet <id> [--account <n>]
 ```
 

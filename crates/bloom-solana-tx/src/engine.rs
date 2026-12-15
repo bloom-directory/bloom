@@ -453,7 +453,7 @@ impl SolanaTransferEngine {
     /// the Broker after the outbox transition succeeds (matching EVM).
     pub async fn cancel(&self, wallet: &str, id: &str) -> Result<(), EngineError> {
         let operation_lock = self.operation_lock(wallet, id);
-        let _operation_guard = operation_lock.lock().await;
+        let operation_guard = operation_lock.lock().await;
         let ceremony_message = self
             .outbox
             .read_in_state(wallet, &self.chain, id, SolanaOutboxState::Pending)
@@ -470,6 +470,9 @@ impl SolanaTransferEngine {
                     .ok()
             });
         self.outbox.cancel(wallet, &self.chain, id)?;
+        // The entry is already in `failed/`; a slow Broker must not hold up
+        // other work on it while the ceremony is withdrawn.
+        drop(operation_guard);
         if let Some(message) = ceremony_message {
             self.signer.cancel_approval_ceremony(&message).await;
         }

@@ -2,6 +2,7 @@
 //! via a stubbed `getSignatureStatuses` node.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bloom_proto::AuditLog;
 use bloom_solana::{EndpointSpec, SolanaChainRegistry, SolanaClient, SolanaSpec};
@@ -21,6 +22,25 @@ async fn spawn_status_stub(
     finalized: bool,
     block_height: u64,
 ) -> String {
+    spawn_counting_status_stub(
+        confirmations,
+        err,
+        finalized,
+        block_height,
+        Arc::new(AtomicUsize::new(0)),
+    )
+    .await
+}
+
+/// [`spawn_status_stub`], counting its `getSignatureStatuses` calls and
+/// answering one status per signature asked.
+async fn spawn_counting_status_stub(
+    confirmations: Option<u64>,
+    err: bool,
+    finalized: bool,
+    block_height: u64,
+    status_calls: Arc<AtomicUsize>,
+) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -28,6 +48,7 @@ async fn spawn_status_stub(
             let Ok((mut socket, _)) = listener.accept().await else {
                 break;
             };
+            let status_calls = status_calls.clone();
             tokio::spawn(async move {
                 use tokio::io::{AsyncReadExt, AsyncWriteExt};
                 let mut buf = Vec::new();
@@ -58,12 +79,18 @@ async fn spawn_status_stub(
                 }
                 let request = String::from_utf8_lossy(&buf).to_string();
                 let body = request.split("\r\n\r\n").nth(1).unwrap_or_default();
-                let method = serde_json::from_str::<serde_json::Value>(body)
-                    .ok()
+                let parsed = serde_json::from_str::<serde_json::Value>(body).ok();
+                let method = parsed
+                    .as_ref()
                     .and_then(|v| v.get("method").and_then(|m| m.as_str()).map(String::from))
                     .unwrap_or_default();
+                let asked = parsed
+                    .as_ref()
+                    .and_then(|v| v["params"][0].as_array().map(Vec::len))
+                    .unwrap_or(1);
                 let result = match method.as_str() {
                     "getSignatureStatuses" => {
+                        status_calls.fetch_add(1, Ordering::SeqCst);
                         let status = if let Some(c) = confirmations {
                             json!({
                                 "slot": 42,
@@ -80,7 +107,7 @@ async fn spawn_status_stub(
                         } else {
                             serde_json::Value::Null
                         };
-                        json!({ "context": {"slot": 42}, "value": [status] }).to_string()
+                        json!({ "context": {"slot": 42}, "value": vec![status; asked] }).to_string()
                     }
                     "getBlockHeight" => block_height.to_string(),
                     _ => r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"method not found"}}"#
@@ -461,4 +488,91 @@ async fn a_null_from_the_preferred_endpoint_does_not_override_a_finalized_peer()
         .expect("the finalized peer's observation wins");
     assert_eq!(receipt.outcome, "success");
     assert_eq!(receipt.slot, Some(42));
+}
+
+/// Seed `count` sent entries, each with its own signature.
+fn seed_many_sent(dir: &TempDir, count: usize) -> SolanaOutbox {
+    let outbox = SolanaOutbox::new(dir.path().join("outbox")).unwrap();
+    for n in 1..=count {
+        let id = format!("0001-{n:05}");
+        let mut staged = sent_entry(&id);
+        let signature = format!("SIG{n}{}", "1".repeat(60));
+        staged.signature = Some(signature.clone());
+        outbox.write_pending(&staged, "plan").unwrap();
+        let entry = outbox.read("alice", "solana-devnet", &id).unwrap();
+        outbox
+            .write_broadcast_attempt(&entry, &signature, b"raw", 1)
+            .unwrap();
+        outbox.transition(&entry, SolanaOutboxState::Sent).unwrap();
+    }
+    outbox
+}
+
+/// A tick asks the chain about every unreconciled entry in one call, not one
+/// call each.
+#[tokio::test]
+async fn one_status_call_covers_every_sent_entry() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let endpoint = spawn_counting_status_stub(Some(1), false, true, 1, calls.clone()).await;
+    let dir = TempDir::new().unwrap();
+    let outbox = seed_many_sent(&dir, 3);
+    let registry = SolanaChainRegistry::new();
+    registry.add(client(&endpoint));
+    let reconciler = SolanaReconciler::new(outbox.clone(), registry, audit(&dir));
+
+    assert_eq!(reconciler.tick().await, 3);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    for n in 1..=3 {
+        let receipt = outbox
+            .read_receipt("alice", "solana-devnet", &format!("0001-{n:05}"))
+            .unwrap()
+            .expect("receipt written");
+        assert_eq!(receipt.outcome, "success");
+    }
+}
+
+/// Once an entry is marked unresolved it can no longer land, so every
+/// endpoint is asked about it only now and then, not on every tick; the
+/// batched call still covers it each tick, which is how a late landing is
+/// seen.
+#[tokio::test]
+async fn an_unresolved_entry_is_probed_only_now_and_then() {
+    let first_calls = Arc::new(AtomicUsize::new(0));
+    let second_calls = Arc::new(AtomicUsize::new(0));
+    let first = spawn_counting_status_stub(None, false, true, 2, first_calls.clone()).await;
+    let second = spawn_counting_status_stub(None, false, true, 3, second_calls.clone()).await;
+    let dir = TempDir::new().unwrap();
+    let outbox = seed_sent(&dir);
+    let registry = SolanaChainRegistry::new();
+    registry.add(two_endpoint_client(&first, &second));
+    let reconciler = SolanaReconciler::new(outbox.clone(), registry, audit(&dir));
+    let total = || first_calls.load(Ordering::SeqCst) + second_calls.load(Ordering::SeqCst);
+
+    // The first tick finds it expired and unseen, asks every endpoint, and
+    // marks it unresolved.
+    reconciler.tick().await;
+    let entry = outbox
+        .read_in_state(
+            "alice",
+            "solana-devnet",
+            "0001-00001",
+            SolanaOutboxState::Sent,
+        )
+        .unwrap();
+    assert!(entry.dir.join("unresolved.md").exists());
+    let after_first = total();
+    assert!(
+        after_first >= 3,
+        "batched call plus one probe per endpoint: {after_first}"
+    );
+
+    // The next eleven ticks make only the batched call.
+    for _ in 0..11 {
+        reconciler.tick().await;
+    }
+    assert_eq!(total(), after_first + 11);
+
+    // The twelfth asks every endpoint again.
+    reconciler.tick().await;
+    assert!(total() >= after_first + 11 + 3, "{}", total());
 }

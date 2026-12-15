@@ -10115,6 +10115,10 @@ value = "0""#,
         /// Preparing a ceremony fails, as it does while Broker is briefly
         /// unavailable.
         prepare_fails: std::sync::atomic::AtomicBool,
+        /// The operation id of every ceremony prepared, and of every one
+        /// Bloom asked Broker to cancel.
+        prepared_operations: parking_lot::Mutex<Vec<String>>,
+        cancelled_ceremonies: parking_lot::Mutex<Vec<String>>,
     }
 
     impl SolanaApprovingBroker {
@@ -10132,6 +10136,8 @@ value = "0""#,
                 status_failures: std::sync::atomic::AtomicUsize::new(0),
                 bad_signature: std::sync::atomic::AtomicBool::new(false),
                 prepare_fails: std::sync::atomic::AtomicBool::new(false),
+                prepared_operations: parking_lot::Mutex::new(Vec::new()),
+                cancelled_ceremonies: parking_lot::Mutex::new(Vec::new()),
             }
         }
         fn pubkey(&self) -> [u8; 32] {
@@ -10184,18 +10190,32 @@ value = "0""#,
                             "try again shortly",
                         ))
                     }
+                    Req::CeremonyCancel(bloom_broker_api::IdRequest { id }) => {
+                        self.cancelled_ceremonies
+                            .lock()
+                            .push(id.as_str().to_owned());
+                        // Bloom's cancel is best-effort and ignores the answer.
+                        Err(bloom_broker_api::ProtocolError::new(
+                            bloom_broker_api::ProtocolErrorCode::ServiceUnavailable,
+                            "not modelled",
+                        ))
+                    }
                     Req::SealedApprovalPrepare(bloom_broker_api::ApprovalPrepareRequest {
                         terms,
+                        operation_id,
                         ..
-                    }) => Ok(Resp::SealedApprovalPrepare(
+                    }) => Ok(Resp::SealedApprovalPrepare({
+                        self.prepared_operations
+                            .lock()
+                            .push(operation_id.as_str().to_owned());
                         bloom_broker_api::SealedApprovalPrepareResponse {
                             approval_id: terms.approval_id()?,
                             state: bloom_broker_api::ApprovalPrepareState::AwaitingCeremony,
                             ceremony_url: url,
                             ceremony_expires_at_ms: terms.expires_at_ms,
                             review_manifest_digest: bloom_broker_api::Digest32::from_bytes([9; 32]),
-                        },
-                    )),
+                        }
+                    })),
                     Req::SealedApprovalStatus(_) if take_one(&self.status_failures) => {
                         Err(bloom_broker_api::ProtocolError::new(
                             bloom_broker_api::ProtocolErrorCode::ServiceUnavailable,
@@ -10961,6 +10981,61 @@ value = "0""#,
             cancelled.staged.status,
             bloom_solana_tx::SolanaTxStatus::Cancelled
         );
+        assert_eq!(broker.signs.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// Cancelling an entry whose owner was asked also withdraws that request
+    /// from Broker, by the operation id the ceremony was prepared under, so
+    /// the owner is not left holding a live approval for a discarded
+    /// transfer. Nothing is signed.
+    #[tokio::test]
+    async fn a_solana_cancel_withdraws_its_ceremony() {
+        let node = spawn_solana_node().await;
+        let broker = std::sync::Arc::new(SolanaApprovingBroker::new());
+        let (projection, _, _) =
+            bip39_projection_with_solana_account0(Address::repeat_byte(0x11), &broker.pubkey());
+        let (handler, outbox, _tmp) =
+            solana_handler_with_projection(projection, node, broker.clone());
+        let outbox_path = "/alice/0/chains/solana-devnet/outbox";
+        handler
+            .write(
+                &VfsPath::parse(&format!("{outbox_path}/new.tx")).unwrap(),
+                serde_json::to_vec(&serde_json::json!({
+                    "destination": bs58::encode([0xbbu8; 32]).into_string(),
+                    "lamports": 1_000_000
+                }))
+                .unwrap()
+                .as_slice(),
+            )
+            .await
+            .unwrap();
+        let pending = bloom_solana_tx::outbox::SolanaOutboxState::Pending;
+        let id = outbox
+            .list("alice", "solana-devnet", pending)
+            .unwrap()
+            .remove(0);
+        let error = handler
+            .write(
+                &VfsPath::parse(&format!("{outbox_path}/pending/{id}/confirm")).unwrap(),
+                b"y",
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, HandlerError::ApprovalPending(_)),
+            "{error:?}"
+        );
+        let prepared = broker.prepared_operations.lock().clone();
+        assert_eq!(prepared.len(), 1, "{prepared:?}");
+
+        handler
+            .write(
+                &VfsPath::parse(&format!("{outbox_path}/pending/{id}/cancel")).unwrap(),
+                b"y",
+            )
+            .await
+            .unwrap();
+        assert_eq!(*broker.cancelled_ceremonies.lock(), prepared);
         assert_eq!(broker.signs.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 

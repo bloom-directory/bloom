@@ -77,6 +77,33 @@ fn interrupted_terminal_move_preserves_the_reason_and_restage_lookup() {
     }
 }
 
+/// A cancelled entry keeps no replayable signature: what was signed is
+/// discarded with it, so nothing can broadcast it later.
+#[test]
+fn a_cancel_forgets_the_recorded_signature() {
+    let (_dir, outbox) = outbox();
+    outbox
+        .write_pending(&staged("0001-cancel"), "plan")
+        .unwrap();
+    outbox
+        .record_signature("alice", "solana-devnet", "0001-cancel", "SIGSIGSIG")
+        .unwrap();
+    outbox
+        .cancel("alice", "solana-devnet", "0001-cancel")
+        .unwrap();
+    let cancelled = outbox
+        .read_in_state(
+            "alice",
+            "solana-devnet",
+            "0001-cancel",
+            SolanaOutboxState::Failed,
+        )
+        .unwrap();
+    assert_eq!(cancelled.staged.status, SolanaTxStatus::Cancelled);
+    assert_eq!(outbox.recorded_signature(&cancelled).unwrap(), None);
+    assert!(!cancelled.dir.join(".signature").exists());
+}
+
 #[test]
 fn stage_and_read_roundtrip() {
     let (_dir, outbox) = outbox();
