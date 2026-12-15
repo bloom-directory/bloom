@@ -3125,6 +3125,12 @@ fn approval_next_step(
             "exhausted",
             "This approval has been used. Read the transaction's outbox state before doing anything else.".into(),
         ),
+        // A Solana confirm is not asked again under the same entry: its
+        // approval binds the entry's blockhash, so a retry is a restage.
+        S::Expired | S::Cancelled if sends_on_approval => (
+            if matches!(state, S::Expired) { "expired" } else { "cancelled" },
+            format!("This approval {} unused, and this transfer is not asked for again: its approval binds its blockhash. Ask the owner whether to retry; if so, write y to restage beside this entry (or run bloom wallet restage), which stages it again once its blockhash has expired or says how long is left, then write y to the replacement's confirm.", if matches!(state, S::Expired) { "expired" } else { "was cancelled" }),
+        ),
         S::Expired => (
             "expired",
             format!("This approval expired unused. Ask the owner whether to retry; if so, {retry}, which starts over or says why it cannot."),
@@ -3653,5 +3659,22 @@ mod tests {
                         .unwrap()),
             "Ethereum holdings_tokens must include canonical stETH"
         );
+    }
+
+    /// A Solana approval that expired or was declined unused is not asked
+    /// again under the same entry, so its next step is a restage, never a
+    /// retry that "starts over". Other approvals still start over.
+    #[test]
+    fn an_unused_solana_approval_points_at_restage() {
+        use bloom_broker_api::ApprovalLifecycleState as S;
+        for state in [S::Expired, S::Cancelled] {
+            let (_, next) = super::approval_next_step(state, "write y to confirm", true, true);
+            assert!(
+                next.contains("restage") && !next.contains("starts over"),
+                "{next}"
+            );
+            let (_, next) = super::approval_next_step(state, "write y to confirm", true, false);
+            assert!(next.contains("starts over"), "{next}");
+        }
     }
 }

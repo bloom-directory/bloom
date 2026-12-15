@@ -130,10 +130,12 @@ cat failed/<id>/restage.md
 bloom wallet restage <wallet> solana-devnet <id> [--account <n>]
 ```
 
-Then try the other order: stage, wait until the blockhash has expired but
-before the sweep runs (about 70 s), and write `y` to `pending/<id>/confirm`.
-Nothing was approved or signed, so the confirm stages the transfer again
-itself and answers with the replacement's approval link; `bloom wallet
+Then try the other order: stage, wait about 40 s until the blockhash has
+expired, and write `y` to `pending/<id>/confirm`. The sweep runs once a
+minute and retires an expired entry on its next pass, so if `pending/<id>/`
+is already gone, the entry is in `failed/` with `restage.md`: take that path
+instead, or stage again and confirm sooner. Nothing was approved or signed,
+so the confirm stages the transfer again itself and answers with the replacement's approval link; `bloom wallet
 confirm` prints `Restaged as <replacement>` and the replacement's approval
 link.
 

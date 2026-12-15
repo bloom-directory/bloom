@@ -244,6 +244,16 @@ async fn spawn_node_with_heights(
     current_block_height: u64,
     last_valid_block_height: u64,
 ) -> String {
+    spawn_node_with_slot_rate(current_block_height, last_valid_block_height, None).await
+}
+
+/// As [`spawn_node_with_heights`], also answering `getRecentPerformanceSamples`
+/// with `slots_per_minute` when given, as a cluster reports its slot rate.
+async fn spawn_node_with_slot_rate(
+    current_block_height: u64,
+    last_valid_block_height: u64,
+    slots_per_minute: Option<u64>,
+) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -275,6 +285,12 @@ async fn spawn_node_with_heights(
                     "getBlockHeight" => current_block_height.to_string(),
                     "getFeeForMessage" => {
                         format!(r#"{{"context":{{"slot":{current_block_height}}},"value":5000}}"#)
+                    }
+                    "getRecentPerformanceSamples" if slots_per_minute.is_some() => {
+                        let slots = slots_per_minute.unwrap();
+                        format!(
+                            r#"[{{"slot":{current_block_height},"numSlots":{slots},"numTransactions":1,"samplePeriodSecs":60}}]"#
+                        )
                     }
                     _ => r#"{"code":-32601,"message":"method not found"}"#.to_string(),
                 };
@@ -337,17 +353,20 @@ async fn stage_refuses_an_already_stale_latest_blockhash() {
 
 /// The owner's ceremony never outlives the blockhash it approves: an
 /// approval after the blockhash expired would only lead to a second request
-/// for the replacement. With plenty of blocks left, the 90 s ceiling binds;
-/// with too few to approve in, no ceremony opens and the transfer reads as
-/// expired, so it is staged again.
+/// for the replacement. Bloom converts the blocks left at the cluster's
+/// measured slot time, so devnet's faster blocks close the page sooner than
+/// mainnet's. With plenty of blocks left, the 90 s ceiling binds; with too
+/// few to approve in, no ceremony opens and the transfer reads as expired,
+/// so it is staged again.
 #[tokio::test]
 async fn the_approval_ends_no_later_than_the_blockhash() {
     async fn prepare(
         current: u64,
         last_valid: u64,
+        slots_per_minute: Option<u64>,
     ) -> Result<bloom_solana_tx::signing::SolanaSignOutcome, bloom_solana_tx::engine::EngineError>
     {
-        let endpoint = spawn_node_with_heights(current, last_valid).await;
+        let endpoint = spawn_node_with_slot_rate(current, last_valid, slots_per_minute).await;
         let dir = tempfile::tempdir().unwrap();
         let outbox = SolanaOutbox::new(dir.path().join("outbox")).unwrap();
         let broker = Arc::new(BrokerFixture::new());
@@ -376,23 +395,29 @@ async fn the_approval_ends_no_later_than_the_blockhash() {
             .sign("wallet", &staged.id, &fee_payer, None, None, 2_000)
             .await
     }
-    async fn ceremony_ends(current: u64, last_valid: u64) -> u64 {
+    async fn ceremony_ends(current: u64, last_valid: u64, slots_per_minute: Option<u64>) -> u64 {
         let Ok(bloom_solana_tx::signing::SolanaSignOutcome::ApprovalRequired {
             ceremony_expires_at_ms,
             ..
-        }) = prepare(current, last_valid).await
+        }) = prepare(current, last_valid, slots_per_minute).await
         else {
             panic!("the first confirm prepares the ceremony");
         };
         ceremony_expires_at_ms
     }
-    // 100 blocks left: about 40 s, as on devnet.
-    assert_eq!(ceremony_ends(500, 600).await, 2_000 + 100 * 400);
+    // Mainnet's 150 slots a minute (400 ms): 100 blocks left are 40 s.
+    assert_eq!(ceremony_ends(500, 600, Some(150)).await, 2_000 + 100 * 400);
+    // Devnet's 250 a minute (240 ms): its 150-block window is 36 s, not 60.
+    assert_eq!(ceremony_ends(500, 650, Some(250)).await, 2_000 + 150 * 240);
+    // A slow sample never stretches a block past 400 ms.
+    assert_eq!(ceremony_ends(500, 600, Some(100)).await, 2_000 + 100 * 400);
+    // Samples that cannot be read: 250 ms, short enough for devnet.
+    assert_eq!(ceremony_ends(500, 600, None).await, 2_000 + 100 * 250);
     // 400 blocks left: the 90 s ceiling.
-    assert_eq!(ceremony_ends(500, 900).await, 2_000 + 90_000);
+    assert_eq!(ceremony_ends(500, 900, Some(150)).await, 2_000 + 90_000);
     // The last valid block, and 4 s of blocks: too little to approve in.
     for last_valid in [500, 510] {
-        let outcome = prepare(500, last_valid).await;
+        let outcome = prepare(500, last_valid, Some(150)).await;
         assert!(
             matches!(
                 outcome,
@@ -401,6 +426,47 @@ async fn the_approval_ends_no_later_than_the_blockhash() {
             "{last_valid}: {outcome:?}"
         );
     }
+}
+
+/// A transfer `sign` will not open a ceremony for, because too little of its
+/// blockhash is left, can be staged again: restage does not answer that the
+/// blockhash is still valid.
+#[tokio::test]
+async fn a_blockhash_too_close_to_expiry_to_ask_can_be_restaged() {
+    let endpoint = spawn_node_with_slot_rate(500, 510, Some(150)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let outbox = SolanaOutbox::new(dir.path().join("outbox")).unwrap();
+    let broker = Arc::new(BrokerFixture::new());
+    let signer =
+        SolanaTransferSigner::from_catalog(MachineBrokerClient::new(broker.clone()), &catalog())
+            .unwrap();
+    let engine = SolanaTransferEngine::new(outbox, client(&endpoint), signer, "solana-devnet");
+    let fee_payer = broker.child_pubkey();
+    let destination = ed25519_dalek::SigningKey::from_bytes(&[0xbb; 32])
+        .verifying_key()
+        .to_bytes();
+    let staged = engine
+        .stage(
+            "wallet",
+            &fee_payer,
+            Default::default(),
+            &destination,
+            1_000_000,
+            1_000,
+        )
+        .await
+        .unwrap();
+    let outcome = engine
+        .restage_expired("wallet", &staged.id, &fee_payer, 2_000)
+        .await;
+    assert!(
+        !matches!(
+            &outcome,
+            Err(bloom_solana_tx::engine::EngineError::Invalid(message))
+                if message.contains("remains valid")
+        ),
+        "{outcome:?}"
+    );
 }
 
 #[tokio::test]
@@ -673,9 +739,9 @@ async fn a_recorded_signature_is_returned_without_a_second_broker_request() {
     else {
         panic!("the first confirm prepares the ceremony");
     };
-    // The stub's blockhash has 99 blocks left, so the ceremony closes with
-    // it (99 × 400 ms), not at the 90 s ceiling.
-    assert_eq!(ceremony_expires_at_ms, 1_100 + 99 * 400);
+    // The stub's blockhash has 99 blocks left and it reports no slot rate,
+    // so the ceremony closes with it at 250 ms a block, not at 90 s.
+    assert_eq!(ceremony_expires_at_ms, 1_100 + 99 * 250);
     let first = engine
         .sign(
             "wallet",

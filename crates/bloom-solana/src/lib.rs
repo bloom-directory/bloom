@@ -167,6 +167,34 @@ impl SolanaClient {
             .await
     }
 
+    /// The cluster's recent time per slot in milliseconds, from its last few
+    /// performance samples (each covers about a minute). A skipped slot
+    /// produces no block, so a block takes at least this long: a wall-clock
+    /// estimate built from it errs short.
+    pub async fn recent_ms_per_slot(&self) -> Result<u64, SolanaRpcError> {
+        let samples: Value = self
+            .inner
+            .rpc
+            .call("getRecentPerformanceSamples", &json!([4]))
+            .await?;
+        let decode = || SolanaRpcError::Decode(format!("getRecentPerformanceSamples: {samples}"));
+        let (mut slots, mut secs) = (0u64, 0u64);
+        for sample in samples.as_array().ok_or_else(decode)? {
+            slots += sample
+                .get("numSlots")
+                .and_then(Value::as_u64)
+                .ok_or_else(decode)?;
+            secs += sample
+                .get("samplePeriodSecs")
+                .and_then(Value::as_u64)
+                .ok_or_else(decode)?;
+        }
+        if slots == 0 {
+            return Err(decode());
+        }
+        Ok(secs.saturating_mul(1_000) / slots)
+    }
+
     /// The lowest finalized block height across every configured endpoint,
     /// probed directly without failover. Any endpoint that cannot answer
     /// fails the whole read, so a lagging or unavailable endpoint can never

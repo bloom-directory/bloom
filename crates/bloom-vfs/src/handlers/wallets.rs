@@ -3980,12 +3980,13 @@ fn is_public_solana_outbox_artifact(name: &str) -> bool {
 /// the blockhash window while each poll stays an ordinary audited request.
 const SOLANA_APPROVAL_POLL: std::time::Duration = std::time::Duration::from_millis(500);
 /// Slack past the ceremony's expiry before a completer gives up. The
-/// ceremony ends at Bloom's estimate of the blockhash expiry, which counts
-/// 400 ms a block and so falls short of the real window by up to a fifth:
-/// about 12 s of a minute. An approved transfer can still go out in that
-/// time, so the watch keeps trying through it; sign and broadcast re-check
-/// the live height, so a dead blockhash ends it. An approval that expired
-/// unapproved ends the watch at its next poll, whatever this says.
+/// ceremony ends at Bloom's estimate of the blockhash expiry, which errs
+/// short, and Broker refuses a sign after it. So the slack helps only a
+/// transfer already signed whose send failed for a reason that may pass:
+/// its blockhash can outlast the estimate by several seconds, and the watch
+/// keeps trying through them; broadcast re-checks the live height, so a
+/// dead blockhash ends it. An approval that expired unapproved ends the
+/// watch at its next poll, whatever this says.
 const SOLANA_COMPLETER_GRACE_MS: u128 = 15_000;
 
 /// The key of a running approval watch in `WalletsHandler::solana_completers`.

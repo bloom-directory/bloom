@@ -3092,6 +3092,42 @@ fn wallet_confirm_reports_a_restaged_expired_entry() {
     stop_ipc_server(server, server_thread);
 }
 
+/// The confirm named for the replacement repeats this confirm's body: a bare
+/// `y` would refuse a warning the owner was asked to override.
+#[test]
+fn wallet_confirm_names_the_replacement_with_the_same_text() {
+    let home = fresh_home();
+    let mut files = std::collections::HashMap::new();
+    files.insert(
+        "/alice/0/chains/solana-devnet/outbox/failed/sol-0001/restage_advice.json".to_string(),
+        b"{\"schema\":\"bloom.solana-restage-advice/1\",\"reason\":\"blockhash_expired\",\"replacement_id\":\"sol-0002\"}".to_vec(),
+    );
+    let handler = Arc::new(ServingHandler {
+        files,
+        write_error: HandlerError::NotFound("state mismatch".into()),
+    });
+    let vfs = bloom_vfs::Vfs::builder().mount("wallets", handler).build();
+    let (server, server_thread) = spawn_ipc_server(home.path(), vfs);
+
+    bloom_cmd(home.path())
+        .args([
+            "wallet",
+            "confirm",
+            "alice",
+            "solana-devnet",
+            "sol-0001",
+            "--text",
+            "override",
+        ])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(
+            "run `bloom wallet confirm alice solana-devnet sol-0002 --text 'override'` to ask the owner",
+        ));
+
+    stop_ipc_server(server, server_thread);
+}
+
 /// An approval wait with no live link for the replacement cannot be shown to
 /// the owner, so it is not reported as a wait the CLI can hand on: the
 /// command fails with the error, which names the challenge to read.
