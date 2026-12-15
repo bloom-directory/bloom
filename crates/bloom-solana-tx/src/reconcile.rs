@@ -76,8 +76,7 @@ impl SolanaReconciler {
         let probe_unresolved = self
             .ticks
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            % UNRESOLVED_PROBE_EVERY
-            == 0;
+            .is_multiple_of(UNRESOLVED_PROBE_EVERY);
         let mut by_chain: std::collections::BTreeMap<String, Vec<_>> = Default::default();
         for entry in entries.into_iter().filter(|entry| !entry.mined) {
             by_chain.entry(entry.chain.clone()).or_default().push(entry);

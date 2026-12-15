@@ -5824,8 +5824,15 @@ async fn wallet_confirm(
                     petal_next.as_deref(),
                     &replacement_retry,
                 ),
-                Some(ConfirmProjection::Broadcast { tx_hash, solana }) => {
+                Some(ConfirmProjection::Broadcast {
+                    tx_hash,
+                    solana,
+                    explorer,
+                }) => {
                     println!("Already broadcast: {tx_hash}");
+                    if let Some(explorer) = explorer {
+                        println!("Explorer: {explorer}");
+                    }
                     println!("Entry: {outbox}/sent/{replacement}");
                     return print_receipt(
                         client_endpoint,
