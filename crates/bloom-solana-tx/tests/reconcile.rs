@@ -250,6 +250,50 @@ async fn unseen_signature_stays_unreconciled() {
     );
 }
 
+/// At finality `confirmation.json` is brought up to `finalized` before the
+/// receipt is written. An entry with a receipt is never revisited, so if
+/// that write fails the receipt must wait for the next tick; written first,
+/// it would leave `processed` beside it for good.
+#[tokio::test]
+async fn no_receipt_is_written_while_the_final_confirmation_cannot_be() {
+    let endpoint = spawn_status_stub(Some(32), false, true, 2).await;
+    let dir = TempDir::new().unwrap();
+    let outbox = SolanaOutbox::new(dir.path().join("outbox")).unwrap();
+    let s = sent_entry("0001-00001");
+    outbox.write_pending(&s, "plan").unwrap();
+    let entry = outbox.read("alice", "solana-devnet", "0001-00001").unwrap();
+    outbox
+        .write_broadcast_attempt(&entry, s.signature.as_deref().unwrap(), b"raw", 1)
+        .unwrap();
+    outbox.transition(&entry, SolanaOutboxState::Sent).unwrap();
+    // A directory where `confirmation.json` goes: writing it fails.
+    let sent = outbox.read("alice", "solana-devnet", "0001-00001").unwrap();
+    let blocked = sent.dir.join(bloom_solana_tx::types::CONFIRMATION_FILE);
+    std::fs::create_dir(&blocked).unwrap();
+    std::fs::write(blocked.join("keep"), b"").unwrap();
+
+    let registry = SolanaChainRegistry::new();
+    registry.add(client(&endpoint));
+    let reconciler = SolanaReconciler::new(outbox.clone(), registry, audit(&dir));
+    reconciler.tick().await;
+    assert!(
+        outbox
+            .read_receipt("alice", "solana-devnet", "0001-00001")
+            .unwrap()
+            .is_none()
+    );
+
+    // Once it can be written, the next tick writes both.
+    std::fs::remove_dir_all(&blocked).unwrap();
+    assert_eq!(reconciler.tick().await, 1);
+    assert!(
+        outbox
+            .read_receipt("alice", "solana-devnet", "0001-00001")
+            .unwrap()
+            .is_some()
+    );
+}
+
 #[tokio::test]
 async fn processed_signature_stays_unreconciled() {
     let endpoint = spawn_status_stub(Some(1), false, false, 2).await;
