@@ -257,7 +257,9 @@ async fn sent_elsewhere(vfs: &Vfs, confirm: &VfsPath) -> SentElsewhere {
         // No attempt marker: an entry of a family that moves to `sent/`
         // only once sent, as before.
         Err(HandlerError::NotFound(_)) => return SentElsewhere::Sent,
-        Err(_) => return SentElsewhere::NotSent,
+        // Entry is already in `sent/`; a backend error reading the attempt
+        // marker leaves broadcast outcome unknown rather than safely unsent.
+        Err(_) => return SentElsewhere::OutcomeUnknown(None),
     };
     let Ok(attempt) = serde_json::from_slice::<Value>(&attempt) else {
         return SentElsewhere::NotSent;
@@ -292,7 +294,7 @@ async fn resolve_sent_elsewhere(
     path: &VfsPath,
     err: HandlerError,
 ) -> Result<(), HandlerError> {
-    if matches!(err, HandlerError::Invalid(_) | HandlerError::Refused(_)) {
+    if matches!(err, HandlerError::Invalid(_)) {
         return Err(err);
     }
     match sent_elsewhere(vfs, path).await {
@@ -2749,6 +2751,51 @@ mod tests {
         assert_eq!(
             sent_elsewhere(&unknown_vfs, &sol_path).await,
             SentElsewhere::OutcomeUnknown(Some("5sig123".to_owned()))
+        );
+
+        // Refused on a racing confirm must still inspect `sent/` so an
+        // in-flight unknown broadcast outcome is never masked as a clean refusal.
+        let refused_outcome = resolve_sent_elsewhere(
+            &unknown_vfs,
+            &sol_path,
+            HandlerError::Refused("approval cancelled".to_owned()),
+        )
+        .await
+        .expect_err("unknown outcome must surface");
+        assert!(
+            matches!(refused_outcome, HandlerError::Backend(ref msg) if msg.contains("broadcast outcome unknown") && msg.contains("5sig123")),
+            "unexpected error: {refused_outcome:?}"
+        );
+
+        // A backend read error on `broadcast_attempted.json` inside `sent/`
+        // also reports OutcomeUnknown rather than NotSent.
+        struct UnreadableAttempt;
+        #[async_trait::async_trait]
+        impl Handler for UnreadableAttempt {
+            async fn lookup(&self, path: &VfsPath) -> Result<Entry, HandlerError> {
+                match path.segments().last().map(String::as_str) {
+                    Some("tx-1") => Ok(Entry::dir("tx-1")),
+                    Some("broadcast_attempted.json") => Ok(Entry::file("broadcast_attempted.json")),
+                    _ => Err(HandlerError::not_found(path.to_string_path())),
+                }
+            }
+            async fn read(&self, path: &VfsPath) -> Result<Vec<u8>, HandlerError> {
+                if path.segments().last().map(String::as_str) == Some("broadcast_attempted.json") {
+                    Err(HandlerError::Backend("disk read failed".to_owned()))
+                } else {
+                    Err(HandlerError::not_found(path.to_string_path()))
+                }
+            }
+            async fn list(&self, _path: &VfsPath) -> Result<Vec<Entry>, HandlerError> {
+                Ok(vec![])
+            }
+        }
+        let unreadable_vfs = Vfs::builder()
+            .mount("wallets", Arc::new(UnreadableAttempt))
+            .build();
+        assert_eq!(
+            sent_elsewhere(&unreadable_vfs, &sol_path).await,
+            SentElsewhere::OutcomeUnknown(None)
         );
     }
 
