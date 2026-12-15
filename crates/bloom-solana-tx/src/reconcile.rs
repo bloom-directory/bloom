@@ -332,12 +332,12 @@ This entry stays in `sent` as a record.\n",
                 .and_then(|genesis| crate::types::explorer_url(genesis, &entry.signature)),
         };
         let bytes = serde_json::to_vec_pretty(&receipt)?;
-        self.project_receipt(entry, &bytes)?;
-        // Bring the non-final view up to the final one, so a reader of
+        // Bring the non-final view up to the final one first, so a reader of
         // `confirmation.json` alone never sees `processed` beside a receipt.
-        if let Err(error) = self.write_confirmation(entry, status) {
-            tracing::debug!(%error, id = %entry.id, "solana_reconcile.final_confirmation_failed");
-        }
+        // If that write fails, or Machine stops here, the entry has no
+        // receipt yet and the next tick tries both again.
+        self.write_confirmation(entry, status)?;
+        self.project_receipt(entry, &bytes)?;
         Ok(Some(receipt))
     }
 

@@ -141,14 +141,14 @@ pub struct SolanaReceipt {
 }
 
 /// The `confirmation.json` sibling: what the cluster last said about a sent
-/// transfer that is not final yet.
+/// transfer, until and including its finality.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SolanaConfirmation {
     pub schema: String,
     pub signature: String,
     pub slot: u64,
-    /// `processed` or `confirmed`; a `finalized` observation becomes the
-    /// receipt instead.
+    /// `processed` or `confirmed` while the transfer is not final; at
+    /// finality `finalized`, written just before the receipt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirmation_status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

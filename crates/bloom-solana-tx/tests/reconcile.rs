@@ -331,6 +331,13 @@ async fn a_finalized_receipt_links_the_explorer_for_a_pinned_cluster() {
             .as_str()
         )
     );
+    // `confirmation.json` reaches the final view with the receipt.
+    let sent = outbox.read("alice", "solana-devnet", "0001-00001").unwrap();
+    let confirmation: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(sent.dir.join(bloom_solana_tx::types::CONFIRMATION_FILE)).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(confirmation["confirmation_status"], "finalized");
 }
 
 /// Every endpoint answering `null` after the window does not prove the

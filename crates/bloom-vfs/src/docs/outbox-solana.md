@@ -39,7 +39,7 @@ stages it again without asking the owner: `restage_advice.json` beside it
 then names the replacement, whose `confirm` asks them.
 
 The confirm answers with the result, `sent/<id>/receipt.json`, written at
-finality (about 15 s after the transfer lands); one whose `outcome` is
+finality (about 13 s after the transfer lands); one whose `outcome` is
 `failed` landed but did not transfer, and is final. `confirmation.json`
 beside it shows the cluster's view sooner, and `broadcast_attempted.json`
 carries the signature and an explorer link. A refusal is in `failed/<id>/`.

@@ -2207,7 +2207,7 @@ fn write_path_uses_wallet_signer(vfs: &Vfs, path: &VfsPath) -> bool {
             _wallet,
             _account,
             chains,
-            chain,
+            _chain,
             outbox,
             pending,
             _id,

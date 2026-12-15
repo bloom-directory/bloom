@@ -129,8 +129,9 @@ exists, an expired entry is left for the operator exactly as before.
 
 The reconciler polls sent transfers every 5 s. A `processed` or `confirmed`
 observation is published as `confirmation.json` beside the entry and
-rewritten as the view changes; it is an observation, not an outcome, and is
-superseded by the receipt. `broadcast_attempted.json` and the receipt carry
+rewritten as the view changes; it is an observation, not an outcome. At
+finality it is brought up to `finalized` just before the receipt, which
+supersedes it. `broadcast_attempted.json` and the receipt carry
 an `explorer_url` on the clusters Bloom pins (mainnet-beta and devnet).
 
 A `sent` transfer gets a receipt only from a finalized observation, from the

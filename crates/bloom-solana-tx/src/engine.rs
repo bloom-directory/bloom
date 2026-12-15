@@ -477,8 +477,10 @@ impl SolanaTransferEngine {
                     .ok()
             });
         self.outbox.cancel(wallet, &self.chain, id)?;
-        // The entry is already in `failed/`; a slow Broker must not hold up
-        // other work on it while the ceremony is withdrawn.
+        // The entry is already in `failed/`, so other work on it need not
+        // wait for Broker. This cancel still waits for Broker to withdraw the
+        // ceremony (up to the client's request timeout) before it returns,
+        // as an EVM cancel does.
         drop(operation_guard);
         if let Some(message) = ceremony_message {
             self.signer.cancel_approval_ceremony(&message).await;
