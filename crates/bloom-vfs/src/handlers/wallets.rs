@@ -3965,6 +3965,13 @@ impl Handler for WalletsHandler {
         matches!(segs, [_, leaf] if leaf == "policy.json")
     }
 
+    /// Command sinks whose read only explains what to write:
+    /// `<w>/<n>/chains/<c>/outbox/{send.tx,new.tx}`.
+    fn is_write_sink(&self, path: &VfsPath) -> bool {
+        matches!(path.segments(), [_, _, chains, _, outbox, leaf]
+            if chains == "chains" && outbox == "outbox" && (leaf == "new.tx" || leaf == "send.tx"))
+    }
+
     async fn prepare_write_open(&self, path: &VfsPath) -> Result<(), HandlerError> {
         let r = match pending_outbox_control(path.segments()) {
             Some(PendingOutboxControl {
@@ -7330,6 +7337,15 @@ value = "0""#
             std::sync::Arc::new(engine),
         )]));
         let w = &f.wallet_name;
+
+        // Its sinks read as its README, whose body the Solana parser takes.
+        for sink in ["send.tx", "new.tx"] {
+            let text = handler
+                .read(&vfs(format!("/{w}/0/chains/solana-devnet/outbox/{sink}")))
+                .await
+                .unwrap();
+            assert_eq!(text, include_bytes!("../docs/outbox-solana.md"));
+        }
 
         // Account 0 lists only its own entries, in both states.
         let pending: Vec<String> = handler
@@ -11672,6 +11688,24 @@ value = "0""#,
         assert!(listed.iter().any(|entry| entry.name == "send.tx"));
         let send = VfsPath::parse(&format!("{root}/send.tx")).unwrap();
         assert_eq!(f.handler.lookup(&send).await.unwrap().name, "send.tx");
+        // Reading either sink gives this README; a mount reports them empty.
+        let new_tx = VfsPath::parse(&format!("{root}/new.tx")).unwrap();
+        for sink in [&send, &new_tx] {
+            assert_eq!(f.handler.read(sink).await.unwrap(), text.as_bytes());
+            assert!(f.handler.is_write_sink(sink));
+        }
+        assert!(!f.handler.is_write_sink(&path));
+        // `wallets/new` and `wallets/recover` are not write sinks, so `cat` on
+        // a mount still prints their help.
+        assert!(!f.handler.is_write_sink(&VfsPath::parse("/new").unwrap()));
+        assert!(
+            !f.handler
+                .is_write_sink(&VfsPath::parse("/recover").unwrap())
+        );
+        assert!(
+            !f.handler
+                .is_write_sink(&VfsPath::parse(&format!("/{}/new", f.wallet_name)).unwrap())
+        );
         for word in [
             "`send.tx`",
             "`new.tx`",
