@@ -35,17 +35,18 @@ struct SimulationArtifact<'a> {
     logs: &'a Option<Vec<String>>,
 }
 
-/// Approval and signing TTL for a staged transfer (ms). The Signer clamps the
-/// owner's ceremony to it, so it is how long the approval page stays open.
+/// Longest approval and signing TTL for a staged transfer (ms). The Signer
+/// clamps the owner's ceremony to the TTL, so it bounds how long the approval
+/// page stays open.
 ///
-/// It is set from the other clock, the blockhash: 150 blocks at the real
-/// 400–480 ms block time are 60–72 s from staging, and `confirm` usually
-/// follows staging within seconds. A 60 s approval could therefore close the
-/// ceremony while the transfer was still signable; 90 s cannot. It never
-/// lets a dead blockhash through: [`SolanaTransferEngine::sign`] and
-/// [`SolanaTransferEngine::broadcast`] both re-check the live block height.
-/// Lengthening it further changes nothing, because the blockhash window is
-/// the binding clock (see pm#58 and bloom#259 for the decoupling designs).
+/// The other clock, the blockhash, usually binds first: [`SolanaTransferEngine::sign`]
+/// asks for an approval that ends when the staged blockhash is estimated to
+/// expire, if that is sooner. 150 blocks are about 60 s on mainnet-beta and
+/// about 40 s on devnet, so without that cap an owner could approve a
+/// transfer whose blockhash had already gone, and be asked again for its
+/// replacement. A dead blockhash never gets through either way: `sign` and
+/// [`SolanaTransferEngine::broadcast`] both re-check the live block height
+/// (see pm#58 and bloom#259 for the decoupling designs).
 const SIGN_TTL_MS: u64 = 90_000;
 
 /// Conservative estimate of Solana's per-slot duration, used only to turn a
@@ -505,8 +506,21 @@ impl SolanaTransferEngine {
             }
             return Ok(SolanaSignOutcome::Signed { signature });
         }
-        self.require_fresh_blockhash(entry.staged.last_valid_block_height)
+        // The approval ends no later than the blockhash: an owner who approves
+        // after it has expired would approve a transfer that can no longer go
+        // out. The slot estimate errs short, so the page may close a little
+        // before the transfer stops being signable, never after.
+        let current_height = self
+            .require_fresh_blockhash(entry.staged.last_valid_block_height)
             .await?;
+        let blockhash_expires_ms = now_ms
+            + u128::from(
+                entry
+                    .staged
+                    .last_valid_block_height
+                    .saturating_sub(current_height),
+            ) * APPROX_SLOT_MS;
+        let expires_at_ms = (now_ms + u128::from(SIGN_TTL_MS)).min(blockhash_expires_ms);
         let canonical_plan_facts = serde_jcs::to_vec(&entry.staged)
             .map_err(|e| EngineError::Invalid(format!("canonical plan facts: {e}")))?;
         let plan_facts_digest = Digest32::from_bytes(Sha256::digest(&canonical_plan_facts).into());
@@ -526,7 +540,7 @@ impl SolanaTransferEngine {
                 last_valid_block_height: entry.staged.last_valid_block_height,
                 approval_id,
                 issued_at_ms: now_ms.min(u128::from(u64::MAX)) as u64,
-                expires_at_ms: (now_ms + u128::from(SIGN_TTL_MS)).min(u128::from(u64::MAX)) as u64,
+                expires_at_ms: expires_at_ms.min(u128::from(u64::MAX)) as u64,
                 canonical_plan_facts_digest: plan_facts_digest,
             })
             .await
