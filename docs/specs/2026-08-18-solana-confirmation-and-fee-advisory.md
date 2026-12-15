@@ -118,9 +118,10 @@ blockhash and fee quote. The old entry becomes `failed/expired` and links to
 the replacement through `restage_advice.json`; approval and signature state
 are not reused. `bloom wallet restage` is the same write from the CLI.
 
-Two paths run that restage without being asked. The expiry sweep writes
-`restage.md` beside an unsigned entry it retires, naming the sink and the
-command, because nobody is watching an entry the sweep finds. And a `confirm`
+Two paths handle an expired entry without being asked. The expiry sweep does
+not restage: it writes `restage.md` beside an unsigned entry it retires,
+naming the sink and the command, because nobody is watching an entry the
+sweep finds. A `confirm`
 of an entry whose blockhash expired before any ceremony was prepared (no
 approval challenge, no recorded signature, no broadcast marker) restages it
 and asks the owner for the replacement in the same write; the response names

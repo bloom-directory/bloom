@@ -5817,8 +5817,10 @@ async fn wallet_confirm(
             println!(
                 "Restaged as {replacement}: the blockhash of {id} expired before it was sent, so the same transfer was staged again with a fresh one."
             );
+            // The same body as this confirm: a bare `y` would refuse a
+            // warning the owner was asked to override.
             let replacement_retry = format!(
-                "bloom wallet confirm {wallet} {chain} {replacement}{}",
+                "bloom wallet confirm {wallet} {chain} {replacement}{}{text_flag}",
                 account_flag(account)
             );
             let outbox = format!("wallets/{wallet}/{account}/chains/{chain}/outbox");
