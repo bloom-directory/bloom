@@ -5809,19 +5809,19 @@ async fn wallet_confirm(
             // A refusal of the replacement (Broker policy, say) arrives with
             // the same code as an approval wait. Only a live ceremony makes it
             // a wait; anything else is the refusal, and it fails the command.
-            if let Err((IPC_ERR_PERMISSION_DENIED, error)) = outcome {
-                if !matches!(
+            if let Err((IPC_ERR_PERMISSION_DENIED, error)) = outcome
+                && !matches!(
                     replacement_projection,
                     Some(ConfirmProjection::Ceremony { .. })
-                ) {
-                    if let Some(note) = projection.as_ref().and_then(confirm_context_note) {
-                        eprintln!("Note: {note}");
-                    }
-                    return Err(anyhow::Error::new(error).context(format!(
-                        "ipc wallet confirm via {}",
-                        client_endpoint.display
-                    )));
+                )
+            {
+                if let Some(note) = projection.as_ref().and_then(confirm_context_note) {
+                    eprintln!("Note: {note}");
                 }
+                return Err(anyhow::Error::new(error).context(format!(
+                    "ipc wallet confirm via {}",
+                    client_endpoint.display
+                )));
             }
             println!(
                 "Restaged as {replacement}: the blockhash of {id} expired before it was sent, so the same transfer was staged again with a fresh one."
