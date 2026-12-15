@@ -148,17 +148,11 @@ impl BitcoinOutbox {
         Ok(())
     }
 
-    pub fn save(
-        &self,
-        state: BitcoinOutboxState,
+    fn write_entry_files(
+        dir: &Path,
         staged: &StagedBitcoinTransfer,
         plan_md: Option<&str>,
-    ) -> Result<PathBuf, OutboxError> {
-        let dir = self.entry_dir(&staged.wallet, &staged.chain, state, &staged.id);
-        fs::create_dir_all(&dir).map_err(|source| OutboxError::Io {
-            path: dir.clone(),
-            source,
-        })?;
+    ) -> Result<(), OutboxError> {
         let status_bytes = serde_json::to_vec_pretty(staged)?;
         Self::write_atomic(&dir.join(STATUS_FILE), &status_bytes)?;
         let mut intent_json = serde_json::json!({
@@ -191,6 +185,51 @@ impl BitcoinOutbox {
         if let Some(md) = plan_md {
             Self::write_atomic(&dir.join(PLAN_FILE), md.as_bytes())?;
         }
+        Ok(())
+    }
+
+    pub fn save(
+        &self,
+        state: BitcoinOutboxState,
+        staged: &StagedBitcoinTransfer,
+        plan_md: Option<&str>,
+    ) -> Result<PathBuf, OutboxError> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static TMP_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+        let dir = self.entry_dir(&staged.wallet, &staged.chain, state, &staged.id);
+        if dir.exists() {
+            Self::write_entry_files(&dir, staged, plan_md)?;
+            return Ok(dir);
+        }
+
+        // Build new entries in a hidden sibling directory and rename into place
+        // atomically so a crash or full disk never leaves a half-written entry
+        // that triggers `CorruptEntry` on subsequent scans.
+        let parent = dir
+            .parent()
+            .expect("outbox entry dir always has a state parent");
+        fs::create_dir_all(parent).map_err(|source| OutboxError::Io {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+        let seq = TMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let tmp_dir = parent.join(format!(".{}.{pid}.{seq}.tmp", staged.id));
+        fs::create_dir_all(&tmp_dir).map_err(|source| OutboxError::Io {
+            path: tmp_dir.clone(),
+            source,
+        })?;
+        if let Err(err) = Self::write_entry_files(&tmp_dir, staged, plan_md) {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return Err(err);
+        }
+        Self::fsync_dir(&tmp_dir);
+        if let Err(source) = fs::rename(&tmp_dir, &dir) {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return Err(OutboxError::Io { path: dir, source });
+        }
+        Self::fsync_dir(parent);
         Ok(dir)
     }
 
@@ -252,8 +291,31 @@ impl BitcoinOutbox {
         now_ms: u64,
         ttl_ms: u64,
     ) -> Result<Vec<StagedBitcoinTransfer>, OutboxError> {
+        self.sweep_expired_filtered(None, now_ms, ttl_ms)
+    }
+
+    /// Expire stale unapproved `pending/` entries for a single `chain`, so each
+    /// per-chain engine can sweep under its own lock without racing other chains.
+    pub fn sweep_expired_for_chain(
+        &self,
+        chain: &str,
+        now_ms: u64,
+        ttl_ms: u64,
+    ) -> Result<Vec<StagedBitcoinTransfer>, OutboxError> {
+        self.sweep_expired_filtered(Some(chain), now_ms, ttl_ms)
+    }
+
+    fn sweep_expired_filtered(
+        &self,
+        only_chain: Option<&str>,
+        now_ms: u64,
+        ttl_ms: u64,
+    ) -> Result<Vec<StagedBitcoinTransfer>, OutboxError> {
         let mut swept = Vec::new();
         for (wallet, chain) in self.list_wallets_and_chains()? {
+            if only_chain.is_some_and(|target| target != chain) {
+                continue;
+            }
             for mut entry in self.list_entries(&wallet, &chain, BitcoinOutboxState::Pending)? {
                 let has_live_approval = entry.approval_id.is_some()
                     && entry.approval_expires_at_ms.is_some_and(|exp| now_ms < exp);
@@ -302,6 +364,7 @@ impl BitcoinOutbox {
             })?;
             if entry.file_type().is_ok_and(|ft| ft.is_dir())
                 && let Some(name) = entry.file_name().to_str()
+                && !name.starts_with('.')
             {
                 ids.push(name.to_owned());
             }

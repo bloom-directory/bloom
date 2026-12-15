@@ -209,18 +209,18 @@ impl BitcoinTransferSigner {
             &evidence_bytes,
             &attempt_bytes,
         );
-        let approval_operation_id = deterministic_op_id(
-            BITCOIN_APPROVAL_OPERATION_DOMAIN,
-            entry_id_bytes,
-            &evidence_bytes,
-            &attempt_bytes,
-        );
-        let signing_operation_id = deterministic_op_id(
-            BITCOIN_SIGNING_OPERATION_DOMAIN,
-            entry_id_bytes,
-            &evidence_bytes,
-            &attempt_bytes,
-        );
+        let approval_operation_id = bitcoin_approval_operation_id(
+            request.entry_id,
+            request.unsigned_tx_hex,
+            request.prev_txs_hex,
+            request.approval_attempt,
+        )?;
+        let signing_operation_id = bitcoin_signing_operation_id(
+            request.entry_id,
+            request.unsigned_tx_hex,
+            request.prev_txs_hex,
+            request.approval_attempt,
+        )?;
 
         let system_use_claim = SystemUseClaim {
             component_id: Token::new("bloom-machine").map_err(|e| e.to_string())?,
@@ -359,10 +359,13 @@ impl BitcoinTransferSigner {
     ) -> Result<Option<Vec<[u8; 65]>>, String> {
         let status = match self.broker.operation_status(operation_id.clone()).await {
             Ok(status) => status,
-            Err(_) => return Ok(None),
+            Err(err) if err.code == bloom_broker_api::ProtocolErrorCode::ApprovalNotFound => {
+                return Ok(None);
+            }
+            Err(err) => return Err(format!("Broker operation_status failed: {err}")),
         };
         if status.operation_id != operation_id {
-            return Ok(None);
+            return Err("Broker operation_status returned mismatched operation_id".to_owned());
         }
         let Some(signed) = status.result else {
             return Ok(None);

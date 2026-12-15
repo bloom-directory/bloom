@@ -60,6 +60,25 @@ impl BitcoinReconciler {
             .collect();
         let mut updated = 0usize;
 
+        // Collect unresolved entry IDs that already have a pending or active
+        // sent replacement so we do not rebroadcast the old payment while the
+        // owner is approving (or waiting on) its replacement.
+        let mut replaced_ids: HashSet<String> = entries
+            .iter()
+            .filter(|e| e.status != BitcoinTxStatus::Superseded)
+            .filter_map(|e| e.replaces_unresolved_id.clone())
+            .collect();
+        if let Ok(pending_entries) =
+            self.outbox
+                .list_entries(wallet, chain, BitcoinOutboxState::Pending)
+        {
+            for pending in pending_entries {
+                if let Some(target_id) = pending.replaces_unresolved_id {
+                    replaced_ids.insert(target_id);
+                }
+            }
+        }
+
         // Pass 0: supersede any unsettled sent entry that shares an input with
         // an already-Confirmed entry so losing replacements never stay locked.
         let mut confirmed_inputs: HashSet<(String, u32)> = HashSet::new();
@@ -71,31 +90,14 @@ impl BitcoinReconciler {
             }
         }
         if !confirmed_inputs.is_empty() {
-            for mut other in entries.clone() {
-                if matches!(
-                    other.status,
-                    BitcoinTxStatus::Confirmed | BitcoinTxStatus::Superseded
-                ) {
-                    continue;
-                }
-                if other
-                    .inputs
-                    .iter()
-                    .any(|inp| confirmed_inputs.contains(&(inp.txid.clone(), inp.vout)))
-                {
-                    other.status = BitcoinTxStatus::Superseded;
-                    other.error = Some(
-                        "Superseded by another confirmed transfer spending the same input"
-                            .to_owned(),
-                    );
-                    let _ = self.outbox.remove_unresolved(wallet, chain, &other.id);
-                    let _ = self.outbox.save(BitcoinOutboxState::Sent, &other, None);
-                    if let Some(other_txid) = &other.txid {
-                        superseded_txids.insert(other_txid.clone());
-                    }
-                    updated += 1;
-                }
-            }
+            updated += self.supersede_conflicting_sent_entries(
+                wallet,
+                chain,
+                &confirmed_inputs,
+                None,
+                "Superseded by another confirmed transfer spending the same input",
+                &mut superseded_txids,
+            );
         }
 
         let mut queue: VecDeque<String> = entries.into_iter().map(|e| e.id).collect();
@@ -179,36 +181,15 @@ impl BitcoinReconciler {
                         .iter()
                         .map(|inp| (inp.txid.clone(), inp.vout))
                         .collect();
-                    if let Ok(all_sent) =
-                        self.outbox
-                            .list_entries(wallet, chain, BitcoinOutboxState::Sent)
-                    {
-                        for mut other in all_sent {
-                            if other.id == entry.id
-                                || matches!(
-                                    other.status,
-                                    BitcoinTxStatus::Confirmed | BitcoinTxStatus::Superseded
-                                )
-                            {
-                                continue;
-                            }
-                            let shares_input = other.inputs.iter().any(|inp| {
-                                confirmed_inputs.contains(&(inp.txid.clone(), inp.vout))
-                            });
-                            if shares_input {
-                                other.status = BitcoinTxStatus::Superseded;
-                                other.error = Some(format!(
-                                    "Superseded by confirmed transfer {} ({txid})",
-                                    entry.id
-                                ));
-                                let _ = self.outbox.remove_unresolved(wallet, chain, &other.id);
-                                let _ = self.outbox.save(BitcoinOutboxState::Sent, &other, None);
-                                if let Some(other_txid) = &other.txid {
-                                    superseded_txids.insert(other_txid.clone());
-                                }
-                            }
-                        }
-                    }
+                    let reason = format!("Superseded by confirmed transfer {} ({txid})", entry.id);
+                    self.supersede_conflicting_sent_entries(
+                        wallet,
+                        chain,
+                        &confirmed_inputs,
+                        Some(&entry.id),
+                        &reason,
+                        &mut superseded_txids,
+                    );
                     self.client.invalidate_address_cache(&entry.sender_address);
                     updated += 1;
                 }
@@ -279,8 +260,11 @@ impl BitcoinReconciler {
                     }
                     // Always attempt idempotent rebroadcast of persisted signed
                     // bytes on 404 (both Sent and Unresolved, regardless of age
-                    // or error flag) so crashes or outages self-heal.
-                    if let Some(ref signed_hex) = entry.signed_tx_hex
+                    // or error flag) so crashes or outages self-heal — unless a
+                    // pending or active sent replacement already targets this
+                    // entry.
+                    if !replaced_ids.contains(&entry.id)
+                        && let Some(ref signed_hex) = entry.signed_tx_hex
                         && self.client.broadcast_tx(signed_hex).await.is_ok()
                     {
                         entry.status = BitcoinTxStatus::Sent;
@@ -507,6 +491,49 @@ impl BitcoinReconciler {
         }
 
         Ok(restored_ids)
+    }
+
+    fn supersede_conflicting_sent_entries(
+        &self,
+        wallet: &str,
+        chain: &str,
+        confirmed_inputs: &HashSet<(String, u32)>,
+        exclude_id: Option<&str>,
+        reason: &str,
+        superseded_txids: &mut HashSet<String>,
+    ) -> usize {
+        let Ok(all_sent) = self
+            .outbox
+            .list_entries(wallet, chain, BitcoinOutboxState::Sent)
+        else {
+            return 0;
+        };
+        let mut count = 0usize;
+        for mut other in all_sent {
+            if exclude_id.is_some_and(|id| other.id == id)
+                || matches!(
+                    other.status,
+                    BitcoinTxStatus::Confirmed | BitcoinTxStatus::Superseded
+                )
+            {
+                continue;
+            }
+            if other
+                .inputs
+                .iter()
+                .any(|inp| confirmed_inputs.contains(&(inp.txid.clone(), inp.vout)))
+            {
+                other.status = BitcoinTxStatus::Superseded;
+                other.error = Some(reason.to_owned());
+                let _ = self.outbox.remove_unresolved(wallet, chain, &other.id);
+                let _ = self.outbox.save(BitcoinOutboxState::Sent, &other, None);
+                if let Some(other_txid) = &other.txid {
+                    superseded_txids.insert(other_txid.clone());
+                }
+                count += 1;
+            }
+        }
+        count
     }
 
     fn mark_unresolved(

@@ -15174,5 +15174,119 @@ value = "0""#,
             );
             assert!(projected_family_address(&p2wsh).is_err());
         }
+
+        #[tokio::test]
+        async fn bitcoin_outbox_lookup_and_read_expose_broadcast_attempted_json() {
+            let f = make_handler_with_chain(true);
+            let tmp = tempfile::tempdir().unwrap();
+            let outbox =
+                bloom_bitcoin_tx::BitcoinOutbox::new(tmp.path().join(".bitcoin-outbox")).unwrap();
+            let client = Arc::new(
+                bloom_bitcoin::BitcoinClient::new(bloom_proto::BitcoinSpec {
+                    name: "bitcoin".into(),
+                    endpoints: vec![bloom_proto::EndpointSpec {
+                        url: "http://127.0.0.1:1".into(),
+                        weight: 100,
+                        cu_per_sec: None,
+                        max_rps: None,
+                        http_only: true,
+                    }],
+                    expected_genesis_hex: Some(bloom_proto::BITCOIN_MAINNET_GENESIS_HASH.into()),
+                })
+                .unwrap(),
+            );
+            let engine = Arc::new(bloom_bitcoin_tx::BitcoinTransferEngine::with_backend(
+                client,
+                outbox.clone(),
+                None,
+            ));
+
+            let evm0 = derived_account(
+                bloom_broker_api::DerivationProfile::Bip44EvmSecp256k1V1,
+                "m/44'/60'/0'/0/0",
+                0x10,
+                &bloom_proto::checksum_address(&f.wallet_addr),
+            );
+            let evm1 = derived_account(
+                bloom_broker_api::DerivationProfile::Bip44EvmSecp256k1V1,
+                "m/44'/60'/0'/0/1",
+                0x11,
+                &bloom_proto::checksum_address(&Address::repeat_byte(0x22)),
+            );
+            let btc0 = derived_account(
+                bloom_broker_api::DerivationProfile::Bip84BitcoinSecp256k1V1,
+                "m/84'/0'/0'/0/0",
+                0x33,
+                "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu",
+            );
+            let staged = bloom_bitcoin_tx::StagedBitcoinTransfer {
+                id: "btc-0001-abcd".into(),
+                wallet: f.wallet_name.clone(),
+                chain: "bitcoin".into(),
+                account_key_ref: btc0.key_ref.clone(),
+                sender_compressed_pubkey_hex: "02".repeat(33),
+                sender_address: "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu".into(),
+                to: "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu".into(),
+                amount_sats: 10_000,
+                change_sats: 0,
+                change_vout: None,
+                fee_sats: 500,
+                fee_rate_sat_vb: 5,
+                estimated_vbytes: 110,
+                inputs: vec![],
+                unsigned_tx_hex: "02000000000000000000".into(),
+                prev_txs_hex: vec![],
+                preimage_sha256s_hex: vec![],
+                genesis_hash: bloom_proto::BITCOIN_MAINNET_GENESIS_HASH.into(),
+                status: bloom_bitcoin_tx::BitcoinTxStatus::Sent,
+                txid: Some("aa".repeat(32)),
+                signed_tx_hex: Some("02000000000000000000".into()),
+                broadcast_at_ms: Some(1_700_000_000_000),
+                ancestor_depth: 1,
+                parent_txids: vec![],
+                replaces_unresolved_id: None,
+                remaining_utxos: 0,
+                created_at_ms: 1_700_000_000_000,
+                approval_id: None,
+                approval_ceremony_url: None,
+                approval_expires_at_ms: None,
+                approval_issued_at_ms: None,
+                approval_attempt: 0,
+                error: Some("min relay fee not met".into()),
+            };
+            outbox
+                .save(bloom_bitcoin_tx::BitcoinOutboxState::Sent, &staged, None)
+                .unwrap();
+
+            let mut engines = std::collections::BTreeMap::new();
+            engines.insert("bitcoin".into(), engine);
+            let mut handler = f.handler.clone().with_bitcoin(engines);
+            handler.wallet_projections =
+                Some(bip39_projection(f.wallet_addr, vec![evm0, evm1, btc0]));
+
+            // M3: broadcast_attempted.json is both lookup-able and readable.
+            let path = vfs(format!(
+                "/{}/0/chains/bitcoin/outbox/sent/btc-0001-abcd/broadcast_attempted.json",
+                f.wallet_name
+            ));
+            let entry = handler
+                .lookup(&path)
+                .await
+                .expect("broadcast_attempted.json must be lookup-able");
+            assert_eq!(entry.name, "broadcast_attempted.json");
+            let raw = handler
+                .read(&path)
+                .await
+                .expect("broadcast_attempted.json must be readable");
+            assert!(String::from_utf8_lossy(&raw).contains("min relay fee not met"));
+
+            // M4: account 1 has no Bitcoin key; error must hint bitcoin_only.
+            let missing_btc = vfs(format!("/{}/1/chains/bitcoin/address", f.wallet_name));
+            let err = handler.read(&missing_btc).await.unwrap_err().to_string();
+            assert!(
+                err.contains("bitcoin_only") && err.contains("wallets/<wallet>/new"),
+                "missing bitcoin_only hint in error: {err}"
+            );
+        }
     }
 }

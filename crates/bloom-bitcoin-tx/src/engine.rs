@@ -15,6 +15,7 @@ use crate::signing::{
 use crate::tx::{
     UtxoSpendability, assemble_signed_p2wpkh_tx, classify_utxo, derive_p2wpkh_address, format_btc,
     parse_amount, parse_fee_rate, resolve_fee_rate_sat_vb, select_and_build_unsigned_tx,
+    verify_p2wpkh_signatures,
 };
 use crate::types::{
     BitcoinBalanceBreakdown, BitcoinTransferIntent, BitcoinTxStatus, StagedBitcoinTransfer,
@@ -581,19 +582,24 @@ impl BitcoinTransferEngine {
                             &staged.prev_txs_hex,
                             staged.approval_attempt,
                         )?;
-                        if let Ok(Some(signatures)) = signer
+                        match signer
                             .recover_signed_transfer(signing_op_id, preimage_sha256s.len())
                             .await
                         {
-                            BitcoinSignOutcome::Signed { signatures }
-                        } else {
-                            staged.approval_id = None;
-                            staged.approval_ceremony_url = None;
-                            staged.approval_issued_at_ms = None;
-                            staged.approval_expires_at_ms = None;
-                            staged.approval_attempt = staged.approval_attempt.saturating_add(1);
-                            let _ = self.outbox.save(BitcoinOutboxState::Pending, &staged, None);
-                            return Err(err);
+                            Ok(Some(signatures)) => BitcoinSignOutcome::Signed { signatures },
+                            Ok(None) => {
+                                staged.approval_id = None;
+                                staged.approval_ceremony_url = None;
+                                staged.approval_issued_at_ms = None;
+                                staged.approval_expires_at_ms = None;
+                                staged.approval_attempt = staged.approval_attempt.saturating_add(1);
+                                let _ =
+                                    self.outbox.save(BitcoinOutboxState::Pending, &staged, None);
+                                return Err(err);
+                            }
+                            Err(recover_err) => {
+                                return Err(format!("{err} (recovery failed: {recover_err})"));
+                            }
                         }
                     } else {
                         if staged.approval_id.is_none() && is_definite_prepare_refusal(&err) {
@@ -623,6 +629,7 @@ impl BitcoinTransferEngine {
                 Ok(outcome)
             }
             BitcoinSignOutcome::Signed { ref signatures } => {
+                verify_p2wpkh_signatures(&compressed_pubkey, &preimage_sha256s, signatures)?;
                 let (signed_hex, txid) = assemble_signed_p2wpkh_tx(
                     &staged.unsigned_tx_hex,
                     &compressed_pubkey,
@@ -684,20 +691,6 @@ impl BitcoinTransferEngine {
             .outbox
             .load(wallet, chain, BitcoinOutboxState::Pending, id)
             .map_err(|e| e.to_string())?;
-
-        // Re-check live endpoint genesis against the configured pin and the
-        // staged entry's genesis hash before signing or broadcasting.
-        let live_genesis = self
-            .client
-            .verify_genesis_live()
-            .await
-            .map_err(|e| e.to_string())?;
-        if !live_genesis.eq_ignore_ascii_case(&staged.genesis_hash) {
-            return Err(format!(
-                "live Bitcoin genesis '{live_genesis}' does not match staged genesis '{}'",
-                staged.genesis_hash
-            ));
-        }
         if staged.signed_tx_hex.is_some() {
             return Err(format!(
                 "transfer '{id}' is already signed and cannot be cancelled"
@@ -730,7 +723,41 @@ impl BitcoinTransferEngine {
         Ok(())
     }
 
-    /// Expire stale unapproved pending entries under the engine lock.
+    /// Move an unapproved, unsigned `pending/` entry to `failed/` (used when
+    /// `send.tx` is definitely refused by policy/claim checks so its selected
+    /// UTXOs are not left locked).
+    pub async fn fail_unapproved_pending(
+        &self,
+        wallet: &str,
+        chain: &str,
+        id: &str,
+        reason: &str,
+    ) -> Result<bool, String> {
+        let _guard = self.lock.lock().await;
+        validate_entry_id(id)?;
+        let mut staged = self
+            .outbox
+            .load(wallet, chain, BitcoinOutboxState::Pending, id)
+            .map_err(|e| e.to_string())?;
+        if staged.approval_id.is_some() || staged.signed_tx_hex.is_some() {
+            return Ok(false);
+        }
+        staged.status = BitcoinTxStatus::Failed;
+        staged.error = Some(reason.to_owned());
+        self.outbox
+            .transition(
+                wallet,
+                chain,
+                BitcoinOutboxState::Pending,
+                BitcoinOutboxState::Failed,
+                &staged,
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+
+    /// Expire stale unapproved pending entries for this engine's chain under
+    /// the engine lock.
     pub async fn sweep_expired(
         &self,
         now_ms: u64,
@@ -738,7 +765,7 @@ impl BitcoinTransferEngine {
     ) -> Result<Vec<StagedBitcoinTransfer>, String> {
         let _guard = self.lock.lock().await;
         self.outbox
-            .sweep_expired(now_ms, ttl_ms)
+            .sweep_expired_for_chain(self.client.chain_name(), now_ms, ttl_ms)
             .map_err(|e| e.to_string())
     }
 }
@@ -792,7 +819,7 @@ pub fn render_plan_md(staged: &StagedBitcoinTransfer) -> String {
     out
 }
 
-fn is_definite_prepare_refusal(err: &str) -> bool {
+pub fn is_definite_prepare_refusal(err: &str) -> bool {
     const DEFINITE_MARKERS: &[&str] = &[
         "POLICY_DENIED",
         "CLAIM_INVALID",

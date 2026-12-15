@@ -9,7 +9,9 @@ pub mod signing;
 pub mod tx;
 pub mod types;
 
-pub use engine::{BitcoinAccountPin, BitcoinTransferEngine, render_plan_md};
+pub use engine::{
+    BitcoinAccountPin, BitcoinTransferEngine, is_definite_prepare_refusal, render_plan_md,
+};
 pub use outbox::{BitcoinOutbox, BitcoinOutboxState, FINAL_CONFIRMATIONS, OutboxError};
 pub use reconcile::BitcoinReconciler;
 pub use signing::{
@@ -183,5 +185,33 @@ mod tests {
     fn intent_rejects_unknown_fields() {
         let bad = r#"{"to":"bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu","amount":"10000 sats","replaces_unresolved":"btc-1"}"#;
         assert!(serde_json::from_str::<BitcoinTransferIntent>(bad).is_err());
+    }
+
+    #[test]
+    fn two_depth_13_unconfirmed_change_chains_exceed_25_ancestor_limit() {
+        let dest = "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu";
+        let change_a = utxo(1, 1, 50_000, false);
+        let change_b = utxo(2, 1, 50_000, false);
+        let mut own_change = HashMap::new();
+        own_change.insert((change_a.txid.clone(), 1), 13u32);
+        own_change.insert((change_b.txid.clone(), 1), 13u32);
+
+        // Spending both requires 13 + 13 + 1 = 27 ancestors > 25 even though
+        // each individual parent chain is only depth 13.
+        let err = select_and_build_unsigned_tx(
+            &test_pubkey(),
+            dest,
+            BitcoinAmount::Sats(80_000),
+            5,
+            &[change_a, change_b],
+            &HashSet::new(),
+            &own_change,
+            &[],
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("exceeds mempool limit"),
+            "expected ancestor limit rejection, got: {err}"
+        );
     }
 }

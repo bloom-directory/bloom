@@ -56,6 +56,7 @@ pub enum BitcoinTxStatus {
     Superseded,
     Cancelled,
     Expired,
+    Failed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

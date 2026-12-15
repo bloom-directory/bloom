@@ -5892,7 +5892,7 @@ impl Daemon {
                                 Err(e) => warn!(error = %e, "solana_outbox.sweep_expired_failed"),
                             }
                         }
-                        if let Some(engine) = bitcoin_engines.values().next() {
+                        for engine in bitcoin_engines.values() {
                             match engine
                                 .sweep_expired(now_ms as u64, bitcoin_pending_ttl_ms)
                                 .await

@@ -132,6 +132,17 @@ const EVM_OUTBOX_README: &str = include_str!("../../docs/outbox-evm.md");
 const SOLANA_OUTBOX_README: &str = include_str!("../../docs/outbox-solana.md");
 const BITCOIN_OUTBOX_README: &str = include_str!("../../docs/outbox-bitcoin.md");
 
+const BITCOIN_OUTBOX_FILES: &[&str] = &[
+    "plan.md",
+    "intent.json",
+    "status.json",
+    "tx_hash",
+    "broadcast_attempted.json",
+    "receipt.json",
+    "unresolved.md",
+    "approval_challenge.json",
+];
+
 fn outbox_readme_entry(text: &str) -> Entry {
     Entry::file(OUTBOX_README).with_size(text.len() as u64)
 }
@@ -441,7 +452,8 @@ impl WalletsHandler {
     ) -> Result<&'a FamilyKey, HandlerError> {
         let family = view.bitcoin.as_ref().ok_or_else(|| {
             HandlerError::not_found(format!(
-                "account {} has no Bitcoin key; chain '{chain}' cannot be read through it",
+                "account {} has no Bitcoin key; chain '{chain}' cannot be read through it. \
+                 To add a Bitcoin key on an upgraded wallet, write {{\"request_id\":\"<id>\",\"bitcoin_only\":true}} to wallets/<wallet>/new",
                 view.number
             ))
         })?;
@@ -567,16 +579,7 @@ impl WalletsHandler {
                     (bloom_bitcoin_tx::BitcoinOutboxState::Pending, "confirm" | "cancel") => {
                         Ok(Entry::writable_file(leaf))
                     }
-                    (
-                        _,
-                        "plan.md"
-                        | "status.json"
-                        | "intent.json"
-                        | "tx_hash"
-                        | "receipt.json"
-                        | "unresolved.md"
-                        | "approval_challenge.json",
-                    ) => {
+                    (_, name) if BITCOIN_OUTBOX_FILES.contains(&name) => {
                         let engine = self.bitcoin_engine(chain).ok_or_else(|| {
                             HandlerError::not_found(format!(
                                 "Bitcoin engine unavailable for '{chain}'"
@@ -677,16 +680,7 @@ impl WalletsHandler {
                 }
                 let dir_path = engine.outbox().entry_dir(wallet, chain, st, id);
                 let mut entries = Vec::new();
-                for name in [
-                    "plan.md",
-                    "intent.json",
-                    "status.json",
-                    "tx_hash",
-                    "broadcast_attempted.json",
-                    "receipt.json",
-                    "unresolved.md",
-                    "approval_challenge.json",
-                ] {
+                for name in BITCOIN_OUTBOX_FILES {
                     if dir_path.join(name).exists() {
                         entries.push(Entry::file(name));
                     }
@@ -760,6 +754,9 @@ impl WalletsHandler {
                     })?;
                 if entry.account_key_ref != family.key_ref {
                     return Err(HandlerError::not_found(id.clone()));
+                }
+                if !BITCOIN_OUTBOX_FILES.contains(&leaf.as_str()) {
+                    return Err(HandlerError::not_found(leaf.clone()));
                 }
                 let path = engine.outbox().entry_dir(wallet, chain, st, id).join(leaf);
                 let bytes =
@@ -860,9 +857,27 @@ impl WalletsHandler {
                     .await
                     .map_err(HandlerError::invalid)?;
                 if leaf == SEND_TX {
-                    return self
+                    return match self
                         .confirm_bitcoin_entry(wallet, account, chain, &staged.id, &staged, engine)
-                        .await;
+                        .await
+                    {
+                        Ok(()) => Ok(()),
+                        Err(err @ HandlerError::ApprovalPending(_)) => Err(err),
+                        Err(err) => {
+                            let msg = err.to_string();
+                            if bloom_bitcoin_tx::is_definite_prepare_refusal(&msg) {
+                                let _ = engine
+                                    .fail_unapproved_pending(wallet, chain, &staged.id, &msg)
+                                    .await;
+                                Err(err)
+                            } else {
+                                Err(HandlerError::backend(format!(
+                                    "{msg}; staged entry '{}' remains in pending/ (cancel via wallets/{wallet}/{account}/chains/{chain}/outbox/pending/{}/cancel)",
+                                    staged.id, staged.id
+                                )))
+                            }
+                        }
+                    };
                 }
                 Ok(())
             }

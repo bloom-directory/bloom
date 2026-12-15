@@ -460,7 +460,7 @@ pub fn select_and_build_unsigned_tx(
 
     let mut tx_inputs = Vec::with_capacity(selected.len());
     let mut parent_txids = Vec::new();
-    let mut max_parent_depth = 0u32;
+    let mut total_parent_ancestors = 0u32;
     for cand in &selected {
         let txid = Txid::from_str(&cand.outpoint.txid)
             .map_err(|e| format!("invalid UTXO txid '{}': {e}", cand.outpoint.txid))?;
@@ -473,21 +473,15 @@ pub fn select_and_build_unsigned_tx(
             sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
             witness: Witness::new(),
         });
-        if cand.is_unconfirmed_change {
-            max_parent_depth = max_parent_depth.max(cand.parent_depth);
-            if !parent_txids.contains(&cand.outpoint.txid) {
-                parent_txids.push(cand.outpoint.txid.clone());
-            }
+        if cand.is_unconfirmed_change && !parent_txids.contains(&cand.outpoint.txid) {
+            total_parent_ancestors = total_parent_ancestors.saturating_add(cand.parent_depth);
+            parent_txids.push(cand.outpoint.txid.clone());
         }
     }
-    let ancestor_depth = if parent_txids.is_empty() {
-        1
-    } else {
-        max_parent_depth + 1
-    };
+    let ancestor_depth = total_parent_ancestors.saturating_add(1);
     if ancestor_depth > MAX_ANCESTOR_DEPTH {
         return Err(format!(
-            "unconfirmed change chain depth {ancestor_depth} exceeds mempool limit {MAX_ANCESTOR_DEPTH}"
+            "unconfirmed change ancestor count {ancestor_depth} exceeds mempool limit {MAX_ANCESTOR_DEPTH}"
         ));
     }
 
@@ -568,20 +562,6 @@ pub fn select_and_build_unsigned_tx(
     })
 }
 
-/// Strip SegWit witness data from a raw transaction hex string.
-///
-/// Bitcoin's `txid` is computed over the non-witness serialization, so
-/// stripping witnesses preserves `compute_txid()` identically while keeping
-/// previous-transaction evidence compact for Broker's RPC wire limit.
-pub fn strip_tx_witness_hex(raw_hex: &str) -> Result<String, String> {
-    let mut tx: Transaction =
-        deserialize_hex(raw_hex).map_err(|e| format!("invalid prev_tx hex: {e}"))?;
-    for input in &mut tx.input {
-        input.witness.clear();
-    }
-    Ok(serialize_hex(&tx))
-}
-
 /// Parse a raw previous transaction, verify its `txid` matches `expected_txid`,
 /// strip SegWit witness data, and return `(tx, stripped_hex)`.
 pub fn parse_and_strip_prev_tx(
@@ -633,6 +613,37 @@ pub fn verify_prev_tx_output(
             "Esplora prev_tx {}:{} script_pubkey does not match sender P2WPKH script",
             input.txid, input.vout
         ));
+    }
+    Ok(())
+}
+
+/// Verify that every 65-byte recoverable secp256k1 signature matches the
+/// sender's compressed public key over the BIP-143 double-SHA256 sighash
+/// (`Sha256(preimage_sha256s[i])`).
+pub fn verify_p2wpkh_signatures(
+    compressed_pubkey: &[u8; 33],
+    preimage_sha256s: &[[u8; 32]],
+    signatures_65b: &[[u8; 65]],
+) -> Result<(), String> {
+    use k256::ecdsa::signature::hazmat::PrehashVerifier as _;
+
+    if preimage_sha256s.len() != signatures_65b.len() {
+        return Err(format!(
+            "signature count ({}) does not match input count ({})",
+            signatures_65b.len(),
+            preimage_sha256s.len()
+        ));
+    }
+    let verifying_key = k256::ecdsa::VerifyingKey::from_sec1_bytes(compressed_pubkey)
+        .map_err(|e| format!("invalid sender compressed pubkey: {e}"))?;
+    for (idx, (first_sha, sig_bytes)) in preimage_sha256s.iter().zip(signatures_65b).enumerate() {
+        let sighash: [u8; 32] = Sha256::digest(first_sha).into();
+        let sig = k256::ecdsa::Signature::from_slice(&sig_bytes[..64])
+            .map_err(|e| format!("invalid ECDSA signature for input {idx}: {e}"))?
+            .normalize_s();
+        verifying_key
+            .verify_prehash(&sighash, &sig)
+            .map_err(|e| format!("signature verification failed for input {idx}: {e}"))?;
     }
     Ok(())
 }

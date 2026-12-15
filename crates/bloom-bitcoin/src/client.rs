@@ -30,7 +30,6 @@ impl<T: Clone> Cached<T> {
 #[derive(Default)]
 struct ClientCache {
     verified_endpoints: HashSet<String>,
-    observed_genesis: Option<String>,
     tip_height: Option<Cached<u64>>,
     fee_estimates: Option<Cached<FeeEstimates>>,
     address_utxos: HashMap<String, Cached<Vec<EsploraUtxo>>>,
@@ -102,12 +101,8 @@ impl BitcoinClient {
         force_live: bool,
     ) -> Result<String, BitcoinError> {
         let expected_norm = self.required_genesis_pin()?;
-        if !force_live
-            && self.cache.read().verified_endpoints.contains(base_url)
-            && let Some(genesis) = self.cache.read().observed_genesis.clone()
-            && genesis == expected_norm
-        {
-            return Ok(genesis);
+        if !force_live && self.cache.read().verified_endpoints.contains(base_url) {
+            return Ok(expected_norm);
         }
         let url = format!("{base_url}/block-height/0");
         let resp =
@@ -149,7 +144,6 @@ impl BitcoinClient {
         }
         let mut cache = self.cache.write();
         cache.verified_endpoints.insert(base_url.to_owned());
-        cache.observed_genesis = Some(actual.clone());
         Ok(actual)
     }
 
