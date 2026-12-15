@@ -5794,6 +5794,12 @@ async fn wallet_confirm(
             // A refusal of the replacement (Broker policy, say) arrives with
             // the same code as an approval wait. Only a live ceremony makes it
             // a wait; anything else is the refusal, and it fails the command.
+            // What the confirm answered, when it failed: a repeat confirm of
+            // the retired entry, or a failure confirming the replacement.
+            let answered = match &outcome {
+                Err((_, error)) => format!(" The confirm answered: {error}."),
+                Ok(_) => String::new(),
+            };
             if let Err((IPC_ERR_PERMISSION_DENIED, error)) = outcome
                 && !matches!(
                     replacement_projection,
@@ -5855,7 +5861,12 @@ async fn wallet_confirm(
                         "{replacement}, which replaced {id}, did not go out; read {outbox}/failed/{replacement}/"
                     );
                 }
-                _ => println!("Next: {replacement_retry}"),
+                // No approval is open for the replacement (it was staged by
+                // `restage`, or its ceremony expired): nothing waits on the
+                // owner, so exit 3 would send a script to wait for nobody.
+                _ => anyhow::bail!(
+                    "{replacement}, which replaced {id}, has no approval open; run `{replacement_retry}` to ask the owner.{answered}"
+                ),
             }
             EXIT_CODE_OVERRIDE.store(EXIT_APPROVAL_PENDING, std::sync::atomic::Ordering::SeqCst);
             Ok(())

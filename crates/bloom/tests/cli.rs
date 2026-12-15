@@ -3058,8 +3058,9 @@ fn wallet_confirm_reports_a_solana_broadcast_by_its_signature() {
 
 /// A Solana entry whose blockhash expired before the owner was asked is
 /// staged again by the confirm itself. A repeat confirm of the retired entry
-/// names the replacement and the confirm to run next, and exits 3 because
-/// nothing is signed yet.
+/// whose replacement has no approval open names the replacement and the
+/// confirm that asks the owner, and fails: nothing waits on the owner, so
+/// exit 3 (approval pending) would be wrong.
 #[test]
 fn wallet_confirm_reports_a_restaged_expired_entry() {
     let home = fresh_home();
@@ -3078,10 +3079,11 @@ fn wallet_confirm_reports_a_restaged_expired_entry() {
     bloom_cmd(home.path())
         .args(["wallet", "confirm", "alice", "solana-devnet", "sol-0001"])
         .assert()
-        .code(3)
+        .code(1)
         .stdout(predicate::str::contains("Restaged as sol-0002"))
-        .stdout(predicate::str::contains(
-            "Next: bloom wallet confirm alice solana-devnet sol-0002",
+        .stdout(predicate::str::contains("Next:").not())
+        .stderr(predicate::str::contains(
+            "run `bloom wallet confirm alice solana-devnet sol-0002` to ask the owner",
         ));
 
     stop_ipc_server(server, server_thread);

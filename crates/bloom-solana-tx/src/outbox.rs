@@ -845,8 +845,9 @@ impl SolanaOutbox {
                          To send it, write `y` to `restage` beside this file, or run \
                          `bloom wallet restage {} {} {} [--account <n>]` with the number of \
                          the account it was staged from{}: that stages the same account, \
-                         destination and amount again with a fresh blockhash and asks the \
-                         owner anew.\n",
+                         destination and amount again with a fresh blockhash. It does not \
+                         ask the owner: `restage_advice.json` here then names the \
+                         replacement, and writing `y` to its `confirm` asks them.\n",
                         expired.staged.last_valid_block_height,
                         expired.staged.wallet,
                         expired.staged.chain,

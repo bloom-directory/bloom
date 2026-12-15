@@ -35,7 +35,8 @@ wallet policy does not allow is refused at staging, with the policy change
 that fixes it. An entry whose message expires before the owner is asked is
 staged again by the next `confirm`, which answers with the replacement; one
 swept to `failed/` first says so in `restage.md`, and `y` to its `restage`
-does the same.
+stages it again without asking the owner: `restage_advice.json` beside it
+then names the replacement, whose `confirm` asks them.
 
 The confirm answers with the result, `sent/<id>/receipt.json`; one whose
 `outcome` is `failed` landed but did not transfer, and is final. A refusal is
