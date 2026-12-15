@@ -125,6 +125,8 @@ const CONFIRM_BATCH_HELP: &str = "write the staged entries to send under one app
 const SEND_TX: &str = "send.tx";
 
 /// The outbox explains itself where it is used, so the root guide need not.
+/// Reading `send.tx` or `new.tx` returns the same README; a mount reports
+/// them empty (see `is_write_sink`).
 const OUTBOX_README: &str = "README.md";
 const EVM_OUTBOX_README: &str = include_str!("../../docs/outbox-evm.md");
 const SOLANA_OUTBOX_README: &str = include_str!("../../docs/outbox-solana.md");
@@ -1072,8 +1074,15 @@ impl WalletsHandler {
                 )
             }
             Err(error) => (
-                serde_json::json!({"status": "failed", "error": error}),
-                Err(HandlerError::backend(error)),
+                serde_json::json!({"status": "failed", "error": error.to_string()}),
+                Err(match error {
+                    bloom_tx::tx_engine::BatchConfirmError::Refused(error) => {
+                        HandlerError::Refused(error)
+                    }
+                    bloom_tx::tx_engine::BatchConfirmError::Failed(error) => {
+                        HandlerError::backend(error)
+                    }
+                }),
             ),
         };
         if let Some(fields) = status.as_object_mut() {
@@ -1841,6 +1850,13 @@ impl WalletsHandler {
                 )
                 .await?;
             }
+            let batch_refs: Vec<(&str, &str)> =
+                refs.iter().filter_map(|r| r.split_once(':')).collect();
+            if !batch_refs.is_empty() {
+                self.tx_engine
+                    .cancel_batch_ceremony(wallet, &batch_refs)
+                    .await;
+            }
             if !left.is_empty() {
                 return Err(HandlerError::invalid(format!(
                     "the rest of this batch was cancelled; {} are not on an EVM chain here: cancel each at its own outbox",
@@ -1891,14 +1907,9 @@ impl WalletsHandler {
                 bodies.len()
             )));
         }
-        for (n, body) in bodies.iter().enumerate().filter(|_| bodies.len() > 1) {
-            bloom_tx::intent_parser::parse(body).map_err(|e| {
-                HandlerError::invalid(format!(
-                    "line {} of {}: {e}; nothing was staged",
-                    n + 1,
-                    bodies.len()
-                ))
-            })?;
+        if bodies.len() > 1 {
+            bloom_tx::intent_parser::validate_batch(&bodies)
+                .map_err(|e| HandlerError::invalid(format!("{e}; nothing was staged")))?;
         }
         for (n, body) in bodies.iter().enumerate() {
             match self.stage_from(wallet, chain, from, policy, body).await {
@@ -2202,7 +2213,9 @@ impl WalletsHandler {
         rest: &[String],
     ) -> Result<Vec<u8>, HandlerError> {
         match rest {
-            [leaf] if leaf == OUTBOX_README => Ok(EVM_OUTBOX_README.as_bytes().to_vec()),
+            [leaf] if leaf == OUTBOX_README || leaf == "new.tx" || leaf == SEND_TX => {
+                Ok(EVM_OUTBOX_README.as_bytes().to_vec())
+            }
             [state, id, fname] => {
                 let entry = self.evm_outbox_entry(wallet, family, chain, state, id)?;
                 if fname == APPROVAL_CHALLENGE {
@@ -2789,7 +2802,9 @@ impl WalletsHandler {
         rest: &[String],
     ) -> Result<Vec<u8>, HandlerError> {
         match rest {
-            [leaf] if leaf == OUTBOX_README => Ok(SOLANA_OUTBOX_README.as_bytes().to_vec()),
+            [leaf] if leaf == OUTBOX_README || leaf == "new.tx" || leaf == SEND_TX => {
+                Ok(SOLANA_OUTBOX_README.as_bytes().to_vec())
+            }
             [state, id, fname] => {
                 if !is_public_solana_outbox_artifact(fname) {
                     return Err(HandlerError::not_found(fname));
@@ -3592,8 +3607,9 @@ fn reconcile_approval_challenge(
         (None, None) => "write retry_body to retry_path".into(),
     };
     let direct = petal.is_none() && command.is_none();
+    let is_solana = challenge["schema"].as_str() == Some("bloom.solana-approval-challenge/1");
     let (state, mut next) = match live {
-        Some(status) => approval_next_step(status.state, &retry, direct),
+        Some(status) => approval_next_step(status.state, &retry, direct, is_solana),
         None => (
             "unknown",
             format!(
@@ -3636,6 +3652,7 @@ fn approval_next_step(
     state: bloom_broker_api::ApprovalLifecycleState,
     retry: &str,
     direct: bool,
+    is_solana: bool,
 ) -> (&'static str, String) {
     use bloom_broker_api::ApprovalLifecycleState as S;
     match state {
@@ -3661,7 +3678,11 @@ fn approval_next_step(
         ),
         S::Cancelled => (
             "cancelled",
-            format!("This approval was cancelled unused. Ask the owner whether to retry; if so, {retry}, which starts over or says why it cannot."),
+            if is_solana {
+                "The owner declined this approval, or Bloom cancelled it. Tell the owner.".into()
+            } else {
+                format!("The owner declined this approval, or Bloom cancelled it. Tell the owner. Writing it again only reports the decline: a confirm also discards the staged transaction; a cancel or fee replacement asks the owner again on the write after that, if they want it ({retry}).")
+            },
         ),
         S::Orphaned | S::Revoked | S::Failed => (
             "refused",
@@ -4087,6 +4108,20 @@ mod tests {
             challenge["ceremony_url"],
             "https://example.relay.bloom.directory/ceremony/#cap=old"
         );
+
+        // Solana detection uses the challenge schema, not the chain name, so a
+        // custom-named Solana chain does not claim that confirm discards it.
+        let mut solana_custom = serde_json::json!({
+            "schema": "bloom.solana-approval-challenge/1",
+            "retry_path": "wallets/main/0/chains/sol-custom/outbox/pending/tx-1/confirm",
+        });
+        reconcile_approval_challenge(
+            &mut solana_custom,
+            Some(&status(ApprovalLifecycleState::Cancelled, None, None)),
+        );
+        assert_eq!(solana_custom["state"], "cancelled");
+        let next = solana_custom["next"].as_str().unwrap();
+        assert!(!next.contains("discard"), "{next}");
     }
 
     #[test]
