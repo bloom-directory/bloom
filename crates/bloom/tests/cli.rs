@@ -3060,10 +3060,41 @@ fn wallet_confirm_reports_a_solana_broadcast_by_its_signature() {
 }
 
 /// A Solana entry whose blockhash expired before the owner was asked is
-/// staged again by the confirm itself; the CLI names the replacement and the
-/// confirm to run next, and exits 3 because nothing is signed yet.
+/// staged again by the confirm itself. A repeat confirm of the retired entry
+/// names the replacement and the confirm to run next, and exits 3 because
+/// nothing is signed yet.
 #[test]
 fn wallet_confirm_reports_a_restaged_expired_entry() {
+    let home = fresh_home();
+    let mut files = std::collections::HashMap::new();
+    files.insert(
+        "/alice/0/chains/solana-devnet/outbox/failed/sol-0001/restage_advice.json".to_string(),
+        b"{\"schema\":\"bloom.solana-restage-advice/1\",\"reason\":\"blockhash_expired\",\"replacement_id\":\"sol-0002\"}".to_vec(),
+    );
+    let handler = Arc::new(ServingHandler {
+        files,
+        write_error: HandlerError::NotFound("state mismatch".into()),
+    });
+    let vfs = bloom_vfs::Vfs::builder().mount("wallets", handler).build();
+    let (server, server_thread) = spawn_ipc_server(home.path(), vfs);
+
+    bloom_cmd(home.path())
+        .args(["wallet", "confirm", "alice", "solana-devnet", "sol-0001"])
+        .assert()
+        .code(3)
+        .stdout(predicate::str::contains("Restaged as sol-0002"))
+        .stdout(predicate::str::contains(
+            "Next: bloom wallet confirm alice solana-devnet sol-0002",
+        ));
+
+    stop_ipc_server(server, server_thread);
+}
+
+/// An approval wait with no live link for the replacement cannot be shown to
+/// the owner, so it is not reported as a wait the CLI can hand on: the
+/// command fails with the error, which names the challenge to read.
+#[test]
+fn wallet_confirm_fails_when_the_replacement_has_no_live_link() {
     let home = fresh_home();
     let mut files = std::collections::HashMap::new();
     files.insert(
@@ -3083,10 +3114,10 @@ fn wallet_confirm_reports_a_restaged_expired_entry() {
     bloom_cmd(home.path())
         .args(["wallet", "confirm", "alice", "solana-devnet", "sol-0001"])
         .assert()
-        .code(3)
-        .stdout(predicate::str::contains("Restaged as sol-0002"))
-        .stdout(predicate::str::contains(
-            "Next: bloom wallet confirm alice solana-devnet sol-0002",
+        .code(1)
+        .stdout(predicate::str::contains("Next:").not())
+        .stderr(predicate::str::contains(
+            "pending/sol-0002/approval_challenge.json",
         ));
 
     stop_ipc_server(server, server_thread);
@@ -3249,6 +3280,37 @@ fn wallet_confirm_surfaces_unrelated_failures_despite_restage_advice() {
     stop_ipc_server(server, server_thread);
 }
 
+/// A refusal of the replacement (here, Broker policy) shares the IPC code of
+/// an approval wait. With no ceremony open for the replacement it is a
+/// refusal: the command fails with it, instead of exiting 3 and pointing at
+/// a `Next:` confirm that waits for an approval nobody was asked for.
+#[test]
+fn wallet_confirm_reports_a_refused_replacement() {
+    let home = fresh_home();
+    let mut files = std::collections::HashMap::new();
+    files.insert(
+        "/alice/0/chains/solana-devnet/outbox/failed/sol-0001/restage_advice.json".to_string(),
+        b"{\"schema\":\"bloom.solana-restage-advice/1\",\"reason\":\"blockhash_expired\",\"replacement_id\":\"sol-0002\"}".to_vec(),
+    );
+    let handler = Arc::new(ServingHandler {
+        files,
+        write_error: HandlerError::Refused("policy refused the replacement".into()),
+    });
+    let vfs = bloom_vfs::Vfs::builder().mount("wallets", handler).build();
+    let (server, server_thread) = spawn_ipc_server(home.path(), vfs);
+
+    bloom_cmd(home.path())
+        .args(["wallet", "confirm", "alice", "solana-devnet", "sol-0001"])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains("Next:").not())
+        .stdout(predicate::str::contains("Restaged as sol-0002").not())
+        .stderr(predicate::str::contains("policy refused the replacement"))
+        .stderr(predicate::str::contains("staged again as sol-0002"));
+
+    stop_ipc_server(server, server_thread);
+}
+
 /// A Solana transfer that landed but failed reports `failed`, not
 /// `reverted`; confirm must not exit 0 for it either.
 #[test]
@@ -3402,6 +3464,7 @@ impl Handler for ServingHandler {
             HandlerError::NotFound(what) => HandlerError::NotFound(what.clone()),
             HandlerError::Backend(what) => HandlerError::Backend(what.clone()),
             HandlerError::ApprovalPending(what) => HandlerError::ApprovalPending(what.clone()),
+            HandlerError::Refused(what) => HandlerError::Refused(what.clone()),
             HandlerError::OperationNotPermitted => HandlerError::OperationNotPermitted,
             _ => HandlerError::PermissionDenied,
         })

@@ -98,9 +98,13 @@ same signature before advancing durable state.
 ## Approval completion is Machine's job, not the agent's
 
 The approval binds the exact message bytes, blockhash included. Two clocks
-bound it: the ceremony stays open for the approval TTL (`SIGN_TTL_MS`, 90 s),
-while the blockhash it binds is valid for about 150 blocks, roughly a minute
-on mainnet-beta and about 40 s on devnet. The shorter one wins, so everything
+bound it: the blockhash it binds is valid for about 150 blocks, roughly a
+minute on mainnet-beta and about 40 s on devnet, and the ceremony closes when
+that blockhash is estimated to expire, never after the approval TTL
+(`SIGN_TTL_MS`, 90 s). An owner therefore cannot approve a transfer whose
+blockhash has already gone. The estimate counts 400 ms a block, which errs
+short, so the page may close a moment before the transfer stops being
+signable. Everything
 between the owner's approval and `sendTransaction` competes with the blockhash
 window. An agent that has to notice the approval and write `confirm` again
 routinely loses that race, and the owner is asked to approve the same transfer

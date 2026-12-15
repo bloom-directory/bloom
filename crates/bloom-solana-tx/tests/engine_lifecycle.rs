@@ -335,6 +335,55 @@ async fn stage_refuses_an_already_stale_latest_blockhash() {
     );
 }
 
+/// The owner's ceremony never outlives the blockhash it approves: an
+/// approval after the blockhash expired would only lead to a second request
+/// for the replacement. With plenty of blocks left, the 90 s ceiling binds.
+#[tokio::test]
+async fn the_approval_ends_no_later_than_the_blockhash() {
+    async fn ceremony_ends(current: u64, last_valid: u64) -> u64 {
+        let endpoint = spawn_node_with_heights(current, last_valid).await;
+        let dir = tempfile::tempdir().unwrap();
+        let outbox = SolanaOutbox::new(dir.path().join("outbox")).unwrap();
+        let broker = Arc::new(BrokerFixture::new());
+        let signer = SolanaTransferSigner::from_catalog(
+            MachineBrokerClient::new(broker.clone()),
+            &catalog(),
+        )
+        .unwrap();
+        let engine = SolanaTransferEngine::new(outbox, client(&endpoint), signer, "solana-devnet");
+        let fee_payer = broker.child_pubkey();
+        let destination = ed25519_dalek::SigningKey::from_bytes(&[0xbb; 32])
+            .verifying_key()
+            .to_bytes();
+        let staged = engine
+            .stage(
+                "wallet",
+                &fee_payer,
+                Default::default(),
+                &destination,
+                1_000_000,
+                1_000,
+            )
+            .await
+            .unwrap();
+        let bloom_solana_tx::signing::SolanaSignOutcome::ApprovalRequired {
+            ceremony_expires_at_ms,
+            ..
+        } = engine
+            .sign("wallet", &staged.id, &fee_payer, None, None, 2_000)
+            .await
+            .unwrap()
+        else {
+            panic!("the first confirm prepares the ceremony");
+        };
+        ceremony_expires_at_ms
+    }
+    // 100 blocks left: about 40 s, as on devnet.
+    assert_eq!(ceremony_ends(500, 600).await, 2_000 + 100 * 400);
+    // 400 blocks left: the 90 s ceiling.
+    assert_eq!(ceremony_ends(500, 900).await, 2_000 + 90_000);
+}
+
 #[tokio::test]
 async fn stage_with_a_fresh_blockhash_is_not_reaped_immediately() {
     // Plenty of blocks remain before the blockhash goes stale.
@@ -605,10 +654,9 @@ async fn a_recorded_signature_is_returned_without_a_second_broker_request() {
     else {
         panic!("the first confirm prepares the ceremony");
     };
-    // The approval, and so the owner's ceremony, outlives the blockhash
-    // window at real block times: 90 s, not the minute that cut still
-    // signable transfers short.
-    assert_eq!(ceremony_expires_at_ms, 1_100 + 90_000);
+    // The stub's blockhash has 99 blocks left, so the ceremony closes with
+    // it (99 × 400 ms), not at the 90 s ceiling.
+    assert_eq!(ceremony_expires_at_ms, 1_100 + 99 * 400);
     let first = engine
         .sign(
             "wallet",

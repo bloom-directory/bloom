@@ -11,8 +11,8 @@ devnet. A payment goes on `solana-mainnet`.
 
 The write asks the owner and gives their approval link. Then write `y` to
 the `confirm` it names: it sends once they have approved. Writing `cancel`
-there discards the entry. The approval page stays open 90 s, but the message
-it approves is valid for about a minute of blocks (about 40 s on devnet), so
+there discards the entry. The approval page closes when the message it
+approves expires, after about a minute of blocks (about 40 s on devnet), so
 the owner should approve promptly; a `confirm` written after Bloom has sent
 the entry, at `pending/<id>/` or `latest/`, answers with that send and sends
 nothing more. So `pending/<id>` still resolves once sent: `ls pending/` says
