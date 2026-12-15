@@ -5802,15 +5802,17 @@ async fn wallet_confirm(
             Some(ConfirmProjection::Restaged { replacement }),
         ) if !is_cancel => {
             println!(
-                "Restaged as {replacement}: the blockhash expired before the owner was asked, so the same transfer was staged again with a fresh one."
+                "Restaged as {replacement}: the blockhash of {id} expired before it was sent, so the same transfer was staged again with a fresh one."
             );
             let replacement_retry = format!(
                 "bloom wallet confirm {wallet} {chain} {replacement}{}",
                 account_flag(account)
             );
-            // Confirming the replacement usually opened its ceremony already;
-            // the owner can only approve it from that link, so it is printed
-            // here rather than left for a confirm that would wait on it unseen.
+            let outbox = format!("wallets/{wallet}/{account}/chains/{chain}/outbox");
+            // Say where the replacement stands. Confirming it usually opened
+            // its ceremony, and the owner can approve only from that link; a
+            // later confirm of this retired entry may find it already sent,
+            // or failed, which is no longer a wait.
             match confirm_projection(client_endpoint, &wallet, account, &chain, replacement).await {
                 Some(ConfirmProjection::Ceremony {
                     url,
@@ -5822,6 +5824,30 @@ async fn wallet_confirm(
                     petal_next.as_deref(),
                     &replacement_retry,
                 ),
+                Some(ConfirmProjection::Broadcast { tx_hash, solana }) => {
+                    println!("Already broadcast: {tx_hash}");
+                    println!("Entry: {outbox}/sent/{replacement}");
+                    return print_receipt(
+                        client_endpoint,
+                        &wallet,
+                        account,
+                        &chain,
+                        replacement,
+                        solana,
+                    )
+                    .await;
+                }
+                _ if ipc_read(
+                    client_endpoint,
+                    &format!("/{outbox}/failed/{replacement}/intent.json"),
+                )
+                .await
+                .is_ok() =>
+                {
+                    anyhow::bail!(
+                        "{replacement}, which replaced {id}, did not go out; read {outbox}/failed/{replacement}/"
+                    );
+                }
                 _ => println!("Next: {replacement_retry}"),
             }
             EXIT_CODE_OVERRIDE.store(EXIT_APPROVAL_PENDING, std::sync::atomic::Ordering::SeqCst);

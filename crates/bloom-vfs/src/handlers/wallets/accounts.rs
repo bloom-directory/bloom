@@ -811,10 +811,7 @@ impl WalletsHandler {
                         SOL_DECIMALS,
                         U256::from(lamports?),
                     );
-                    if chain == "solana-devnet"
-                        || chain.ends_with("-devnet")
-                        || chain.ends_with("-testnet")
-                    {
+                    if crate::handlers::views::is_test_network(chain) {
                         row["test_network"] = serde_json::Value::Bool(true);
                     }
                     read.found.push(row);

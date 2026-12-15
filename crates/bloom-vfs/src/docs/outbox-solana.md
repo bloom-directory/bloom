@@ -6,9 +6,8 @@ Write one JSON body to `send.tx` to send SOL:
 {"destination":"<address>","lamports":10000000}
 ```
 
-`solana-devnet` moves test SOL with no value; a real payment goes on
-`solana-mainnet`. With no network named, use the chain the account holds SOL
-on, and ask if both hold some.
+`solana-devnet` moves test SOL with no value: use it only when the user names
+devnet. A payment goes on `solana-mainnet`.
 
 The write asks the owner and gives their approval link. Then write `y` to
 the `confirm` it names: it sends once they have approved. Writing `cancel`
@@ -16,7 +15,8 @@ there discards the entry. The approval page stays open 90 s, but the message
 it approves is valid for about a minute of blocks (about 40 s on devnet), so
 the owner should approve promptly; a `confirm` written after Bloom has sent
 the entry, at `pending/<id>/` or `latest/`, answers with that send and sends
-nothing more. If Bloom restarts while the owner is approving, write `confirm`
+nothing more. So `pending/<id>` still resolves once sent: `ls pending/` says
+what is still pending. If Bloom restarts while the owner is approving, write `confirm`
 again. If Bloom's own send fails before the entry leaves `pending/` for a
 reason that may pass, such as Broker being briefly unavailable, it tries again
 while the approval lasts; a refusal that stands, such as a policy limit, stops

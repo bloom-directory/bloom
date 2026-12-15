@@ -49,9 +49,9 @@ genesis; the default `solana-mainnet` and `solana-devnet` configurations
 include it, so a transfer can be rehearsed on devnet with free SOL.
 
 Devnet SOL is test SOL with no value: `solana-devnet` is for rehearsal, and a
-real payment goes on `solana-mainnet`. When a transfer names no network, use
-the Solana chain the account holds SOL on, and ask if both hold some. Never
-report a devnet transfer as a payment.
+payment goes on `solana-mainnet`. Use devnet only when the user names it, and
+never report a devnet transfer as a payment. `holdings.json` marks a Solana
+test cluster's balance `test_network: true`.
 
 ## Creating a wallet
 
