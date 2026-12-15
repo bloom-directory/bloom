@@ -165,7 +165,7 @@ document.getElementById('pay-saved').addEventListener('click', () => {
 });
 // What each state means for the person watching, in plain words.
 const describe = state => ({
-  bundle_ready: 'Approved. Bloom is filling your saved details and preparing payment now.',
+  bundle_ready: 'Approved. Waiting for the agent to fill details and submit payment (valid up to 15 minutes).',
   submitted: 'Payment sent once. Waiting for the site to confirm it; do not click Pay again. Finish any bank or email check here.',
   needs_input: 'The site needs attention. A form error does not prove no charge. Check the merchant and your bank before attempting payment again.',
   booked: 'The site confirmed the booking.' + (state.outcome?.order_id ? ` Booking code: ${state.outcome.order_id}.` : ' The booking code is in the confirmation email.'),
@@ -186,7 +186,7 @@ async function refresh() {
     const state=await response.json();status.textContent=describe(state);
     reconnectFailures = 0;
     if (state.state === 'bundle_ready') {
-      document.getElementById('heading').textContent = 'Bloom is preparing payment';
+      document.getElementById('heading').textContent = 'Waiting for checkout';
       document.getElementById('purpose').textContent = 'Keep this tab open in case your bank asks for a check. No extra passkey is needed.';
       document.getElementById('purpose').hidden = false;
       document.getElementById('task').hidden = true;

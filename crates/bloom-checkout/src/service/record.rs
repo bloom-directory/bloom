@@ -440,6 +440,17 @@ impl CheckoutService {
     pub(crate) fn prune_expired_kept(&self) {
         let now = tokio::time::Instant::now();
         self.kept.lock().retain(|k| k.until > now);
+        let expired_bundle = {
+            let mut slot = self.kept_card.lock();
+            if slot.as_ref().is_some_and(|k| k.until <= now) {
+                slot.take().map(|k| k.bundle_operation_id)
+            } else {
+                None
+            }
+        };
+        if let Some(bundle_id) = expired_bundle {
+            self.set_state(&bundle_id, "expired");
+        }
     }
 
     fn kept_values(

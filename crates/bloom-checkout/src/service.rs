@@ -667,7 +667,10 @@ impl CheckoutService {
                 }
                 Ok(serde_json::to_value(status)?)
             }
-            Request::History => Ok(serde_json::to_value(self.store.history()?)?),
+            Request::History => {
+                self.prune_expired_kept();
+                Ok(serde_json::to_value(self.store.history()?)?)
+            }
             Request::Checkout {
                 operation_id,
                 card_id,
@@ -1281,13 +1284,7 @@ impl CheckoutService {
                     );
                     checkout.submitted = true;
                     status.state = "uncertain".into();
-                    status.shop_text = Some(
-                        self.browser
-                            .hide_text(hide_long_numbers(&format!("Submit error: {error:#}")))
-                            .chars()
-                            .take(240)
-                            .collect(),
-                    );
+                    status.shop_text = Some(self.submit_error_text(&error));
                     self.store.update(&status)?;
                 }
             }
@@ -1389,18 +1386,20 @@ impl CheckoutService {
                 );
                 checkout.submitted = error.downcast_ref::<BeforeSubmit>().is_none();
                 status.state = "uncertain".into();
-                status.shop_text = Some(
-                    self.browser
-                        .hide_text(hide_long_numbers(&format!("Submit error: {error:#}")))
-                        .chars()
-                        .take(240)
-                        .collect(),
-                );
+                status.shop_text = Some(self.submit_error_text(&error));
                 self.store.update(status)?;
             }
         }
         // Outcome watching and private user interaction are handled by the view worker.
         Ok(())
+    }
+
+    fn submit_error_text(&self, error: &anyhow::Error) -> String {
+        self.browser
+            .hide_text(hide_long_numbers(&format!("Submit error: {error:#}")))
+            .chars()
+            .take(240)
+            .collect()
     }
 
     fn take_kept_card(
@@ -1657,6 +1656,11 @@ impl CheckoutService {
                                 if let Some(old) = replaced {
                                     self.set_state(&old.bundle_operation_id, "expired");
                                 }
+                                let service = self.clone();
+                                tokio::spawn(async move {
+                                    tokio::time::sleep_until(until).await;
+                                    service.prune_expired_kept();
+                                });
                             }
                             Err(err) => {
                                 eprintln!("checkout bundle consume failed: {err:#}");
@@ -2295,7 +2299,7 @@ impl CheckoutService {
                             post_submit_shop_text(before, &combined, &url)
                         }
                     } else {
-                        post_submit_shop_text("", &combined, &url)
+                        String::new()
                     };
                     if !words.is_empty() {
                         let words = self.browser.hide_text(hide_long_numbers(&words));
@@ -6688,6 +6692,21 @@ mod tests {
                 .take_kept_card("c1", "https://shop.example", 4000, "USD")
                 .is_none()
         );
+        assert_eq!(service.store.get(&bundle_op).unwrap().state, "expired");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn prune_expired_kept_drops_expired_kept_card_and_marks_bundle_expired() {
+        let (service, _browser, _url, server) = shopping_service("<h1>Prune</h1>").await;
+        let bundle_op = "5".repeat(64);
+        seed_kept_card(
+            &service,
+            &bundle_op,
+            tokio::time::Instant::now() - Duration::from_secs(1),
+        );
+        service.prune_expired_kept();
+        assert!(service.kept_card.lock().is_none());
         assert_eq!(service.store.get(&bundle_op).unwrap().state, "expired");
         server.abort();
     }

@@ -92,7 +92,10 @@ code: the sign-in page is closed, so do the whole sign-in in a take-over.
 If the shop is not listed, ask the person once whether to
 save it (`saved/save.json` with the page's origin); otherwise use a take-over.
 
-Use a take-over for passport fields, codes and unlisted logins.
+Document metadata (`document_kind`, `document_country`, `document_expiry`, and its
+`.day`/`.month`/`.year` parts) can also be filled from a saved person record and
+remains agent-visible on the page. Use a take-over when passport or ID details must
+stay strictly private, and for codes and unlisted logins.
 
 ## Pay
 
@@ -155,15 +158,15 @@ or details. Complete merchant interactions in that approved private session.
 
 ## Results and recovery
 
-`status.json` `state` reports what the merchant showed; Bloom has not seen the
-bank charge.
+`status.json` `state` reports what the merchant showed or what the person confirmed;
+Bloom has not seen the bank charge.
 
 | State | Meaning and next step |
 | --- | --- |
 | `details_filled` | Saved details are on the page. Continue there. |
 | `bundle_ready` | One-passkey bundle approved. Fill the bundled saved details and request the card payment within 15 minutes; the bundle row becomes `resolved` on use or `expired` on timeout, restart, or cap fallback. |
 | `signed_in` | The saved login worked. Reopen the shop. |
-| `booked`, `paid` | Merchant reported success. `outcome.order_id` is the code shown; for flights it is not proof of a ticket. |
+| `booked`, `paid` | Merchant reported success, or the person clicked "Confirmed / Paid" in the private view (`outcome.source` is `"human-confirmed"`). `outcome.order_id` is the code shown or entered; for flights it is not proof of a ticket. |
 | `requested`, `preparing`, `awaiting_approval`, `release_started` | The request is in progress. Read status; do not submit another payment. |
 | `restart_cancelling` | Checkout restarted and is reconciling the old approval with Broker. Wait for a definite result; do not request another payment. Checkout remains unavailable while Broker cannot confirm the outcome. |
 | `filled`, `submitted` | Payment details were filled or a submission was attempted; neither proves payment. Bloom refuses another checkout at that shop. |

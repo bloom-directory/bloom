@@ -649,19 +649,7 @@ impl Browser {
                 )
                 .await?;
             if let Some(details) = pre_guard.get("exceptionDetails") {
-                let reason = details["exception"]["description"]
-                    .as_str()
-                    .or_else(|| details["text"].as_str())
-                    .unwrap_or("");
-                if reason
-                    .lines()
-                    .next()
-                    .unwrap_or("")
-                    .contains("payment requires approval")
-                {
-                    bail!("payment requires approval");
-                }
-                bail!("Shopping document changed; request a new snapshot");
+                return Err(click_guard_error(details));
             }
             self.cdp
                 .call(
@@ -689,19 +677,7 @@ impl Browser {
                         json!({"type":"mouseReleased","x":0,"y":0,"button":"left","buttons":0,"clickCount":1}),
                     )
                     .await;
-                let reason = details["exception"]["description"]
-                    .as_str()
-                    .or_else(|| details["text"].as_str())
-                    .unwrap_or("");
-                if reason
-                    .lines()
-                    .next()
-                    .unwrap_or("")
-                    .contains("payment requires approval")
-                {
-                    bail!("payment requires approval");
-                }
-                bail!("Shopping document changed; request a new snapshot");
+                return Err(click_guard_error(details));
             }
             self.cdp
                 .call(
@@ -1052,6 +1028,23 @@ async fn attach_tab(cdp: &Cdp, context: String, target: String, generation: u64)
         generation,
         journey: 0,
     })
+}
+
+fn click_guard_error(details: &Value) -> anyhow::Error {
+    let reason = details["exception"]["description"]
+        .as_str()
+        .or_else(|| details["text"].as_str())
+        .unwrap_or("");
+    if reason
+        .lines()
+        .next()
+        .unwrap_or("")
+        .contains("payment requires approval")
+    {
+        anyhow::anyhow!("payment requires approval")
+    } else {
+        anyhow::anyhow!("Shopping document changed; request a new snapshot")
+    }
 }
 
 fn shopping_url(url: &str) -> Result<url::Url> {

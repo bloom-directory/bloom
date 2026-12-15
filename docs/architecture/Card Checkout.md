@@ -58,6 +58,7 @@ and fields marked invalid, still block it.
 | Request | Mode | What the approval binds | After approval |
 |---|---|---|---|
 | `card_id` | Card | origin, payment-frame origins, total, currency, installments, recurring, card | Signer releases card + CVC to the recipient key; checkout rechecks the facts, fills provider fields, submits once |
+| `bundle_records` + `card_id` | Bundle | origin, bundled record IDs (no logins), `max_total_minor`, `currency`, card | Signer releases bundled records and card + CVC to the recipient key for up to 15 minutes; checkout fills bundled records on `origin` and uses the kept card once without a second ceremony when the page total is in `currency`, at or below `max_total_minor`, one-time (`installments == 1`, non-recurring, no renewal price), and read without agent-quoted labels (otherwise drops the kept card on over-cap or currency mismatch and falls through to an ordinary Card ceremony) |
 | no `card_id` | Site | the same facts with no payment frames | checkout rechecks the facts and clicks the merchant's pay button once; the merchant charges the method saved in the buyer's account |
 | `take_over: true` | Take-over | the agent's description only | the human works in the private view and hands back; nothing is bought |
 
@@ -113,7 +114,7 @@ in one of three ways. The approval page states which.
 
 | Released as | Fields | After the fill |
 |---|---|---|
-| Visible (`agent_visible`) | name, contact, birth date, address | The page is kept. Machine continues on it and can read the values. |
+| Visible (`agent_visible`) | name, contact, birth date, address, document metadata (`document_kind`, `document_country`, `document_expiry`); `document_number` is typed and replaced with `[hidden]` in snapshots and previews | The page is kept. Machine continues on it and can read the non-hidden values. |
 | Hidden, submitted | login | Checkout types both fields and submits, then closes every page and keeps the cookies. Machine never sees the password and reopens the shop signed in. |
 | Hidden, private view | any person field, documents included | Person-started in the private view; the page is discarded on handback. |
 
@@ -211,9 +212,11 @@ capability, session secret and screenshots never appear in VFS. Approved
 active status includes a public `view_url` pointing to `/view`; it grants no
 access without that browser's existing origin-scoped session key. It is not reachable from another device.
 
-Takeover is for an unsaved login, verification, travel-document entry or an
+Takeover is for an unsaved login, verification, private travel-document entry or an
 unsupported field. Takeover buys nothing and releases no card; saved-card and site
-payment need their separate approval for the exact merchant/total.
+payment need their separate approval for the exact merchant/total, except when an
+approved single-use `checkout_bundle` already authorized that card on the same shop
+origin up to `max_total_minor` in `currency`.
 
 ## Agent browsing and sign-ins
 
@@ -306,12 +309,15 @@ the approved total and the current status, so an agent can avoid buying twice.
 
 ## Sealed Approval relationship
 
-Card checkout is a custody ceremony, not a signing approval. Each card
-ceremony consumes one passkey approval for one operation; the release is bound
-to the operation ID and the recipient key. Signer permits one release per
-operation ID. Checkout generates a fresh recipient key for each operation and
-discards it after one use; Signer does not prevent recipient-key reuse across
-different operation IDs. Nothing persists a PRF output, CVC, or reusable grant.
+Card checkout is a custody ceremony, not a signing approval. Each ordinary card
+ceremony consumes one passkey approval for one exact payment; a `checkout_bundle`
+ceremony consumes one passkey approval to release bundled records and a single-use
+capped card + CVC held in memory (zeroized on use, expiry, cap fallback, or restart)
+for up to 15 minutes for that shop origin. Every release is bound to its operation
+ID and recipient key, and Signer permits one release per operation ID. Checkout
+generates a fresh recipient key for each ceremony and discards it after one use;
+Signer does not prevent recipient-key reuse across different operation IDs. Nothing
+persists a PRF output, CVC, or reusable grant.
 
 ## Limits
 

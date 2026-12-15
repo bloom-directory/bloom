@@ -335,8 +335,6 @@
   const selectedInstallments = [...text.matchAll(/\b(?:you selected|selected|seleccionaste|seleccionado|seleccionada|escolheu)\s+(\d+)\s*(?:x|installments?|cuotas?|parcelas?)\b/giu)]
     .map(match => Number(match[1]));
   const selectedCounts = new Set(selectedInstallments);
-  const singleOneInstallment = /\b1\s*(?:x\s*[\$A-Z]|cuota\b|installment\b|parcela\b)/i.test(text)
-    && !/\b(?:[2-9]|[1-9]\d)\s*(?:x\b|cuotas?\b|installments?\b|parcelas?\b)/i.test(text);
   const shopifyCard = /^\/checkouts\/cn\/[A-Za-z0-9]+\//.test(location.pathname)
     && [...document.querySelectorAll('iframe')].some(e => {
       try {return new URL(e.src).origin === 'https://checkout.pci.shopifyinc.com';} catch {return false;}
