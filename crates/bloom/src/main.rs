@@ -5782,10 +5782,32 @@ async fn wallet_confirm(
         // Only expected outcomes (approval pending, a repeat confirm against
         // the already-retired entry, or Ok) are translated here; real errors
         // from confirming the replacement fall through to error reporting.
-        (
-            Ok(_) | Err((IPC_ERR_PERMISSION_DENIED | IPC_ERR_NOT_FOUND, _)),
-            Some(ConfirmProjection::Restaged { replacement }),
-        ) if !is_cancel => {
+        (outcome, Some(ConfirmProjection::Restaged { replacement }))
+            if !is_cancel
+                && matches!(
+                    outcome,
+                    Ok(_) | Err((IPC_ERR_PERMISSION_DENIED | IPC_ERR_NOT_FOUND, _))
+                ) =>
+        {
+            let replacement_projection =
+                confirm_projection(client_endpoint, &wallet, account, &chain, replacement).await;
+            // A refusal of the replacement (Broker policy, say) arrives with
+            // the same code as an approval wait. Only a live ceremony makes it
+            // a wait; anything else is the refusal, and it fails the command.
+            if let Err((IPC_ERR_PERMISSION_DENIED, error)) = outcome {
+                if !matches!(
+                    replacement_projection,
+                    Some(ConfirmProjection::Ceremony { .. })
+                ) {
+                    if let Some(note) = projection.as_ref().and_then(confirm_context_note) {
+                        eprintln!("Note: {note}");
+                    }
+                    return Err(anyhow::Error::new(error).context(format!(
+                        "ipc wallet confirm via {}",
+                        client_endpoint.display
+                    )));
+                }
+            }
             println!(
                 "Restaged as {replacement}: the blockhash of {id} expired before it was sent, so the same transfer was staged again with a fresh one."
             );
@@ -5798,7 +5820,7 @@ async fn wallet_confirm(
             // its ceremony, and the owner can approve only from that link; a
             // later confirm of this retired entry may find it already sent,
             // or failed, which is no longer a wait.
-            match confirm_projection(client_endpoint, &wallet, account, &chain, replacement).await {
+            match replacement_projection {
                 Some(ConfirmProjection::Ceremony {
                     url,
                     expires_at_ms,
