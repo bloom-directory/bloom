@@ -3948,9 +3948,14 @@ fn is_public_solana_outbox_artifact(name: &str) -> bool {
 /// active. Half a second keeps the time from approval to broadcast well under
 /// the blockhash window while each poll stays an ordinary audited request.
 const SOLANA_APPROVAL_POLL: std::time::Duration = std::time::Duration::from_millis(500);
-/// Slack past the ceremony or blockhash expiry before a completer gives up,
-/// covering clock skew between Machine, Broker and the cluster estimate.
-const SOLANA_COMPLETER_GRACE_MS: u128 = 2_000;
+/// Slack past the ceremony's expiry before a completer gives up. The
+/// ceremony ends at Bloom's estimate of the blockhash expiry, which counts
+/// 400 ms a block and so falls short of the real window by up to a fifth:
+/// about 12 s of a minute. An approved transfer can still go out in that
+/// time, so the watch keeps trying through it; sign and broadcast re-check
+/// the live height, so a dead blockhash ends it. An approval that expired
+/// unapproved ends the watch at its next poll, whatever this says.
+const SOLANA_COMPLETER_GRACE_MS: u128 = 15_000;
 
 /// The key of a running approval watch in `WalletsHandler::solana_completers`.
 fn solana_completer_key(wallet: &str, chain: &str, id: &str, approval_id: &str) -> String {
@@ -5356,11 +5361,12 @@ impl WalletsHandler {
                             return Err(wrapped);
                         }
                     }
-                    if !matches!(error, HandlerError::Backend(_)) {
+                    if !matches!(error, HandlerError::Backend(_) | HandlerError::Io(_)) {
                         record_confirm_error(&entry_dir, wallet, &id, &error, None);
                     } else {
-                        // A backend failure (Broker or RPC, never a refusal
-                        // or an invalid entry) with no watch retrying it: a
+                        // A backend or I/O failure (Broker, RPC or disk,
+                        // never a refusal or an invalid entry), the kinds a
+                        // watch retries, with no watch retrying it: a
                         // Machine restart ended the watch, or no approval was
                         // asked for yet. It may pass.
                         record_confirm_error_with_kind(
@@ -5378,14 +5384,6 @@ impl WalletsHandler {
         }
     }
 
-    /// When Bloom's own watch stops trying to send the entry, if it is
-    /// still trying: a watch runs for the ceremony the challenge names, and
-    /// Broker does not report that approval unable to sign. A declined,
-    /// expired or revoked approval, or one used up with no signature
-    /// recorded, ends the watch at its next poll, so a confirm must not say
-    /// otherwise. A status that cannot be read ends nothing: the watch
-    /// keeps polling through it and may still send, so the confirm keeps
-    /// warning against staging the transfer again.
     /// Whether a completer is watching the approval named in the entry's
     /// `approval_challenge.json`.
     fn solana_challenge_watched(
@@ -5404,6 +5402,14 @@ impl WalletsHandler {
             })
     }
 
+    /// When Bloom's own watch stops trying to send the entry, if it is
+    /// still trying: a watch runs for the ceremony the challenge names, and
+    /// Broker does not report that approval unable to sign. A declined,
+    /// expired or revoked approval, or one used up with no signature
+    /// recorded, ends the watch at its next poll, so a confirm must not say
+    /// otherwise. A status that cannot be read ends nothing: the watch
+    /// keeps polling through it and may still send, so the confirm keeps
+    /// warning against staging the transfer again.
     async fn solana_still_trying_until(
         &self,
         engine: &Arc<bloom_solana_tx::engine::SolanaTransferEngine>,
@@ -5586,6 +5592,18 @@ impl WalletsHandler {
                     retried_active = true;
                     continue;
                 }
+                // Broker used the approval, refuses another sign under it,
+                // and could not report the operation's result, yet Bloom
+                // holds no signature (`sign` returns a recorded one before
+                // asking Broker). The answer to the sign was lost: Broker
+                // may hold a valid signature. That is not a refusal; the
+                // next confirm asks Broker for the operation again, and
+                // Bloom's watch makes that confirm once.
+                Some((_, S::Exhausted)) if broker_refused && refused_for_approval_state(&error) => {
+                    return Err(HandlerError::backend(format!(
+                        "{error}; Broker used this approval, but Bloom holds no signature from it: the answer may have been lost, and Broker may still hold the signature. Write confirm again shortly to recover it; do not stage the transfer again"
+                    )));
+                }
                 // Broker refused because of the approval's state, and that
                 // state could not be read: the refusal may be only that the
                 // owner has not approved yet, and Bloom's watch may still
@@ -5748,11 +5766,8 @@ impl WalletsHandler {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        // The ceremony's expiry bounds the watch, not the staged blockhash
-        // estimate: that estimate counts 400 ms per block and so undershoots
-        // the real window by up to ten seconds, exactly the seconds an owner
-        // approving late needs. Sign and broadcast re-check the live height,
-        // so watching a little past the real window costs nothing.
+        // The ceremony's expiry, which is Bloom's estimate of the blockhash
+        // expiry, plus the grace that covers the estimate falling short.
         let now = now_ms_u128();
         let deadline_ms =
             u128::from(ceremony_expires_at_ms).saturating_add(SOLANA_COMPLETER_GRACE_MS);
@@ -9903,6 +9918,16 @@ value = "0""#,
         /// Broker answers a sign with a signature by another key, which
         /// Bloom's own check of the answer rejects.
         bad_signature: std::sync::atomic::AtomicBool,
+        /// The next sign's answer is lost: Broker signs and keeps the
+        /// result, and the caller gets an error instead.
+        lose_next_answer: std::sync::atomic::AtomicBool,
+        /// The result Broker kept for a lost answer. While it is kept the
+        /// approval reads `Exhausted`, a new sign under it is refused as a
+        /// replay, and `operation.status` returns it.
+        retained: std::sync::Mutex<Option<bloom_broker_api::SigningResult>>,
+        /// `operation.status` fails while set, as it does while Broker is
+        /// briefly unavailable.
+        hold_operation_status: std::sync::atomic::AtomicBool,
     }
 
     impl SolanaApprovingBroker {
@@ -9919,6 +9944,9 @@ value = "0""#,
                 declined: std::sync::atomic::AtomicBool::new(false),
                 status_failures: std::sync::atomic::AtomicUsize::new(0),
                 bad_signature: std::sync::atomic::AtomicBool::new(false),
+                lose_next_answer: std::sync::atomic::AtomicBool::new(false),
+                retained: std::sync::Mutex::new(None),
+                hold_operation_status: std::sync::atomic::AtomicBool::new(false),
             }
         }
         fn pubkey(&self) -> [u8; 32] {
@@ -9990,9 +10018,10 @@ value = "0""#,
                                 state: if self.declined.load(std::sync::atomic::Ordering::SeqCst) {
                                     bloom_broker_api::ApprovalLifecycleState::Cancelled
                                 } else if active
-                                    && self
+                                    && (self
                                         .active_reads_exhausted
                                         .load(std::sync::atomic::Ordering::SeqCst)
+                                        || self.retained.lock().unwrap().is_some())
                                 {
                                     bloom_broker_api::ApprovalLifecycleState::Exhausted
                                 } else if active {
@@ -10039,6 +10068,13 @@ value = "0""#,
                                 "try again shortly",
                             ));
                         }
+                        if self.retained.lock().unwrap().is_some() {
+                            // The approval's single use is spent.
+                            return Err(bloom_broker_api::ProtocolError::new(
+                                bloom_broker_api::ProtocolErrorCode::ClaimInvalid,
+                                "approval already used",
+                            ));
+                        }
                         self.signs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         let bloom_broker_api::SigningPayloads::Single { payload } =
                             &request.payloads
@@ -10056,7 +10092,7 @@ value = "0""#,
                             } else {
                                 self.signing_key.sign(payload.decode().as_slice())
                             };
-                        Ok(Resp::SigningSign(bloom_broker_api::SigningResult {
+                        let result = bloom_broker_api::SigningResult {
                             operation_id: request.operation_id,
                             operation_digest: request.operation_digest,
                             signatures: vec![bloom_broker_api::NormalizedSignature {
@@ -10067,7 +10103,45 @@ value = "0""#,
                             }],
                             signer_receipt_digest: bloom_broker_api::Digest32::from_bytes([90; 32]),
                             broker_receipt_digest: bloom_broker_api::Digest32::from_bytes([91; 32]),
-                        }))
+                        };
+                        if self
+                            .lose_next_answer
+                            .swap(false, std::sync::atomic::Ordering::SeqCst)
+                        {
+                            *self.retained.lock().unwrap() = Some(result);
+                            return Err(bloom_broker_api::ProtocolError::new(
+                                bloom_broker_api::ProtocolErrorCode::ServiceUnavailable,
+                                "connection reset before the answer",
+                            ));
+                        }
+                        Ok(Resp::SigningSign(result))
+                    }
+                    Req::OperationStatus(bloom_broker_api::OperationRequest { operation_id }) => {
+                        if self
+                            .hold_operation_status
+                            .load(std::sync::atomic::Ordering::SeqCst)
+                        {
+                            return Err(bloom_broker_api::ProtocolError::new(
+                                bloom_broker_api::ProtocolErrorCode::ServiceUnavailable,
+                                "try again shortly",
+                            ));
+                        }
+                        let retained = self.retained.lock().unwrap().clone();
+                        match retained {
+                            Some(result) if result.operation_id == operation_id => Ok(
+                                Resp::OperationStatus(bloom_broker_api::OperationPublicStatus {
+                                    operation_id,
+                                    operation_digest: result.operation_digest.clone(),
+                                    state: bloom_broker_api::OperationState::Committed,
+                                    result: Some(result),
+                                    error: None,
+                                }),
+                            ),
+                            _ => Err(bloom_broker_api::ProtocolError::new(
+                                bloom_broker_api::ProtocolErrorCode::ServiceUnavailable,
+                                "no such operation",
+                            )),
+                        }
                     }
                     other => Err(bloom_broker_api::ProtocolError::new(
                         bloom_broker_api::ProtocolErrorCode::UnknownMethod,
@@ -10548,11 +10622,13 @@ value = "0""#,
         assert_eq!(broker.signs.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
-    /// Broker used the approval but Bloom never received the signature (the
-    /// sign's answer was lost): the approval reads `Exhausted` with nothing
-    /// recorded. Bloom's watch asks Broker once more, which returns the
-    /// signature it made, and sends, instead of handing the agent a recovery
-    /// it would have to race the blockhash for.
+    /// Broker used the approval but Bloom never received the signature: the
+    /// sign's answer was lost, and while Bloom's first confirm ran Broker
+    /// could not report the operation that would have recovered it. The
+    /// approval then reads `Exhausted` with nothing recorded. Bloom's watch asks Broker once more; Broker refuses
+    /// a second sign but returns the signature it made, and Bloom sends it,
+    /// instead of handing the agent a recovery it would have to race the
+    /// blockhash for. Broker signs once.
     #[tokio::test]
     async fn the_watch_recovers_a_signature_broker_made_but_bloom_lost() {
         let SolanaCompleterFixture {
@@ -10573,13 +10649,49 @@ value = "0""#,
             "{error:?}"
         );
         broker
-            .active_reads_exhausted
+            .lose_next_answer
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        broker
+            .hold_operation_status
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let entry_dir = outbox
+            .read_in_state(
+                "alice",
+                "solana-devnet",
+                &id,
+                bloom_solana_tx::outbox::SolanaOutboxState::Pending,
+            )
+            .unwrap()
+            .dir;
+        let last_error = entry_dir.join("last_error.json");
+        assert!(!last_error.exists());
         broker
             .active
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        // Bloom's first confirm fails with nothing recorded; only then can
+        // Broker report the operation, so any recovery is the watch's.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !last_error.exists() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the first confirm fails"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(broker.signs.load(std::sync::atomic::Ordering::SeqCst), 1);
+        broker
+            .hold_operation_status
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         await_solana_sent(&outbox, &id, bloom_solana_tx::outbox::SUBMISSION_FILE).await;
         assert_eq!(broker.signs.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(broker.retained.lock().unwrap().is_some());
+        assert!(
+            broker
+                .sign_attempts
+                .load(std::sync::atomic::Ordering::SeqCst)
+                >= 2,
+            "the watch asked Broker again after the lost answer"
+        );
     }
 
     /// A confirm written after Bloom sent the entry answers with the send

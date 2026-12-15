@@ -337,10 +337,16 @@ async fn stage_refuses_an_already_stale_latest_blockhash() {
 
 /// The owner's ceremony never outlives the blockhash it approves: an
 /// approval after the blockhash expired would only lead to a second request
-/// for the replacement. With plenty of blocks left, the 90 s ceiling binds.
+/// for the replacement. With plenty of blocks left, the 90 s ceiling binds;
+/// with too few to approve in, no ceremony opens and the transfer reads as
+/// expired, so it is staged again.
 #[tokio::test]
 async fn the_approval_ends_no_later_than_the_blockhash() {
-    async fn ceremony_ends(current: u64, last_valid: u64) -> u64 {
+    async fn prepare(
+        current: u64,
+        last_valid: u64,
+    ) -> Result<bloom_solana_tx::signing::SolanaSignOutcome, bloom_solana_tx::engine::EngineError>
+    {
         let endpoint = spawn_node_with_heights(current, last_valid).await;
         let dir = tempfile::tempdir().unwrap();
         let outbox = SolanaOutbox::new(dir.path().join("outbox")).unwrap();
@@ -366,13 +372,15 @@ async fn the_approval_ends_no_later_than_the_blockhash() {
             )
             .await
             .unwrap();
-        let bloom_solana_tx::signing::SolanaSignOutcome::ApprovalRequired {
-            ceremony_expires_at_ms,
-            ..
-        } = engine
+        engine
             .sign("wallet", &staged.id, &fee_payer, None, None, 2_000)
             .await
-            .unwrap()
+    }
+    async fn ceremony_ends(current: u64, last_valid: u64) -> u64 {
+        let Ok(bloom_solana_tx::signing::SolanaSignOutcome::ApprovalRequired {
+            ceremony_expires_at_ms,
+            ..
+        }) = prepare(current, last_valid).await
         else {
             panic!("the first confirm prepares the ceremony");
         };
@@ -382,6 +390,17 @@ async fn the_approval_ends_no_later_than_the_blockhash() {
     assert_eq!(ceremony_ends(500, 600).await, 2_000 + 100 * 400);
     // 400 blocks left: the 90 s ceiling.
     assert_eq!(ceremony_ends(500, 900).await, 2_000 + 90_000);
+    // The last valid block, and 4 s of blocks: too little to approve in.
+    for last_valid in [500, 510] {
+        let outcome = prepare(500, last_valid).await;
+        assert!(
+            matches!(
+                outcome,
+                Err(bloom_solana_tx::engine::EngineError::BlockhashExpired { .. })
+            ),
+            "{last_valid}: {outcome:?}"
+        );
+    }
 }
 
 #[tokio::test]
