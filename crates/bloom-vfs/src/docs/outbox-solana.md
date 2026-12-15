@@ -12,7 +12,8 @@ there discards the entry. The approval page stays open 90 s, but the message
 it approves is valid for about a minute of blocks (about 40 s on devnet), so
 the owner should approve promptly; a `confirm` written after Bloom has sent
 the entry, at `pending/<id>/` or `latest/`, answers with that send and sends
-nothing more. If Bloom restarts while the owner is approving, write `confirm`
+nothing more. So `pending/<id>` still resolves once sent: `ls pending/` says
+what is still pending. If Bloom restarts while the owner is approving, write `confirm`
 again. If Bloom's own send fails before the entry leaves `pending/` for a
 reason that may pass, such as Broker being briefly unavailable, it tries again
 while the approval lasts; a refusal that stands, such as a policy limit, stops
