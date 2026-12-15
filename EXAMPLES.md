@@ -87,7 +87,10 @@ cat /bloom/wallets/alice/0/chains/solana-devnet/outbox/latest/approval_challenge
 cat /bloom/wallets/alice/0/chains/solana-devnet/outbox/latest/receipt.json   # finalized, ~15-30 s later
 ```
 
-The destination must be allowed in the wallet policy as `{"chain":"solana",…}`;
+The owner has about 40 s to approve on devnet (about a minute on mainnet)
+before the blockhash expires, so have their phone ready before writing
+`send.tx`. The destination must be allowed in the wallet policy as
+`{"chain":"solana",…}`;
 [docs/guides/solana-devnet-rehearsal.md](docs/guides/solana-devnet-rehearsal.md)
 covers funding, policy, expiry and restage.
 

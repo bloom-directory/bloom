@@ -178,6 +178,10 @@ private sub-key remains inside Signer.
 `solana-devnet` ships configured and pinned. Fund the wallet's Solana account
 from the devnet faucet, allow the destination in the wallet policy, and write
 one body to `send.tx`; Bloom signs and sends the moment the owner approves.
+Devnet's blockhash lasts about 40 s, against about a minute on mainnet, and
+the approval page closes with it: have the owner's phone unlocked and ready
+before writing `send.tx`, or the transfer expires before they approve. An
+expired transfer sends nothing and can be staged again.
 [docs/guides/solana-devnet-rehearsal.md](docs/guides/solana-devnet-rehearsal.md)
 walks through it, including expiry, restage and cancel, and records the
 approval timing the window decision needs.
