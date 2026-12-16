@@ -27,6 +27,7 @@
 //! - `wallets/<wallet>/<n>/address.sol.qr.{svg,png}`                — scannable QR images of that address
 //! - `wallets/<wallet>/<n>/public_key`                              — canonical public key hex (EVM key, else Solana)
 //! - `wallets/<wallet>/<n>/holdings.json`                           — non-zero native and major-token balances on every chain
+//! - `wallets/<wallet>/<n>/chains/<chain>/holdings.json`            — non-zero native and major-token balances on one chain
 //! - `wallets/<wallet>/<n>/chains/<chain>/{balance,balance.raw,balance.json}` — native balance of account n
 //! - `wallets/<wallet>/<n>/chains/<evm-chain>/nonce`
 //! - `wallets/<wallet>/<n>/chains/<evm-chain>/{pending_external.jsonl,nonce_conflicts.json}` — mempool views of account n's address
@@ -4092,7 +4093,7 @@ impl Handler for WalletsHandler {
                     && s == "chains"
                     && matches!(
                         leaf.as_str(),
-                        "balance" | "balance.raw" | "balance.json" | "nonce"
+                        "balance" | "balance.raw" | "balance.json" | "holdings.json" | "nonce"
                     ) =>
             {
                 Some(super::balances::LIVE_BALANCE_TTL)
@@ -4915,7 +4916,9 @@ impl WalletsHandler {
                 self.write_permit()?;
                 let mut intent: bloom_solana_tx::SolanaTransferIntent =
                     serde_json::from_slice(data).map_err(|e| {
-                        HandlerError::invalid(format!("invalid Solana intent: {e}"))
+                        HandlerError::invalid(format!(
+                            "invalid Solana intent: {e} (expected JSON like {{\"destination\":\"<base58>\",\"lamports\":250000000}})"
+                        ))
                     })?;
                 if let Some(named) = intent.account_fingerprint.as_deref()
                     && !pinned.fingerprint.starts_with(&named.to_ascii_lowercase())
@@ -13661,7 +13664,16 @@ value = "0""#,
                 .into_iter()
                 .map(|entry| entry.name)
                 .collect();
-            assert_eq!(names, ["address", "balance", "balance.raw", "balance.json"]);
+            assert_eq!(
+                names,
+                [
+                    "address",
+                    "balance",
+                    "balance.raw",
+                    "balance.json",
+                    "holdings.json"
+                ]
+            );
             for leaf in &names {
                 handler
                     .lookup(&vfs(format!("{chain}/{leaf}")))
@@ -13937,6 +13949,22 @@ value = "0""#,
             .lookup(&vfs(format!("/{w}/0/holdings.json")))
             .await
             .unwrap();
+        for chain in ["ethereum", "solana-devnet"] {
+            let chain_listed = handler
+                .list(&vfs(format!("/{w}/0/chains/{chain}")))
+                .await
+                .unwrap();
+            assert!(
+                chain_listed
+                    .iter()
+                    .any(|entry| entry.name == "holdings.json"),
+                "{chain} listing must include holdings.json"
+            );
+            handler
+                .lookup(&vfs(format!("/{w}/0/chains/{chain}/holdings.json")))
+                .await
+                .unwrap();
+        }
         assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 0);
         let body = handler
             .read(&vfs(format!("/{w}/0/holdings.json")))
@@ -14150,6 +14178,55 @@ value = "0""#,
                 .unwrap()
                 .contains("no balances checked"),
             "{v}"
+        );
+        let listed = f
+            .handler
+            .list(&vfs(format!("/{}/0/chains/tempo-testnet", f.wallet_name)))
+            .await
+            .unwrap();
+        assert!(
+            !listed.iter().any(|entry| entry.name == "holdings.json"),
+            "chain with nothing to read must not list holdings.json: {listed:?}"
+        );
+        assert!(matches!(
+            f.handler
+                .lookup(&vfs(format!(
+                    "/{}/0/chains/tempo-testnet/holdings.json",
+                    f.wallet_name
+                )))
+                .await,
+            Err(HandlerError::NotFound(_))
+        ));
+        assert!(matches!(
+            f.handler
+                .read(&vfs(format!(
+                    "/{}/0/chains/tempo-testnet/holdings.json",
+                    f.wallet_name
+                )))
+                .await,
+            Err(HandlerError::NotFound(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn solana_chain_holdings_reports_rpc_failure_in_errors_field() {
+        let f = make_handler();
+        // Port 1 refuses connections immediately, exercising the Solana RPC error path.
+        let handler = solana_reads_handler(&f, "http://127.0.0.1:1".into(), &[0xaa]);
+        let w = &f.wallet_name;
+
+        let body = handler
+            .read(&vfs(format!("/{w}/0/chains/solana-devnet/holdings.json")))
+            .await
+            .expect("Solana RPC failure should surface in errors instead of returning Err");
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["holdings"], serde_json::json!([]));
+        assert!(
+            v["errors"]["solana-devnet"]
+                .as_str()
+                .unwrap_or("")
+                .contains("SOL"),
+            "expected SOL in errors.solana-devnet: {v}"
         );
     }
 

@@ -309,6 +309,22 @@ impl Vfs {
         )
     }
 
+    fn unknown_root_not_found(&self, path: &VfsPath) -> HandlerError {
+        if self.handlers.is_empty() {
+            return HandlerError::NotFound(path.to_string_path());
+        }
+        let roots = self
+            .handlers
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        HandlerError::NotFound(format!(
+            "{} (VFS roots: {roots}; use normal shell tools for local files)",
+            path.to_string_path()
+        ))
+    }
+
     /// Read `path` pinned to a historical block. This bypasses the router-level
     /// latest-state cache and only succeeds for handlers that explicitly
     /// implement historical reads.
@@ -319,7 +335,7 @@ impl Vfs {
         let h = self
             .handlers
             .get(head)
-            .ok_or_else(|| HandlerError::NotFound(path.to_string_path()))?;
+            .ok_or_else(|| self.unknown_root_not_found(path))?;
         let rest = path.shift();
         h.read_at_block(&rest, block).await
     }
@@ -333,7 +349,7 @@ impl Vfs {
         let h = self
             .handlers
             .get(head)
-            .ok_or_else(|| HandlerError::NotFound(path.to_string_path()))?;
+            .ok_or_else(|| self.unknown_root_not_found(path))?;
         let rest = path.shift();
         let effect = self.begin_effect(AUDIT_KIND_WRITE, path, data).await?;
         let correlation = effect.as_ref().map(|e| e.correlation_id.as_str());
@@ -487,7 +503,7 @@ impl Handler for Vfs {
         let h = self
             .handlers
             .get(head)
-            .ok_or_else(|| HandlerError::NotFound(path.to_string_path()))?;
+            .ok_or_else(|| self.unknown_root_not_found(path))?;
         let rest = path.shift();
         if rest.is_root() {
             return Ok(Entry::dir(head));
@@ -521,7 +537,7 @@ impl Handler for Vfs {
         let h = self
             .handlers
             .get(head)
-            .ok_or_else(|| HandlerError::NotFound(path.to_string_path()))?;
+            .ok_or_else(|| self.unknown_root_not_found(path))?;
         let rest = path.shift();
 
         // Cache fast path. We key on the *full* VFS path (including the
@@ -594,7 +610,7 @@ impl Handler for Vfs {
         let h = self
             .handlers
             .get(head)
-            .ok_or_else(|| HandlerError::NotFound(path.to_string_path()))?;
+            .ok_or_else(|| self.unknown_root_not_found(path))?;
         let rest = path.shift();
         h.prepare_write_open(&rest).await
     }
@@ -623,7 +639,7 @@ impl Handler for Vfs {
         let h = self
             .handlers
             .get(head)
-            .ok_or_else(|| HandlerError::NotFound(path.to_string_path()))?;
+            .ok_or_else(|| self.unknown_root_not_found(path))?;
         let rest = path.shift();
         let entries = h.list(&rest).await?;
         Ok(entries)
@@ -1014,7 +1030,13 @@ mod tests {
     async fn unknown_prefix_not_found() {
         let vfs = Vfs::builder().mount("echo", Arc::new(EchoHandler)).build();
         let r = vfs.lookup(&VfsPath::parse("/nope").unwrap()).await;
-        assert!(matches!(r, Err(HandlerError::NotFound(_))));
+        match r {
+            Err(HandlerError::NotFound(msg)) => {
+                assert!(msg.contains("/nope"), "{msg}");
+                assert!(msg.contains("VFS roots: echo"), "{msg}");
+            }
+            other => panic!("expected NotFound with VFS roots hint, got {other:?}"),
+        }
     }
 
     #[tokio::test]
