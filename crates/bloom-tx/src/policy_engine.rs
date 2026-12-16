@@ -427,7 +427,7 @@ fn check_lists(
         (ListMode::Allow, false) => out.push(PolicyCheck::hard(
             rule,
             PolicyOutcome::Deny,
-            format!("{} not on allowlist", target_lc),
+            format!("{} not on allowlist (check policy.json)", target_lc),
         )),
     }
 }

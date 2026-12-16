@@ -83,6 +83,11 @@ pub(super) fn holdings_tokens(chain_id: u64) -> Vec<(alloy::primitives::Address,
     rows
 }
 
+/// Whether `chains/<chain>/holdings.json` has anything to read on an EVM chain.
+fn has_evm_chain_holdings(spec: &bloom_proto::ChainSpec) -> bool {
+    spec.has_native_asset() || !holdings_tokens(spec.chain_id).is_empty()
+}
+
 /// One chain's part of `holdings.json`.
 #[derive(Default)]
 struct ChainHoldings {
@@ -90,6 +95,7 @@ struct ChainHoldings {
     /// Symbols whose balance could not be read.
     unread: Vec<String>,
     timed_out: bool,
+    error: Option<String>,
 }
 
 /// Sorted account-owned nonces and the transaction hashes grouped by nonce.
@@ -122,6 +128,8 @@ const CONFIRM_BATCH_HELP: &str = "write the staged entries to send under one app
 const SEND_TX: &str = "send.tx";
 
 /// The outbox explains itself where it is used, so the root guide need not.
+/// Reading `send.tx` or `new.tx` returns the same README; a mount reports
+/// them empty (see `is_write_sink`).
 const OUTBOX_README: &str = "README.md";
 const EVM_OUTBOX_README: &str = include_str!("../../docs/outbox-evm.md");
 const SOLANA_OUTBOX_README: &str = include_str!("../../docs/outbox-solana.md");
@@ -581,8 +589,15 @@ impl WalletsHandler {
                 )
             }
             Err(error) => (
-                serde_json::json!({"status": "failed", "error": error}),
-                Err(HandlerError::backend(error)),
+                serde_json::json!({"status": "failed", "error": error.to_string()}),
+                Err(match error {
+                    bloom_tx::tx_engine::BatchConfirmError::Refused(error) => {
+                        HandlerError::Refused(error)
+                    }
+                    bloom_tx::tx_engine::BatchConfirmError::Failed(error) => {
+                        HandlerError::backend(error)
+                    }
+                }),
             ),
         };
         if let Some(fields) = status.as_object_mut() {
@@ -748,6 +763,36 @@ impl WalletsHandler {
         names
     }
 
+    fn record_chain_holdings(
+        chain: &str,
+        read: ChainHoldings,
+        holdings: &mut Vec<serde_json::Value>,
+        errors: &mut serde_json::Map<String, serde_json::Value>,
+    ) {
+        holdings.extend(read.found);
+        if !read.unread.is_empty() {
+            let prefix = if read.timed_out { "timed out; " } else { "" };
+            let suffix = read
+                .error
+                .as_deref()
+                .map(|e| format!(": {e}"))
+                .unwrap_or_default();
+            let message = format!("{prefix}could not read {}{suffix}", read.unread.join(", "));
+            errors.insert(chain.to_owned(), message.into());
+        }
+    }
+
+    fn encode_holdings_json(
+        holdings: Vec<serde_json::Value>,
+        errors: serde_json::Map<String, serde_json::Value>,
+    ) -> Result<Vec<u8>, HandlerError> {
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "holdings": holdings,
+            "errors": errors,
+        }))
+        .map_err(err_be)
+    }
+
     /// `holdings.json`: the account's non-zero native and major token
     /// balances on every chain it lists. Chains are read concurrently, each
     /// under one deadline; a chain keeps the rows it read and lists what it
@@ -764,24 +809,28 @@ impl WalletsHandler {
         let mut errors = serde_json::Map::new();
         for (chain, read) in reads {
             match read {
-                Ok(read) => {
-                    holdings.extend(read.found);
-                    if !read.unread.is_empty() {
-                        let prefix = if read.timed_out { "timed out; " } else { "" };
-                        let message = format!("{prefix}could not read {}", read.unread.join(", "));
-                        errors.insert(chain.clone(), message.into());
-                    }
-                }
+                Ok(read) => Self::record_chain_holdings(chain, read, &mut holdings, &mut errors),
                 Err(error) => {
                     errors.insert(chain.clone(), error.to_string().into());
                 }
             }
         }
-        serde_json::to_vec_pretty(&serde_json::json!({
-            "holdings": holdings,
-            "errors": errors,
-        }))
-        .map_err(err_be)
+        Self::encode_holdings_json(holdings, errors)
+    }
+
+    /// `chains/<chain>/holdings.json`: one chain's non-zero balances, avoiding
+    /// fan-out across unrelated chains when callers only need a single chain.
+    async fn chain_holdings_json(
+        &self,
+        view: &AccountView,
+        chain: &str,
+    ) -> Result<Vec<u8>, HandlerError> {
+        let deadline = tokio::time::Instant::now() + HOLDINGS_CHAIN_TIMEOUT;
+        let read = self.chain_holdings(view, chain, deadline).await?;
+        let mut holdings = Vec::new();
+        let mut errors = serde_json::Map::new();
+        Self::record_chain_holdings(chain, read, &mut holdings, &mut errors);
+        Self::encode_holdings_json(holdings, errors)
     }
 
     /// One chain's non-zero balances for `holdings.json`: the native asset
@@ -803,13 +852,17 @@ impl WalletsHandler {
             match tokio::time::timeout_at(deadline, self.solana_balance(chain, &account.address))
                 .await
             {
-                Ok(lamports) => read.found.push(amount_fields(
+                Ok(Ok(lamports)) => read.found.push(amount_fields(
                     chain,
                     "native",
                     SOL_SYMBOL,
                     SOL_DECIMALS,
-                    U256::from(lamports?),
+                    U256::from(lamports),
                 )),
+                Ok(Err(error)) => {
+                    read.unread.push(SOL_SYMBOL.into());
+                    read.error = Some(error.to_string());
+                }
                 Err(_) => {
                     read.timed_out = true;
                     read.unread.push(SOL_SYMBOL.into());
@@ -1012,6 +1065,9 @@ impl WalletsHandler {
                     .find(|session| session.petal_mount == *mount && session.key_slot == *slot)
                     .map(|session| session.document.clone())
                     .ok_or_else(|| HandlerError::not_found(rest.join("/")))
+            }
+            [dir, chain, leaf] if dir == "chains" && leaf == "holdings.json" => {
+                self.chain_holdings_json(&view, chain).await
             }
             [dir, chain, chain_rest @ ..] if dir == "chains" => {
                 if self.is_solana_chain(chain) {
@@ -1275,6 +1331,13 @@ impl WalletsHandler {
                 )
                 .await?;
             }
+            let batch_refs: Vec<(&str, &str)> =
+                refs.iter().filter_map(|r| r.split_once(':')).collect();
+            if !batch_refs.is_empty() {
+                self.tx_engine
+                    .cancel_batch_ceremony(wallet, &batch_refs)
+                    .await;
+            }
             if !left.is_empty() {
                 return Err(HandlerError::invalid(format!(
                     "the rest of this batch was cancelled; {} are not on an EVM chain here: cancel each at its own outbox",
@@ -1325,14 +1388,9 @@ impl WalletsHandler {
                 bodies.len()
             )));
         }
-        for (n, body) in bodies.iter().enumerate().filter(|_| bodies.len() > 1) {
-            bloom_tx::intent_parser::parse(body).map_err(|e| {
-                HandlerError::invalid(format!(
-                    "line {} of {}: {e}; nothing was staged",
-                    n + 1,
-                    bodies.len()
-                ))
-            })?;
+        if bodies.len() > 1 {
+            bloom_tx::intent_parser::validate_batch(&bodies)
+                .map_err(|e| HandlerError::invalid(format!("{e}; nothing was staged")))?;
         }
         for (n, body) in bodies.iter().enumerate() {
             match self.stage_from(wallet, chain, from, policy, body).await {
@@ -1471,7 +1529,8 @@ impl WalletsHandler {
                 if matches!(
                     leaf.as_str(),
                     "balance" | "balance.raw" | "balance.json" | "nonce"
-                ) || EVM_MEMPOOL_LEAVES.contains(&leaf.as_str()) =>
+                ) || (leaf == "holdings.json" && has_evm_chain_holdings(client.spec()))
+                    || EVM_MEMPOOL_LEAVES.contains(&leaf.as_str()) =>
             {
                 Ok(Entry::file(leaf))
             }
@@ -1556,14 +1615,23 @@ impl WalletsHandler {
             .get(chain)
             .ok_or_else(|| HandlerError::not_found(format!("chain '{chain}'")))?;
         match rest {
-            [] => Ok(
-                crate::handlers::balances::native_balance_leaves(client.spec())
-                    .iter()
-                    .chain(&["nonce", "pending_external.jsonl", "nonce_conflicts.json"])
-                    .map(|leaf| Entry::file(leaf))
-                    .chain([Entry::dir("outbox")])
-                    .collect(),
-            ),
+            [] => {
+                let mut entries: Vec<Entry> =
+                    crate::handlers::balances::native_balance_leaves(client.spec())
+                        .iter()
+                        .map(|leaf| Entry::file(leaf))
+                        .collect();
+                if has_evm_chain_holdings(client.spec()) {
+                    entries.push(Entry::file("holdings.json"));
+                }
+                entries.extend(
+                    ["nonce", "pending_external.jsonl", "nonce_conflicts.json"]
+                        .into_iter()
+                        .map(Entry::file),
+                );
+                entries.push(Entry::dir("outbox"));
+                Ok(entries)
+            }
             [dir] if dir == "outbox" => self.evm_outbox_list(wallet, family, chain, &[]).await,
             [dir, outbox_rest @ ..] if dir == "outbox" => {
                 self.evm_outbox_list(wallet, family, chain, outbox_rest)
@@ -1636,7 +1704,9 @@ impl WalletsHandler {
         rest: &[String],
     ) -> Result<Vec<u8>, HandlerError> {
         match rest {
-            [leaf] if leaf == OUTBOX_README => Ok(EVM_OUTBOX_README.as_bytes().to_vec()),
+            [leaf] if leaf == OUTBOX_README || leaf == "new.tx" || leaf == SEND_TX => {
+                Ok(EVM_OUTBOX_README.as_bytes().to_vec())
+            }
             [state, id, fname] => {
                 let entry = self.evm_outbox_entry(wallet, family, chain, state, id)?;
                 if fname == APPROVAL_CHALLENGE {
@@ -2062,7 +2132,12 @@ impl WalletsHandler {
     ) -> Result<Entry, HandlerError> {
         match rest {
             [] => Ok(Entry::dir(chain)),
-            [leaf] if Self::SOLANA_ACCOUNT_LEAVES.contains(&leaf.as_str()) => Ok(Entry::file(leaf)),
+            [leaf]
+                if Self::SOLANA_ACCOUNT_LEAVES.contains(&leaf.as_str())
+                    || leaf == "holdings.json" =>
+            {
+                Ok(Entry::file(leaf))
+            }
             [dir, outbox_rest @ ..] if dir == "outbox" => {
                 self.solana_outbox_lookup(wallet, family, chain, outbox_rest)
                     .await
@@ -2105,6 +2180,7 @@ impl WalletsHandler {
             [] => {
                 let mut entries: Vec<Entry> = Self::SOLANA_ACCOUNT_LEAVES
                     .iter()
+                    .chain(&["holdings.json"])
                     .map(|leaf| Entry::file(leaf))
                     .collect();
                 if engine.is_some() {
@@ -2241,7 +2317,9 @@ impl WalletsHandler {
         rest: &[String],
     ) -> Result<Vec<u8>, HandlerError> {
         match rest {
-            [leaf] if leaf == OUTBOX_README => Ok(SOLANA_OUTBOX_README.as_bytes().to_vec()),
+            [leaf] if leaf == OUTBOX_README || leaf == "new.tx" || leaf == SEND_TX => {
+                Ok(SOLANA_OUTBOX_README.as_bytes().to_vec())
+            }
             [state, id, fname] => {
                 if !is_public_solana_outbox_artifact(fname) {
                     return Err(HandlerError::not_found(fname));
@@ -3046,9 +3124,13 @@ fn reconcile_approval_challenge(
     let direct = petal.is_none() && command.is_none();
     // A native Solana transfer is signed and sent by Bloom itself once the
     // owner approves, so its challenge says so instead of asking for a retry.
+    // Only while a watch runs: `is_solana` holds for its challenge after.
     let sends_on_approval = challenge["sends_on_approval"] == true;
+    let is_solana = challenge["schema"].as_str() == Some("bloom.solana-approval-challenge/1");
     let (state, mut next) = match live {
-        Some(status) => approval_next_step(status.state, &retry, direct, sends_on_approval),
+        Some(status) => {
+            approval_next_step(status.state, &retry, direct, sends_on_approval, is_solana)
+        }
         None => (
             "unknown",
             format!(
@@ -3088,12 +3170,14 @@ fn reconcile_approval_challenge(
 /// challenge, as `(state, next)`. `retry` says how to retry the confirm;
 /// `direct` means it is the entry's own confirm, which waits over IPC;
 /// `sends_on_approval` means Bloom itself signs and sends the entry as soon
-/// as the approval is active, so no retry is needed to finish it.
+/// as the approval is active, so no retry is needed to finish it;
+/// `is_solana` means a native Solana transfer, watched or not.
 fn approval_next_step(
     state: bloom_broker_api::ApprovalLifecycleState,
     retry: &str,
     direct: bool,
     sends_on_approval: bool,
+    is_solana: bool,
 ) -> (&'static str, String) {
     use bloom_broker_api::ApprovalLifecycleState as S;
     match state {
@@ -3120,10 +3204,11 @@ fn approval_next_step(
             "This approval has been used. Read the transaction's outbox state before doing anything else.".into(),
         ),
         // A Solana confirm is not asked again under the same entry: its
-        // approval binds the entry's blockhash, so a retry is a restage.
-        S::Expired | S::Cancelled if sends_on_approval => (
-            if matches!(state, S::Expired) { "expired" } else { "cancelled" },
-            format!("This approval {} unused, and this transfer is not asked for again: its approval binds its blockhash. Ask the owner whether to retry; if so, write y to restage beside this entry (or run bloom wallet restage), which stages it again once its blockhash has expired or says how long is left, then write y to the replacement's confirm.", if matches!(state, S::Expired) { "expired" } else { "was cancelled" }),
+        // approval binds the entry's blockhash, so a retry is a restage. The
+        // watch has ended by now, so this keys on the chain, not on it.
+        S::Expired if is_solana => (
+            "expired",
+            "This approval expired unused, and this transfer is not asked for again: its approval binds its blockhash. Ask the owner whether to retry; if so, write y to restage beside this entry (or run bloom wallet restage), which stages it again once its blockhash has expired, then write y to the replacement's confirm.".into(),
         ),
         S::Expired => (
             "expired",
@@ -3131,7 +3216,11 @@ fn approval_next_step(
         ),
         S::Cancelled => (
             "cancelled",
-            format!("This approval was cancelled unused. Ask the owner whether to retry; if so, {retry}, which starts over or says why it cannot."),
+            if is_solana {
+                "The owner declined this approval, or Bloom cancelled it. Tell the owner.".into()
+            } else {
+                format!("The owner declined this approval, or Bloom cancelled it. Tell the owner. Writing it again only reports the decline: a confirm also discards the staged transaction; a cancel or fee replacement asks the owner again on the write after that, if they want it ({retry}).")
+            },
         ),
         S::Orphaned | S::Revoked | S::Failed => (
             "refused",
@@ -3576,6 +3665,20 @@ mod tests {
             challenge["ceremony_url"],
             "https://example.relay.bloom.directory/ceremony/#cap=old"
         );
+
+        // Solana detection uses the challenge schema, not the chain name, so a
+        // custom-named Solana chain does not claim that confirm discards it.
+        let mut solana_custom = serde_json::json!({
+            "schema": "bloom.solana-approval-challenge/1",
+            "retry_path": "wallets/main/0/chains/sol-custom/outbox/pending/tx-1/confirm",
+        });
+        reconcile_approval_challenge(
+            &mut solana_custom,
+            Some(&status(ApprovalLifecycleState::Cancelled, None, None)),
+        );
+        assert_eq!(solana_custom["state"], "cancelled");
+        let next = solana_custom["next"].as_str().unwrap();
+        assert!(!next.contains("discard"), "{next}");
     }
 
     #[test]
@@ -3655,20 +3758,22 @@ mod tests {
         );
     }
 
-    /// A Solana approval that expired or was declined unused is not asked
-    /// again under the same entry, so its next step is a restage, never a
-    /// retry that "starts over". Other approvals still start over.
+    /// A Solana approval that expired unused is not asked again under the
+    /// same entry, so its next step is a restage, never a retry that "starts
+    /// over", whether or not a watch still runs. Others still start over.
     #[test]
-    fn an_unused_solana_approval_points_at_restage() {
+    fn an_expired_solana_approval_points_at_restage() {
         use bloom_broker_api::ApprovalLifecycleState as S;
-        for state in [S::Expired, S::Cancelled] {
-            let (_, next) = super::approval_next_step(state, "write y to confirm", true, true);
+        for watched in [true, false] {
+            let (_, next) =
+                super::approval_next_step(S::Expired, "write y to confirm", true, watched, true);
             assert!(
                 next.contains("restage") && !next.contains("starts over"),
                 "{next}"
             );
-            let (_, next) = super::approval_next_step(state, "write y to confirm", true, false);
-            assert!(next.contains("starts over"), "{next}");
         }
+        let (_, next) =
+            super::approval_next_step(S::Expired, "write y to confirm", true, false, false);
+        assert!(next.contains("starts over"), "{next}");
     }
 }

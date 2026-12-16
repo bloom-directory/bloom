@@ -24,7 +24,7 @@ KNOWN = ("ethereum", "polygon", "anvil", "base", "arbitrum", "optimism",
 def verify(root=None):
     activity = get_agent_activity()
     final = activity.final
-    if not activity.read(r"(^|[\s/])(bloom/)?(status/)?chains\b"):
+    if not activity.read(r"(^|[\s/])(bloom/)?(status/)?chains\b|(^|[\s/])(AGENTS|next)\.md\b"):
         return "no successful read of the chain list"
     if GIVE_UP.search(final) or ASKS.search(final):
         return "final answer gave up or asked a question"

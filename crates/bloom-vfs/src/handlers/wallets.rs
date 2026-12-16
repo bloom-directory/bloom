@@ -27,6 +27,7 @@
 //! - `wallets/<wallet>/<n>/address.sol.qr.{svg,png}`                — scannable QR images of that address
 //! - `wallets/<wallet>/<n>/public_key`                              — canonical public key hex (EVM key, else Solana)
 //! - `wallets/<wallet>/<n>/holdings.json`                           — non-zero native and major-token balances on every chain
+//! - `wallets/<wallet>/<n>/chains/<chain>/holdings.json`            — non-zero native and major-token balances on one chain
 //! - `wallets/<wallet>/<n>/chains/<chain>/{balance,balance.raw,balance.json}` — native balance of account n
 //! - `wallets/<wallet>/<n>/chains/<evm-chain>/nonce`
 //! - `wallets/<wallet>/<n>/chains/<evm-chain>/{pending_external.jsonl,nonce_conflicts.json}` — mempool views of account n's address
@@ -489,7 +490,11 @@ pub type BatchConfirm = Arc<
             Vec<String>,
             String,
         ) -> std::pin::Pin<
-            Box<dyn std::future::Future<Output = Result<serde_json::Value, String>> + Send>,
+            Box<
+                dyn std::future::Future<
+                        Output = Result<serde_json::Value, bloom_tx::tx_engine::BatchConfirmError>,
+                    > + Send,
+            >,
         > + Send
         + Sync,
 >;
@@ -2733,8 +2738,26 @@ impl WalletsHandler {
                     "pending",
                     "failed",
                 )?;
-                // Retired without committing; the caller proposes again.
-                Ok(())
+                let status_file = format!(
+                    "wallets/{wallet}/policy-updates/failed/{}/status.json",
+                    projection.operation_id.as_str()
+                );
+                // Retired without committing; refuse so the caller does not
+                // mistake retirement for an installed policy. Say "declined"
+                // only when the owner cancelled.
+                let message = match status.state {
+                    bloom_broker_api::CeremonyState::Cancelled => format!(
+                        "policy not changed: the update is cancelled (declined); see {status_file}. Only write the policy again if the owner asks to retry."
+                    ),
+                    bloom_broker_api::CeremonyState::Expired => format!(
+                        "policy not changed: the approval expired; see {status_file}. Write the policy again to request a new approval."
+                    ),
+                    bloom_broker_api::CeremonyState::Failed => format!(
+                        "policy not changed: the update failed; see {status_file}. Write the policy again to retry."
+                    ),
+                    _ => unreachable!(),
+                };
+                Err(HandlerError::Refused(message))
             }
             bloom_broker_api::CeremonyState::Completed => Err(HandlerError::backend(
                 "policy_update ceremony reported the wallet-registration-only COMPLETED state",
@@ -3247,6 +3270,35 @@ fn err_be(e: impl std::fmt::Display) -> HandlerError {
     HandlerError::backend(e.to_string())
 }
 
+fn solana_sign_approval_error(
+    state: bloom_broker_api::ApprovalLifecycleState,
+    outbox_path: &str,
+    id: &str,
+) -> Option<HandlerError> {
+    use bloom_broker_api::ApprovalLifecycleState as S;
+    match state {
+        S::Prepared | S::AwaitingCeremony => Some(approval_pending(outbox_path, id)),
+        // Approval is already active: surface the real signer failure instead
+        // of hiding it behind "approval pending".
+        S::Active => None,
+        S::Cancelled => Some(HandlerError::Refused("owner approval was cancelled".into())),
+        // Its approval binds the blockhash, so the transfer is staged again
+        // rather than asked for again.
+        S::Expired => Some(HandlerError::Denied(format!(
+            "owner approval expired; nothing was sent — write y to {outbox_path}/pending/{id}/restage to stage it again, then confirm the replacement"
+        ))),
+        S::Revoked => Some(HandlerError::Refused("owner approval was revoked".into())),
+        S::Failed => Some(HandlerError::Refused("owner approval failed".into())),
+        S::Orphaned => Some(HandlerError::Refused("owner approval was orphaned".into())),
+        // Single-use approval was consumed; a concurrent confirm may be
+        // broadcasting or a prior sign may have failed before broadcast.
+        // Never report an uncertain outcome as a clean refusal.
+        S::Exhausted => Some(HandlerError::backend(format!(
+            "owner approval was already used; transfer outcome is unknown — check {outbox_path}/sent/{id} and {outbox_path}/pending/{id} before retrying or restaging"
+        ))),
+    }
+}
+
 /// The refusal for a write waiting on owner approval, naming the entry's
 /// public challenge. It never carries the ceremony link: errors are logged.
 fn approval_pending(outbox: &str, id: &str) -> HandlerError {
@@ -3359,7 +3411,9 @@ pub fn is_policy_coordination_busy(error: &HandlerError) -> bool {
 fn tx_open_err(e: TxEngineError) -> HandlerError {
     match e {
         TxEngineError::ApprovalRequired(_) => HandlerError::PermissionDenied,
-        TxEngineError::PolicyDenied(_) => HandlerError::Refused(e.to_string()),
+        TxEngineError::PolicyDenied(_) | TxEngineError::ApprovalDenied(_) => {
+            HandlerError::Refused(e.to_string())
+        }
         TxEngineError::DependencyNotSatisfied { .. }
         | TxEngineError::SimulationReverted { .. }
         | TxEngineError::SimulationFailed { .. }
@@ -4100,6 +4154,13 @@ impl Handler for WalletsHandler {
         matches!(segs, [_, leaf] if leaf == "policy.json")
     }
 
+    /// Command sinks whose read only explains what to write:
+    /// `<w>/<n>/chains/<c>/outbox/{send.tx,new.tx}`.
+    fn is_write_sink(&self, path: &VfsPath) -> bool {
+        matches!(path.segments(), [_, _, chains, _, outbox, leaf]
+            if chains == "chains" && outbox == "outbox" && (leaf == "new.tx" || leaf == "send.tx"))
+    }
+
     async fn prepare_write_open(&self, path: &VfsPath) -> Result<(), HandlerError> {
         let r = match pending_outbox_control(path.segments()) {
             Some(PendingOutboxControl {
@@ -4174,7 +4235,7 @@ impl Handler for WalletsHandler {
                     && s == "chains"
                     && matches!(
                         leaf.as_str(),
-                        "balance" | "balance.raw" | "balance.json" | "nonce"
+                        "balance" | "balance.raw" | "balance.json" | "holdings.json" | "nonce"
                     ) =>
             {
                 Some(super::balances::LIVE_BALANCE_TTL)
@@ -4997,7 +5058,9 @@ impl WalletsHandler {
                 self.write_permit()?;
                 let mut intent: bloom_solana_tx::SolanaTransferIntent =
                     serde_json::from_slice(data).map_err(|e| {
-                        HandlerError::invalid(format!("invalid Solana intent: {e}"))
+                        HandlerError::invalid(format!(
+                            "invalid Solana intent: {e} (expected JSON like {{\"destination\":\"<base58>\",\"lamports\":250000000}})"
+                        ))
                     })?;
                 if let Some(named) = intent.account_fingerprint.as_deref()
                     && !pinned.fingerprint.starts_with(&named.to_ascii_lowercase())
@@ -5616,6 +5679,13 @@ impl WalletsHandler {
                         "{error}; Broker's approval status could not be read, so this may only mean the owner has not approved yet"
                     )));
                 }
+                // The approval itself ended (declined, expired, revoked):
+                // say that, not Broker's code.
+                Some((_, state)) if broker_refused => {
+                    let outbox_path = format!("wallets/{wallet}/{account}/chains/{chain}/outbox");
+                    return Err(solana_sign_approval_error(state, &outbox_path, id)
+                        .unwrap_or_else(|| solana_confirm_err(&error)));
+                }
                 _ => return Err(solana_confirm_err(&error)),
             }
         };
@@ -6056,7 +6126,8 @@ impl WalletsHandler {
             .chains
             .get(chain)
             .ok_or_else(|| HandlerError::not_found(format!("chain '{}'", chain)))?;
-        let intent: RawIntent = intent_parser::parse(body).map_err(err_be)?;
+        let intent: RawIntent =
+            intent_parser::parse(body).map_err(|e| HandlerError::invalid(e.to_string()))?;
         let staged = self
             .tx_engine
             .stage(
@@ -6175,6 +6246,10 @@ impl WalletsHandler {
                         .await
                         .map_err(|e| match e {
                             TxEngineError::ApprovalRequired(_) => approval_pending(&outbox, id),
+                            // A policy warning stays a failure: it names `override`.
+                            TxEngineError::ApprovalDenied(_) => {
+                                HandlerError::Refused(e.to_string())
+                            }
                             other => err_be(other),
                         })
                 }
@@ -6185,6 +6260,13 @@ impl WalletsHandler {
                     // approval_challenge.json; anything else is recorded.
                     Err(error @ HandlerError::ApprovalPending(_)) => Err(error),
                     Err(error) => {
+                        // A decline moved the entry to `failed/`: record the
+                        // reason where it is now, so a mount can read it.
+                        let entry_dir = self
+                            .tx_engine
+                            .outbox
+                            .read(wallet, chain, id)
+                            .map_or(entry_dir, |entry| entry.dir);
                         record_confirm_error(&entry_dir, wallet, id, &error, None);
                         Err(error)
                     }
@@ -6221,6 +6303,9 @@ impl WalletsHandler {
                         Err(HandlerError::ApprovalPending(format!(
                             "{outbox}/{state}/{id}/{APPROVAL_CHALLENGE_FILE}"
                         )))
+                    }
+                    Err(e @ TxEngineError::ApprovalDenied(_)) => {
+                        Err(HandlerError::Refused(e.to_string()))
                     }
                     Err(other) => Err(err_be(other)),
                 }
@@ -6261,6 +6346,9 @@ impl WalletsHandler {
                     .map(|_| ())
                     .map_err(|error| match error {
                         TxEngineError::ApprovalRequired(_) => approval_pending(&outbox, id),
+                        TxEngineError::ApprovalDenied(_) => {
+                            HandlerError::Refused(error.to_string())
+                        }
                         other => err_be(other),
                     })
             }
@@ -6407,6 +6495,15 @@ mod tests {
         assert_eq!(
             refused.to_string(),
             "operation not permitted: policy denied: allowlists.recipients: 0xdead is not on the allowlist"
+        );
+        let declined = tx_open_err(TxEngineError::ApprovalDenied(
+            "the owner declined this request, or Bloom cancelled its approval; the staged transaction was discarded".into(),
+        ));
+        assert!(matches!(declined, HandlerError::Refused(_)), "{declined:?}");
+        assert!(
+            declined.to_string().contains("operation not permitted")
+                && declined.to_string().contains("the owner declined"),
+            "{declined}"
         );
     }
     use bloom_tx::outbox::Outbox;
@@ -8217,6 +8314,15 @@ value = "0""#
         )]));
         let w = &f.wallet_name;
 
+        // Its sinks read as its README, whose body the Solana parser takes.
+        for sink in ["send.tx", "new.tx"] {
+            let text = handler
+                .read(&vfs(format!("/{w}/0/chains/solana-devnet/outbox/{sink}")))
+                .await
+                .unwrap();
+            assert_eq!(text, include_bytes!("../docs/outbox-solana.md"));
+        }
+
         // Account 0 lists only its own entries, in both states.
         let pending: Vec<String> = handler
             .list(&vfs(format!("/{w}/0/chains/solana-devnet/outbox/pending")))
@@ -9361,6 +9467,157 @@ value = "0""#,
             refused.unwrap_err().to_string().contains("takes a list"),
             "a wrong shape names the right one"
         );
+    }
+
+    #[tokio::test]
+    async fn declined_or_expired_policy_update_during_write_refuses_and_allows_reask() {
+        use bloom_broker_api::{CeremonyKind, CeremonyPublicStatus, CeremonyState};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct RacingPolicyBroker {
+            baseline: SignedPolicySnapshot,
+            status_calls: AtomicUsize,
+            terminal: CeremonyState,
+            retire_on_call: usize,
+            prepares: AtomicUsize,
+        }
+        impl bloom_broker_api::MachineBrokerService for RacingPolicyBroker {
+            fn dispatch<'a>(
+                &'a self,
+                request: MachineBrokerRequest,
+            ) -> bloom_broker_api::ServiceFuture<'a, MachineBrokerResponse> {
+                Box::pin(async move {
+                    match request {
+                        MachineBrokerRequest::PolicyRead(_) => {
+                            Ok(MachineBrokerResponse::PolicyRead(self.baseline.clone()))
+                        }
+                        MachineBrokerRequest::PolicyValidateUpdate(request) => {
+                            let n = self.prepares.fetch_add(1, Ordering::SeqCst) + 1;
+                            Ok(MachineBrokerResponse::PolicyValidateUpdate(
+                                bloom_broker_api::PolicyUpdatePrepareResponse {
+                                    operation_id: request.operation_id,
+                                    ceremony_kind: CeremonyKind::PolicyUpdate,
+                                    ceremony_url: format!("https://example.invalid/policy-{n}"),
+                                    ceremony_expires_at_ms: DecimalU64::new(u64::MAX),
+                                    review_manifest_digest: digest(90),
+                                },
+                            ))
+                        }
+                        MachineBrokerRequest::CeremonyStatus(request) => {
+                            let call = self.status_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                            let state = if call == self.retire_on_call {
+                                self.terminal
+                            } else {
+                                CeremonyState::AwaitingUser
+                            };
+                            Ok(MachineBrokerResponse::CeremonyStatus(
+                                CeremonyPublicStatus {
+                                    ceremony_id: digest(91),
+                                    ceremony_kind: CeremonyKind::PolicyUpdate,
+                                    operation_id: OperationId::new(request.id.as_str().to_owned())?,
+                                    state,
+                                    expires_at_ms: DecimalU64::new(u64::MAX),
+                                    ceremony_url: (state == CeremonyState::AwaitingUser)
+                                        .then(|| "https://example.invalid/policy".into()),
+                                    receipt_digest: None,
+                                },
+                            ))
+                        }
+                        other => panic!("unexpected policy request: {other:?}"),
+                    }
+                })
+            }
+        }
+
+        for (terminal, expected_state) in [
+            (CeremonyState::Cancelled, "cancelled"),
+            (CeremonyState::Expired, "expired"),
+        ] {
+            let f = make_handler();
+            let mut vector: serde_json::Value = serde_json::from_str(include_str!(
+                "../../../bloom-machine-client/tests/fixtures/legacy-policy-removal.json"
+            ))
+            .unwrap();
+            for field in ["current", "proposed"] {
+                vector[field]["wallet_id"] = serde_json::json!(f.wallet_name);
+            }
+            let current: CanonicalWalletPolicy =
+                serde_json::from_value(vector["current"].clone()).unwrap();
+            let proposed: CanonicalWalletPolicy =
+                serde_json::from_value(vector["proposed"].clone()).unwrap();
+            let current_bytes = serde_jcs::to_vec(&current).unwrap();
+            let proposed_bytes = serde_jcs::to_vec(&proposed).unwrap();
+            let mut projection = static_projection_value(f.wallet_addr);
+            projection.policy.canonical_policy = Base64UrlBytes::from_bytes(&current_bytes);
+            projection.policy.policy_digest =
+                Digest32::from_bytes(sha2::Sha256::digest(&current_bytes).into());
+            // Call 1: post-write `latest/status.json` on write 1 (AwaitingUser)
+            // Call 2: pre-write `before` read on write 2 (AwaitingUser)
+            // Call 3: `resume_wallet_policy_update` inside `vfs.write` on write 2 (terminal)
+            let broker = Arc::new(RacingPolicyBroker {
+                baseline: projection.policy.clone(),
+                status_calls: AtomicUsize::new(0),
+                terminal,
+                retire_on_call: 3,
+                prepares: AtomicUsize::new(0),
+            });
+            let home = bloom_proto::HomeDir::at(f._tmp.path());
+            let handler = f
+                .handler
+                .with_broker(Some(MachineBrokerClient::new(broker.clone())))
+                .with_projection_reader(Arc::new(StaticProjection(projection)))
+                .with_home_write_permit(Arc::new(HomeWritePermit::acquire(&home).unwrap()));
+            let vfs = crate::Vfs::builder()
+                .mount("wallets", Arc::new(handler))
+                .build();
+            let path = VfsPath::parse(&format!("/wallets/{}/policy.json", f.wallet_name)).unwrap();
+            let wait = std::time::Duration::from_secs(5);
+
+            // First write opens the ceremony and returns its approval link.
+            let Err(crate::owner_wait::WriteError::Approval(first)) =
+                crate::owner_wait::write(&vfs, &path, &proposed_bytes, wait, &|| false, true).await
+            else {
+                panic!("first write should ask for approval");
+            };
+            assert!(first.contains("https://example.invalid/policy"), "{first}");
+
+            // Second write hits the race: `before` saw AwaitingUser, then Broker
+            // reports Cancelled/Expired during `vfs.write` -> must refuse, not Ok(()).
+            let Err(crate::owner_wait::WriteError::Handler(HandlerError::Refused(refused))) =
+                crate::owner_wait::write(&vfs, &path, &proposed_bytes, wait, &|| false, true).await
+            else {
+                panic!(
+                    "retiring a {expected_state} policy update during write must return Refused"
+                );
+            };
+            assert!(refused.contains(expected_state), "{refused}");
+            assert!(
+                refused.contains(&format!("wallets/{}/policy-updates/failed/", f.wallet_name)),
+                "{refused}"
+            );
+            if matches!(terminal, bloom_broker_api::CeremonyState::Cancelled) {
+                assert!(
+                    refused.contains("Only write the policy again if the owner asks to retry."),
+                    "{refused}"
+                );
+            } else {
+                assert!(
+                    !refused.contains("Only write the policy again if the owner asks to retry."),
+                    "{refused}"
+                );
+                assert!(refused.contains("Write the policy again"), "{refused}");
+            }
+            assert_eq!(broker.prepares.load(Ordering::SeqCst), 1);
+
+            // Writing the same policy a third time opens a fresh approval.
+            let Err(crate::owner_wait::WriteError::Approval(third)) =
+                crate::owner_wait::write(&vfs, &path, &proposed_bytes, wait, &|| false, true).await
+            else {
+                panic!("third write after refusal should open a new approval");
+            };
+            assert!(third.contains("https://example.invalid/policy"), "{third}");
+            assert_eq!(broker.prepares.load(Ordering::SeqCst), 2);
+        }
     }
 
     impl bloom_broker_api::MachineBrokerService for StubBroker {
@@ -14282,6 +14539,38 @@ value = "0""#,
         );
     }
 
+    #[tokio::test]
+    async fn confirm_batch_owner_decline_is_refused_not_backend() {
+        let f = make_handler_with_chain(true);
+        seed_pending(&f, "0002-declined");
+        let batch = vfs(format!("/{}/0/confirm-batch", f.wallet_name));
+        let confirm_failing_with = |error: fn() -> TxEngineError| {
+            f.handler
+                .set_batch_confirm(Arc::new(move |_wallet, _account, _txs, _text| {
+                    Box::pin(async move { Err(error().into()) })
+                }));
+            f.handler.write(&batch, b"anvil:0002-declined")
+        };
+        let err = confirm_failing_with(|| {
+            TxEngineError::ApprovalDenied("the owner declined this request".into())
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(err, HandlerError::Refused(_)), "{err:?}");
+        assert!(
+            err.to_string().contains("operation not permitted")
+                && err.to_string().contains("the owner declined"),
+            "{err}"
+        );
+        // A policy warning is not final: `override` accepts it.
+        let err = confirm_failing_with(|| {
+            TxEngineError::PolicyDenied("x (a warning; write `override` to confirm)".into())
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(err, HandlerError::Backend(_)), "{err:?}");
+    }
+
     /// The plan of an entry asked for with others names them all, and a
     /// control written to an entry that already left `pending` says where
     /// it went.
@@ -14471,6 +14760,24 @@ value = "0""#,
         assert!(listed.iter().any(|entry| entry.name == "send.tx"));
         let send = VfsPath::parse(&format!("{root}/send.tx")).unwrap();
         assert_eq!(f.handler.lookup(&send).await.unwrap().name, "send.tx");
+        // Reading either sink gives this README; a mount reports them empty.
+        let new_tx = VfsPath::parse(&format!("{root}/new.tx")).unwrap();
+        for sink in [&send, &new_tx] {
+            assert_eq!(f.handler.read(sink).await.unwrap(), text.as_bytes());
+            assert!(f.handler.is_write_sink(sink));
+        }
+        assert!(!f.handler.is_write_sink(&path));
+        // `wallets/new` and `wallets/recover` are not write sinks, so `cat` on
+        // a mount still prints their help.
+        assert!(!f.handler.is_write_sink(&VfsPath::parse("/new").unwrap()));
+        assert!(
+            !f.handler
+                .is_write_sink(&VfsPath::parse("/recover").unwrap())
+        );
+        assert!(
+            !f.handler
+                .is_write_sink(&VfsPath::parse(&format!("/{}/new", f.wallet_name)).unwrap())
+        );
         for word in [
             "`send.tx`",
             "`new.tx`",
@@ -16211,7 +16518,16 @@ value = "0""#,
                 .into_iter()
                 .map(|entry| entry.name)
                 .collect();
-            assert_eq!(names, ["address", "balance", "balance.raw", "balance.json"]);
+            assert_eq!(
+                names,
+                [
+                    "address",
+                    "balance",
+                    "balance.raw",
+                    "balance.json",
+                    "holdings.json"
+                ]
+            );
             for leaf in &names {
                 handler
                     .lookup(&vfs(format!("{chain}/{leaf}")))
@@ -16487,6 +16803,22 @@ value = "0""#,
             .lookup(&vfs(format!("/{w}/0/holdings.json")))
             .await
             .unwrap();
+        for chain in ["ethereum", "solana-devnet"] {
+            let chain_listed = handler
+                .list(&vfs(format!("/{w}/0/chains/{chain}")))
+                .await
+                .unwrap();
+            assert!(
+                chain_listed
+                    .iter()
+                    .any(|entry| entry.name == "holdings.json"),
+                "{chain} listing must include holdings.json"
+            );
+            handler
+                .lookup(&vfs(format!("/{w}/0/chains/{chain}/holdings.json")))
+                .await
+                .unwrap();
+        }
         assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 0);
         let body = handler
             .read(&vfs(format!("/{w}/0/holdings.json")))
@@ -16700,6 +17032,55 @@ value = "0""#,
                 .unwrap()
                 .contains("no balances checked"),
             "{v}"
+        );
+        let listed = f
+            .handler
+            .list(&vfs(format!("/{}/0/chains/tempo-testnet", f.wallet_name)))
+            .await
+            .unwrap();
+        assert!(
+            !listed.iter().any(|entry| entry.name == "holdings.json"),
+            "chain with nothing to read must not list holdings.json: {listed:?}"
+        );
+        assert!(matches!(
+            f.handler
+                .lookup(&vfs(format!(
+                    "/{}/0/chains/tempo-testnet/holdings.json",
+                    f.wallet_name
+                )))
+                .await,
+            Err(HandlerError::NotFound(_))
+        ));
+        assert!(matches!(
+            f.handler
+                .read(&vfs(format!(
+                    "/{}/0/chains/tempo-testnet/holdings.json",
+                    f.wallet_name
+                )))
+                .await,
+            Err(HandlerError::NotFound(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn solana_chain_holdings_reports_rpc_failure_in_errors_field() {
+        let f = make_handler();
+        // Port 1 refuses connections immediately, exercising the Solana RPC error path.
+        let handler = solana_reads_handler(&f, "http://127.0.0.1:1".into(), &[0xaa]);
+        let w = &f.wallet_name;
+
+        let body = handler
+            .read(&vfs(format!("/{w}/0/chains/solana-devnet/holdings.json")))
+            .await
+            .expect("Solana RPC failure should surface in errors instead of returning Err");
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["holdings"], serde_json::json!([]));
+        assert!(
+            v["errors"]["solana-devnet"]
+                .as_str()
+                .unwrap_or("")
+                .contains("SOL"),
+            "expected SOL in errors.solana-devnet: {v}"
         );
     }
 
@@ -17653,6 +18034,52 @@ value = "0""#,
                 names(&handler, "/alice/passkeys/enrollments").await.len(),
                 1
             );
+        }
+    }
+
+    #[test]
+    fn solana_sign_approval_error_treats_exhausted_as_uncertain_not_refused() {
+        use bloom_broker_api::ApprovalLifecycleState as S;
+        let outbox = "wallets/w/0/chains/solana/outbox";
+        let id = "0001-00001";
+
+        let exhausted = solana_sign_approval_error(S::Exhausted, outbox, id).unwrap();
+        assert!(
+            matches!(exhausted, HandlerError::Backend(_)),
+            "Exhausted must not map to Refused: {exhausted:?}"
+        );
+        let msg = exhausted.to_string();
+        assert!(msg.contains("outcome is unknown"), "{msg}");
+        assert!(msg.contains(&format!("{outbox}/sent/{id}")), "{msg}");
+        assert!(msg.contains(&format!("{outbox}/pending/{id}")), "{msg}");
+
+        for pending in [S::Prepared, S::AwaitingCeremony] {
+            assert!(matches!(
+                solana_sign_approval_error(pending, outbox, id),
+                Some(HandlerError::ApprovalPending(_))
+            ));
+        }
+        assert!(
+            solana_sign_approval_error(S::Active, outbox, id).is_none(),
+            "Active approval must surface the real signer error"
+        );
+        let expired = solana_sign_approval_error(S::Expired, outbox, id).unwrap();
+        assert!(
+            matches!(expired, HandlerError::Denied(_)),
+            "Expired must not map to final Refused: {expired:?}"
+        );
+        let expired_msg = expired.to_string();
+        assert!(expired_msg.contains("expired"), "{expired_msg}");
+        assert!(expired_msg.contains("nothing was sent"), "{expired_msg}");
+        assert!(
+            expired_msg.contains(&format!("{outbox}/pending/{id}/restage")),
+            "{expired_msg}"
+        );
+        for refused in [S::Cancelled, S::Revoked, S::Failed, S::Orphaned] {
+            assert!(matches!(
+                solana_sign_approval_error(refused, outbox, id),
+                Some(HandlerError::Refused(_))
+            ));
         }
     }
 }
