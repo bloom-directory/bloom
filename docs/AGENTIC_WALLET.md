@@ -123,8 +123,10 @@ content-type: application/json
 These examples produce pre-trade risk checks, venue-specific wallet
 intelligence, or onchain data routes that can affect a wallet action.
 
-Request artifacts redact sensitive headers such as `authorization`, API keys,
-and payment credentials.
+The confirm path re-checks the current wallet policy. Hard denials block the
+request; warnings require the wallet policy's override sentinel instead of a
+plain `confirm` write. Request artifacts redact sensitive headers such as
+`authorization`, API keys, and payment credentials.
 
 The pre-triad paid-request design is retained as historical protocol context in
 [`docs/specs/2026-06-15-paid-http-requests.md`](./specs/2026-06-15-paid-http-requests.md);
