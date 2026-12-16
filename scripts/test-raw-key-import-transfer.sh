@@ -13,6 +13,7 @@
 #   BLOOM_INTEGRATION_SIGNER_BIN / BLOOM_INTEGRATION_DEBUG_DRIVER_BIN
 # so the exact Machine/Broker/Signer revisions under test stay explicit.
 set -euo pipefail
+export BLOOM_NO_BROWSER=1
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 launcher="${BLOOM_TRIAD_DEV_LAUNCHER:-${repo_root}/scripts/triad-dev-launch.sh}"

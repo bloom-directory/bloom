@@ -165,32 +165,7 @@ impl SolanaTransferEngine {
         last_valid_block_height: u64,
     ) -> Result<u64, EngineError> {
         let current = self.client.get_block_height().await?;
-        if current > last_valid_block_height {
-            return Err(EngineError::Invalid(format!(
-                "staged blockhash expired at block height {last_valid_block_height}; current block height is {current}; restage the transfer"
-            )));
-        }
-        Ok(current)
-    }
-
-    /// Turn a fetched blockhash's `last_valid_block_height` into a
-    /// wall-clock expiry, so a staged-but-abandoned transfer is eventually
-    /// reaped by the sweep guard instead of lingering forever
-    /// (`stage()` previously hardcoded `expires_ms: 0`, which the sweep's
-    /// `!= 0` guard treats as "never expires").
-    ///
-    /// Fetching the current height is part of staging's fail-closed freshness
-    /// check; Bloom never persists an RPC's already-expired "latest" hash.
-    async fn blockhash_expiry_ms(
-        &self,
-        last_valid_block_height: u64,
-        now_ms: u128,
-    ) -> Result<u128, EngineError> {
-        let current_height = self
-            .require_fresh_blockhash(last_valid_block_height)
-            .await?;
-        Ok(now_ms
-            + u128::from(last_valid_block_height.saturating_sub(current_height)) * APPROX_SLOT_MS)
+        check_fresh_blockhash(current, last_valid_block_height)
     }
 
     /// Stage a native transfer: fetch a recent blockhash, build the canonical
@@ -244,11 +219,17 @@ impl SolanaTransferEngine {
             lamports,
             now_ms,
         } = request;
-        // Establish cluster identity before fetching the blockhash. Keeping
-        // both observations on the same client makes endpoint failover safe:
-        // every endpoint must identify as the configured cluster.
+        // Verify cluster genesis first so a slow genesis probe cannot age the
+        // fetched blockhash and a wrong-cluster error is never masked by a
+        // blockhash or height error. Every configured endpoint must still
+        // identify as the configured cluster before any transfer is staged.
         let genesis_hash = self.client.verify_genesis().await?;
-        let blockhash = self.client.get_latest_blockhash().await?;
+        let (blockhash_res, height_res) = tokio::join!(
+            self.client.get_latest_blockhash(),
+            self.client.get_block_height(),
+        );
+        let blockhash = blockhash_res?;
+        let current_height = check_fresh_blockhash(height_res?, blockhash.last_valid_block_height)?;
         let blockhash_bytes: [u8; 32] = bs58::decode(&blockhash.blockhash)
             .into_vec()
             .map_err(|e| EngineError::Invalid(format!("blockhash base58: {e}")))?
@@ -285,9 +266,16 @@ impl SolanaTransferEngine {
             }
             None => {}
         }
-        let expires_ms = self
-            .blockhash_expiry_ms(blockhash.last_valid_block_height, now_ms)
-            .await?;
+        // Turn the fetched blockhash's `last_valid_block_height` into a
+        // wall-clock expiry so a staged-but-abandoned transfer is eventually
+        // reaped by the sweep guard instead of lingering forever (the sweep's
+        // `!= 0` guard treats `expires_ms: 0` as "never expires").
+        let expires_ms = now_ms
+            + u128::from(
+                blockhash
+                    .last_valid_block_height
+                    .saturating_sub(current_height),
+            ) * APPROX_SLOT_MS;
         let staged = StagedSolanaTransfer {
             id,
             wallet: wallet.to_string(),
@@ -443,6 +431,16 @@ impl SolanaTransferEngine {
             .map_err(|e| EngineError::Invalid(format!("message base64: {e}")))?;
         validate_staged_message(&entry.staged, fee_payer, &message)?;
         validate_staged_account(&entry.staged, account_key_ref.as_ref())?;
+        // Reuse a verified recorded signature so a retry after signing (e.g.
+        // when a pre-transition RPC failed before moving to `sent/`) goes
+        // straight to broadcast instead of requesting a duplicate ceremony.
+        if let Some(signature_b58) = self.outbox.recorded_signature(&entry)?
+            && let Ok(raw) = bs58::decode(&signature_b58).into_vec()
+            && let Ok(signature) = <[u8; 64]>::try_from(raw)
+            && verify_signature(fee_payer, &message, &signature)
+        {
+            return Ok(SolanaSignOutcome::Signed { signature });
+        }
         let canonical_plan_facts = serde_jcs::to_vec(&entry.staged)
             .map_err(|e| EngineError::Invalid(format!("canonical plan facts: {e}")))?;
         let plan_facts_digest = Digest32::from_bytes(Sha256::digest(&canonical_plan_facts).into());
@@ -586,8 +584,33 @@ impl SolanaTransferEngine {
                 "RPC returned transaction signature {submitted}, but Bloom submitted {signature_b58}"
             )));
         }
+        let submitted_at_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| {
+                elapsed.as_millis().min(u128::from(u64::MAX)) as u64
+            });
+        let marker = serde_json::json!({
+            "schema": "bloom.solana-submission/1",
+            "signature": submitted,
+            "submitted_at_ms": submitted_at_ms,
+        });
+        if let Err(error) = serde_json::to_vec_pretty(&marker)
+            .map_err(OutboxError::from)
+            .and_then(|bytes| self.outbox.write_submission(&sent_entry, &bytes))
+        {
+            tracing::warn!(wallet, id, %error, "solana_outbox.submission_unrecorded");
+        }
         Ok(submitted)
     }
+}
+
+fn check_fresh_blockhash(current: u64, last_valid_block_height: u64) -> Result<u64, EngineError> {
+    if current > last_valid_block_height {
+        return Err(EngineError::Invalid(format!(
+            "staged blockhash expired at block height {last_valid_block_height}; current block height is {current}; restage the transfer"
+        )));
+    }
+    Ok(current)
 }
 
 /// The signing key must be the exact derived child the transfer was staged

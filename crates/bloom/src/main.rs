@@ -4866,6 +4866,7 @@ async fn run(cli: Cli) -> Result<()> {
                 mount_enabled = mount.is_some()
             );
             let server = IpcServer::new(d.vfs.clone(), env!("CARGO_PKG_VERSION"), chains)
+                .with_browser_opener(Arc::new(bloom_vfs::owner_wait::open_in_default_browser))
                 .with_petals(d.petals.clone())
                 .with_active_session_slots(d.active_session_slots.clone())
                 .with_petal_runtime_endpoints(

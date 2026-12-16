@@ -907,7 +907,11 @@ pub struct IpcServer {
     ready: Option<Arc<dyn Fn() + Send + Sync>>,
     shutdown: Arc<Notify>,
     approval_wait: std::time::Duration,
+    browser_opener: Option<BrowserOpener>,
 }
+
+/// Callback that opens a ceremony URL in the owner's browser.
+pub use bloom_vfs::owner_wait::BrowserOpener;
 
 impl IpcServer {
     pub fn new(vfs: Vfs, version: impl Into<String>, chains: Vec<String>) -> Self {
@@ -926,12 +930,20 @@ impl IpcServer {
             ready: None,
             shutdown: Arc::new(Notify::new()),
             approval_wait: APPROVAL_WAIT,
+            browser_opener: None,
         }
     }
 
     /// How long a repeated confirm waits for the owner's approval.
     pub fn with_approval_wait(mut self, wait: std::time::Duration) -> Self {
         self.approval_wait = wait;
+        self
+    }
+
+    /// Open new loopback approval ceremonies in the owner's default browser
+    /// when a client opts in via `"open_browser": true`.
+    pub fn with_browser_opener(mut self, opener: BrowserOpener) -> Self {
+        self.browser_opener = Some(opener);
         self
     }
 
@@ -1577,13 +1589,23 @@ impl IpcServer {
             return Err(HandlerError::PermissionDenied.into());
         }
         let bytes = parse_write_bytes(params)?;
-        owner_wait::write(
+        let open_browser = params
+            .get("open_browser")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let opener = if open_browser {
+            self.browser_opener.as_ref()
+        } else {
+            None
+        };
+        owner_wait::write_with_opener(
             &self.vfs,
             &path,
             &bytes,
             self.approval_wait,
             &|| context.is_cancelled(),
             true,
+            opener,
         )
         .await
     }
@@ -2516,12 +2538,19 @@ impl IpcClient {
     pub async fn call_streaming<F>(
         &self,
         method: &str,
-        params: Value,
+        mut params: Value,
         mut on_output: F,
     ) -> Result<IpcCallResult, IpcClientError>
     where
         F: FnMut(IpcOutputEvent) -> std::io::Result<()>,
     {
+        if method == "write"
+            && let Some(obj) = params.as_object_mut()
+            && !obj.contains_key("open_browser")
+            && !owner_wait::client_disables_browser_open()
+        {
+            obj.insert("open_browser".into(), Value::Bool(true));
+        }
         trace!(socket = %self.socket_path.display(), %method, "ipc.client.call");
         let client_protocol = IpcProtocolRange::supported();
         let req = json!({
@@ -5578,6 +5607,120 @@ summary = "Demo app used by IPC tests."
             let response: Value = serde_json::from_str(line.trim()).unwrap();
             assert_eq!(response["error"]["code"], -32601, "{method}");
         }
+
+        server.trigger_shutdown();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), handle).await;
+    }
+
+    #[tokio::test]
+    async fn write_open_browser_param_is_opt_in() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct PendingSendHandler;
+
+        #[async_trait::async_trait]
+        impl bloom_vfs::Handler for PendingSendHandler {
+            async fn lookup(&self, _path: &VfsPath) -> Result<bloom_vfs::Entry, HandlerError> {
+                Ok(bloom_vfs::Entry::file("file"))
+            }
+            async fn read(&self, path: &VfsPath) -> Result<Vec<u8>, HandlerError> {
+                if path.to_string_path().ends_with("approval_challenge.json") {
+                    return Ok(serde_json::to_vec(&json!({
+                        "approval_id": "appr-1",
+                        "ceremony_url": "http://127.0.0.1:18734/c/appr-1",
+                        "state": "awaiting_ceremony",
+                    }))
+                    .unwrap());
+                }
+                Err(HandlerError::not_found(path.to_string_path()))
+            }
+            async fn write(&self, path: &VfsPath, _bytes: &[u8]) -> Result<(), HandlerError> {
+                if path.to_string_path().ends_with("/send.tx") {
+                    return Err(HandlerError::ApprovalPending(
+                        "wallets/w/0/chains/solana/outbox/pending/tx-1/approval_challenge.json"
+                            .into(),
+                    ));
+                }
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("open-browser.sock");
+        let vfs = Vfs::builder()
+            .mount("wallets", Arc::new(PendingSendHandler))
+            .build();
+        let opened = Arc::new(AtomicUsize::new(0));
+        let opened_cb = opened.clone();
+        let server = Arc::new(
+            IpcServer::new(vfs, "0.1.0", vec!["solana".into()])
+                .with_approval_wait(std::time::Duration::from_millis(200))
+                .with_browser_opener(Arc::new(move |_| {
+                    opened_cb.fetch_add(1, Ordering::SeqCst);
+                    true
+                })),
+        );
+        let server2 = server.clone();
+        let sock2 = sock.clone();
+        let handle = tokio::spawn(async move {
+            server2.serve(&sock2).await.unwrap();
+        });
+        for _ in 0..50 {
+            if sock.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        // Explicit open_browser: false skips the server opener.
+        let client = IpcClient::new(&sock);
+        let res = client
+            .call(
+                "write",
+                json!({
+                    "path": "/wallets/w/0/chains/solana/outbox/send.tx",
+                    "bytes_b64": B64.encode(b"{}"),
+                    "open_browser": false,
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            res["approval_pending"]["ceremony_url"],
+            "http://127.0.0.1:18734/c/appr-1"
+        );
+        assert_eq!(opened.load(Ordering::SeqCst), 0);
+
+        // Omitting open_browser (e.g. an older 0.5.2 client) must NOT open a browser.
+        let legacy_res = server
+            .write_direct(
+                &json!({
+                    "path": "/wallets/w/0/chains/solana/outbox/send.tx",
+                    "bytes_b64": B64.encode(b"{}"),
+                }),
+                &IpcOperationContext::detached(),
+            )
+            .await;
+        assert!(matches!(legacy_res, Ok(Written::ApprovalPending { .. })));
+        assert_eq!(opened.load(Ordering::SeqCst), 0);
+
+        // Explicit open_browser: true opts in and invokes the server opener.
+        let opt_in = client
+            .call(
+                "write",
+                json!({
+                    "path": "/wallets/w/0/chains/solana/outbox/send.tx",
+                    "bytes_b64": B64.encode(b"{}"),
+                    "open_browser": true,
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            opt_in["approval_pending"]["ceremony_url"],
+            "http://127.0.0.1:18734/c/appr-1"
+        );
+        assert_eq!(opened.load(Ordering::SeqCst), 1);
 
         server.trigger_shutdown();
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), handle).await;
