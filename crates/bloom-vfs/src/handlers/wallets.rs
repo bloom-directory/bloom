@@ -2250,27 +2250,21 @@ impl WalletsHandler {
         };
         let (current, policy) = match self.reconcile_policy_updates_locked(wallet).await? {
             PolicyBaseline::Awaiting(projection) => {
-                // Broker keeps one live ceremony per wallet, so while the
-                // waiting change's ceremony is open, any approval this request
-                // needs would be refused: point at that ceremony. Otherwise,
-                // as while the owner's approval is being verified, the
-                // committed policy is still the wallet's, and a request it
-                // already allows proceeds. If it cannot be read, the waiting
-                // change is reported as before.
-                let verifying =
-                    projection.ceremony_state != bloom_broker_api::CeremonyState::AwaitingUser;
+                // While a policy change waits for the owner, the committed
+                // policy is still the wallet's: a request it already allows
+                // proceeds in both ceremony states (for example, a Petal
+                // signing under an existing reusable approval needs no
+                // ceremony). Requests not yet allowed still point at the
+                // waiting change. For `WaitingMatch::Includes`, if the current
+                // policy cannot be read, fall back to reporting that change.
                 let current = match waiting {
                     // Whether the waiting change is this request's own is
                     // judged against the current policy, so a failed read is
                     // reported, never guessed.
                     WaitingMatch::Only => Some(self.current_policy_locked(wallet).await?),
-                    WaitingMatch::Includes if verifying => {
-                        self.current_policy_locked(wallet).await.ok()
-                    }
-                    WaitingMatch::Includes => None,
+                    WaitingMatch::Includes => self.current_policy_locked(wallet).await.ok(),
                 };
-                if verifying
-                    && let Some((current, policy)) = &current
+                if let Some((current, policy)) = &current
                     && allows(policy)
                 {
                     return Ok(PetalEligibility::Allowed(current.clone()));
