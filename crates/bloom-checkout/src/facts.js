@@ -5,10 +5,34 @@
   const isoCodes = new Set(Intl.supportedValuesOf('currency'));
   const symbols = [['US$','USD'],['U$S','USD'],['USD$','USD'],['HK$','HKD'],['₺','TRY'],['Türk Lirası','TRY'],['Norske kroner','NOK'],['Forint','HUF'],['Ft','HUF'],['R$','BRL'],['CA$','CAD'],['C$','CAD'],['MX$','MXN'],['AR$','ARS'],
     ['CLP$','CLP'],['COL$','COP'],['$U','UYU'],['S/.','PEN'],['S/','PEN'],['SFr.','CHF'],['SFr','CHF'],['Fr.','CHF'],['zł','PLN'],['€','EUR'],['£','GBP'],['$','$']];
-  const dollars = new Set(['USD','CAD','MXN','ARS','CLP','COP','UYU','AUD','NZD','SGD','HKD']);
-  const currencyToken = /US\$|U\$S|USD\$|HK\$|₺|Türk Lirası|Norske kroner|Forint|Ft|R\$|CA\$|C\$|MX\$|AR\$|CLP\$|COL\$|\$U|S\/\.?|SFr\.?|Fr\.|zł|[€£$]|(?<!\p{L})[A-Z]{3}(?!\p{L})/gu;
+  // Every other currency's own sign, from the browser's currency data. A sign
+  // that several currencies use (¥, kr, $) stands for that set: the page's
+  // declared currency or region must then choose one.
+  const shared = new Map([['$', new Set(['USD','CAD','MXN','ARS','CLP','COP','UYU','AUD','NZD','SGD','HKD'])]]);
+  const signs = new Map();
+  for (const code of isoCodes) {
+    const sign = new Intl.NumberFormat('en', {style:'currency',currency:code,currencyDisplay:'narrowSymbol'})
+      .formatToParts(1).find(part => part.type === 'currency').value;
+    if (sign === '$') shared.get('$').add(code);
+    else if (sign !== code && !symbols.some(([known]) => known === sign)) signs.set(sign, [...(signs.get(sign) || []), code]);
+  }
+  for (const [sign, codes] of signs) {
+    if (codes.length > 1) shared.set(sign, new Set(codes));
+    symbols.push([sign, codes.length > 1 ? sign : codes[0]]);
+  }
+  // A sign made of letters (kr, Rp) counts only as a whole word.
+  const extra = [...signs.keys()].sort((a, b) => b.length - a.length)
+    .map(sign => { const escaped = sign.replace(/[.*+?^${}()|[\]\\\/]/g, '\\$&');
+      return /^\p{L}/u.test(sign) ? `(?<!\\p{L})${escaped}(?!\\p{L})` : escaped; });
+  const currencyToken = new RegExp('US\\$|U\\$S|USD\\$|HK\\$|₺|Türk Lirası|Norske kroner|Forint|Ft|R\\$|CA\\$|C\\$|MX\\$|AR\\$|CLP\\$|COL\\$|\\$U|S\\/\\.?|SFr\\.?|Fr\\.|zł|'
+    + extra.join('|') + '|[€£$]|(?<!\\p{L})[A-Z]{3}(?!\\p{L})', 'gu');
+  // Words the agent copied from this page, in any language.
+  const words = BLOOM_PAGE_WORDS;
+  const same = (a, b) => a.replace(/\s+/g, ' ').trim().toLowerCase() === b.replace(/\s+/g, ' ').trim().toLowerCase();
   // Zalando renders "Gesamtsumme" and "inkl. MwSt." with no space between.
   const label = /^(precio total final|montant à payer|importo totale|precio total|total a pagar|total final|gesamtsumme\s*inkl\.\s*mwst\.|total à payer|importe total|montant total|total payment due|total amount due|total amount|total to pay|amount to pay|zu zahlender betrag|ödenecek miktar|số tiền cần thanh toán|tổng cộng|beløp å betale|fizetendő összeg|paying|gesamtbetrag|totaalbedrag|grand total|order total|monto total|valor total|gesamtsumme|gesamtpreis|amount due|te betalen|do zapłaty|total due|total ttc|endbetrag|zu zahlen|totale|gesamt|totaal|total|summe|razem|suma)(?![\p{L}\p{N}])/iu;
+  const quoted = words.total_label
+    ? new RegExp('^' + words.total_label.trim().replace(/[.*+?^${}()|[\]\\\/]/g, '\\$&').replace(/\s+/g, '\\s+') + '(?![\\p{L}\\p{N}])', 'iu') : null;
   // An amount line holds only currency marks, digits, separators and spacing.
   const amountOnly = line => !/\p{L}/u.test(line.replace(/\([^)]*\)/g, '').replace(currencyToken, ''));
   const declared = () => {
@@ -21,17 +45,16 @@
     for (const match of document.body.innerText.matchAll(/^Prices quoted in ([A-Z]{3}) incl\. taxes and fees[ \t]*$/gm)) codes.add(match[1]);
     return codes;
   };
-  const dollarCurrency = () => {
+  const sharedCurrency = sign => {
     const codes = declared();
     // Conflicting or invalid declarations must not fall back to language.
-    if (codes.size) return codes.size === 1 && dollars.has([...codes][0]) ? [...codes][0] : null;
-    // A bare "$" otherwise follows the page language's region (es-AR, en-US, ...).
-    // Trade-off (R32): this keeps US shops with bare "$" working without
-    // changing the Broker/Signer wire format in #346; surfacing that the
-    // currency was inferred from <html lang> in the approval UI requires a
-    // coordinated Broker/Signer wire field in a follow-up.
-    const region = (document.documentElement.lang || '').split('-')[1]?.toUpperCase();
-    return {US:'USD',CA:'CAD',MX:'MXN',AR:'ARS',CL:'CLP',CO:'COP',UY:'UYU'}[region] || null;
+    if (codes.size) return codes.size === 1 && shared.get(sign).has([...codes][0]) ? [...codes][0] : null;
+    // A shared sign otherwise follows the page language's region (es-AR,
+    // en-US, ...): a currency code starts with its country's code. Only "$"
+    // needs the region written out; "en" alone does not say which dollar.
+    let region = (document.documentElement.lang || '').split('-')[1]?.toUpperCase();
+    try { if (sign !== '$') region ||= new Intl.Locale(document.documentElement.lang).maximize().region; } catch {}
+    return [...shared.get(sign)].find(code => code.slice(0, 2) === region) || null;
   };
   const minorUnits = (number, code) => {
     if (!isoCodes.has(code)) return null;
@@ -68,9 +91,10 @@
     const marks = [...segment.matchAll(currencyToken)].map(m => m[0]);
     const codes = new Set(marks.map(mark => symbols.find(([symbol]) => symbol === mark)?.[1] ?? (isoCodes.has(mark) ? mark : null)));
     codes.delete(null);
-    const iso = [...codes].filter(code => code !== '$');
-    if (iso.length > 1 || (codes.has('$') && iso.length && !dollars.has(iso[0]))) return null;
-    const currency = iso[0] || (codes.has('$') ? dollarCurrency() : null);
+    const open = [...codes].filter(code => shared.has(code));
+    const iso = [...codes].filter(code => !shared.has(code));
+    if (iso.length > 1 || open.length > 1 || (open.length && iso.length && !shared.get(open[0]).has(iso[0]))) return null;
+    const currency = iso[0] || (open.length ? sharedCurrency(open[0]) : null);
     if (!currency) return null;
     const total = minorUnits(numbers[0].replace(/[\u00a0\u202f ]/g, ' '), currency);
     return total === null ? null : {total, currency};
@@ -113,9 +137,12 @@
     const chargeLabel = /^el precio se cobrar[aá] en(?![\p{L}\p{N}])/iu;
     const amountLabel = lines.some(line => chargeLabel.test(line)) ? chargeLabel : label;
     const amounts = [];
+    let usedQuoted = false;
     for (let i = 0; i < lines.length; i++) {
-      const match = lines[i].match(amountLabel);
+      const builtIn = lines[i].match(amountLabel);
+      const match = builtIn || (amountLabel === label && quoted && lines[i].match(quoted));
       if (!match) continue;
+      if (!builtIn) usedQuoted = true;
       if (unclear.has(lines[i])) return null;
       const rawRest = lines[i].slice(match[0].length);
       const parens = [...rawRest.matchAll(/\(([^)]*)\)/g)].map(m => m[1]);
@@ -159,6 +186,26 @@
     }
     if (!amounts.length) { totalRefusal = 'total_not_found'; return null; }
     if (amounts.some(a => a.total !== amounts[0].total || a.currency !== amounts[0].currency)) { totalRefusal = 'conflicting_totals'; return null; }
+    // A quoted label is supplied by the agent and may name a subtotal. Accept
+    // it only when no visible amount in the same currency on the page is larger.
+    if (usedQuoted) {
+      for (let i = 0; i < lines.length; i++) {
+        for (const m of lines[i].matchAll(money)) {
+          const other = parseAmount(m[0]);
+          if (other && other.currency === amounts[0].currency && other.total > amounts[0].total) {
+            totalRefusal = 'conflicting_totals';
+            return null;
+          }
+        }
+        if (i + 1 < lines.length && amountOnly(lines[i]) && amountOnly(lines[i + 1])) {
+          const other = parseAmount(`${lines[i]} ${lines[i + 1]}`);
+          if (other && other.currency === amounts[0].currency && other.total > amounts[0].total) {
+            totalRefusal = 'conflicting_totals';
+            return null;
+          }
+        }
+      }
+    }
     return amounts[0];
   };
   const visible = e => e.getClientRects().length && e.checkVisibility({opacityProperty:true,visibilityProperty:true});
@@ -210,7 +257,7 @@
     catch { return false; }
   }).map(e => e.form || e.closest('form')));
   const cardForm = cardForms.size === 1 ? [...cardForms][0] : null;
-  const pay = controls.filter(e => {
+  let pay = controls.filter(e => {
     const name = (e.innerText || e.value || '').replace(/\s+/g, ' ').trim();
     // Checkout extensions can offer a subscription upgrade outside the card
     // form. A non-submit button there is not that form's payment control.
@@ -222,6 +269,9 @@
   // Multi-step Shopify checkouts repeat the same native form submission at
   // the top and bottom. They are one action only when the form, submit
   // payload, destination, label and inline handler all agree.
+  // No button with a known label: take the one whose label the agent quoted.
+  if (!pay.length && words.pay_label) pay = controls.filter(e => !marketingButtons.has(e)
+    && [e.innerText, e.value, e.getAttribute('aria-label')].some(name => name && same(name, words.pay_label)));
   const firstPay = pay[0];
   const submitIdentity = e => JSON.stringify([
     (e.innerText || e.value || '').replace(/\s+/g, ' ').trim(),
@@ -291,11 +341,10 @@
     installments = Number(match[1]);
   } else if (selectedCounts.size === 1) {
     installments = [...selectedCounts][0];
-  } else if (/installments?|cuotas|parcelas/i.test(text) && !shopifyCard) return {refusal:'installment_choice'};
+  } else if ((/installments?|cuotas|parcelas|delbetalning|avbetalning|afbetaling|termijnen|raty|ratach|할부|ผ่อนชำระ/i.test(text) || /分割|\d+\s*回払い|分期/.test(text)) && !shopifyCard) return {refusal:'installment_choice'};
   // The words a checkout uses to say it recurs, in the languages the rest of
-  // this reader already covers. A German page saying "Abonnement" is as plain
-  // as an English one saying "subscription".
-  const recurringWords = /\b(subscriptions?|recurring|auto(?:matic(?:ally)?)?[\s-]*renew(?:s|al|ing)?|renews|monthly|annually|yearly|weekly|quarterly|fortnightly|biweekly|memberships?|billed\s+(?:every|quarterly|annually|yearly|monthly|weekly)|(?:every|alle|tous\s+les|cada)\s+\d+\s+(?:days?|weeks?|months?|years?|tage?|wochen?|monate?|jahre?|jours?|semaines?|mois|ans?|d[ií]as?|semanas?|mes(?:es)?|a[ñn]os?)|per\s+quarter|suscripci[oó]n|abonnements?|abonament|abbonamento|assinatura|mensual(?:idad)?|mensuel(?:le)?|mensile|monatlich|j[äa]hrlich|anual|annuel(?:le)?|annuale)\b/iu.test(text) || /verl[äa]ngert sich automatisch/iu.test(text) || /\/\s*\d+\s*(?:days?|weeks?|months?|years?|mo|yr)(?![\p{L}\p{N}])/iu.test(text);
+  // this reader already covers plus common languages reached via quoted labels.
+  const recurringWords = /(?<![\p{L}\p{N}])(subscriptions?|recurring|auto(?:matic(?:ally)?)?[\s-]*renew(?:s|al|ing)?|renews|monthly|annually|yearly|weekly|quarterly|fortnightly|biweekly|memberships?|billed\s+(?:every|quarterly|annually|yearly|monthly|weekly)|(?:every|alle|tous\s+les|cada)\s+\d+\s+(?:days?|weeks?|months?|years?|tage?|wochen?|monate?|jahre?|jours?|semaines?|mois|ans?|d[ií]as?|semanas?|mes(?:es)?|a[ñn]os?)|per\s+quarter|suscripci[oó]n|abonnements?|abonament|abbonamento|assinatura|mensual(?:idad)?|mensuel(?:le)?|mensile|monatlich|j[äa]hrlich|anual|annuel(?:le)?|annuale|prenumeration(?:er)?|m[åa]nad(?:svis)?|m[åa]nedlig|[åa]rlig(?:en)?|f[öo]rnyas|fornyes|maandelijks|jaarlijks|verlengt|subskrypcj[aęi]|odnawia|miesi[ęe]czn\w*|roczn\w*)(?![\p{L}\p{N}])/iu.test(text) || /verl[äa]ngert sich automatisch/iu.test(text) || /\/\s*\d+\s*(?:days?|weeks?|months?|years?|mo|yr)(?![\p{L}\p{N}])/iu.test(text) || /\/\s*(?:m[åa]n(?:ad)?|[åa]r)(?![\p{L}\p{N}])/iu.test(text) || /月額|年額|定期(?:購入|便|課金)?|自動更新|サブスク|毎月|毎週|毎年|订阅|訂閱|自动续费|自動續費|구독|정기|매월|매년|자동\s*갱신|รายเดือน|รายปี|ต่ออายุอัตโนมัติ/.test(text);
   // A trial price hides what a subscription really costs. Read the ongoing
   // price the page prints as "<amount> per <period>", and the day it starts
   // when the page writes a date no reader could take two ways. Anything less

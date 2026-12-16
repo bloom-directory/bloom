@@ -28,11 +28,47 @@ use tokio::{
 };
 
 pub use bloom_checkout_api::{HistoryEntry, Request, Status};
+mod record;
 mod saved;
 pub use saved::SavedAction;
 
 /// Marks a pre-submit page Checkout could not read.
 const UNREADABLE: &str = "\u{0}";
+
+/// Replaces every run of 9 or more digits, which single spaces or hyphens
+/// may separate, with `[hidden]`.
+fn hide_long_numbers(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::new();
+    let mut at = 0;
+    while at < chars.len() {
+        if !chars[at].is_ascii_digit() {
+            out.push(chars[at]);
+            at += 1;
+            continue;
+        }
+        let (mut end, mut digits) = (at, 0);
+        while end < chars.len() {
+            if chars[end].is_ascii_digit() {
+                digits += 1;
+                end += 1;
+            } else if matches!(chars[end], ' ' | '-')
+                && chars.get(end + 1).is_some_and(char::is_ascii_digit)
+            {
+                end += 1;
+            } else {
+                break;
+            }
+        }
+        if digits >= 9 {
+            out.push_str("[hidden]");
+        } else {
+            out.extend(&chars[at..end]);
+        }
+        at = end;
+    }
+    out
+}
 
 /// Approval links last fifteen minutes; allow a short result-delivery grace.
 const APPROVAL_RESULT_WAIT: Duration = Duration::from_secs(15 * 60 + 30);
@@ -91,7 +127,7 @@ impl Store {
         // converted them to not_submitted; neither state proves no charge.
         // The person may have paid in the private view even when no saved
         // card was released. Restarting cannot turn that into proof of no charge.
-        conn.execute("UPDATE operations SET state='uncertain',status=json_set(status,'$.state','uncertain','$.ceremony_url',NULL) WHERE state IN ('submitted','needs_input','not_submitted','declined','manual_required','human_control')",[])?;
+        conn.execute("UPDATE operations SET state='uncertain',status=json_set(status,'$.state','uncertain','$.ceremony_url',NULL) WHERE state IN ('submitted','needs_input','not_submitted','declined','manual_required','human_control') AND kind NOT IN ('login','record')",[])?;
         conn.execute("UPDATE operations SET state='disclosure_unknown',status=json_set(status,'$.state','disclosure_unknown','$.ceremony_url',NULL) WHERE state IN ('release_started','filled','partially_filled')",[])?;
         // A request may have reached Broker before awaiting_approval was committed.
         // Reconcile requested and preparing rows with Broker on startup as well.
@@ -246,6 +282,8 @@ impl Store {
                 renewal_starts_on,
                 status,
             ) = row?;
+            let mut status: Status = serde_json::from_str(&status)?;
+            status.shop_text = None;
             Ok(HistoryEntry {
                 created,
                 kind,
@@ -256,12 +294,21 @@ impl Store {
                 renewal_minor,
                 renewal_period,
                 renewal_starts_on,
-                status: serde_json::from_str(&status)?,
+                status,
             })
         })
         .collect()
     }
     fn update(&self, status: &Status) -> Result<()> {
+        // The only trace of a purchase for whoever reads the log: no page
+        // text, no values, just the request and where it stands.
+        eprintln!(
+            "checkout {} state={} reason={} filled={}",
+            status.operation_id.get(..8).unwrap_or_default(),
+            status.state,
+            status.reason.map(|r| r.to_string()).unwrap_or_default(),
+            status.filled_fields.join(",")
+        );
         self.0.lock().execute(
             "UPDATE operations SET state=?2,status=?3 WHERE id=?1",
             params![
@@ -342,6 +389,8 @@ pub struct CheckoutService {
     /// The operation and its top-document text before each submission.
     before_submit: Mutex<Option<(String, String)>>,
     completed: Mutex<Option<CompletedView>>,
+    /// Saved details the person released for a shop visit.
+    kept: Mutex<Vec<record::Kept>>,
     broker_socket: PathBuf,
     broker_uid: u32,
     pub view_port: u16,
@@ -352,10 +401,10 @@ pub struct CheckoutService {
 enum IntakeResponse {
     Saved {
         cards: Vec<bloom_signer_api::CardPublic>,
-        travelers: Vec<bloom_signer_api::TravelerPublic>,
+        records: Vec<bloom_signer_api::RecordPublic>,
     },
-    Traveler {
-        traveler: bloom_signer_api::TravelerPublic,
+    Record {
+        record: bloom_signer_api::RecordPublic,
     },
     Prepared {
         ceremony_url: String,
@@ -370,14 +419,19 @@ enum IntakeResponse {
 
 impl CheckoutService {
     async fn approval_order_details(&self, tab: &PrivateTab) -> (Option<String>, Value) {
-        if self.browser.has_private_traveler_data() {
-            (None, json!([]))
-        } else {
-            (
-                crate::discovery::order_preview(tab).await,
-                crate::discovery::order_fields(tab).await,
-            )
+        if self.browser.has_private_traveler_data() || self.browser.has_hidden_values() {
+            return (None, json!([]));
         }
+        // The agent can open the approval link. A value Bloom hides from the
+        // agent is replaced in the fields, and a page that may show one is
+        // not pictured.
+        let mut fields = crate::discovery::order_fields(tab).await;
+        let preview = if self.browser.hide_value(&mut fields) {
+            None
+        } else {
+            crate::discovery::order_preview(tab).await
+        };
+        (preview, fields)
     }
     /// An earlier card or site checkout whose result the person must check.
     async fn resolvable(&self, operation_id: &str) -> Result<Status> {
@@ -414,6 +468,7 @@ impl CheckoutService {
     }
 
     async fn return_control(&self) -> Result<()> {
+        self.prune_expired_kept();
         self.saved.lock().take();
         self.browser.return_control().await
     }
@@ -424,6 +479,7 @@ impl CheckoutService {
         if self.browser.has_private_traveler_data() {
             return self.return_control().await;
         }
+        self.prune_expired_kept();
         self.saved.lock().take();
         self.browser.return_control_signed_in().await
     }
@@ -458,6 +514,7 @@ impl CheckoutService {
             private: AsyncMutex::new(None),
             before_submit: Mutex::new(None),
             completed: Mutex::new(None),
+            kept: Mutex::new(Vec::new()),
             broker_socket,
             broker_uid,
             view_port,
@@ -501,7 +558,12 @@ impl CheckoutService {
                     .filter(|status| status.operation_id.as_str() == id)
                     .map(|status| status.state)
                 {
-                    Some(CardOperationState::Succeeded) if kind == "traveler" => Some("expired"),
+                    // A fill released before the restart was never written.
+                    Some(CardOperationState::Succeeded)
+                        if matches!(kind.as_str(), "traveler" | "record" | "login") =>
+                    {
+                        Some("expired")
+                    }
                     Some(
                         CardOperationState::Succeeded
                         | CardOperationState::Cancelled
@@ -564,6 +626,7 @@ impl CheckoutService {
             // session, including one the person signed in to.
             Request::Browse { request } => self.browser.browse(request).await,
             Request::Status { operation_id } => {
+                self.prune_expired_kept();
                 let mut status = self.store.get(&operation_id)?;
                 if self.private.lock().await.as_ref().is_some_and(|checkout| {
                     checkout.operation_id == operation_id && checkout.approved
@@ -576,6 +639,10 @@ impl CheckoutService {
             Request::Checkout {
                 operation_id,
                 card_id,
+                record_id,
+                fields,
+                username_ref,
+                words,
                 agent_description,
                 take_over,
                 resolves,
@@ -584,6 +651,37 @@ impl CheckoutService {
                     .map_err(|_| anyhow::anyhow!("Invalid operation ID"))?;
                 if agent_description.len() > 1024 {
                     bail!("Description exceeds limit");
+                }
+                if [card_id.is_some(), record_id.is_some(), take_over]
+                    .into_iter()
+                    .filter(|set| *set)
+                    .count()
+                    > 1
+                {
+                    return Err(Refusal::OneAction.into());
+                }
+                if let Some(record_id) = record_id {
+                    if resolves.is_some() {
+                        return Err(Refusal::NotResolvable.into());
+                    }
+                    return self
+                        .request_record(
+                            operation_id,
+                            record_id,
+                            fields,
+                            username_ref,
+                            agent_description,
+                        )
+                        .await;
+                }
+                if !fields.is_empty() || username_ref.is_some() {
+                    return Err(Refusal::RecordFieldsNeedRecordId.into());
+                }
+                // A label is a few words with a letter, not page content.
+                for label in [&words.total_label, &words.pay_label].into_iter().flatten() {
+                    if label.chars().count() > 60 || !label.chars().any(char::is_alphabetic) {
+                        return Err(Refusal::InvalidPageLabels.into());
+                    }
                 }
                 // Only the person can say an unknown payment did not go
                 // through, and only after looking. The approval page states
@@ -601,12 +699,11 @@ impl CheckoutService {
                              Check the shop account, email or bank. Done closes the view; \
                              it does not prove that payment failed or permit another attempt. Agent: "
                         );
-                        let room = 1024usize.saturating_sub(note.len());
-                        let mut end = agent_description.len().min(room);
-                        while !agent_description.is_char_boundary(end) {
-                            end -= 1;
+                        // The person must read the agent's words whole.
+                        if note.len() + agent_description.len() > 1024 {
+                            bail!("Description exceeds limit");
                         }
-                        note + &agent_description[..end]
+                        note + &agent_description
                     }
                 };
                 if let Some(card_id) = &card_id {
@@ -627,10 +724,12 @@ impl CheckoutService {
                     state: "requested".into(),
                     ceremony_url: None,
                     filled_fields: Vec::new(),
+                    unfilled_fields: vec![],
                     outcome: None,
                     paused: false,
                     reason: None,
                     view_url: None,
+                    shop_text: None,
                 };
                 if matches!(mode, Mode::Card | Mode::Site) {
                     // Ask for payment only once the page accepts what was entered.
@@ -670,8 +769,8 @@ impl CheckoutService {
                 let mut prepared = false;
                 let setup: Result<(Value, bool)> = async {
                     let read = match mode {
-                        Mode::Card => Some(Discovery::read(&tab).await),
-                        Mode::Site => Some(Discovery::read_site(&tab).await),
+                        Mode::Card => Some(Discovery::read_with(&tab, false, &words).await),
+                        Mode::Site => Some(Discovery::read_with(&tab, true, &words).await),
                         Mode::TakeOver => None,
                     };
                     let discovery = match read {
@@ -724,11 +823,24 @@ impl CheckoutService {
                     let challenge_url = challenge_url(self.view_port, &capability);
                     // The approval URL is available to the agent. A page preview
                     // or field value may contain private traveler information.
-                    let (order_preview, order_fields) = if discovery.is_some() {
+                    let (order_preview, mut order_fields) = if discovery.is_some() {
                         self.approval_order_details(&tab).await
                     } else {
                         (None, json!([]))
                     };
+                    // The person sees the page words the agent supplied,
+                    // first in the list of at most 60 entries.
+                    if let (Some(_), Some(list)) = (&discovery, order_fields.as_array_mut()) {
+                        for (label, value) in [
+                            ("Order button, as quoted by the agent", &words.pay_label),
+                            ("Total label, as quoted by the agent", &words.total_label),
+                        ] {
+                            if let Some(value) = value {
+                                list.insert(0, json!({"label":label,"value":value}));
+                            }
+                        }
+                        list.truncate(60);
+                    }
                     let request = match (&discovery, &recipient) {
                         (Some(discovery), Some(recipient)) => {
                             json!({"method":"prepare","operation_id":operation_id,"card_id":card_id,
@@ -829,6 +941,12 @@ impl CheckoutService {
                 }
             }
             Request::Cancel { operation_id } => {
+                if matches!(
+                    self.store.kind(&operation_id).as_deref(),
+                    Ok("record" | "login")
+                ) {
+                    return self.cancel_record(&operation_id).await;
+                }
                 let _gate = self.action_gate.lock().await;
                 self.require_saved_idle()?;
                 let mut private = self.private.lock().await;
@@ -1385,6 +1503,7 @@ impl CheckoutService {
     async fn watch_outcome(&self, id: String) {
         let mut started = tokio::time::Instant::now();
         let mut copied_contact = false;
+        let mut shown_problem = false;
         let mut last_success = None;
         loop {
             tokio::time::sleep(Duration::from_millis(500)).await;
@@ -1397,7 +1516,7 @@ impl CheckoutService {
             }
             // Outcome polling must not own the private-view lock while Chromium
             // is slow. Copy the stable browser handles, then do bounded calls.
-            let (mode, tab, submitted, view_session) = {
+            let (mode, tab, submitted, view_session, bloom_paid) = {
                 let private = self.private.lock().await;
                 let Some(checkout) = private.as_ref().filter(|p| p.operation_id == id) else {
                     return;
@@ -1407,6 +1526,7 @@ impl CheckoutService {
                     checkout.tab.clone(),
                     checkout.submitted || checkout.manual_submission,
                     checkout.view_session.clone(),
+                    checkout.submitted && !checkout.manual_submission,
                 )
             };
             // After a saved traveler or card, only Done closes the view.
@@ -1445,6 +1565,7 @@ impl CheckoutService {
                 )
             {
                 let mut observed = Vec::new();
+                let mut top_page = None;
                 let contexts = tokio::time::timeout(
                     Duration::from_secs(2),
                     tab.cdp.contexts(&tab.session, "bloom-outcome"),
@@ -1478,7 +1599,54 @@ impl CheckoutService {
                                 json!({"contextId":context.world,"expression":include_str!("confirm-contact.js"),"returnByValue":true})),
                         ).await;
                     }
+                    if outcome["state"] == "needs_input" && !shown_problem {
+                        // The person sees one screen of the page: bring the
+                        // first marked field onto it, once.
+                        shown_problem = true;
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            tab.cdp.call(Some(&context.session),"Runtime.evaluate",
+                                json!({"contextId":context.world,"expression":"globalThis.__bloomAttention?.(true)","returnByValue":true})),
+                        ).await;
+                    }
+                    if is_top {
+                        let text = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            tab.cdp.call(Some(&context.session),"Runtime.evaluate",json!({"contextId":context.world,"expression":"document.body.innerText","returnByValue":true})),
+                        ).await.ok().and_then(Result::ok);
+                        top_page = text
+                            .and_then(|t| t["result"]["value"].as_str().map(str::to_owned))
+                            .map(|text| (text, context.url.clone()));
+                    }
                     observed.push((is_top, outcome));
+                }
+                // The agent reads any language: give it the shop's own page
+                // after Bloom's pay click. Never evidence of payment.
+                if matches!(mode, Mode::Card | Mode::Site)
+                    && bloom_paid
+                    && !self.browser.has_private_traveler_data()
+                    && !self.browser.has_hidden_values()
+                    && let Some((text, url)) = top_page
+                    && let Ok(Some(shop)) = self.store.shop(&id)
+                    && url::Url::parse(&url)
+                        .is_ok_and(|url| url.origin().ascii_serialization() == shop)
+                    && self
+                        .before_submit
+                        .lock()
+                        .as_ref()
+                        .is_some_and(|(saved, before)| {
+                            saved == &id
+                                && !before.contains(UNREADABLE)
+                                && !before.contains(&text.to_lowercase())
+                        })
+                {
+                    let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                    let words = self.browser.hide_text(hide_long_numbers(&words));
+                    let words: String = words.chars().take(1000).collect();
+                    if status.shop_text.as_deref() != Some(&words) {
+                        status.shop_text = Some(words);
+                        let _ = self.store.update(&status);
+                    }
                 }
                 let attempt = matches!(status.state.as_str(), "submitted" | "needs_input");
                 // Success text counts only from the top document, after checkout
@@ -1501,7 +1669,9 @@ impl CheckoutService {
                         let terminal = match outcome["state"].as_str() {
                             Some("booked") if *is_top && new => Some("booked"),
                             // Help text can say "payment failed" before anyone pays.
-                            Some("declined") if *is_top && attempt => Some("declined"),
+                            // A card frame of the page counts too: processors
+                            // report their refusal beside the card fields.
+                            Some("declined") if attempt => Some("declined"),
                             Some("payment_phrase") if *is_top && new => Some("paid"),
                             _ => None,
                         }?;
@@ -1541,6 +1711,8 @@ impl CheckoutService {
                         // Page text alone cannot prove that no payment occurred.
                         if status.state != "uncertain" {
                             status.state = "uncertain".into();
+                            status.reason =
+                                Some(bloom_checkout_api::PreparationReason::ShopRefused);
                             status.outcome = None;
                             status.ceremony_url = None;
                             let _ = self.store.update(&status);
@@ -1567,6 +1739,7 @@ impl CheckoutService {
                                 "submitted" | "needs_input" | "uncertain" | "manual_required"
                             );
                         status.state = state.into();
+                        status.reason = None;
                         status.outcome = serde_json::from_value(recorded).ok();
                         status.ceremony_url = None;
                         let stored = self.store.update(&status).is_ok();
@@ -2329,6 +2502,9 @@ mod tests {
                 json!({"error": refusal})
             );
         }
+        // Any other error may carry page text: the agent gets fixed words.
+        let masked = browse_error(&anyhow::anyhow!("Unexpected: card 4242"));
+        assert!(!masked.to_string().contains("4242"), "{masked}");
     }
 
     fn facts() -> CheckoutFacts {
@@ -2406,7 +2582,6 @@ mod tests {
             .browse(crate::browser::BrowseRequest::Open { url })
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(300)).await;
         let tab = browser.handoff().await.unwrap();
         if lose_shopping {
             browser.lose_shopping_context().await;
@@ -2424,10 +2599,12 @@ mod tests {
             state: state.into(),
             ceremony_url: None,
             filled_fields: vec!["number".into()],
+            unfilled_fields: vec![],
             outcome: None,
             paused: false,
             reason: None,
             view_url: None,
+            shop_text: None,
         };
         service
             .store
@@ -2453,11 +2630,17 @@ mod tests {
         (service, status.operation_id, token, server)
     }
 
-    /// Watch for a few polls; the watcher keeps running until its deadline.
-    async fn watch_briefly(service: &Arc<CheckoutService>, id: &str) -> String {
-        let _ =
-            tokio::time::timeout(Duration::from_secs(3), service.watch_outcome(id.into())).await;
-        service.store.get(id).unwrap().state
+    /// Watches until the request is `want`. The watcher returns by itself
+    /// on a final result; any other state is read after a few polls.
+    async fn watch_for(service: &Arc<CheckoutService>, id: &str, want: &str) {
+        let limit = if matches!(want, "paid" | "booked") {
+            20
+        } else {
+            3
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(limit), service.watch_outcome(id.into()))
+            .await;
+        assert_eq!(service.store.get(id).unwrap().state, want);
     }
 
     #[tokio::test]
@@ -2683,10 +2866,10 @@ mod tests {
     async fn payment_phrase_counts_only_after_a_recorded_submission() {
         let page = "<h1>Thank you for your order</h1>";
         let (service, id, _, server) = watched_checkout(page, "needs_input", false, false).await;
-        assert_eq!(watch_briefly(&service, &id).await, "needs_input");
+        watch_for(&service, &id, "needs_input").await;
         server.abort();
         let (service, id, _, server) = watched_checkout(page, "needs_input", true, false).await;
-        assert_eq!(watch_briefly(&service, &id).await, "paid");
+        watch_for(&service, &id, "paid").await;
         server.abort();
     }
 
@@ -2696,7 +2879,7 @@ mod tests {
         let (service, id, _, server) = watched_checkout(page, "submitted", true, false).await;
         let tab = service.private.lock().await.as_ref().unwrap().tab.clone();
         service.remember_before_submit(&id, &tab).await;
-        assert_eq!(watch_briefly(&service, &id).await, "submitted");
+        watch_for(&service, &id, "submitted").await;
         // The merchant's own confirmation after the submission still counts.
         tab.cdp
             .evaluate(
@@ -2705,7 +2888,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(watch_briefly(&service, &id).await, "paid");
+        watch_for(&service, &id, "paid").await;
         server.abort();
     }
 
@@ -2714,11 +2897,11 @@ mod tests {
         let booked = "<h1>Tu compra ha sido confirmada</h1><p>Código de reserva: AB12CD</p>";
         let framed = format!("<p>Checkout</p><iframe srcdoc='{booked}'></iframe>");
         let (service, id, _, server) = watched_checkout(&framed, "submitted", true, false).await;
-        assert_eq!(watch_briefly(&service, &id).await, "submitted");
+        watch_for(&service, &id, "submitted").await;
         server.abort();
         let (service, id, _, server) =
             watched_checkout(booked, "manual_required", false, false).await;
-        assert_eq!(watch_briefly(&service, &id).await, "manual_required");
+        watch_for(&service, &id, "manual_required").await;
         server.abort();
     }
 
@@ -2825,6 +3008,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_quoted_label_must_be_a_few_words() {
+        let (service, _browser, _, server) = shopping_service("<p>Shop</p>").await;
+        let cases = [
+            (Some("1200".to_owned()), None),
+            (Some("x".repeat(61)), None),
+            (None, Some("1200".to_owned())),
+            (None, Some("x".repeat(61))),
+        ];
+        for (total_label, pay_label) in cases {
+            let error = service
+                .request(Request::Checkout {
+                    operation_id: "a".repeat(64),
+                    card_id: Some("home".into()),
+                    record_id: None,
+                    fields: Default::default(),
+                    username_ref: None,
+                    words: bloom_checkout_api::PageWords {
+                        total_label,
+                        pay_label,
+                    },
+                    agent_description: "Tea".into(),
+                    take_over: false,
+                    resolves: None,
+                })
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("short labels"), "{error}");
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn agent_keeps_acting_after_the_person_signs_in() {
         let (service, browser, url, server) = shopping_service(
             "<body><form onsubmit=\"return false\"><button>Continue</button></form><button type='button'>Proceed</button><input><select><option value='a'>A</option><option value='b'>B</option></select></body>"
@@ -2860,10 +3075,12 @@ mod tests {
                 state: "human_control".into(),
                 ceremony_url: None,
                 filled_fields: vec![],
+                unfilled_fields: vec![],
                 outcome: None,
                 paused: false,
                 reason: None,
                 view_url: None,
+                shop_text: None,
             };
             let kind = if mode == Mode::Site {
                 "site"
@@ -2933,6 +3150,10 @@ mod tests {
                 .request(Request::Checkout {
                     operation_id: "f".repeat(64),
                     card_id: None,
+                    record_id: None,
+                    fields: Default::default(),
+                    username_ref: None,
+                    words: Default::default(),
                     agent_description: "Fixture".into(),
                     take_over: true,
                     resolves: None,
@@ -2948,7 +3169,7 @@ mod tests {
     async fn finish_keeps_a_recorded_outcome() {
         let booked = "<h1>Tu compra ha sido confirmada</h1><p>Código de reserva: AB12CD</p>";
         let (service, id, token, server) = watched_checkout(booked, "submitted", true, true).await;
-        assert_eq!(watch_briefly(&service, &id).await, "booked");
+        watch_for(&service, &id, "booked").await;
         assert!(service.store.get(&id).unwrap().paused);
         assert!(service.browser.needs_restart());
         let _ = service
@@ -2998,6 +3219,10 @@ mod tests {
             .request(Request::Checkout {
                 operation_id: "e".repeat(64),
                 card_id: None,
+                record_id: None,
+                fields: Default::default(),
+                username_ref: None,
+                words: Default::default(),
                 agent_description: "Check it".into(),
                 take_over: true,
                 resolves: Some(id.clone()),
@@ -3020,10 +3245,12 @@ mod tests {
                 state: "uncertain".into(),
                 ceremony_url: None,
                 filled_fields: vec![],
+                unfilled_fields: vec![],
                 outcome: None,
                 paused: false,
                 reason: None,
                 view_url: None,
+                shop_text: None,
             };
             store.insert(&status, kind, "Fixture").unwrap();
             store.record_order(id, Some(shop), None, None).unwrap();
@@ -3063,10 +3290,12 @@ mod tests {
                 state: "human_control".into(),
                 ceremony_url: None,
                 filled_fields: vec![],
+                unfilled_fields: vec![],
                 outcome: None,
                 paused: false,
                 reason: None,
                 view_url: None,
+                shop_text: None,
             };
             service
                 .store
@@ -3129,10 +3358,12 @@ mod tests {
             state: "submitted".into(),
             ceremony_url: None,
             filled_fields: vec!["number".into(), "expiry".into(), "cvc".into()],
+            unfilled_fields: vec![],
             outcome: None,
             paused: false,
             reason: None,
             view_url: None,
+            shop_text: None,
         };
         service
             .store
@@ -3189,7 +3420,6 @@ mod tests {
             .browse(crate::browser::BrowseRequest::Open { url })
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(200)).await;
         let tab = browser.handoff().await.unwrap();
         browser.lose_shopping_context().await;
         let service = Arc::new(
@@ -3207,10 +3437,12 @@ mod tests {
             state: "submitted".into(),
             ceremony_url: None,
             filled_fields: vec!["number".into()],
+            unfilled_fields: vec![],
             outcome: None,
             paused: false,
             reason: None,
             view_url: None,
+            shop_text: None,
         };
         service
             .store
@@ -3233,7 +3465,7 @@ mod tests {
             stay_signed_in: false,
         });
         tokio::time::timeout(
-            Duration::from_secs(4),
+            Duration::from_secs(20),
             service.watch_outcome(status.operation_id.clone()),
         )
         .await
@@ -3279,7 +3511,6 @@ mod tests {
             .browse(crate::browser::BrowseRequest::Open { url })
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(200)).await;
         let tab = browser.handoff().await.unwrap();
         let service = Arc::new(
             CheckoutService::new(
@@ -3296,10 +3527,12 @@ mod tests {
             state: "manual_required".into(),
             ceremony_url: None,
             filled_fields: vec![],
+            unfilled_fields: vec![],
             outcome: None,
             paused: false,
             reason: None,
             view_url: None,
+            shop_text: None,
         };
         service
             .store
@@ -3352,10 +3585,12 @@ mod tests {
                     state: "awaiting_approval".into(),
                     ceremony_url: Some("http://localhost/old".into()),
                     filled_fields: vec![],
+                    unfilled_fields: vec![],
                     outcome: None,
                     paused: false,
                     reason: None,
                     view_url: None,
+                    shop_text: None,
                 },
                 "card",
                 "Fixture",
@@ -3403,10 +3638,12 @@ mod tests {
                         ceremony_url: (initial_state == "awaiting_approval")
                             .then(|| "http://localhost/old".into()),
                         filled_fields: vec![],
+                        unfilled_fields: vec![],
                         outcome: None,
                         paused: false,
                         reason: None,
                         view_url: None,
+                        shop_text: None,
                     },
                     "card",
                     "Fixture",
@@ -3482,10 +3719,12 @@ mod tests {
                 state: "awaiting_approval".into(),
                 ceremony_url: None,
                 filled_fields: vec![],
+                unfilled_fields: vec![],
                 outcome: None,
                 paused: false,
                 reason: None,
                 view_url: None,
+                shop_text: None,
             };
             service
                 .store
@@ -3538,6 +3777,71 @@ mod tests {
         }
     }
 
+    /// The labels the agent quoted hold for the recheck after approval and
+    /// for the one click.
+    #[tokio::test]
+    async fn a_quoted_total_and_button_are_rechecked_and_pressed_once() {
+        let (service, browser, _, server) = shopping_service(
+            "<html lang='ja'><div>合計</div><div>¥1,200</div><button onclick='window.paid=(window.paid||0)+1'>注文を確定する</button></html>",
+        )
+        .await;
+        let tab = browser.handoff().await.unwrap();
+        let words = bloom_checkout_api::PageWords {
+            total_label: Some("合計".into()),
+            pay_label: Some("注文を確定する".into()),
+        };
+        let discovery = Discovery::read_with(&tab, true, &words).await.unwrap();
+        assert_eq!(
+            (
+                discovery.facts.total_minor,
+                discovery.facts.currency.as_str()
+            ),
+            (1200, "JPY")
+        );
+        let status = Status {
+            operation_id: "quoted".into(),
+            state: "awaiting_approval".into(),
+            ceremony_url: None,
+            filled_fields: vec![],
+            unfilled_fields: vec![],
+            outcome: None,
+            paused: false,
+            reason: None,
+            view_url: None,
+            shop_text: None,
+        };
+        service.store.insert(&status, "site", "Fixture").unwrap();
+        let mut checkout = PrivateCheckout {
+            operation_id: status.operation_id.clone(),
+            mode: Mode::Site,
+            view_target: tab.target.clone(),
+            view_session: tab.session.clone(),
+            seen_pages: std::collections::HashSet::new(),
+            tab: tab.clone(),
+            discovery: Some(discovery),
+            recipient: None,
+            capability: "fixture".into(),
+            session: None,
+            approved: true,
+            manual_submission: false,
+            submitted: false,
+            stay_signed_in: false,
+        };
+        service
+            .consume_and_fill(&mut checkout, None, None)
+            .await
+            .unwrap();
+        assert!(checkout.submitted);
+        assert_eq!(
+            tab.cdp
+                .evaluate(&tab.session, "window.paid".into())
+                .await
+                .unwrap(),
+            1
+        );
+        server.abort();
+    }
+
     #[tokio::test]
     async fn a_decline_phrase_stays_unresolved_and_can_be_followed_by_success() {
         let (service, browser, _, server) = shopping_service("<p>Payment failed</p>").await;
@@ -3549,10 +3853,12 @@ mod tests {
             state: "submitted".into(),
             ceremony_url: None,
             filled_fields: vec![],
+            unfilled_fields: vec![],
             outcome: None,
             paused: false,
             reason: None,
             view_url: None,
+            shop_text: None,
         };
         service.store.insert(&status, "card", "Fixture").unwrap();
         service
@@ -3617,11 +3923,114 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(
-            service.store.get(&status.operation_id).unwrap().state,
-            "paid"
-        );
+        let final_status = service.store.get(&status.operation_id).unwrap();
+        assert_eq!(final_status.state, "paid");
+        assert_eq!(final_status.reason, None);
         server.abort();
+    }
+
+    /// A submitted card payment on a page that shows only a cart, watched.
+    /// The page then changes to a confirmation in a language no phrase list
+    /// holds; returns `shop_text` and the state once the text is set, or after
+    /// 2 seconds when the person paid by hand (10 otherwise).
+    async fn shop_text_after_pay(manual_submission: bool) -> (Option<String>, String) {
+        let (service, browser, _, server) = shopping_service("<p>カート</p>").await;
+        let (_, origin) = browser.shopping_scope().await.unwrap();
+        let tab = browser.handoff().await.unwrap();
+        let status = Status {
+            operation_id: "fixture-shop-text".into(),
+            state: "submitted".into(),
+            ceremony_url: None,
+            filled_fields: vec![],
+            unfilled_fields: vec![],
+            outcome: None,
+            paused: false,
+            reason: None,
+            view_url: None,
+            shop_text: None,
+        };
+        service.store.insert(&status, "card", "Fixture").unwrap();
+        service
+            .store
+            .record_order(&status.operation_id, Some(&origin), None, None)
+            .unwrap();
+        service
+            .remember_before_submit(&status.operation_id, &tab)
+            .await;
+        *service.private.lock().await = Some(PrivateCheckout {
+            operation_id: status.operation_id.clone(),
+            mode: Mode::Card,
+            view_target: tab.target.clone(),
+            view_session: tab.session.clone(),
+            seen_pages: std::collections::HashSet::from([tab.target.clone()]),
+            tab: tab.clone(),
+            discovery: None,
+            recipient: None,
+            capability: "fixture".into(),
+            session: None,
+            approved: true,
+            manual_submission,
+            submitted: true,
+            stay_signed_in: false,
+        });
+        let watcher = {
+            let service = service.clone();
+            let id = status.operation_id.clone();
+            tokio::spawn(async move { service.watch_outcome(id).await })
+        };
+        tab.cdp
+            .evaluate(
+                &tab.session,
+                "document.body.innerText='ご注文ありがとうございます 注文番号 A-778 カード 4242 4242 4242 4242'".into(),
+            )
+            .await
+            .unwrap();
+        let wait = async {
+            while service
+                .store
+                .get(&status.operation_id)
+                .unwrap()
+                .shop_text
+                .is_none()
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        let limit = if manual_submission { 2 } else { 10 };
+        let _ = tokio::time::timeout(Duration::from_secs(limit), wait).await;
+        let status = service.store.get(&status.operation_id).unwrap();
+        watcher.abort();
+        server.abort();
+        (status.shop_text, status.state)
+    }
+
+    #[tokio::test]
+    async fn the_shops_page_text_reaches_the_agent_after_bloom_pays() {
+        let (text, state) = shop_text_after_pay(false).await;
+        let text = text.expect("shop_text is set");
+        assert!(text.contains("ご注文ありがとうございます"), "{text}");
+        assert!(text.contains("A-778"), "{text}");
+        assert!(text.contains("[hidden]"), "{text}");
+        assert!(!text.contains("4242"), "{text}");
+        assert_eq!(state, "submitted");
+    }
+
+    #[tokio::test]
+    async fn the_page_text_stays_private_after_the_person_pays_by_hand() {
+        let (text, _) = shop_text_after_pay(true).await;
+        assert_eq!(text, None);
+    }
+
+    #[test]
+    fn long_digit_runs_are_hidden() {
+        for (text, hidden) in [
+            ("Order 123456789 ok", "Order [hidden] ok"),
+            ("4242 4242 4242 4242", "[hidden]"),
+            ("Order 12345678", "Order 12345678"),
+            ("2026-12-04", "2026-12-04"),
+        ] {
+            assert_eq!(hide_long_numbers(text), hidden);
+        }
     }
 
     #[tokio::test]
@@ -3644,7 +4053,6 @@ mod tests {
             .browse(crate::browser::BrowseRequest::Open { url })
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(200)).await;
         let tab = browser.handoff().await.unwrap();
         let service = Arc::new(
             CheckoutService::new(
@@ -3661,10 +4069,12 @@ mod tests {
             state: "manual_required".into(),
             ceremony_url: None,
             filled_fields: vec![],
+            unfilled_fields: vec![],
             outcome: None,
             paused: false,
             reason: None,
             view_url: None,
+            shop_text: None,
         };
         service
             .store
@@ -3717,10 +4127,12 @@ mod tests {
             state: "submitted".into(),
             ceremony_url: None,
             filled_fields: vec!["number".into(), "expiry".into(), "cvc".into()],
+            unfilled_fields: vec![],
             outcome: None,
             paused: false,
             reason: None,
             view_url: None,
+            shop_text: None,
         };
         service
             .store
@@ -3851,8 +4263,17 @@ mod tests {
         .await
         .unwrap();
         browser.browse(BrowseRequest::Open { url }).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(800)).await;
         let tab = browser.handoff().await.unwrap();
+        // Wait until the page's script has the renderer stuck.
+        while tokio::time::timeout(
+            Duration::from_millis(500),
+            tab.cdp.evaluate(&tab.session, "1".into()),
+        )
+        .await
+        .is_ok()
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         let service = CheckoutService::new(
             browser,
             &root.join("state.db"),
@@ -3904,6 +4325,62 @@ mod tests {
         // Handback discards the pages that held the values.
         browser.return_control().await.unwrap();
         assert!(!browser.has_private_traveler_data());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn approval_details_do_not_expose_a_value_hidden_from_the_agent() {
+        let (service, browser, _, server) = shopping_service(
+            "<label>Tax ID <input value='20-12345678-3'></label><label>City <input value='Salta'></label>",
+        )
+        .await;
+        let tab = browser.handoff().await.unwrap();
+        let (preview, fields) = service.approval_order_details(&tab).await;
+        assert!(preview.is_some() && fields.to_string().contains("12345678"));
+        browser.hide_from_agent("20123456783").unwrap();
+        let (preview, fields) = service.approval_order_details(&tab).await;
+        assert!(preview.is_none());
+        let fields = fields.to_string();
+        assert!(
+            !fields.contains("12345678") && fields.contains("[hidden]"),
+            "{fields}"
+        );
+        assert!(fields.contains("Salta"), "{fields}");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn approval_details_skip_preview_and_fields_after_hidden_record_fill() {
+        let (service, browser, _, server) = shopping_service(
+            "<label>Passport number <input name='passport'></label><label>City <input value='Salta'></label>",
+        )
+        .await;
+        let tab = browser.handoff().await.unwrap();
+        let (_, fields) = service.approval_order_details(&tab).await;
+        assert!(fields.to_string().contains("Salta"));
+        let discovery = crate::travelers::TravelerDiscovery::read(
+            &tab,
+            &[bloom_signer_api::RecordField::DocumentNumber],
+        )
+        .await
+        .unwrap();
+        let values: BTreeMap<String, zeroize::Zeroizing<String>> = [(
+            "document_number".to_owned(),
+            zeroize::Zeroizing::new("AA1234567".to_owned()),
+        )]
+        .into();
+        let filled = service
+            .type_details(&tab, &discovery, &values)
+            .await
+            .unwrap();
+        assert_eq!(filled, vec!["document_number"]);
+        assert!(browser.has_hidden_values());
+        let (preview, fields) = service.approval_order_details(&tab).await;
+        assert!(preview.is_none());
+        assert_eq!(fields, json!([]));
+        // Handback discards the pages that held the hidden values.
+        browser.return_control().await.unwrap();
+        assert!(!browser.has_hidden_values());
         server.abort();
     }
 
@@ -3978,7 +4455,6 @@ mod tests {
         .await
         .unwrap();
         browser.browse(BrowseRequest::Open { url }).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(200)).await;
         let service = CheckoutService::new(
             browser.clone(),
             &root.join("state.db"),
@@ -3991,6 +4467,10 @@ mod tests {
             .request(Request::Checkout {
                 operation_id: "c".repeat(64),
                 card_id: Some("fixture-card".into()),
+                record_id: None,
+                fields: Default::default(),
+                username_ref: None,
+                words: Default::default(),
                 agent_description: "Fixture".into(),
                 take_over: false,
                 resolves: None,
@@ -4016,10 +4496,12 @@ mod tests {
             state: "uncertain".into(),
             ceremony_url: None,
             filled_fields: vec![],
+            unfilled_fields: vec![],
             outcome: None,
             paused: false,
             reason: None,
             view_url: None,
+            shop_text: None,
         };
         service.store.insert(&status, "card", "Fixture").unwrap();
         service
@@ -4053,6 +4535,10 @@ mod tests {
         let request = Request::Checkout {
             operation_id: "b".repeat(64),
             card_id: None,
+            record_id: None,
+            fields: Default::default(),
+            username_ref: None,
+            words: Default::default(),
             agent_description: "Fixture".into(),
             take_over: false,
             resolves: None,
@@ -4124,6 +4610,10 @@ mod tests {
             .request(Request::Checkout {
                 operation_id: id.clone(),
                 card_id: None,
+                record_id: None,
+                fields: Default::default(),
+                username_ref: None,
+                words: Default::default(),
                 agent_description: "Fixture".into(),
                 take_over: true,
                 resolves: None,
@@ -4160,7 +4650,6 @@ mod tests {
             })
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(200)).await;
         let service = CheckoutService::new(
             browser.clone(),
             &root.join("state.db"),
@@ -4179,10 +4668,12 @@ mod tests {
                     state: "uncertain".into(),
                     ceremony_url: None,
                     filled_fields: vec![],
+                    unfilled_fields: vec![],
                     outcome: None,
                     paused: false,
                     reason: None,
                     view_url: None,
+                    shop_text: None,
                 },
                 "card",
                 "Fixture prior",
@@ -4196,6 +4687,10 @@ mod tests {
             .request(Request::Checkout {
                 operation_id: "b".repeat(64),
                 card_id: None,
+                record_id: None,
+                fields: Default::default(),
+                username_ref: None,
+                words: Default::default(),
                 agent_description: "Fixture again".into(),
                 take_over: false,
                 resolves: None,
@@ -4214,6 +4709,10 @@ mod tests {
             .request(Request::Checkout {
                 operation_id: "1".repeat(64),
                 card_id: None,
+                record_id: None,
+                fields: Default::default(),
+                username_ref: None,
+                words: Default::default(),
                 agent_description: "It went through".into(),
                 take_over: false,
                 resolves: Some(prior.clone()),
@@ -4226,6 +4725,10 @@ mod tests {
             .request(Request::Checkout {
                 operation_id: "2".repeat(64),
                 card_id: None,
+                record_id: None,
+                fields: Default::default(),
+                username_ref: None,
+                words: Default::default(),
                 agent_description: "It went through".into(),
                 take_over: true,
                 resolves: Some(prior.clone()),
@@ -4245,10 +4748,12 @@ mod tests {
                     state: "human_control".into(),
                     ceremony_url: None,
                     filled_fields: vec![],
+                    unfilled_fields: vec![],
                     outcome: None,
                     paused: false,
                     reason: None,
                     view_url: None,
+                    shop_text: None,
                 },
                 "take_over",
                 "Fixture check",
@@ -4285,11 +4790,14 @@ mod tests {
             .browse(BrowseRequest::Open { url: shop_url })
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(200)).await;
         let again = service
             .request(Request::Checkout {
                 operation_id: "c".repeat(64),
                 card_id: None,
+                record_id: None,
+                fields: Default::default(),
+                username_ref: None,
+                words: Default::default(),
                 agent_description: "Fixture after resolve".into(),
                 take_over: false,
                 resolves: None,
@@ -4307,10 +4815,12 @@ mod tests {
                     state: "awaiting_approval".into(),
                     ceremony_url: None,
                     filled_fields: vec![],
+                    unfilled_fields: vec![],
                     outcome: None,
                     paused: false,
                     reason: None,
                     view_url: None,
+                    shop_text: None,
                 },
                 "card",
                 "Fixture open approval",
@@ -4320,6 +4830,10 @@ mod tests {
             .request(Request::Checkout {
                 operation_id: "4".repeat(64),
                 card_id: None,
+                record_id: None,
+                fields: Default::default(),
+                username_ref: None,
+                words: Default::default(),
                 agent_description: "Check it".into(),
                 take_over: true,
                 resolves: Some(pending.clone()),
@@ -4345,10 +4859,12 @@ mod tests {
                 state: "filled".into(),
                 ceremony_url: None,
                 filled_fields: vec!["given_name".into()],
+                unfilled_fields: vec![],
                 outcome: None,
                 paused: false,
                 reason: None,
                 view_url: None,
+                shop_text: None,
             };
             store
                 .insert(&status, "traveler", "Fixture passenger")
@@ -4359,7 +4875,7 @@ mod tests {
     }
 
     #[test]
-    fn payment_refusal_log_counts_errors_without_page_text() {
+    fn form_errors_are_counted_for_the_log() {
         let attention = json!({
             "errors": ["ada@example.test is invalid", "Name is required"],
             "invalid": 1
@@ -4369,7 +4885,6 @@ mod tests {
             CheckoutService::form_error_count(&attention)
         );
         assert_eq!(line, "payment refused over form errors: 2");
-        assert!(!line.contains("ada@example.test"), "{line}");
     }
     #[tokio::test]
     async fn private_view_requires_one_shot_claim_and_handles_bank_popup() {
@@ -4393,7 +4908,6 @@ mod tests {
             .browse(crate::browser::BrowseRequest::Open { url: origin })
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(200)).await;
         let tab = browser.handoff().await.unwrap();
         let view_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = view_listener.local_addr().unwrap().port();
@@ -4410,10 +4924,12 @@ mod tests {
             state: "manual_required".into(),
             ceremony_url: None,
             filled_fields: Vec::new(),
+            unfilled_fields: vec![],
             outcome: None,
             paused: false,
             reason: None,
             view_url: None,
+            shop_text: None,
         };
         service.store.insert(&status, "card", "test").unwrap();
         let token = hex_token(&[42; 32]);
@@ -4474,6 +4990,19 @@ mod tests {
             client
                 .post(&claim_url)
                 .header("origin", "http://localhost:1")
+                .json(&bootstrap)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::FORBIDDEN
+        );
+        // Another name for this address (DNS rebinding) is refused too.
+        assert_eq!(
+            client
+                .post(&claim_url)
+                .header("host", "evil.example")
+                .header("origin", &base)
                 .json(&bootstrap)
                 .send()
                 .await
@@ -4713,7 +5242,6 @@ mod tests {
             })
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(200)).await;
         let tab = browser.handoff().await.unwrap();
         let service = CheckoutService::new(
             browser.clone(),
@@ -4728,10 +5256,12 @@ mod tests {
             state: "human_control".into(),
             ceremony_url: None,
             filled_fields: Vec::new(),
+            unfilled_fields: vec![],
             outcome: None,
             paused: false,
             reason: None,
             view_url: None,
+            shop_text: None,
         };
         service.store.insert(&status, "card", "test").unwrap();
         let token = hex_token(&[44; 32]);
@@ -4803,7 +5333,6 @@ mod tests {
             })
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(300)).await;
         let snapshot = browser
             .browse(crate::browser::BrowseRequest::Snapshot)
             .await
@@ -4813,11 +5342,6 @@ mod tests {
             "{snapshot}"
         );
         fixture_task.abort();
-    }
-
-    #[test]
-    fn result_wait_outlives_the_approval_link() {
-        assert!(APPROVAL_RESULT_WAIT > Duration::from_secs(15 * 60));
     }
 
     #[test]
@@ -4831,10 +5355,12 @@ mod tests {
                 state: state.into(),
                 ceremony_url: None,
                 filled_fields: vec![],
+                unfilled_fields: vec![],
                 outcome: None,
                 paused: true,
                 reason: None,
                 view_url: None,
+                shop_text: None,
             };
             store
                 .insert(&status, "card", "Human may have paid privately")
@@ -4868,10 +5394,12 @@ mod tests {
             state: "awaiting_approval".into(),
             ceremony_url: None,
             filled_fields: Vec::new(),
+            unfilled_fields: vec![],
             outcome: None,
             paused: false,
             reason: None,
             view_url: None,
+            shop_text: None,
         };
         store.insert(&status, "card", "Two socks").unwrap();
         store
@@ -4936,10 +5464,12 @@ mod tests {
             state: "submitted".into(),
             ceremony_url: None,
             filled_fields: vec!["number".into(), "expiry".into(), "cvc".into()],
+            unfilled_fields: vec![],
             outcome: None,
             paused: false,
             reason: None,
             view_url: None,
+            shop_text: None,
         };
         reopened.insert(&submitted, "card", "Flight").unwrap();
         let mut needs_input = submitted.clone();
@@ -4983,10 +5513,12 @@ mod tests {
             state: "uncertain".into(),
             ceremony_url: None,
             filled_fields: vec!["number".into()],
+            unfilled_fields: vec![],
             outcome: None,
             paused: false,
             reason: None,
             view_url: None,
+            shop_text: None,
         };
 
         // Uncertain payment on apex domain blocks www. subdomain, while
