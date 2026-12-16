@@ -7,8 +7,9 @@
 //! A post-dispatch timeout stays *un*reconciled until the node actually sees
 //! the signature — the loop never invents an outcome.
 
-use std::sync::Arc;
-use std::time::Duration;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use bloom_proto::{AuditLog, AuditRecord};
 use bloom_solana::{SolanaChainRegistry, SolanaClient};
@@ -22,28 +23,30 @@ use crate::types::{
 };
 
 /// How often sent transfers are polled. A Solana transfer is confirmed within
-/// a second or two of landing and final about 13 s later; polling every five
+/// a second or two of landing and final about 13 s later; polling every two
 /// seconds keeps `confirmation.json` and the receipt close behind the cluster.
 /// Each tick makes one `getSignatureStatuses` call per chain, batched over its
-/// unreconciled entries, and at most one `getBlockHeight`.
-const POLL_INTERVAL: Duration = Duration::from_secs(5);
+/// unreconciled entries, and at most one `getBlockHeight`; with nothing
+/// unreconciled it makes none.
+const POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Signatures per `getSignatureStatuses` call; the RPC accepts up to 256.
 const STATUS_BATCH: usize = 256;
 
-/// An entry already marked unresolved is asked of every endpoint only once
-/// in this many ticks (about a minute). It can no longer land, so the probe
-/// only looks for a landing the RPC history missed, and probing on every
-/// tick would multiply the load on public endpoints indefinitely.
-const UNRESOLVED_PROBE_EVERY: u64 = 12;
+/// Minimum interval between re-polls of an expired transfer that no RPC
+/// endpoint reports (`unresolved.md` written). It can no longer land, so a
+/// re-poll only looks for a landing the RPC history missed; asking every
+/// endpoint on every tick would load public RPCs indefinitely.
+const UNRESOLVED_REPOLL_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
 /// Polls sent transfers and records their on-chain outcome.
 pub struct SolanaReconciler {
     outbox: SolanaOutbox,
     chains: SolanaChainRegistry,
     interval: Duration,
+    unresolved_repoll_interval: Duration,
+    unresolved_next_at: Mutex<HashMap<String, Instant>>,
     audit: Arc<AuditLog>,
-    ticks: std::sync::atomic::AtomicU64,
 }
 
 impl SolanaReconciler {
@@ -52,14 +55,24 @@ impl SolanaReconciler {
             outbox,
             chains,
             interval: POLL_INTERVAL,
+            unresolved_repoll_interval: UNRESOLVED_REPOLL_INTERVAL,
+            unresolved_next_at: Mutex::new(HashMap::new()),
             audit,
-            ticks: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
     pub fn with_interval(mut self, interval: Duration) -> Self {
         self.interval = interval;
         self
+    }
+
+    pub fn with_unresolved_repoll_interval(mut self, interval: Duration) -> Self {
+        self.unresolved_repoll_interval = interval;
+        self
+    }
+
+    fn entry_key(entry: &crate::types::SolanaSentEntry) -> String {
+        format!("{}/{}/{}", entry.wallet, entry.chain, entry.id)
     }
 
     /// One pass over all not-yet-reconciled sent entries. Returns the number
@@ -73,12 +86,29 @@ impl SolanaReconciler {
                 return 0;
             }
         };
-        let probe_unresolved = self
-            .ticks
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            .is_multiple_of(UNRESOLVED_PROBE_EVERY);
+        let active_keys: HashSet<String> = entries
+            .iter()
+            .filter(|entry| !entry.mined)
+            .map(Self::entry_key)
+            .collect();
+        if let Ok(mut backoff) = self.unresolved_next_at.lock() {
+            backoff.retain(|key, _| active_keys.contains(key));
+        }
+        // An entry marked unresolved can no longer land, so it is asked
+        // about again only after its backoff, not on every tick.
+        let now = Instant::now();
+        let backed_off = |entry: &crate::types::SolanaSentEntry| {
+            self.unresolved_next_at.lock().is_ok_and(|backoff| {
+                backoff
+                    .get(&Self::entry_key(entry))
+                    .is_some_and(|next_at| now < *next_at)
+            })
+        };
         let mut by_chain: std::collections::BTreeMap<String, Vec<_>> = Default::default();
-        for entry in entries.into_iter().filter(|entry| !entry.mined) {
+        for entry in entries
+            .into_iter()
+            .filter(|entry| !entry.mined && !backed_off(entry))
+        {
             by_chain.entry(entry.chain.clone()).or_default().push(entry);
         }
         let mut updated = 0;
@@ -107,11 +137,11 @@ impl SolanaReconciler {
                     }
                 };
                 for (entry, status) in batch.iter().zip(statuses) {
-                    match self
-                        .reconcile_one(&chain, entry, status, &mut height, probe_unresolved)
-                        .await
-                    {
+                    match self.reconcile_one(&chain, entry, status, &mut height).await {
                         Ok(Some(receipt)) => {
+                            if let Ok(mut backoff) = self.unresolved_next_at.lock() {
+                                backoff.remove(&Self::entry_key(entry));
+                            }
                             tracing::info!(
                                 id = %entry.id,
                                 chain = %entry.chain,
@@ -157,24 +187,8 @@ impl SolanaReconciler {
         entry: &crate::types::SolanaSentEntry,
         status: Option<bloom_solana::SignatureStatus>,
         height: &mut Option<u64>,
-        probe_unresolved: bool,
     ) -> Result<Option<SolanaReceipt>, OutboxError> {
         let Some(status) = status else {
-            // An entry already marked unresolved can no longer land; look
-            // for a landing the RPC history missed only now and then.
-            if !probe_unresolved
-                && self
-                    .outbox
-                    .read_in_state(
-                        &entry.wallet,
-                        &entry.chain,
-                        &entry.id,
-                        crate::outbox::SolanaOutboxState::Sent,
-                    )
-                    .is_ok_and(|sent| sent.dir.join(UNRESOLVED_FILE).exists())
-            {
-                return Ok(None);
-            }
             // The failover path observed `null`. That is one endpoint's
             // absence: a lagging peer can miss a signature another endpoint
             // finalized. Once the validity window has closed, ask every
@@ -213,8 +227,16 @@ impl SolanaReconciler {
             }
             // No endpoint reports it, but RPC history can miss a landed
             // transaction, so absence never becomes a failed receipt. The
-            // entry stays `sent`; tell the operator how to settle it.
+            // entry stays `sent`; tell the operator how to settle it, and back
+            // off asking so an unresolved record does not load the RPCs on
+            // every tick.
             self.write_unresolved_notice(chain, entry, current_height)?;
+            if let Ok(mut backoff) = self.unresolved_next_at.lock() {
+                backoff.insert(
+                    Self::entry_key(entry),
+                    Instant::now() + self.unresolved_repoll_interval,
+                );
+            }
             return Ok(None);
         };
 

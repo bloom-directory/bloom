@@ -128,7 +128,7 @@ and asks the owner for the replacement in the same write; the response names
 the replacement's challenge. Once a ceremony, signature or broadcast marker
 exists, an expired entry is left for the operator exactly as before.
 
-The reconciler polls sent transfers every 5 s. A `processed` or `confirmed`
+The reconciler polls sent transfers every 2 s. A `processed` or `confirmed`
 observation is published as `confirmation.json` beside the entry and
 rewritten as the view changes; it is an observation, not an outcome. At
 finality it is brought up to `finalized` just before the receipt, which

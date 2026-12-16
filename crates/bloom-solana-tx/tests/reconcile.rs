@@ -582,48 +582,81 @@ async fn one_status_call_covers_every_sent_entry() {
     }
 }
 
-/// Once an entry is marked unresolved it can no longer land, so every
-/// endpoint is asked about it only now and then, not on every tick; the
-/// batched call still covers it each tick, which is how a late landing is
-/// seen.
+/// An entry marked unresolved can no longer land, so it is asked about
+/// again only after its backoff, not on every tick.
 #[tokio::test]
-async fn an_unresolved_entry_is_probed_only_now_and_then() {
-    let first_calls = Arc::new(AtomicUsize::new(0));
-    let second_calls = Arc::new(AtomicUsize::new(0));
-    let first = spawn_counting_status_stub(None, false, true, 2, first_calls.clone()).await;
-    let second = spawn_counting_status_stub(None, false, true, 3, second_calls.clone()).await;
+async fn unresolved_entry_backs_off_instead_of_repolling_every_tick() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    let requests = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&requests);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let counter = Arc::clone(&counter);
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut buf = [0_u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                counter.fetch_add(1, Ordering::SeqCst);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = req.split("\r\n\r\n").nth(1).unwrap_or_default();
+                let method = serde_json::from_str::<serde_json::Value>(body)
+                    .ok()
+                    .and_then(|v| v.get("method").and_then(|m| m.as_str()).map(String::from))
+                    .unwrap_or_default();
+                let result = match method.as_str() {
+                    "getSignatureStatuses" => {
+                        json!({ "context": {"slot": 42}, "value": [serde_json::Value::Null] })
+                            .to_string()
+                    }
+                    "getBlockHeight" => "200".to_string(),
+                    _ => "null".to_string(),
+                };
+                let payload = format!(r#"{{"jsonrpc":"2.0","id":1,"result":{result}}}"#);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+
     let dir = TempDir::new().unwrap();
     let outbox = seed_sent(&dir);
     let registry = SolanaChainRegistry::new();
-    registry.add(two_endpoint_client(&first, &second));
-    let reconciler = SolanaReconciler::new(outbox.clone(), registry, audit(&dir));
-    let total = || first_calls.load(Ordering::SeqCst) + second_calls.load(Ordering::SeqCst);
+    registry.add(client(&format!("http://{addr}/")));
+    let reconciler = SolanaReconciler::new(outbox, registry, audit(&dir))
+        .with_unresolved_repoll_interval(Duration::from_millis(50));
 
-    // The first tick finds it expired and unseen, asks every endpoint, and
-    // marks it unresolved.
-    reconciler.tick().await;
-    let entry = outbox
-        .read_in_state(
-            "alice",
-            "solana-devnet",
-            "0001-00001",
-            SolanaOutboxState::Sent,
-        )
-        .unwrap();
-    assert!(entry.dir.join("unresolved.md").exists());
-    let after_first = total();
-    assert!(
-        after_first >= 3,
-        "batched call plus one probe per endpoint: {after_first}"
+    // First tick probes RPC and writes unresolved.md.
+    assert_eq!(reconciler.tick().await, 0);
+    let after_first = requests.load(Ordering::SeqCst);
+    assert!(after_first > 0, "first tick should probe RPC");
+
+    // Immediate second tick skips the unresolved entry with zero RPC calls.
+    assert_eq!(reconciler.tick().await, 0);
+    assert_eq!(
+        requests.load(Ordering::SeqCst),
+        after_first,
+        "unresolved entry must not be re-polled during backoff"
     );
 
-    // The next eleven ticks make only the batched call.
-    for _ in 0..11 {
-        reconciler.tick().await;
-    }
-    assert_eq!(total(), after_first + 11);
-
-    // The twelfth asks every endpoint again.
-    reconciler.tick().await;
-    assert!(total() >= after_first + 11 + 3, "{}", total());
+    // Once the backoff interval elapses, a later tick probes again.
+    tokio::time::sleep(Duration::from_millis(75)).await;
+    assert_eq!(reconciler.tick().await, 0);
+    assert!(
+        requests.load(Ordering::SeqCst) > after_first,
+        "unresolved entry should be re-polled after backoff expires"
+    );
 }
