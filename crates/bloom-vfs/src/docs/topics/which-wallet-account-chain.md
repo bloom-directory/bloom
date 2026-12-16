@@ -2,7 +2,8 @@
 
 `wallets/<wallet>/<n>/holdings.json` lists an account's non-zero native and
 major token balances on every configured chain, and names any chain it could
-not read under `errors`. Any other token is at
+not read under `errors`. For one chain, read
+`wallets/<wallet>/<n>/chains/<chain>/holdings.json`. Any other token is at
 `chains/<chain>/addresses/<address>/tokens/<token>/`. On Solana it shows SOL
 only.
 
