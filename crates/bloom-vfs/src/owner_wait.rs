@@ -222,7 +222,8 @@ pub async fn write(
                 written?;
                 Ok(if report && is_petal(path) {
                     match petal_submit_receipt(vfs, path).await {
-                        Some(receipt) => Written::Sent(receipt),
+                        Some((true, receipt)) => Written::Staged(receipt),
+                        Some((false, receipt)) => Written::Sent(receipt),
                         None => Written::Done,
                     }
                 } else {
@@ -503,7 +504,8 @@ async fn petal_write_refused(
         Ok(()) => {
             forget_petal_ask(path, bytes);
             return Ok(match petal_submit_receipt(vfs, path).await {
-                Some(receipt) => Written::Sent(receipt),
+                Some((true, receipt)) => Written::Staged(receipt),
+                Some((false, receipt)) => Written::Sent(receipt),
                 None => Written::Sent(
                     "Approved by owner; write accepted. Read the venue state to confirm the outcome."
                         .into(),
@@ -524,25 +526,43 @@ async fn petal_write_refused(
     }
 }
 
-/// If `path` ends with `drafts/<id>/post` or `drafts/<id>/submit`, read sibling
-/// `receipts/<id>/receipt.json` so agents see the order receipt without extra
-/// VFS reads.
-async fn petal_submit_receipt(vfs: &Vfs, path: &VfsPath) -> Option<String> {
+/// After a Petal write succeeds, read its companion status/receipt/plan file
+/// so agents see the outcome without extra VFS reads:
+/// - `.../drafts/<id>/{post,submit}` -> `.../receipts/<id>/receipt.json`
+/// - `.../onboard/<w>/<i>/{begin,continue}` -> `.../account/<w>/<i>/buying_power.json`
+/// - `.../trade/<w>/<i>/new` -> `.../trade/<w>/<i>/drafts/latest/plan.md`
+async fn petal_submit_receipt(vfs: &Vfs, path: &VfsPath) -> Option<(bool, String)> {
     let segs = path.segments();
     let n = segs.len();
-    if n < 4 || segs[n - 3] != "drafts" || !matches!(segs[n - 1].as_str(), "post" | "submit") {
-        return None;
-    }
-    let id = &segs[n - 2];
-    let prefix = segs[..n - 3].join("/");
-    let receipt_path = VfsPath::parse(&format!("/{prefix}/receipts/{id}/receipt.json")).ok()?;
+    let (staged, receipt_path) =
+        if n >= 4 && segs[n - 3] == "drafts" && matches!(segs[n - 1].as_str(), "post" | "submit") {
+            let id = &segs[n - 2];
+            let prefix = segs[..n - 3].join("/");
+            (false, format!("/{prefix}/receipts/{id}/receipt.json"))
+        } else if n >= 5
+            && segs[n - 4] == "onboard"
+            && matches!(segs[n - 1].as_str(), "begin" | "continue")
+        {
+            let prefix = segs[..n - 4].join("/");
+            let (wallet, idx) = (&segs[n - 3], &segs[n - 2]);
+            (
+                false,
+                format!("/{prefix}/account/{wallet}/{idx}/buying_power.json"),
+            )
+        } else if n >= 5 && segs[n - 4] == "trade" && segs[n - 1] == "new" {
+            let prefix = segs[..n - 1].join("/");
+            (true, format!("/{prefix}/drafts/latest/plan.md"))
+        } else {
+            return None;
+        };
+    let receipt_path = VfsPath::parse(&receipt_path).ok()?;
     let bytes = vfs.read(&receipt_path).await.ok()?;
     let text = String::from_utf8(bytes).ok()?;
     let trimmed = text.trim();
     if trimmed.is_empty() {
         None
     } else {
-        Some(trimmed.to_string())
+        Some((staged, trimmed.to_string()))
     }
 }
 
@@ -2119,7 +2139,7 @@ mod tests {
                         if n == 0 {
                             Ok(br#"{"holdings":[{"chain":"base","asset":"erc20","address":"0xA","symbol":"USDC","decimals":6,"raw":"2000000","display":"2 USDC"}],"errors":{}}"#.to_vec())
                         } else {
-                            Ok(br#"{"holdings":[{"chain":"base","asset":"erc20","address":"0xA","symbol":"USDC","decimals":6,"raw":"1000000","display":"1 USDC"}],"errors":{"WETH":"timeout"}}"#.to_vec())
+                            Ok(br#"{"holdings":[{"chain":"base","asset":"erc20","address":"0xA","symbol":"USDC","decimals":6,"raw":"1000000","display":"1 USDC"}],"errors":{"base":"RPC timeout"}}"#.to_vec())
                         }
                     }
                     other => Err(HandlerError::not_found(other)),
@@ -2146,7 +2166,7 @@ mod tests {
         };
         assert!(report.contains("tx-7:"), "{report}");
         assert!(report.contains("1 USDC (-1)"), "{report}");
-        assert!(report.contains("(WETH: timeout)"), "{report}");
+        assert!(report.contains("(RPC timeout)"), "{report}");
 
         // When the pre-send holdings snapshot times out / is unavailable, the
         // report flags that pre-send balances were unavailable instead of
@@ -2273,6 +2293,12 @@ mod tests {
                     "/polymarket/trade/main/0/receipts/0001/receipt.json" => {
                         Ok(br#"{"draft_id":"0001","status":"filled"}"#.to_vec())
                     }
+                    "/polymarket/account/main/0/buying_power.json" => {
+                        Ok(br#"{"onboarded":true,"can_trade_now":true}"#.to_vec())
+                    }
+                    "/polymarket/trade/main/0/drafts/latest/plan.md" => {
+                        Ok(b"# Draft 0001\nBuy 50 pUSD Yes\n".to_vec())
+                    }
                     other => Err(HandlerError::not_found(other)),
                 }
             }
@@ -2282,7 +2308,10 @@ mod tests {
             async fn write(&self, path: &VfsPath, _data: &[u8]) -> Result<(), HandlerError> {
                 match path.to_string_path().as_str() {
                     "/polymarket/trade/main/0/drafts/0001/post"
-                    | "/polymarket/trade/main/0/drafts/0001/submit" => Ok(()),
+                    | "/polymarket/trade/main/0/drafts/0001/submit"
+                    | "/polymarket/onboard/main/0/begin"
+                    | "/polymarket/onboard/main/0/continue"
+                    | "/polymarket/trade/main/0/new" => Ok(()),
                     other => Err(HandlerError::not_found(other)),
                 }
             }
@@ -2310,6 +2339,30 @@ mod tests {
             };
             assert!(report.contains("\"status\":\"filled\""), "{report}");
         }
+        for leaf in ["begin", "continue"] {
+            let path =
+                VfsPath::parse(&format!("/petals/polymarket/onboard/main/0/{leaf}")).unwrap();
+            let Ok(Written::Sent(report)) = write(
+                &vfs,
+                &path,
+                leaf.as_bytes(),
+                Duration::ZERO,
+                &|| false,
+                true,
+            )
+            .await
+            else {
+                panic!("onboard {leaf} must return account buying_power.json when present");
+            };
+            assert!(report.contains("\"can_trade_now\":true"), "{report}");
+        }
+        let new_path = VfsPath::parse("/petals/polymarket/trade/main/0/new").unwrap();
+        let Ok(Written::Staged(plan)) =
+            write(&vfs, &new_path, b"{}", Duration::ZERO, &|| false, true).await
+        else {
+            panic!("trade new must return Written::Staged with drafts/latest/plan.md when present");
+        };
+        assert!(plan.contains("# Draft 0001"), "{plan}");
     }
 
     #[tokio::test]
