@@ -239,6 +239,57 @@ Never add a `user name` or `password` parameter to `do shell script`.
 Require a successful privileged installer exit on either target. Keep the signed
 staging directory available for reinstall or diagnosis.
 
+### Upgrading from v0.5.x with legacy v1 passkey wallets
+
+Bloom v0.6.0 removes legacy v1 passkey migration. Before changing installed
+state, `install-linux.sh` and `install-macos.sh` check `~/.bloom/keystore` for
+every enrolled login and refuse to proceed (exit `65`) if any unmigrated v1
+passkey wallet is found or if `~/.bloom/keystore` is a symlink.
+
+To migrate each unmigrated v1 passkey wallet while still on Bloom v0.5.x, run
+two commands (only the staging command uses `sudo`):
+
+Linux:
+
+```sh
+sudo /usr/libexec/bloom/current/bloom-signer-migrate stage \
+  --source "$HOME/.bloom/keystore/<wallet>" \
+  --config "/etc/bloom/<LOGIN_UID>/signer/config.json" \
+  --source-uid "<LOGIN_UID>" \
+  --signer-uid "$(id -u "bloom-signer-<LOGIN_UID>")" \
+  --signer-gid "$(id -g "bloom-signer-<LOGIN_UID>")" \
+  --receipt "$HOME/.bloom/<wallet>.triad-migration-receipt.json"
+bloom wallet migrate-passkey "$HOME/.bloom/<wallet>.triad-migration-receipt.json"
+```
+
+macOS:
+
+```sh
+sudo /usr/local/libexec/bloom/current/bloom-signer-migrate stage \
+  --source "$HOME/.bloom/keystore/<wallet>" \
+  --config "/Library/Application Support/BloomTriad/config/<LOGIN_UID>/signer/config.json" \
+  --source-uid "<LOGIN_UID>" \
+  --signer-uid "$(id -u "bloom-signer-<LOGIN_UID>")" \
+  --signer-gid "$(id -g "bloom-signer-<LOGIN_UID>")" \
+  --receipt "$HOME/.bloom/<wallet>.triad-migration-receipt.json"
+/usr/local/bin/bloom wallet migrate-passkey "$HOME/.bloom/<wallet>.triad-migration-receipt.json"
+```
+
+If the installer exits with status `65` because of unmigrated v1 passkey
+wallets or a symlinked `~/.bloom/keystore`, stop and ask the human how to
+proceed. Do not move `~/.bloom/keystore` aside or alter the privileged command
+on your own. After the human decides, they can:
+
+- migrate those wallets on Bloom v0.5.x first using the commands above,
+- move the old keystore directory aside (`mv ~/.bloom/keystore ~/.bloom/keystore.v1.bak`)
+  if they no longer need those wallets, then rerun the installer, or
+- run the privileged install command with `--allow-unmigrated-v1-passkey`
+  immediately after `install` (or `restore` on macOS). This override is
+  permanent once upgraded v0.6.0+ stores are opened: v0.6.0+ cannot migrate v1
+  passkey wallets, and state-schema upgrades prevent downgrading back to
+  v0.5.x to migrate them later. Once Bloom v0.6.0+ is installed, subsequent
+  repairs, re-enrollments, and 0.6.x upgrades skip this preflight check.
+
 The privileged step can run for several minutes. Besides installing the
 services, it prepares Bloom's hosted ceremony relay, which lets the human
 approve from another device such as a phone; DNS and certificate issuance can
