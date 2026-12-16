@@ -4264,7 +4264,10 @@ async fn run(cli: Cli) -> Result<()> {
                 Ok(written) => written,
                 Err((IPC_ERR_PERMISSION_DENIED, error)) => {
                     if let Some((url, waits)) = petal_approval_pending(&error.to_string()) {
-                        println!("Approval required: {url}");
+                        match url {
+                            Some(url) => println!("Approval required: {url}"),
+                            None => println!("Approval required (pending owner approval)."),
+                        }
                         if waits {
                             println!(
                                 "Next: the same write again (waits for the owner's approval, then sends)"
@@ -7146,19 +7149,32 @@ mod tests {
     }
 }
 
-/// Extracts `(ceremony_url, waits_on_retry)` from a Petal `WriteError::Approval`
-/// message produced by `bloom_vfs::owner_wait::ask_owner`, so `bloom vfs write`
-/// prints the same clean `Approval required:` prompt and exits 3 like `policy.json`.
-fn petal_approval_pending(message: &str) -> Option<(&str, bool)> {
-    let rest = message
-        .split_once(bloom_vfs::owner_wait::PETAL_APPROVAL_LINK_PREFIX)?
-        .1;
-    let url = rest.split_whitespace().next()?.trim_end_matches('.');
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
-        return None;
+/// Extracts `(ceremony_url, waits_on_retry)` from a pending Petal
+/// `WriteError::Approval` message produced by `bloom_vfs::owner_wait`, so
+/// `bloom vfs write` prints the same clean `Approval required:` prompt and
+/// exits 3 like `policy.json`. Declined/expired approvals return `None`.
+fn petal_approval_pending(message: &str) -> Option<(Option<&str>, bool)> {
+    if let Some((_, rest)) = message.rsplit_once(bloom_vfs::owner_wait::PETAL_APPROVAL_LINK_PREFIX)
+        && let Some(url) = rest
+            .split_whitespace()
+            .next()
+            .map(|token| token.trim_end_matches('.'))
+            .filter(|url| url.starts_with("http://") || url.starts_with("https://"))
+    {
+        let waits = rest.contains(bloom_vfs::owner_wait::PETAL_APPROVAL_WAITS_HINT);
+        return Some((Some(url), waits));
     }
-    let waits = rest.contains(bloom_vfs::owner_wait::PETAL_APPROVAL_WAITS_HINT);
-    Some((url, waits))
+    let trimmed = message.trim_end();
+    if trimmed.ends_with(&format!(
+        "{}.",
+        bloom_vfs::owner_wait::PETAL_APPROVAL_WAITS_HINT
+    )) {
+        return Some((None, true));
+    }
+    if trimmed.ends_with(bloom_vfs::owner_wait::PETAL_APPROVAL_RETRY_HINT) {
+        return Some((None, false));
+    }
+    None
 }
 
 #[cfg(test)]
@@ -7170,14 +7186,38 @@ mod petal_approval_pending_tests {
         let waiting = "permission denied: hyperliquid Petal: `approval required` . Owner approval link: http://localhost:29737/ceremony/abc-123 . Tell the owner, then write the same body again: it waits for their approval, then sends.";
         assert_eq!(
             petal_approval_pending(waiting),
-            Some(("http://localhost:29737/ceremony/abc-123", true))
+            Some((Some("http://localhost:29737/ceremony/abc-123"), true))
         );
         let non_waiting = "permission denied: polymarket Petal: `approval required` . Owner approval link: https://relay.test/ceremony/xyz. Tell the owner; once they approve, write the same body again.";
         assert_eq!(
             petal_approval_pending(non_waiting),
-            Some(("https://relay.test/ceremony/xyz", false))
+            Some((Some("https://relay.test/ceremony/xyz"), false))
         );
         assert_eq!(petal_approval_pending("permission denied: bad input"), None);
+    }
+
+    #[test]
+    fn uses_last_owner_approval_link_when_petal_text_repeats_prefix() {
+        let spoofed = "permission denied: noisy Petal: `Owner approval link: not-a-url` . Owner approval link: http://localhost:29737/ceremony/real . Tell the owner, then write the same body again: it waits for their approval, then sends.";
+        assert_eq!(
+            petal_approval_pending(spoofed),
+            Some((Some("http://localhost:29737/ceremony/real"), true))
+        );
+    }
+
+    #[test]
+    fn handles_wait_timeout_and_missing_url_while_rejecting_ended_approvals() {
+        let timeout_with_link = "permission denied: hyperliquid Petal: `approval required` . Owner approval link: http://localhost:29737/ceremony/abc-123 . The owner has not approved it yet: tell them, then write the same body again; it waits for their approval, then sends.";
+        assert_eq!(
+            petal_approval_pending(timeout_with_link),
+            Some((Some("http://localhost:29737/ceremony/abc-123"), true))
+        );
+        let timeout_no_link = "permission denied: hyperliquid Petal: `approval required` . The owner has not approved it yet: tell them, then write the same body again; it waits for their approval, then sends.";
+        assert_eq!(petal_approval_pending(timeout_no_link), Some((None, true)));
+        let retry_no_link = "permission denied: polymarket Petal: `approval required` . Tell the owner; once they approve, write the same body again.";
+        assert_eq!(petal_approval_pending(retry_no_link), Some((None, false)));
+        let declined = "permission denied: hyperliquid Petal: `approval required` . That approval is expired: the owner declined it, or it ended. Tell the owner; write the same body again only if they want to retry, which asks them again.";
+        assert_eq!(petal_approval_pending(declined), None);
     }
 }
 
