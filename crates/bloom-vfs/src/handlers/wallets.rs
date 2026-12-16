@@ -2216,6 +2216,30 @@ impl WalletsHandler {
         }
     }
 
+    /// If a policy update is currently waiting for the owner on `wallet`,
+    /// return its pending view without proposing anything new. Used when
+    /// Broker refuses a new ceremony with `CEREMONY_RATE_LIMITED` so the
+    /// caller can point at the waiting policy change and its link instead
+    /// of returning a bare denial.
+    pub async fn waiting_policy_update(
+        &self,
+        wallet: &str,
+    ) -> Result<Option<bloom_machine_client::PendingPolicyUpdate>, HandlerError> {
+        self.write_permit()?;
+        let _lock = self.lock_wallet_policy_update(wallet)?;
+        match self.reconcile_policy_updates_locked(wallet).await? {
+            PolicyBaseline::Awaiting(projection) => {
+                match projection.pending_view_where(|_| false)? {
+                    bloom_machine_client::PetalEligibility::AwaitingPolicyApproval(pending) => {
+                        Ok(Some(pending))
+                    }
+                    _ => Ok(None),
+                }
+            }
+            PolicyBaseline::Current(_, _) => Ok(None),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn ensure_policy_allows(
         &self,

@@ -1754,6 +1754,17 @@ async fn a_petal_already_allowed_by_committed_policy_proceeds_while_another_chan
             .await,
         Ok(PetalEligibility::Allowed(_))
     ));
+    // If an already-allowed Petal still needs a new Broker ceremony and Broker
+    // refuses with CEREMONY_RATE_LIMITED, waiting_policy_update returns the
+    // waiting policy change and its link so the caller can surface it.
+    let waiting = handler
+        .waiting_policy_update("alice")
+        .await
+        .unwrap()
+        .expect("waiting policy change is returned while AwaitingUser");
+    assert_eq!(waiting.operation_id, pending.operation_id);
+    assert!(!waiting.includes_requested);
+    assert!(waiting.prepare.is_some());
 
     // Not in the committed policy: pointed at the waiting change.
     let unlisted = Digest32::from_bytes([8; 32]);
