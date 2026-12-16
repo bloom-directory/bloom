@@ -128,7 +128,8 @@ signer. A foreground `bloom vfs` operation uses this same helper rather than a
 second authorization protocol.
 
 Foreground IPC clients (`bloom`, `bloom vfs`, and MCP) opt into loopback
-browser auto-open by default on `write` requests unless `BLOOM_NO_BROWSER`
+browser auto-open by default on `send.tx` and per-entry `confirm` writes
+(not `policy.json` or `confirm-batch`) unless `BLOOM_NO_BROWSER`
 (`1`/`true`/`yes`) or an SSH session (`SSH_CONNECTION`/`SSH_TTY`) is set in
 the client environment. Machine opens only loopback `http://` ceremony URLs
 (never `https://` relay links): on Linux via `systemd-run --user ... xdg-open`
