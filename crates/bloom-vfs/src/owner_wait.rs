@@ -688,17 +688,27 @@ async fn petal_approval(vfs: &Vfs, action: &str) -> Option<PetalApproval> {
     None
 }
 
+/// Phrase preceding the ceremony URL in a Petal `WriteError::Approval` message.
+pub const PETAL_APPROVAL_LINK_PREFIX: &str = "Owner approval link: ";
+/// Phrase included in a Petal `WriteError::Approval` message when repeating the
+/// same write will wait for the owner's approval and then send.
+pub const PETAL_APPROVAL_WAITS_HINT: &str = "it waits for their approval, then sends";
+/// Phrase included in a Petal `WriteError::Approval` message when the caller
+/// must tell the owner and retry once approved (no live wait).
+pub const PETAL_APPROVAL_RETRY_HINT: &str =
+    "Tell the owner; once they approve, write the same body again.";
+
 /// Answer a Petal write the owner has not approved yet: with the link, and
 /// whether writing the same body again waits for them.
 fn ask_owner(error: &HandlerError, approval: Option<&PetalApproval>) -> WriteError {
     let link = approval
         .and_then(|approval| approval.url.as_deref())
-        .map(|url| format!(" Owner approval link: {url} ."))
+        .map(|url| format!(" {PETAL_APPROVAL_LINK_PREFIX}{url} ."))
         .unwrap_or_default();
     let next = if approval.is_some_and(PetalApproval::awaiting) {
-        "Tell the owner, then write the same body again: it waits for their approval, then sends."
+        format!("Tell the owner, then write the same body again: {PETAL_APPROVAL_WAITS_HINT}.")
     } else {
-        "Tell the owner; once they approve, write the same body again."
+        PETAL_APPROVAL_RETRY_HINT.to_owned()
     };
     WriteError::Approval(format!("{error} .{link} {next}"))
 }
@@ -744,8 +754,13 @@ async fn petal_write_refused(
             )));
         }
         if cancelled() || tokio::time::Instant::now() + BATCH_APPROVAL_POLL >= deadline {
+            let link = approval
+                .as_ref()
+                .and_then(|approval| approval.url.as_deref())
+                .map(|url| format!(" {PETAL_APPROVAL_LINK_PREFIX}{url} ."))
+                .unwrap_or_default();
             return Err(WriteError::Approval(format!(
-                "{error} . The owner has not approved it yet: tell them, then write the same body again; it waits for their approval, then sends."
+                "{error} .{link} The owner has not approved it yet: tell them, then write the same body again; {PETAL_APPROVAL_WAITS_HINT}."
             )));
         }
         tokio::time::sleep(BATCH_APPROVAL_POLL).await;
