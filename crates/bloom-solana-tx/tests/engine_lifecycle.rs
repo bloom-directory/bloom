@@ -1434,3 +1434,46 @@ async fn simulated_bytes_cannot_be_swept_or_cancelled() {
         )
         .unwrap();
 }
+
+#[tokio::test]
+async fn sign_reuses_recorded_signature_without_reasking_broker() {
+    let height = Arc::new(std::sync::atomic::AtomicU64::new(1));
+    let simulation_started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let endpoint =
+        spawn_node_with_held_simulation(height, simulation_started, release, requests).await;
+    let dir = tempfile::tempdir().unwrap();
+    let outbox = SolanaOutbox::new(dir.path().join("outbox")).unwrap();
+    let broker = Arc::new(BrokerFixture::new());
+    let signer =
+        SolanaTransferSigner::from_catalog(MachineBrokerClient::new(broker.clone()), &catalog())
+            .unwrap();
+    let engine =
+        SolanaTransferEngine::new(outbox.clone(), client(&endpoint), signer, "solana-devnet");
+    let staged = stage_and_sign(&engine, &broker).await;
+    let entry = outbox
+        .read_in_state(
+            "wallet",
+            "solana-devnet",
+            &staged.id,
+            SolanaOutboxState::Pending,
+        )
+        .unwrap();
+    let expected_sig = outbox.recorded_signature(&entry).unwrap().unwrap();
+    let fee_payer = broker.child_pubkey();
+
+    // Retry sign with approval_id = None (as happens after clear_approval_challenge
+    // when a pre-transition RPC failed). Must reuse the verified recorded signature
+    // instead of opening a conflicting ceremony with Broker.
+    let retry = engine
+        .sign("wallet", &staged.id, &fee_payer, None, None, 1_400)
+        .await
+        .unwrap();
+    match retry {
+        bloom_solana_tx::signing::SolanaSignOutcome::Signed { signature } => {
+            assert_eq!(bs58::encode(signature).into_string(), expected_sig);
+        }
+        other => panic!("expected recorded Signed outcome, got {other:?}"),
+    }
+}
