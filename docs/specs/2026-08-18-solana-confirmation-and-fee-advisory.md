@@ -136,7 +136,9 @@ exists, an expired entry is left for the operator exactly as before.
 
 The reconciler polls sent transfers every 2 s. A `processed` or `confirmed`
 observation is published as `confirmation.json` beside the entry and
-rewritten as the view changes; it is an observation, not an outcome. At
+rewritten as the view changes; it is an observation, not an outcome. An
+endpoint that stops reporting the signature before expiry does not clear it,
+so a view of a fork the cluster dropped can stand until then. At
 finality it is brought up to `finalized` just before the receipt, which
 supersedes it. `broadcast_attempted.json` and the receipt carry
 an `explorer_url` on the clusters Bloom pins (mainnet-beta and devnet).

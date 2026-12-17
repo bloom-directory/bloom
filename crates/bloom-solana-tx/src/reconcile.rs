@@ -111,11 +111,19 @@ impl SolanaReconciler {
         {
             // The RPC refuses a whole batch over one malformed signature, so
             // a damaged record must not stall every other entry on its chain.
+            // It cannot be asked about at all; say so at the unresolved pace,
+            // not on every tick.
             if !bs58::decode(&entry.signature)
                 .into_vec()
                 .is_ok_and(|bytes| bytes.len() == 64)
             {
                 tracing::warn!(id = %entry.id, chain = %entry.chain, "solana_reconcile.malformed_signature");
+                if let Ok(mut backoff) = self.unresolved_next_at.lock() {
+                    backoff.insert(
+                        Self::entry_key(&entry),
+                        Instant::now() + self.unresolved_repoll_interval,
+                    );
+                }
                 continue;
             }
             by_chain.entry(entry.chain.clone()).or_default().push(entry);

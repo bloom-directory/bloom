@@ -341,7 +341,13 @@ impl SolanaOutbox {
             SolanaOutboxState::Sent | SolanaOutboxState::Failed
         ) {
             let _ = fs::remove_file(target.join(PRIVATE_APPROVAL_FILE));
-            dropped_challenge = fs::remove_file(target.join(APPROVAL_CHALLENGE_FILE)).is_ok();
+            // Any answer but "not there" counts as a challenge: withdrawing
+            // a ceremony that does not exist is harmless, leaving a live one
+            // is not.
+            dropped_challenge = !matches!(
+                fs::remove_file(target.join(APPROVAL_CHALLENGE_FILE)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound
+            );
         }
         // Persist the move in both directories, or a crash can resurrect
         // the source entry beside (or instead of) the target.

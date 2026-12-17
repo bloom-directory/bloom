@@ -41,8 +41,9 @@ then names the replacement, whose `confirm` asks them.
 The confirm answers with the result, `sent/<id>/receipt.json`, written at
 finality (about 13 s after the transfer lands); one whose `outcome` is
 `failed` landed but did not transfer, and is final. `confirmation.json`
-beside it shows the cluster's view sooner, and is removed if no RPC reports
-the transfer once its blockhash has expired; `unresolved.md` then says what
+beside it shows the latest view an RPC reported, sooner; it can lag a fork the
+cluster dropped until the blockhash expires, and is removed if no RPC reports
+the transfer then; `unresolved.md` then says what
 to check, and goes if an RPC reports the transfer later. `broadcast_attempted.json`
 carries the signature, with an explorer link on mainnet-beta and devnet. A refusal is in `failed/<id>/`.
 `docs/examples/solana-account-aware-reads-and-transfer.md` has the details.
