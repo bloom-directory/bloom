@@ -23,6 +23,9 @@ use crate::signing::{SolanaSignOutcome, SolanaTransferSigner};
 use crate::types::{SolanaTxStatus, StagedSolanaTransfer};
 use crate::{assemble_transaction, build_transfer_message, verify_signature};
 
+/// A restage whose RPC still serves the expired entry's own blockhash.
+const NO_NEWER_BLOCKHASH: &str =
+    "the cluster offered no newer blockhash yet; restage again in a few seconds";
 const SIMULATION_SCHEMA: &str = "bloom.solana-simulation/1";
 
 #[derive(serde::Serialize)]
@@ -43,7 +46,7 @@ struct SimulationArtifact<'a> {
 /// The other clock, the blockhash, usually binds first: [`SolanaTransferEngine::sign`]
 /// asks for an approval that ends when the staged blockhash is estimated to
 /// expire, if that is sooner. 150 blocks are about 60 s on mainnet-beta and
-/// about 40 s on devnet, so without that cap an owner could approve a
+/// about 36 s on devnet, so without that cap an owner could approve a
 /// transfer whose blockhash had already gone, and be asked again for its
 /// replacement. A dead blockhash never gets through either way: `sign` and
 /// [`SolanaTransferEngine::broadcast`] both re-check the live block height
@@ -62,7 +65,7 @@ const MIN_APPROVAL_MS: u128 = 5_000;
 /// time; a block takes at least one slot, so the estimate errs short, closing
 /// an approval or reaping a stage a little early rather than late. Mainnet
 /// runs at about 400 ms a slot, devnet nearer 240 ms (150 blocks there last
-/// about 40 s, not a minute). The ceiling keeps the estimate short of a slow
+/// about 36 s, not a minute). The ceiling keeps the estimate short of a slow
 /// sample; the floor guards against a nonsense one.
 const MAX_SLOT_MS: u128 = 400;
 const MIN_SLOT_MS: u128 = 100;
@@ -114,6 +117,9 @@ struct StageRequest<'a> {
     destination: &'a [u8; 32],
     lamports: u64,
     now_ms: u128,
+    /// A restage's expired blockhash: an RPC still serving it would stage
+    /// the expired message again.
+    retired_blockhash: Option<&'a str>,
 }
 
 impl SolanaTransferIntent {
@@ -146,7 +152,7 @@ pub enum EngineError {
     /// height has passed its last valid height. Typed so a caller can tell
     /// "stage it again" from every other refusal.
     #[error(
-        "{expired}, or expires too soon to ask the owner: it is valid until block height {last_valid_block_height}, and the current block height is {current}; restage the transfer",
+        "{expired}, or expires too soon to ask the owner: it is valid until block height {last_valid_block_height}, and the current block height is {current}; restage the transfer (while an approval of it can still send it, restage waits for block height {last_valid_block_height} to pass)",
         expired = BLOCKHASH_EXPIRED
     )]
     BlockhashExpired {
@@ -205,6 +211,13 @@ impl SolanaTransferEngine {
 
     pub fn outbox(&self) -> &SolanaOutbox {
         &self.outbox
+    }
+
+    /// Whether the cluster is past the last block at which `entry`'s
+    /// blockhash is valid. Once it is, nothing can send that message, so no
+    /// approval of it can either.
+    pub async fn blockhash_passed(&self, entry: &SolanaOutboxEntry) -> Result<bool, EngineError> {
+        Ok(self.client.get_block_height().await? > entry.staged.last_valid_block_height)
     }
 
     pub fn chain(&self) -> &str {
@@ -301,6 +314,7 @@ impl SolanaTransferEngine {
                 destination,
                 lamports,
                 now_ms,
+                retired_blockhash: None,
             },
         )
         .await
@@ -318,6 +332,7 @@ impl SolanaTransferEngine {
             destination,
             lamports,
             now_ms,
+            retired_blockhash,
         } = request;
         // Verify cluster genesis first so a slow genesis probe cannot age the
         // fetched blockhash and a wrong-cluster error is never masked by a
@@ -330,6 +345,12 @@ impl SolanaTransferEngine {
             self.ms_per_block(),
         );
         let blockhash = blockhash_res?;
+        // Checked before anything is written: a replacement staged with the
+        // old blockhash would be the expired message again, and would stay
+        // the reserved replacement for every later restage.
+        if retired_blockhash == Some(blockhash.blockhash.as_str()) {
+            return Err(EngineError::Invalid(NO_NEWER_BLOCKHASH.into()));
+        }
         let current_height = check_fresh_blockhash(height_res?, blockhash.last_valid_block_height)?;
         let blockhash_bytes: [u8; 32] = bs58::decode(&blockhash.blockhash)
             .into_vec()
@@ -477,19 +498,18 @@ impl SolanaTransferEngine {
                         destination: &destination,
                         lamports: entry.staged.lamports,
                         now_ms,
+                        retired_blockhash: Some(&entry.staged.blockhash),
                     },
                 )
                 .await?
             }
             Err(error) => return Err(error.into()),
         };
-        // An RPC still serving the expired entry's own blockhash stages the
-        // same message, which is the entry itself: retiring it would leave
-        // nothing to send.
+        // Staging refuses the old blockhash before writing anything; a
+        // replacement already on disk is held to the same rule, since
+        // retiring the entry for its own message would leave nothing to send.
         if replacement.blockhash == entry.staged.blockhash {
-            return Err(EngineError::Invalid(
-                "the cluster offered no newer blockhash yet; restage again in a few seconds".into(),
-            ));
+            return Err(EngineError::Invalid(NO_NEWER_BLOCKHASH.into()));
         }
 
         let mut expired = entry;
