@@ -99,7 +99,7 @@ same signature before advancing durable state.
 
 The approval binds the exact message bytes, blockhash included. Two clocks
 bound it: the blockhash it binds is valid for about 150 blocks, roughly a
-minute on mainnet-beta and about 40 s on devnet, and the ceremony closes when
+minute on mainnet-beta and about 36 s on devnet, and the ceremony closes when
 that blockhash is estimated to expire, never after the approval TTL
 (`SIGN_TTL_MS`, 90 s). An owner therefore cannot approve a transfer whose
 blockhash has already gone. The estimate converts the blocks left at the
