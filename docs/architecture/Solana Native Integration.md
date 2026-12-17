@@ -104,8 +104,10 @@ that blockhash is estimated to expire, never after the approval TTL
 (`SIGN_TTL_MS`, 90 s). An owner therefore cannot approve a transfer whose
 blockhash has already gone. The estimate converts the blocks left at the
 cluster's recent slot time (`getRecentPerformanceSamples`, at most 400 ms;
-250 ms when it cannot be read). A block takes at least a slot, so the
-estimate errs short: the page may close a little before the transfer stops
+200 ms when it cannot be read), read at most once a minute so that `sign`
+and `restage` judge a blockhash at the same rate. A sign under an approval
+the owner already gave reads no rate at all. A block takes at least a slot,
+so the estimate errs short: the page may close a little before the transfer stops
 being signable, never after. Broker refuses a sign after the approval's
 expiry, so an approval in its last second may be refused. Everything
 between the owner's approval and `sendTransaction` competes with the blockhash
