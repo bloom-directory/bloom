@@ -2260,9 +2260,27 @@ impl WalletsHandler {
                     .ok_or_else(|| HandlerError::not_found(format!("outbox state '{state}'")))?;
                 Ok(Entry::dir(state))
             }
+            // A late confirm. Once Bloom sends the entry, `latest` follows it
+            // into `sent/` and `pending/<id>/` is gone, but a confirm written
+            // to either still has to reach the write, which answers with the
+            // send's outcome. A mount looks each component up before it
+            // writes, `pending/<id>` included; were either not found, the
+            // write would never arrive.
+            [state, id] if state == "pending" => {
+                let (entry, _) = self.solana_pending_or_sent_entry(wallet, family, chain, id)?;
+                Ok(Entry::dir(id).with_modified_ms(entry.staged.created_ms))
+            }
             [state, id] => {
                 let entry = self.solana_outbox_entry(wallet, family, chain, state, id)?;
                 Ok(Entry::dir(id).with_modified_ms(entry.staged.created_ms))
+            }
+            [state, id, fname] if fname == "confirm" && state == "pending" => {
+                let (entry, _) = self.solana_pending_or_sent_entry(wallet, family, chain, id)?;
+                Ok(Entry::writable_file(fname).with_modified_ms(entry.staged.created_ms))
+            }
+            [state, id, fname] if fname == "confirm" && state == "sent" => {
+                let entry = self.solana_outbox_entry(wallet, family, chain, state, id)?;
+                Ok(Entry::writable_file(fname).with_modified_ms(entry.staged.created_ms))
             }
             [state, id, fname] => {
                 let entry = self.solana_outbox_entry(wallet, family, chain, state, id)?;
@@ -2376,7 +2394,17 @@ impl WalletsHandler {
                 Ok(entries)
             }
             [state, id] => {
-                let entry = self.solana_outbox_entry(wallet, family, chain, state, id)?;
+                let entry = if state == "pending" {
+                    let (entry, moved) =
+                        self.solana_pending_or_sent_entry(wallet, family, chain, id)?;
+                    // Sent since: only the late `confirm` still resolves here.
+                    if moved {
+                        return Ok(vec![Entry::writable_file("confirm")]);
+                    }
+                    entry
+                } else {
+                    self.solana_outbox_entry(wallet, family, chain, state, id)?
+                };
                 let mut out = Vec::new();
                 if let Ok(read_dir) = std::fs::read_dir(&entry.dir) {
                     for item in read_dir.flatten() {
@@ -2432,6 +2460,25 @@ impl WalletsHandler {
             return Err(HandlerError::not_found(format!("outbox/{state}/{id}")));
         }
         Ok(entry)
+    }
+
+    /// `pending/<id>`, or the entry it became once Bloom sent it, for a late
+    /// confirm; `true` when it is in `sent/`. An id never in either is
+    /// reported with the `pending/` error.
+    fn solana_pending_or_sent_entry(
+        &self,
+        wallet: &str,
+        family: &FamilyKey,
+        chain: &str,
+        id: &str,
+    ) -> Result<(bloom_solana_tx::outbox::SolanaOutboxEntry, bool), HandlerError> {
+        match self.solana_outbox_entry(wallet, family, chain, "pending", id) {
+            Ok(entry) => Ok((entry, false)),
+            Err(error) => self
+                .solana_outbox_entry(wallet, family, chain, "sent", id)
+                .map(|entry| (entry, true))
+                .map_err(|_| error),
+        }
     }
 
     /// The Solana twin of `evm_latest_target`: fenced before the newest
@@ -3075,9 +3122,15 @@ fn reconcile_approval_challenge(
         (None, None) => "write retry_body to retry_path".into(),
     };
     let direct = petal.is_none() && command.is_none();
+    // A native Solana transfer is signed and sent by Bloom itself once the
+    // owner approves, so its challenge says so instead of asking for a retry.
+    // Only while a watch runs: `is_solana` holds for its challenge after.
+    let sends_on_approval = challenge["sends_on_approval"] == true;
     let is_solana = challenge["schema"].as_str() == Some("bloom.solana-approval-challenge/1");
     let (state, mut next) = match live {
-        Some(status) => approval_next_step(status.state, &retry, direct, is_solana),
+        Some(status) => {
+            approval_next_step(status.state, &retry, direct, sends_on_approval, is_solana)
+        }
         None => (
             "unknown",
             format!(
@@ -3115,18 +3168,24 @@ fn reconcile_approval_challenge(
 
 /// What the approval's live Broker state means for the agent holding the
 /// challenge, as `(state, next)`. `retry` says how to retry the confirm;
-/// `direct` means it is the entry's own confirm, which waits over IPC.
+/// `direct` means it is the entry's own confirm, which waits over IPC;
+/// `sends_on_approval` means Bloom itself signs and sends the entry as soon
+/// as the approval is active, so no retry is needed to finish it;
+/// `is_solana` means a native Solana transfer, watched or not.
 fn approval_next_step(
     state: bloom_broker_api::ApprovalLifecycleState,
     retry: &str,
     direct: bool,
+    sends_on_approval: bool,
     is_solana: bool,
 ) -> (&'static str, String) {
     use bloom_broker_api::ApprovalLifecycleState as S;
     match state {
         S::Prepared | S::AwaitingCeremony => (
             "awaiting_ceremony",
-            if direct {
+            if sends_on_approval {
+                "Show ceremony_url to the owner. Bloom signs and sends this transfer itself the moment they approve, so nothing more has to be written. The entry then moves to sent/: submitted.json there means the transaction was submitted, and receipt.json follows once it is finalized; broadcast_error.json there instead says why it stopped and whether it may have been submitted. To block until then, write retry_body to retry_path (on a mount that write is denied until they approve). Neither starts a new ceremony. Stop when ceremony_expires_at_ms passes and tell the owner.".into()
+            } else if direct {
                 "Show ceremony_url to the owner. Write retry_body to retry_path right away, without waiting for their reply: it waits for their approval and sends. It starts no new ceremony. Stop when ceremony_expires_at_ms passes and tell the owner.".into()
             } else {
                 format!("Give ceremony_url to the owner. As soon as they approve, {retry}. Until then a retry only reports the approval as still pending. If the owner declines, this state becomes cancelled; at ceremony_expires_at_ms it becomes expired. Either way, stop and tell the owner.")
@@ -3134,11 +3193,22 @@ fn approval_next_step(
         ),
         S::Active => (
             "active",
-            format!("The owner approved. Now {retry} to sign and broadcast."),
+            if sends_on_approval {
+                format!("The owner approved and Bloom is signing and sending it now. Once the entry is in sent/, its submitted.json means it was submitted and receipt.json follows; broadcast_error.json there instead says why it stopped. If it stays pending, last_error.json beside it says why; then {retry}.")
+            } else {
+                format!("The owner approved. Now {retry} to sign and broadcast.")
+            },
         ),
         S::Exhausted => (
             "exhausted",
             "This approval has been used. Read the transaction's outbox state before doing anything else.".into(),
+        ),
+        // A Solana confirm is not asked again under the same entry: its
+        // approval binds the entry's blockhash, so a retry is a restage. The
+        // watch has ended by now, so this keys on the chain, not on it.
+        S::Expired if is_solana => (
+            "expired",
+            "This approval expired unused, and this transfer is not asked for again: its approval binds its blockhash. Ask the owner whether to retry; if so, write y to restage beside this entry (or run bloom wallet restage), which stages it again once its blockhash has expired, then write y to the replacement's confirm.".into(),
         ),
         S::Expired => (
             "expired",
@@ -3179,10 +3249,29 @@ impl WalletsHandler {
             .get("approval_id")
             .and_then(|id| id.as_str())
             .map(str::to_owned);
-        let live = match approval_id {
-            Some(id) => self.approval_status_for_wallet(wallet, &id).await.ok(),
+        let live = match &approval_id {
+            Some(id) => self.approval_status_for_wallet(wallet, id).await.ok(),
             None => None,
         };
+        // Bloom sends a native Solana transfer on approval only while this
+        // Machine watches the approval. The watch is in-memory, so after a
+        // restart the challenge asks for the confirm that starts it again
+        // instead of promising a send nobody will make.
+        if challenge["sends_on_approval"] == true {
+            let watched = match (
+                &approval_id,
+                challenge["chain"].as_str(),
+                challenge["tx_id"].as_str(),
+            ) {
+                (Some(approval), Some(chain), Some(id)) => {
+                    self.solana_approval_watched(wallet, chain, id, approval)
+                }
+                _ => false,
+            };
+            if !watched {
+                challenge["sends_on_approval"] = false.into();
+            }
+        }
         reconcile_approval_challenge(&mut challenge, live.as_ref());
         let mut out = serde_json::to_vec_pretty(&challenge).map_err(err_be)?;
         out.push(b'\n');
@@ -3667,5 +3756,24 @@ mod tests {
                         .unwrap()),
             "Ethereum holdings_tokens must include canonical stETH"
         );
+    }
+
+    /// A Solana approval that expired unused is not asked again under the
+    /// same entry, so its next step is a restage, never a retry that "starts
+    /// over", whether or not a watch still runs. Others still start over.
+    #[test]
+    fn an_expired_solana_approval_points_at_restage() {
+        use bloom_broker_api::ApprovalLifecycleState as S;
+        for watched in [true, false] {
+            let (_, next) =
+                super::approval_next_step(S::Expired, "write y to confirm", true, watched, true);
+            assert!(
+                next.contains("restage") && !next.contains("starts over"),
+                "{next}"
+            );
+        }
+        let (_, next) =
+            super::approval_next_step(S::Expired, "write y to confirm", true, false, false);
+        assert!(next.contains("starts over"), "{next}");
     }
 }

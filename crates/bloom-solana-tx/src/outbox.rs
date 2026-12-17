@@ -121,6 +121,9 @@ pub const APPROVAL_CHALLENGE_FILE: &str = "approval_challenge.json";
 /// entry moves to `sent/` before simulation, so `sent/` alone means only
 /// that a submission may have been attempted.
 pub const SUBMISSION_FILE: &str = "submitted.json";
+/// Written beside a `sent/` entry whose broadcast stopped after the entry
+/// moved there: whether the transaction was submitted, and why it stopped.
+pub const BROADCAST_ERROR_FILE: &str = "broadcast_error.json";
 const PRIVATE_SIGNATURE_FILE: &str = ".signature";
 const PRIVATE_APPROVAL_FILE: &str = "approval.json";
 const RESTAGE_RESERVATION_FILE: &str = ".restage_replacement";
@@ -650,6 +653,24 @@ impl SolanaOutbox {
         entry: &SolanaOutboxEntry,
         body: &[u8],
     ) -> Result<(), OutboxError> {
+        self.write_sent_artefact(entry, SUBMISSION_FILE, body)
+    }
+
+    /// Record why `entry`'s broadcast stopped after it moved to `sent/`.
+    pub fn write_broadcast_error(
+        &self,
+        entry: &SolanaOutboxEntry,
+        body: &[u8],
+    ) -> Result<(), OutboxError> {
+        self.write_sent_artefact(entry, BROADCAST_ERROR_FILE, body)
+    }
+
+    fn write_sent_artefact(
+        &self,
+        entry: &SolanaOutboxEntry,
+        name: &str,
+        body: &[u8],
+    ) -> Result<(), OutboxError> {
         if entry.state != SolanaOutboxState::Sent {
             return Err(OutboxError::StateMismatch {
                 id: entry.staged.id.clone(),
@@ -657,7 +678,7 @@ impl SolanaOutbox {
                 actual: entry.state.dirname(),
             });
         }
-        self.write_artefact(&entry.dir, SUBMISSION_FILE, body)
+        self.write_artefact(&entry.dir, name, body)
     }
 
     /// Atomically persist the approval-resume projection as a private host

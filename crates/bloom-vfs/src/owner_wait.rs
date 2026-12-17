@@ -237,8 +237,18 @@ impl SentElsewhere {
     }
 }
 
-/// Whether another confirm already signed this entry and moved it to
-/// `sent/`.
+/// Whether another confirm already sent this entry.
+///
+/// An EVM entry reaches `sent/` once broadcast, with its `tx_hash` already
+/// written. A Solana entry (its `broadcast_attempted.json` carries the
+/// Solana schema) moves there before its transaction is simulated and
+/// submitted, so for it only the submission marker or a successful receipt
+/// says it was sent. EVM entries have a `broadcast_attempted.json` too, so
+/// the file alone does not say which chain family the entry belongs to.
+///
+/// What Bloom recorded as not sent (a receipt that failed on chain, an
+/// entry marked unresolved, a broadcast stopped before submitting) answers
+/// `NotSent`, so the confirm's own error says why. Doubt is never a send.
 async fn sent_elsewhere(vfs: &Vfs, confirm: &VfsPath) -> SentElsewhere {
     let Some(sent) = sent_entry_path(confirm) else {
         return SentElsewhere::NotSent;
@@ -278,7 +288,29 @@ async fn sent_elsewhere(vfs: &Vfs, confirm: &VfsPath) -> SentElsewhere {
     if attempt["schema"] != bloom_solana_tx::outbox::SOLANA_BROADCAST_SCHEMA {
         return SentElsewhere::Sent;
     }
-    if has(bloom_solana_tx::outbox::SUBMISSION_FILE).await || has("receipt.json").await {
+    // A Solana receipt is final, so it decides: one that failed on chain is
+    // not a send, and the confirm's own error says so.
+    if let Some(receipt) = leaf("receipt.json") {
+        match vfs.read(&receipt).await {
+            Ok(bytes) => {
+                return if serde_json::from_slice::<Value>(&bytes)
+                    .is_ok_and(|receipt| receipt["outcome"] == "success")
+                {
+                    SentElsewhere::Sent
+                } else {
+                    SentElsewhere::NotSent
+                };
+            }
+            Err(HandlerError::NotFound(_)) => {}
+            Err(_) => return SentElsewhere::OutcomeUnknown(None),
+        }
+    }
+    // Marked unresolved: no RPC reported it before its blockhash expired, so
+    // it is not known to be a send, and the confirm's own error says so.
+    if has(bloom_solana_tx::types::UNRESOLVED_FILE).await {
+        return SentElsewhere::NotSent;
+    }
+    if has(bloom_solana_tx::outbox::SUBMISSION_FILE).await {
         return SentElsewhere::Sent;
     }
     // Solana writes `simulation.json` in `sent/` before calling
@@ -296,6 +328,13 @@ async fn sent_elsewhere(vfs: &Vfs, confirm: &VfsPath) -> SentElsewhere {
             other => Some(other.to_string()),
         };
         return SentElsewhere::SimulationFailed(detail);
+    }
+    // Bloom recorded that it stopped before submitting.
+    if let Some(error_path) = leaf(bloom_solana_tx::outbox::BROADCAST_ERROR_FILE)
+        && let Ok(bytes) = vfs.read(&error_path).await
+        && serde_json::from_slice::<Value>(&bytes).is_ok_and(|e| e["submitted"] == false)
+    {
+        return SentElsewhere::NotSent;
     }
     SentElsewhere::OutcomeUnknown(attempt["signature"].as_str().map(str::to_owned))
 }
@@ -1370,8 +1409,15 @@ async fn await_approval(
             } else {
                 url.to_owned()
             };
+            // A native Solana transfer is sent by Bloom itself the moment the
+            // owner approves; writing confirm again only waits for that.
+            let then = if challenge["sends_on_approval"] == true {
+                "Bloom signs and sends it the moment they approve: its submitted.json in sent/ means it was submitted, and last_error.json beside this confirm says why a send has not gone out yet. Write confirm again to wait for the send's outcome."
+            } else {
+                "Write confirm again: it waits for their approval, then sends."
+            };
             return Err(WriteError::Approval(format!(
-                "permission denied: owner approval required: {link} . Write confirm again: it waits for their approval, then sends."
+                "permission denied: owner approval required: {link} . {then}"
             )));
         }
         first = false;
@@ -1858,6 +1904,50 @@ mod tests {
         );
     }
 
+    /// A pending Solana entry: the first confirm prepares the owner's
+    /// ceremony, and Bloom itself sends the entry once they approve.
+    #[derive(Default)]
+    struct SendsOnApproval(AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl Handler for SendsOnApproval {
+        async fn lookup(&self, p: &VfsPath) -> Result<Entry, HandlerError> {
+            Ok(Entry::file(p.segments().last().unwrap()))
+        }
+        async fn read(&self, p: &VfsPath) -> Result<Vec<u8>, HandlerError> {
+            if self.0.load(Ordering::SeqCst) == 0 {
+                return Err(HandlerError::not_found(p.to_string_path()));
+            }
+            Ok(br#"{"approval_id":"a1","state":"awaiting_ceremony","ceremony_url":"http://localhost/c/sol","sends_on_approval":true}"#.to_vec())
+        }
+        async fn write(&self, _p: &VfsPath, _data: &[u8]) -> Result<(), HandlerError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(HandlerError::ApprovalPending(
+                "wallets/w/0/chains/sol/outbox/pending/tx-1/approval_challenge.json".into(),
+            ))
+        }
+    }
+
+    /// The link for a transfer Bloom sends on approval says so, instead of
+    /// asking for a second confirm as the only way to send.
+    #[tokio::test]
+    async fn a_solana_confirm_says_bloom_sends_on_approval() {
+        let vfs = Vfs::builder()
+            .mount("wallets", Arc::new(SendsOnApproval::default()))
+            .build();
+        let path = VfsPath::parse("/wallets/w/0/chains/sol/outbox/pending/tx-1/confirm").unwrap();
+        let Err(WriteError::Approval(message)) =
+            write(&vfs, &path, b"y", Duration::from_secs(50), &|| false, true).await
+        else {
+            panic!("the first confirm must report the approval link");
+        };
+        assert!(
+            message.contains("http://localhost/c/sol")
+                && message.contains("Bloom signs and sends it the moment they approve"),
+            "{message}"
+        );
+    }
+
     /// Both entries were broadcast and neither is mined, so each receipt
     /// read would wait 5 s. The report ends at its deadline instead.
     struct Unmined;
@@ -1957,6 +2047,160 @@ mod tests {
             VfsPath::parse("/wallets/w/0/chains/solana/outbox/sent/tx-1/receipt.json").unwrap();
         let absent = HandlerError::not_found(receipt.to_string_path());
         assert!(receipt_is_due(&vfs, &receipt, &absent).await);
+    }
+
+    /// An entry in `sent/` with the given files, keyed by leaf name; a
+    /// confirm of the pending entry is refused because it is no longer there.
+    struct SentEntry(Vec<(&'static str, &'static [u8])>);
+
+    #[async_trait::async_trait]
+    impl Handler for SentEntry {
+        async fn lookup(&self, p: &VfsPath) -> Result<Entry, HandlerError> {
+            let segments = p.segments();
+            let leaf = segments.last().unwrap().as_str();
+            if segments.contains(&"sent".to_owned()) && leaf == "tx-1" {
+                return Ok(Entry::dir("tx-1"));
+            }
+            match self.0.iter().find(|(name, _)| *name == leaf) {
+                Some(_) if segments.contains(&"sent".to_owned()) => Ok(Entry::file(leaf)),
+                _ => Err(HandlerError::not_found(p.to_string_path())),
+            }
+        }
+        async fn read(&self, p: &VfsPath) -> Result<Vec<u8>, HandlerError> {
+            let leaf = p.segments().last().unwrap().as_str();
+            match self.0.iter().find(|(name, _)| *name == leaf) {
+                Some((_, body)) => Ok(body.to_vec()),
+                None => Err(HandlerError::not_found(p.to_string_path())),
+            }
+        }
+        async fn write(&self, p: &VfsPath, _data: &[u8]) -> Result<(), HandlerError> {
+            Err(HandlerError::not_found(p.to_string_path()))
+        }
+    }
+
+    const EVM_ATTEMPT: &[u8] = br#"{"schema":"bloom.broadcast_attempted.v1","tx_hash":"0xbb"}"#;
+    const SOLANA_ATTEMPT: &[u8] =
+        br#"{"schema":"bloom.solana-broadcast-attempt/1","signature":"5sig"}"#;
+
+    async fn sent_elsewhere_with(chain: &str, files: Vec<(&'static str, &'static [u8])>) -> bool {
+        let vfs = Vfs::builder()
+            .mount("wallets", Arc::new(SentEntry(files)))
+            .build();
+        let path = VfsPath::parse(&format!(
+            "/wallets/w/0/chains/{chain}/outbox/pending/tx-1/confirm"
+        ))
+        .unwrap();
+        sent_elsewhere(&vfs, &path).await == SentElsewhere::Sent
+    }
+
+    /// An EVM entry has a `broadcast_attempted.json` too, but never a
+    /// Solana submission marker: reaching `sent/` is its send.
+    #[tokio::test]
+    async fn an_evm_entry_in_sent_was_sent() {
+        assert!(
+            sent_elsewhere_with(
+                "base",
+                vec![
+                    ("tx_hash", b"0xbb"),
+                    ("broadcast_attempted.json", EVM_ATTEMPT)
+                ]
+            )
+            .await
+        );
+        let vfs = Vfs::builder()
+            .mount(
+                "wallets",
+                Arc::new(SentEntry(vec![
+                    ("tx_hash", b"0xbb"),
+                    ("broadcast_attempted.json", EVM_ATTEMPT),
+                ])),
+            )
+            .build();
+        let path = VfsPath::parse("/wallets/w/0/chains/base/outbox/pending/tx-1/confirm").unwrap();
+        assert!(write_or_sent(&vfs, &path, b"y").await.is_ok());
+    }
+
+    /// A Solana entry moves to `sent/` before it is simulated and submitted,
+    /// so only the submission marker or a receipt says it was sent.
+    #[tokio::test]
+    async fn a_solana_entry_in_sent_was_sent_only_once_submitted() {
+        assert!(
+            !sent_elsewhere_with("solana", vec![("broadcast_attempted.json", SOLANA_ATTEMPT)])
+                .await
+        );
+        assert!(
+            !sent_elsewhere_with(
+                "solana",
+                vec![
+                    ("broadcast_attempted.json", SOLANA_ATTEMPT),
+                    ("broadcast_error.json", br#"{"submitted":false}"#),
+                ]
+            )
+            .await
+        );
+        assert!(
+            sent_elsewhere_with(
+                "solana",
+                vec![
+                    ("broadcast_attempted.json", SOLANA_ATTEMPT),
+                    ("submitted.json", br#"{"signature":"5sig"}"#),
+                ]
+            )
+            .await
+        );
+        assert!(
+            sent_elsewhere_with(
+                "solana",
+                vec![
+                    ("broadcast_attempted.json", SOLANA_ATTEMPT),
+                    ("receipt.json", br#"{"outcome":"success"}"#),
+                ]
+            )
+            .await
+        );
+        // Marked unresolved by the reconciler: not known to be a send.
+        assert!(
+            !sent_elsewhere_with(
+                "solana",
+                vec![
+                    ("broadcast_attempted.json", SOLANA_ATTEMPT),
+                    ("submitted.json", br#"{"signature":"5sig"}"#),
+                    ("unresolved.md", b"Unresolved"),
+                ]
+            )
+            .await
+        );
+        // A receipt is final: one that failed on chain is not a send, even
+        // though the RPC accepted the transaction.
+        assert!(
+            !sent_elsewhere_with(
+                "solana",
+                vec![
+                    ("broadcast_attempted.json", SOLANA_ATTEMPT),
+                    ("submitted.json", br#"{"signature":"5sig"}"#),
+                    ("receipt.json", br#"{"outcome":"failed"}"#),
+                ]
+            )
+            .await
+        );
+        // An attempt file that cannot be parsed is not taken as a send.
+        assert!(
+            !sent_elsewhere_with("solana", vec![("broadcast_attempted.json", b"{not json")]).await
+        );
+        // A sent entry with no attempt marker at all is sent, as before.
+        assert!(sent_elsewhere_with("base", Vec::new()).await);
+        let vfs = Vfs::builder()
+            .mount(
+                "wallets",
+                Arc::new(SentEntry(vec![(
+                    "broadcast_attempted.json",
+                    SOLANA_ATTEMPT,
+                )])),
+            )
+            .build();
+        let path =
+            VfsPath::parse("/wallets/w/0/chains/solana/outbox/pending/tx-1/confirm").unwrap();
+        assert!(write_or_sent(&vfs, &path, b"y").await.is_err());
     }
 
     /// `send.tx` stages one entry and asks the owner.

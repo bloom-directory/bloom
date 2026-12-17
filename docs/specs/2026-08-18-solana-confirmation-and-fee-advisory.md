@@ -116,7 +116,12 @@ For an expired pending entry, writing non-empty content to `restage` creates a
 new immutable stage with the same destination and lamports but a fresh
 blockhash and fee quote. The old entry becomes `failed/expired` and links to
 the replacement through `restage_advice.json`; approval and signature state
-are not reused.
+are not reused. A blockhash too close to expiry for `sign` to ask the owner
+counts as expired. Restage refuses while the entry's approval can still send
+it: its page awaits the owner, or the owner approved (or Bloom recorded the
+signature) and Bloom's watch is sending, and the cluster has not passed the
+entry's last valid block. It also refuses, staging no replacement, when the RPC
+answers with the entry's own blockhash.
 
 A `sent` transfer gets a receipt only from a finalized observation, from the
 failover endpoint or from any configured endpoint asked directly. If no

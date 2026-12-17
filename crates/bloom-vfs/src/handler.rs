@@ -308,6 +308,14 @@ pub trait Handler: Send + Sync {
         false
     }
 
+    /// Called once the router this handler is mounted in at `prefix` is
+    /// built. A handler that starts writes of its own, away from any
+    /// caller's request, keeps `router` to run them through the router's
+    /// effect journal and gates. Default: ignored.
+    fn attach_router(&self, prefix: &str, router: crate::router::WeakVfs) {
+        let _ = (prefix, router);
+    }
+
     /// Whether `path` is a command sink whose read only explains what to
     /// write. A mount reports it empty, so an append or a read-write open
     /// writes at offset 0 instead of after that text.
