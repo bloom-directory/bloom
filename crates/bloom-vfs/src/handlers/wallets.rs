@@ -10104,8 +10104,8 @@ value = "0""#,
         .await
     }
 
-    /// `block_height` is what `getBlockHeight` answers; the staged blockhash
-    /// is valid to height 100. No signature is ever reported, so once a test
+    /// `block_height` is what `getBlockHeight` answers; the blockhash served
+    /// up to height 100 is valid to height 100, and a newer one after that. No signature is ever reported, so once a test
     /// moves the height past 100 the reconciler finds a sent transfer
     /// unresolved.
     async fn spawn_solana_node_with_failures(
@@ -10143,10 +10143,15 @@ value = "0""#,
                     }
                     let result = match method {
                         "getGenesisHash" => r#""test-genesis""#.to_string(),
+                        // Once the height passes 100 the cluster offers a
+                        // newer blockhash, so a restage can go through.
                         "getLatestBlockhash" => {
-                            let blockhash = bs58::encode([0x42u8; 32]).into_string();
+                            let passed =
+                                block_height.load(std::sync::atomic::Ordering::SeqCst) > 100;
+                            let (byte, last_valid) = if passed { (0x43u8, 400) } else { (0x42, 100) };
+                            let blockhash = bs58::encode([byte; 32]).into_string();
                             format!(
-                                r#"{{"context":{{"slot":1}},"value":{{"blockhash":"{blockhash}","lastValidBlockHeight":100}}}}"#
+                                r#"{{"context":{{"slot":1}},"value":{{"blockhash":"{blockhash}","lastValidBlockHeight":{last_valid}}}}}"#
                             )
                         }
                         "getBlockHeight" => block_height
@@ -10874,9 +10879,10 @@ value = "0""#,
 
     /// Wait for Bloom's own confirm to move `id` to `sent/` and finish.
     ///
-    /// The budget is a count of polls, not a wall-clock deadline: a CI
-    /// runner that stalls for a minute would spend a deadline while Bloom's
-    /// watch, on this same runtime, never got to run.
+    /// The budget is a count of polls, not a wall-clock deadline, so a short
+    /// stall of the CI runner does not spend it while Bloom's watch, on this
+    /// same runtime, never got to run. A stall longer than the watch's own
+    /// window (about 35 s here) still fails the test.
     async fn await_solana_sent(
         outbox: &bloom_solana_tx::outbox::SolanaOutbox,
         id: &str,
@@ -10952,11 +10958,22 @@ value = "0""#,
         ));
         // The stub's blockhash is valid through block 100.
         block_height.store(101, std::sync::atomic::Ordering::SeqCst);
-        let restaged = handler.write(&restage, b"y").await;
-        assert!(
-            !matches!(&restaged, Err(error) if error.to_string().contains("can still send it")),
-            "{restaged:?}"
-        );
+        handler
+            .write(&restage, b"y")
+            .await
+            .expect("the restage goes through once the blockhash has passed");
+        let advice = handler
+            .read(
+                &VfsPath::parse(&format!("{outbox_path}/failed/{id}/restage_advice.json")).unwrap(),
+            )
+            .await
+            .expect("the retired entry names its replacement");
+        let advice: serde_json::Value = serde_json::from_slice(&advice).unwrap();
+        let replacement = advice["replacement_id"].as_str().expect("{advice}");
+        handler
+            .read(&VfsPath::parse(&format!("{outbox_path}/pending/{replacement}/plan.md")).unwrap())
+            .await
+            .expect("the replacement is pending");
     }
 
     /// An approval used up by a sign whose signature Bloom recorded but has
@@ -10981,8 +10998,9 @@ value = "0""#,
             handler.write(&confirm, b"y").await,
             Err(HandlerError::ApprovalPending(_))
         ));
-        // Every broadcast fails before it reaches the cluster, so the signed
-        // entry stays pending while the watch keeps trying.
+        // Bloom has recorded a signature for the entry, and every broadcast
+        // fails before it reaches the cluster, so the entry stays pending
+        // with its approval used.
         transient_genesis_failures.store(usize::MAX, std::sync::atomic::Ordering::SeqCst);
         outbox
             .record_signature(
@@ -17629,21 +17647,32 @@ value = "0""#,
 
     /// A reads-only `solana-devnet` registry against `node`.
     fn solana_read_registry(node: String) -> bloom_solana::SolanaChainRegistry {
+        solana_read_registry_for(&[("solana-devnet", "test-genesis")], node)
+    }
+
+    /// A registry of Solana chains, each `(name, pinned genesis)`, all served
+    /// by `node`.
+    fn solana_read_registry_for(
+        chains: &[(&str, &str)],
+        node: String,
+    ) -> bloom_solana::SolanaChainRegistry {
         let registry = bloom_solana::SolanaChainRegistry::new();
-        registry.add(
-            bloom_solana::SolanaClient::build(&bloom_solana::SolanaSpec {
-                name: "solana-devnet".into(),
-                endpoints: vec![bloom_solana::EndpointSpec {
-                    url: node,
-                    weight: 100,
-                    cu_per_sec: None,
-                    max_rps: None,
-                    http_only: false,
-                }],
-                expected_genesis_base58: Some("test-genesis".into()),
-            })
-            .unwrap(),
-        );
+        for (name, genesis) in chains {
+            registry.add(
+                bloom_solana::SolanaClient::build(&bloom_solana::SolanaSpec {
+                    name: (*name).into(),
+                    endpoints: vec![bloom_solana::EndpointSpec {
+                        url: node.clone(),
+                        weight: 100,
+                        cu_per_sec: None,
+                        max_rps: None,
+                        http_only: false,
+                    }],
+                    expected_genesis_base58: Some((*genesis).into()),
+                })
+                .unwrap(),
+            );
+        }
         registry
     }
 
@@ -18267,6 +18296,39 @@ value = "0""#,
                 .await,
             Err(HandlerError::NotFound(_))
         ));
+    }
+
+    /// Test SOL is marked by the cluster the chain is pinned to, not by its
+    /// name: a devnet called anything is marked, and mainnet-beta never is.
+    #[tokio::test]
+    async fn solana_holdings_mark_test_sol_by_genesis_not_name() {
+        let f = make_handler();
+        let node = spawn_solana_node().await;
+        let mut handler = solana_reads_handler(&f, node.clone(), &[0xaa]);
+        handler = handler.with_solana_reads(solana_read_registry_for(
+            &[
+                (
+                    "solana-mainnet",
+                    bloom_proto::SOLANA_MAINNET_BETA_GENESIS_HASH,
+                ),
+                (
+                    "solana-rehearsal",
+                    bloom_proto::chain::SOLANA_DEVNET_GENESIS_HASH,
+                ),
+            ],
+            node,
+        ));
+        let w = &f.wallet_name;
+        for (chain, marked) in [("solana-mainnet", false), ("solana-rehearsal", true)] {
+            let body = handler
+                .read(&vfs(format!("/{w}/0/chains/{chain}/holdings.json")))
+                .await
+                .unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let row = &v["holdings"][0];
+            assert_eq!(row["symbol"], "SOL", "{v}");
+            assert_eq!(row["test_network"] == true, marked, "{chain}: {v}");
+        }
     }
 
     #[tokio::test]

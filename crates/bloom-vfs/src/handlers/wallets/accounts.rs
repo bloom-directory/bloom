@@ -860,7 +860,14 @@ impl WalletsHandler {
                         SOL_DECIMALS,
                         U256::from(lamports),
                     );
-                    if crate::handlers::views::is_test_network(chain) {
+                    // SOL on any cluster but mainnet-beta has no value. Go by
+                    // the pinned genesis, not the name: a custom cluster can
+                    // be called anything.
+                    let mainnet = self.solana_client(chain).is_some_and(|client| {
+                        client.configured_genesis()
+                            == Some(bloom_proto::SOLANA_MAINNET_BETA_GENESIS_HASH)
+                    });
+                    if !mainnet {
                         row["test_network"] = serde_json::Value::Bool(true);
                     }
                     read.found.push(row);
