@@ -26,8 +26,8 @@ use crate::types::{
 /// a second or two of landing and final about 13 s later; polling every two
 /// seconds keeps `confirmation.json` and the receipt close behind the cluster.
 /// Each tick makes one `getSignatureStatuses` call per chain, batched over its
-/// unreconciled entries, and at most one `getBlockHeight`; with nothing
-/// unreconciled it makes none.
+/// unreconciled entries, and at most one `getBlockHeight` per chain, failed or
+/// not; with nothing unreconciled it makes none.
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Signatures per `getSignatureStatuses` call; the RPC accepts up to 256.
@@ -109,6 +109,15 @@ impl SolanaReconciler {
             .into_iter()
             .filter(|entry| !entry.mined && !backed_off(entry))
         {
+            // The RPC refuses a whole batch over one malformed signature, so
+            // a damaged record must not stall every other entry on its chain.
+            if !bs58::decode(&entry.signature)
+                .into_vec()
+                .is_ok_and(|bytes| bytes.len() == 64)
+            {
+                tracing::warn!(id = %entry.id, chain = %entry.chain, "solana_reconcile.malformed_signature");
+                continue;
+            }
             by_chain.entry(entry.chain.clone()).or_default().push(entry);
         }
         let mut updated = 0;
@@ -180,30 +189,31 @@ impl SolanaReconciler {
     /// Reconcile a single sent entry from the `status` the tick's batched
     /// call observed. `Ok(None)` means "not seen yet" — the entry stays
     /// unreconciled for a later tick. `height` caches the chain's block
-    /// height for the rest of the tick.
+    /// height, or the failure to read it, for the rest of the tick.
     async fn reconcile_one(
         &self,
         chain: &SolanaClient,
         entry: &crate::types::SolanaSentEntry,
         status: Option<bloom_solana::SignatureStatus>,
-        height: &mut Option<u64>,
+        height: &mut Option<Result<u64, String>>,
     ) -> Result<Option<SolanaReceipt>, OutboxError> {
         let Some(status) = status else {
             // The failover path observed `null`. That is one endpoint's
             // absence: a lagging peer can miss a signature another endpoint
             // finalized. Once the validity window has closed, ask every
             // configured endpoint for an observation.
-            let current_height = match *height {
-                Some(current) => current,
-                None => {
-                    let current = chain
-                        .get_block_height()
-                        .await
-                        .map_err(|error| OutboxError::Other(error.to_string()))?;
-                    *height = Some(current);
-                    current
-                }
+            let read = match height {
+                Some(read) => read.clone(),
+                None => height
+                    .insert(
+                        chain
+                            .get_block_height()
+                            .await
+                            .map_err(|error| error.to_string()),
+                    )
+                    .clone(),
             };
+            let current_height = read.map_err(OutboxError::Other)?;
             if current_height <= entry.last_valid_block_height {
                 return Ok(None);
             }
@@ -220,7 +230,17 @@ impl SolanaReconciler {
             {
                 return self.write_outcome_receipt(chain, entry, status);
             }
-            if let Some(status) = observed.first() {
+            // Publish the most advanced view: a lagging endpoint may still
+            // say `processed` of what a peer reports `confirmed`.
+            if let Some(status) =
+                observed
+                    .iter()
+                    .max_by_key(|status| match status.confirmation_status.as_deref() {
+                        Some("confirmed") => 2,
+                        Some("processed") => 1,
+                        _ => 0,
+                    })
+            {
                 // Seen but not yet finalized; a receipt stays terminal-only.
                 self.write_confirmation(entry, status)?;
                 return Ok(None);
@@ -289,7 +309,14 @@ impl SolanaReconciler {
             entry,
             CONFIRMATION_FILE,
             &serde_json::to_vec_pretty(&confirmation)?,
-        )
+        )?;
+        // An RPC reports the transfer after all, so a notice that none does
+        // is no longer true.
+        match std::fs::remove_file(sent.dir.join(UNRESOLVED_FILE)) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// Publish `unresolved.md` once for a transfer no endpoint reports after

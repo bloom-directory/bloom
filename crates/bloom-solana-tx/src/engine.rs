@@ -533,22 +533,22 @@ impl SolanaTransferEngine {
     pub async fn cancel(&self, wallet: &str, id: &str) -> Result<(), EngineError> {
         let operation_lock = self.operation_lock(wallet, id);
         let operation_guard = operation_lock.lock().await;
-        let ceremony_message = self
+        let message = self
             .outbox
             .read_in_state(wallet, &self.chain, id, SolanaOutboxState::Pending)
             .ok()
-            .filter(|entry| {
-                entry
-                    .dir
-                    .join(crate::outbox::APPROVAL_CHALLENGE_FILE)
-                    .exists()
-            })
             .and_then(|entry| {
                 base64::engine::general_purpose::STANDARD
                     .decode(&entry.staged.message_b64)
                     .ok()
             });
-        self.outbox.cancel(wallet, &self.chain, id)?;
+        // A confirm records the challenge outside this lock, so whether the
+        // entry has one is read as it moves: one recorded before the move
+        // goes with it, and one attempted after finds no entry, fails, and
+        // withdraws the ceremony itself. Looking before the move would miss
+        // one recorded in between, leaving the owner a live link.
+        let had_challenge = self.outbox.cancel(wallet, &self.chain, id)?;
+        let ceremony_message = message.filter(|_| had_challenge);
         // The entry is already in `failed/`, so other work on it need not
         // wait for Broker. This cancel still waits for Broker to withdraw the
         // ceremony (up to the client's request timeout) before it returns,

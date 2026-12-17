@@ -297,8 +297,19 @@ impl SolanaOutbox {
         entry: &SolanaOutboxEntry,
         new_state: SolanaOutboxState,
     ) -> Result<PathBuf, OutboxError> {
+        self.transition_dropping_challenge(entry, new_state)
+            .map(|(target, _)| target)
+    }
+
+    /// [`Self::transition`], also saying whether the entry carried an
+    /// approval challenge when it moved (one leaving `pending` drops it).
+    fn transition_dropping_challenge(
+        &self,
+        entry: &SolanaOutboxEntry,
+        new_state: SolanaOutboxState,
+    ) -> Result<(PathBuf, bool), OutboxError> {
         if entry.state == new_state {
-            return Ok(entry.dir.clone());
+            return Ok((entry.dir.clone(), false));
         }
         let target_parent = self.state_dir(&entry.staged.wallet, &entry.staged.chain, new_state)?;
         fs::create_dir_all(&target_parent)?;
@@ -324,12 +335,13 @@ impl SolanaOutbox {
             let _ = fs::remove_file(target.join(BROADCAST_RAW_TX));
             // Retain the transaction identifier for later status queries.
         }
+        let mut dropped_challenge = false;
         if matches!(
             new_state,
             SolanaOutboxState::Sent | SolanaOutboxState::Failed
         ) {
             let _ = fs::remove_file(target.join(PRIVATE_APPROVAL_FILE));
-            let _ = fs::remove_file(target.join(APPROVAL_CHALLENGE_FILE));
+            dropped_challenge = fs::remove_file(target.join(APPROVAL_CHALLENGE_FILE)).is_ok();
         }
         // Persist the move in both directories, or a crash can resurrect
         // the source entry beside (or instead of) the target.
@@ -337,7 +349,7 @@ impl SolanaOutbox {
         if let Some(source_parent) = entry.dir.parent() {
             sync_dir(source_parent)?;
         }
-        Ok(target)
+        Ok((target, dropped_challenge))
     }
 
     /// Overwrite `intent.json` for an already-located entry in place (same
@@ -759,9 +771,11 @@ impl SolanaOutbox {
         )
     }
 
-    /// Cancel a still-pending entry. A locally recorded signature does not
-    /// imply submission, so signed pending entries remain cancellable.
-    pub fn cancel(&self, wallet: &str, chain: &str, id: &str) -> Result<(), OutboxError> {
+    /// Cancel a still-pending entry, returning whether it carried an approval
+    /// challenge when it moved to `failed/`. A locally recorded signature
+    /// does not imply submission, so signed pending entries remain
+    /// cancellable.
+    pub fn cancel(&self, wallet: &str, chain: &str, id: &str) -> Result<bool, OutboxError> {
         let entry = self.read_in_state(wallet, chain, id, SolanaOutboxState::Pending)?;
         if entry.dir.join(BROADCAST_ATTEMPT_FILE).exists() {
             return Err(OutboxError::BroadcastAttempted(id.to_owned()));
@@ -773,7 +787,8 @@ impl SolanaOutbox {
             staged: staged.clone(),
             dir: entry.dir.clone(),
         };
-        let new_dir = self.transition(&entry, SolanaOutboxState::Failed)?;
+        let (new_dir, had_challenge) =
+            self.transition_dropping_challenge(&entry, SolanaOutboxState::Failed)?;
         let _ = fs::remove_file(new_dir.join(PRIVATE_SIGNATURE_FILE));
         let mut public = staged;
         public.signature = None;
@@ -782,7 +797,7 @@ impl SolanaOutbox {
             &serde_json::to_vec_pretty(&public)?,
         )?;
         write_atomic(new_dir.join("cancel.txt"), b"cancelled by user")?;
-        Ok(())
+        Ok(had_challenge)
     }
 
     /// Remove pending entries whose expiry has elapsed.
