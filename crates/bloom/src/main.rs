@@ -5972,6 +5972,26 @@ async fn wallet_confirm(
                         .store(EXIT_RESULT_UNKNOWN, std::sync::atomic::Ordering::SeqCst);
                     return Ok(());
                 }
+                // Sent since its state was read above.
+                _ if ipc_read(
+                    client_endpoint,
+                    &format!("/{outbox}/sent/{replacement}/intent.json"),
+                )
+                .await
+                .is_ok() =>
+                {
+                    println!("{replacement}, which replaced {id}, was sent.");
+                    println!("Entry: {outbox}/sent/{replacement}");
+                    return print_receipt(
+                        client_endpoint,
+                        &wallet,
+                        account,
+                        &chain,
+                        replacement,
+                        true,
+                    )
+                    .await;
+                }
                 _ if ipc_read(
                     client_endpoint,
                     &format!("/{outbox}/failed/{replacement}/intent.json"),

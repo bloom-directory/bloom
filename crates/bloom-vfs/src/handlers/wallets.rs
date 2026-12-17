@@ -5351,10 +5351,9 @@ impl WalletsHandler {
                     && !engine.blockhash_passed(&expired).await.unwrap_or(false)
                 {
                     return Err(HandlerError::invalid(format!(
-                        "pending/{id}: its approval can still send it until {}, or until \
-                         the cluster passes block height {}, whichever comes first: Bloom \
-                         sends it if the owner approves. Restage it after that, if it was not \
-                         sent",
+                        "pending/{id}: its approval can still send it until {}: Bloom sends \
+                         it if the owner approves. Restage it once the cluster passes block \
+                         height {}, if it was not sent",
                         format_utc_rfc3339_ms(open_until),
                         expired.staged.last_valid_block_height
                     )));
@@ -10105,9 +10104,9 @@ value = "0""#,
     }
 
     /// `block_height` is what `getBlockHeight` answers; the blockhash served
-    /// up to height 100 is valid to height 100, and a newer one after that. No signature is ever reported, so once a test
-    /// moves the height past 100 the reconciler finds a sent transfer
-    /// unresolved.
+    /// up to height 100 is valid to height 100, and a newer one after that.
+    /// No signature is ever reported, so once a test moves the height past
+    /// 100 the reconciler finds a sent transfer unresolved.
     async fn spawn_solana_node_with_failures(
         simulation_fails: bool,
         transient_genesis_failures: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -10998,16 +10997,34 @@ value = "0""#,
             handler.write(&confirm, b"y").await,
             Err(HandlerError::ApprovalPending(_))
         ));
-        // Bloom has recorded a signature for the entry, and every broadcast
+        // Bloom has recorded the entry's signature, and every broadcast
         // fails before it reaches the cluster, so the entry stays pending
-        // with its approval used.
+        // with its approval used while the watch keeps trying.
         transient_genesis_failures.store(usize::MAX, std::sync::atomic::Ordering::SeqCst);
+        let staged = outbox
+            .read_in_state(
+                "alice",
+                "solana-devnet",
+                &id,
+                bloom_solana_tx::outbox::SolanaOutboxState::Pending,
+            )
+            .unwrap()
+            .staged;
+        let message = base64::Engine::decode(
+            &base64::engine::general_purpose::STANDARD,
+            &staged.message_b64,
+        )
+        .unwrap();
+        let signature = {
+            use ed25519_dalek::Signer as _;
+            broker.signing_key.sign(&message).to_bytes()
+        };
         outbox
             .record_signature(
                 "alice",
                 "solana-devnet",
                 &id,
-                &bs58::encode([7u8; 64]).into_string(),
+                &bs58::encode(signature).into_string(),
             )
             .unwrap();
         broker
@@ -11016,6 +11033,19 @@ value = "0""#,
         broker
             .active
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        // The watch reaches the broadcast: the signature verified.
+        let mut reached = false;
+        for _ in 0..200 {
+            if transient_genesis_failures.load(std::sync::atomic::Ordering::SeqCst) < usize::MAX {
+                reached = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(
+            reached,
+            "Bloom's watch must be trying to broadcast the signed entry"
+        );
         let waiting = handler.write(&restage, b"y").await.unwrap_err().to_string();
         assert!(waiting.contains("can still send it until"), "{waiting}");
     }
@@ -17647,13 +17677,13 @@ value = "0""#,
 
     /// A reads-only `solana-devnet` registry against `node`.
     fn solana_read_registry(node: String) -> bloom_solana::SolanaChainRegistry {
-        solana_read_registry_for(&[("solana-devnet", "test-genesis")], node)
+        solana_read_registry_for(&[("solana-devnet", Some("test-genesis"))], node)
     }
 
     /// A registry of Solana chains, each `(name, pinned genesis)`, all served
     /// by `node`.
     fn solana_read_registry_for(
-        chains: &[(&str, &str)],
+        chains: &[(&str, Option<&str>)],
         node: String,
     ) -> bloom_solana::SolanaChainRegistry {
         let registry = bloom_solana::SolanaChainRegistry::new();
@@ -17668,7 +17698,7 @@ value = "0""#,
                         max_rps: None,
                         http_only: false,
                     }],
-                    expected_genesis_base58: Some((*genesis).into()),
+                    expected_genesis_base58: genesis.map(str::to_owned),
                 })
                 .unwrap(),
             );
@@ -18300,6 +18330,7 @@ value = "0""#,
 
     /// Test SOL is marked by the cluster the chain is pinned to, not by its
     /// name: a devnet called anything is marked, and mainnet-beta never is.
+    /// An unpinned chain has only its name to go by.
     #[tokio::test]
     async fn solana_holdings_mark_test_sol_by_genesis_not_name() {
         let f = make_handler();
@@ -18309,17 +18340,24 @@ value = "0""#,
             &[
                 (
                     "solana-mainnet",
-                    bloom_proto::SOLANA_MAINNET_BETA_GENESIS_HASH,
+                    Some(bloom_proto::SOLANA_MAINNET_BETA_GENESIS_HASH),
                 ),
                 (
                     "solana-rehearsal",
-                    bloom_proto::chain::SOLANA_DEVNET_GENESIS_HASH,
+                    Some(bloom_proto::chain::SOLANA_DEVNET_GENESIS_HASH),
                 ),
+                ("solana-unpinned", None),
+                ("solana-unpinned-devnet", None),
             ],
             node,
         ));
         let w = &f.wallet_name;
-        for (chain, marked) in [("solana-mainnet", false), ("solana-rehearsal", true)] {
+        for (chain, marked) in [
+            ("solana-mainnet", false),
+            ("solana-rehearsal", true),
+            ("solana-unpinned", false),
+            ("solana-unpinned-devnet", true),
+        ] {
             let body = handler
                 .read(&vfs(format!("/{w}/0/chains/{chain}/holdings.json")))
                 .await

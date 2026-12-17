@@ -3230,6 +3230,43 @@ fn wallet_confirm_repeat_waits_while_the_owner_has_the_replacements_page_open() 
     stop_ipc_server(server, server_thread);
 }
 
+/// A replacement sent after the confirm read its state is reported as sent,
+/// with its receipt, not as one with no approval open.
+#[test]
+fn wallet_confirm_reports_a_replacement_sent_in_the_meantime() {
+    let home = fresh_home();
+    let mut files = std::collections::HashMap::new();
+    files.insert(
+        "/alice/0/chains/solana-devnet/outbox/failed/sol-0001/restage_advice.json".to_string(),
+        b"{\"schema\":\"bloom.solana-restage-advice/1\",\"reason\":\"blockhash_expired\",\"replacement_id\":\"sol-0002\"}".to_vec(),
+    );
+    files.insert(
+        "/alice/0/chains/solana-devnet/outbox/sent/sol-0002/intent.json".to_string(),
+        b"{}".to_vec(),
+    );
+    files.insert(
+        "/alice/0/chains/solana-devnet/outbox/sent/sol-0002/receipt.json".to_string(),
+        b"{\"outcome\":\"success\",\"signature\":\"5Sig\"}".to_vec(),
+    );
+    let handler = Arc::new(ServingHandler {
+        files,
+        write_error: HandlerError::NotFound("state mismatch".into()),
+    });
+    let vfs = bloom_vfs::Vfs::builder().mount("wallets", handler).build();
+    let (server, server_thread) = spawn_ipc_server(home.path(), vfs);
+
+    bloom_cmd(home.path())
+        .args(["wallet", "confirm", "alice", "solana-devnet", "sol-0001"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "sol-0002, which replaced sol-0001, was sent.",
+        ))
+        .stdout(predicate::str::contains("\"outcome\":\"success\""));
+
+    stop_ipc_server(server, server_thread);
+}
+
 /// An approved replacement with no watch running (Machine restarted, say)
 /// sends nothing until it is confirmed: that is a step to take, so the
 /// command fails and names it, rather than exit 4 sending a script to wait
