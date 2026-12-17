@@ -17459,13 +17459,13 @@ value = "0""#,
 
     /// A reads-only `solana-devnet` registry against `node`.
     fn solana_read_registry(node: String) -> bloom_solana::SolanaChainRegistry {
-        solana_read_registry_for(&[("solana-devnet", "test-genesis")], node)
+        solana_read_registry_for(&[("solana-devnet", Some("test-genesis"))], node)
     }
 
     /// A registry of Solana chains, each `(name, pinned genesis)`, all served
     /// by `node`.
     fn solana_read_registry_for(
-        chains: &[(&str, &str)],
+        chains: &[(&str, Option<&str>)],
         node: String,
     ) -> bloom_solana::SolanaChainRegistry {
         let registry = bloom_solana::SolanaChainRegistry::new();
@@ -17480,7 +17480,7 @@ value = "0""#,
                         max_rps: None,
                         http_only: false,
                     }],
-                    expected_genesis_base58: Some((*genesis).into()),
+                    expected_genesis_base58: genesis.map(str::to_owned),
                 })
                 .unwrap(),
             );
@@ -18075,6 +18075,7 @@ value = "0""#,
 
     /// Test SOL is marked by the cluster the chain is pinned to, not by its
     /// name: a devnet called anything is marked, and mainnet-beta never is.
+    /// An unpinned chain has only its name to go by.
     #[tokio::test]
     async fn solana_holdings_mark_test_sol_by_genesis_not_name() {
         let f = make_handler();
@@ -18084,17 +18085,24 @@ value = "0""#,
             &[
                 (
                     "solana-mainnet",
-                    bloom_proto::SOLANA_MAINNET_BETA_GENESIS_HASH,
+                    Some(bloom_proto::SOLANA_MAINNET_BETA_GENESIS_HASH),
                 ),
                 (
                     "solana-rehearsal",
-                    bloom_proto::chain::SOLANA_DEVNET_GENESIS_HASH,
+                    Some(bloom_proto::chain::SOLANA_DEVNET_GENESIS_HASH),
                 ),
+                ("solana-unpinned", None),
+                ("solana-unpinned-devnet", None),
             ],
             node,
         ));
         let w = &f.wallet_name;
-        for (chain, marked) in [("solana-mainnet", false), ("solana-rehearsal", true)] {
+        for (chain, marked) in [
+            ("solana-mainnet", false),
+            ("solana-rehearsal", true),
+            ("solana-unpinned", false),
+            ("solana-unpinned-devnet", true),
+        ] {
             let body = handler
                 .read(&vfs(format!("/{w}/0/chains/{chain}/holdings.json")))
                 .await

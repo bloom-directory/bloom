@@ -157,8 +157,8 @@ still revokes them.
 
 `bloom vfs write` to `send.tx` exits 0 once staged and prints the plan, approval
 link and confirm path. `bloom wallet confirm`, `bloom wallet cancel`, and a
-Petal `bloom vfs write` exit 3 when owner approval is pending and print its
-link; confirm exits 4 when confirmation has no recorded result yet; `--text cancel` discards an unsigned
+Petal `bloom vfs write` exit 3 when owner approval is pending, and print its
+link while one is open (Broker withdraws it once the owner opens the page); confirm exits 4 when confirmation has no recorded result yet; `--text cancel` discards an unsigned
 entry. Discard is refused while another operation is active, and an expired
 entry that may be signed stays pending.
 
