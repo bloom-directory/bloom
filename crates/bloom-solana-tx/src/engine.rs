@@ -128,6 +128,10 @@ impl SolanaTransferIntent {
     }
 }
 
+/// How [`EngineError::BlockhashExpired`] begins, so a caller that sees only
+/// the message (the CLI, across IPC) can tell it from an approval wait.
+pub const BLOCKHASH_EXPIRED: &str = "staged blockhash expired";
+
 #[derive(Debug, Error)]
 pub enum EngineError {
     #[error("outbox: {0}")]
@@ -142,7 +146,8 @@ pub enum EngineError {
     /// height has passed its last valid height. Typed so a caller can tell
     /// "stage it again" from every other refusal.
     #[error(
-        "staged blockhash expired, or expires too soon to ask the owner: it is valid until block height {last_valid_block_height}, and the current block height is {current}; restage the transfer"
+        "{expired}, or expires too soon to ask the owner: it is valid until block height {last_valid_block_height}, and the current block height is {current}; restage the transfer",
+        expired = BLOCKHASH_EXPIRED
     )]
     BlockhashExpired {
         last_valid_block_height: u64,

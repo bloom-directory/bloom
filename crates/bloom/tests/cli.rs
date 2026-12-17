@@ -3089,6 +3089,72 @@ fn wallet_confirm_reports_a_restaged_expired_entry() {
     stop_ipc_server(server, server_thread);
 }
 
+/// A repeat confirm of the retired entry after the owner approved its
+/// replacement neither fails nor sends the agent to ask the owner again:
+/// Bloom is sending the replacement, and its result is not known yet.
+#[test]
+fn wallet_confirm_reports_an_approved_replacement_as_sending() {
+    let home = fresh_home();
+    let mut files = std::collections::HashMap::new();
+    files.insert(
+        "/alice/0/chains/solana-devnet/outbox/failed/sol-0001/restage_advice.json".to_string(),
+        b"{\"schema\":\"bloom.solana-restage-advice/1\",\"reason\":\"blockhash_expired\",\"replacement_id\":\"sol-0002\"}".to_vec(),
+    );
+    files.insert(
+        "/alice/0/chains/solana-devnet/outbox/pending/sol-0002/approval_challenge.json".to_string(),
+        b"{\"schema\":\"bloom.solana-approval-challenge/1\",\"state\":\"active\"}".to_vec(),
+    );
+    let handler = Arc::new(ServingHandler {
+        files,
+        write_error: HandlerError::NotFound("state mismatch".into()),
+    });
+    let vfs = bloom_vfs::Vfs::builder().mount("wallets", handler).build();
+    let (server, server_thread) = spawn_ipc_server(home.path(), vfs);
+
+    bloom_cmd(home.path())
+        .args(["wallet", "confirm", "alice", "solana-devnet", "sol-0001"])
+        .assert()
+        .code(4)
+        .stdout(predicate::str::contains(
+            "sol-0002, which replaced sol-0001, was approved, and Bloom is sending it",
+        ))
+        .stderr(predicate::str::contains("ask the owner").not());
+
+    stop_ipc_server(server, server_thread);
+}
+
+/// A confirm refused because the blockhash expired is no approval wait,
+/// though the page's estimated close is still ahead: the command fails
+/// without handing on a link that can no longer approve anything.
+#[test]
+fn wallet_confirm_fails_when_the_blockhash_expired_under_a_live_link() {
+    let home = fresh_home();
+    let mut files = std::collections::HashMap::new();
+    files.insert(
+        "/alice/0/chains/solana-devnet/outbox/pending/sol-0001/approval_challenge.json"
+            .to_string(),
+        b"{\"schema\":\"bloom.solana-approval-challenge/1\",\"ceremony_url\":\"https://approve.example/c/1\",\"expiry_ms\":32503680000000}".to_vec(),
+    );
+    let handler = Arc::new(ServingHandler {
+        files,
+        write_error: HandlerError::Refused(
+            "staged blockhash expired, or expires too soon to ask the owner: it is valid until block height 10, and the current block height is 11; restage the transfer".into(),
+        ),
+    });
+    let vfs = bloom_vfs::Vfs::builder().mount("wallets", handler).build();
+    let (server, server_thread) = spawn_ipc_server(home.path(), vfs);
+
+    bloom_cmd(home.path())
+        .args(["wallet", "confirm", "alice", "solana-devnet", "sol-0001"])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains("approve.example").not())
+        .stderr(predicate::str::contains("staged blockhash expired"))
+        .stderr(predicate::str::contains("approve.example").not());
+
+    stop_ipc_server(server, server_thread);
+}
+
 /// The confirm named for the replacement repeats this confirm's body: a bare
 /// `y` would refuse a warning the owner was asked to override.
 #[test]
