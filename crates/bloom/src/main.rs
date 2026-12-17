@@ -3959,6 +3959,29 @@ async fn print_receipt(
     Ok(())
 }
 
+/// Whether a confirm was refused because the entry's blockhash expired.
+fn blockhash_expired(error: &std::io::Error) -> bool {
+    error
+        .to_string()
+        .contains(bloom_solana_tx::engine::BLOCKHASH_EXPIRED)
+}
+
+/// The state Bloom projects for a pending entry's approval, if it has one.
+async fn pending_approval_state(
+    endpoint: &ResolvedEndpoint,
+    outbox: &str,
+    id: &str,
+) -> Option<String> {
+    let bytes = ipc_read(
+        endpoint,
+        &format!("/{outbox}/pending/{id}/approval_challenge.json"),
+    )
+    .await
+    .ok()?;
+    let challenge: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    Some(challenge.get("state")?.as_str()?.to_owned())
+}
+
 fn confirm_context_note(projection: &ConfirmProjection) -> Option<String> {
     match projection {
         ConfirmProjection::Ceremony { url, .. } => Some(format!(
@@ -5789,14 +5812,16 @@ async fn wallet_confirm(
     // with the entry's projection offered as context only.
     let projection = confirm_projection(client_endpoint, &wallet, account, &chain, &id).await;
     match (outcome, &projection) {
+        // A refusal because the blockhash expired is no wait, even while
+        // the page's estimated close is still ahead: its link is dead.
         (
-            Err((code, _)),
+            Err((code, ref error)),
             Some(ConfirmProjection::Ceremony {
                 url,
                 expires_at_ms,
                 petal_next,
             }),
-        ) if code == IPC_ERR_PERMISSION_DENIED => {
+        ) if code == IPC_ERR_PERMISSION_DENIED && !blockhash_expired(error) => {
             print_approval_pending(url, *expires_at_ms, petal_next.as_deref(), &retry);
             // Nothing is signed or broadcast yet, so exit 0 would tell
             // a script the transaction went out.
@@ -5843,10 +5868,11 @@ async fn wallet_confirm(
                 Ok(_) => String::new(),
             };
             if let Err((IPC_ERR_PERMISSION_DENIED, error)) = outcome
-                && !matches!(
-                    replacement_projection,
-                    Some(ConfirmProjection::Ceremony { .. })
-                )
+                && (blockhash_expired(&error)
+                    || !matches!(
+                        replacement_projection,
+                        Some(ConfirmProjection::Ceremony { .. })
+                    ))
             {
                 if let Some(note) = projection.as_ref().and_then(confirm_context_note) {
                     eprintln!("Note: {note}");
@@ -5901,6 +5927,22 @@ async fn wallet_confirm(
                     )
                     .await;
                 }
+                // The owner approved the replacement and Bloom is sending
+                // it: nothing waits on them, and nothing failed.
+                _ if matches!(
+                    pending_approval_state(client_endpoint, &outbox, replacement)
+                        .await
+                        .as_deref(),
+                    Some("active" | "exhausted")
+                ) =>
+                {
+                    println!(
+                        "{replacement}, which replaced {id}, was approved, and Bloom is sending it; run `{replacement_retry}` to wait for its result."
+                    );
+                    EXIT_CODE_OVERRIDE
+                        .store(EXIT_RESULT_UNKNOWN, std::sync::atomic::Ordering::SeqCst);
+                    return Ok(());
+                }
                 _ if ipc_read(
                     client_endpoint,
                     &format!("/{outbox}/failed/{replacement}/intent.json"),
@@ -5929,7 +5971,9 @@ async fn wallet_confirm(
             Ok(())
         }
         (Err((_, error)), Some(context)) => {
-            if let Some(note) = confirm_context_note(context) {
+            if let Some(note) = confirm_context_note(context)
+                && !blockhash_expired(&error)
+            {
                 eprintln!("Note: {note}");
             }
             Err(anyhow::Error::new(error).context(format!(

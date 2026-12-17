@@ -10,6 +10,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use bloom_broker_api::{Digest32, KeyRef};
@@ -65,10 +66,15 @@ const MIN_APPROVAL_MS: u128 = 5_000;
 /// sample; the floor guards against a nonsense one.
 const MAX_SLOT_MS: u128 = 400;
 const MIN_SLOT_MS: u128 = 100;
-/// Used when the cluster's samples cannot be read: short enough for devnet,
-/// so an approval never outlives its blockhash; on mainnet it closes the
-/// page early, at about 37 s of a minute.
-const FALLBACK_SLOT_MS: u128 = 250;
+/// Used when the cluster's samples cannot be read: below devnet's ~240 ms a
+/// block, so an approval never outlives its blockhash there; on mainnet it
+/// closes the page early, at about 30 s of a minute.
+const FALLBACK_SLOT_MS: u128 = 200;
+/// How long one estimate of the time per block is reused. Every decision
+/// about one blockhash in that time — whether `sign` may still ask the owner,
+/// and whether `restage` may replace it — uses the same rate, so a flaky read
+/// cannot make one call it expired and the other call it valid.
+const SLOT_ESTIMATE_TTL: Duration = Duration::from_secs(60);
 
 /// A native SOL transfer intent as supplied by the write surface
 /// (`wallets/<wallet>/<index>/chains/<chain>/outbox/new.tx`).
@@ -122,6 +128,10 @@ impl SolanaTransferIntent {
     }
 }
 
+/// How [`EngineError::BlockhashExpired`] begins, so a caller that sees only
+/// the message (the CLI, across IPC) can tell it from an approval wait.
+pub const BLOCKHASH_EXPIRED: &str = "staged blockhash expired";
+
 #[derive(Debug, Error)]
 pub enum EngineError {
     #[error("outbox: {0}")]
@@ -136,7 +146,8 @@ pub enum EngineError {
     /// height has passed its last valid height. Typed so a caller can tell
     /// "stage it again" from every other refusal.
     #[error(
-        "staged blockhash expired, or expires too soon to ask the owner: it is valid until block height {last_valid_block_height}, and the current block height is {current}; restage the transfer"
+        "{expired}, or expires too soon to ask the owner: it is valid until block height {last_valid_block_height}, and the current block height is {current}; restage the transfer",
+        expired = BLOCKHASH_EXPIRED
     )]
     BlockhashExpired {
         last_valid_block_height: u64,
@@ -172,6 +183,7 @@ pub struct SolanaTransferEngine {
     signer: SolanaTransferSigner,
     chain: String,
     operation_locks: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
+    slot_estimate: Mutex<Option<(Instant, u128)>>,
 }
 
 impl SolanaTransferEngine {
@@ -187,6 +199,7 @@ impl SolanaTransferEngine {
             signer,
             chain: chain.into(),
             operation_locks: Mutex::new(HashMap::new()),
+            slot_estimate: Mutex::new(None),
         }
     }
 
@@ -222,12 +235,35 @@ impl SolanaTransferEngine {
     }
 
     /// Bloom's estimate of the cluster's time per block; see [`MAX_SLOT_MS`].
+    /// One estimate, read or fallen back to, serves every caller for
+    /// [`SLOT_ESTIMATE_TTL`].
     async fn ms_per_block(&self) -> u128 {
-        match self.client.recent_ms_per_slot().await {
+        let cached = *self
+            .slot_estimate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((at, ms)) = cached
+            && at.elapsed() < SLOT_ESTIMATE_TTL
+        {
+            return ms;
+        }
+        let ms = match self.client.recent_ms_per_slot().await {
             Ok(ms) => u128::from(ms).clamp(MIN_SLOT_MS, MAX_SLOT_MS),
             Err(error) => {
                 tracing::debug!(%error, chain = %self.chain, "solana_engine.slot_time_unread");
                 FALLBACK_SLOT_MS
+            }
+        };
+        let mut slot_estimate = self
+            .slot_estimate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A concurrent caller may have stored one first; keep theirs.
+        match *slot_estimate {
+            Some((at, cached)) if at.elapsed() < SLOT_ESTIMATE_TTL => cached,
+            _ => {
+                *slot_estimate = Some((Instant::now(), ms));
+                ms
             }
         }
     }
@@ -447,6 +483,14 @@ impl SolanaTransferEngine {
             }
             Err(error) => return Err(error.into()),
         };
+        // An RPC still serving the expired entry's own blockhash stages the
+        // same message, which is the entry itself: retiring it would leave
+        // nothing to send.
+        if replacement.blockhash == entry.staged.blockhash {
+            return Err(EngineError::Invalid(
+                "the cluster offered no newer blockhash yet; restage again in a few seconds".into(),
+            ));
+        }
 
         let mut expired = entry;
         expired.staged.status = SolanaTxStatus::Expired;
@@ -552,25 +596,30 @@ impl SolanaTransferEngine {
         let current_height = self
             .require_fresh_blockhash(entry.staged.last_valid_block_height)
             .await?;
-        let blockhash_expires_ms = now_ms
-            + u128::from(
-                entry
-                    .staged
-                    .last_valid_block_height
-                    .saturating_sub(current_height),
-            ) * self.ms_per_block().await;
-        // Too little time left to ask the owner: stage it again instead. A
-        // sign under an approval the owner already gave goes ahead, with a
-        // request that lives long enough to be answered; broadcast re-checks
-        // the live height.
-        if approval_id.is_none() && blockhash_expires_ms < now_ms + MIN_APPROVAL_MS {
-            return Err(EngineError::BlockhashExpired {
-                last_valid_block_height: entry.staged.last_valid_block_height,
-                current: current_height,
-            });
-        }
-        let expires_at_ms = (now_ms + u128::from(SIGN_TTL_MS))
-            .min(blockhash_expires_ms.max(now_ms + MIN_APPROVAL_MS));
+        let request_ttl_ms = now_ms + u128::from(SIGN_TTL_MS);
+        let expires_at_ms = if approval_id.is_some() {
+            // A sign under an approval the owner already gave goes ahead at
+            // once, without estimating anything: the request only has to
+            // live long enough to be answered, and broadcast re-checks the
+            // live height.
+            request_ttl_ms
+        } else {
+            let blockhash_expires_ms = now_ms
+                + u128::from(
+                    entry
+                        .staged
+                        .last_valid_block_height
+                        .saturating_sub(current_height),
+                ) * self.ms_per_block().await;
+            // Too little time left to ask the owner: stage it again instead.
+            if blockhash_expires_ms < now_ms + MIN_APPROVAL_MS {
+                return Err(EngineError::BlockhashExpired {
+                    last_valid_block_height: entry.staged.last_valid_block_height,
+                    current: current_height,
+                });
+            }
+            request_ttl_ms.min(blockhash_expires_ms)
+        };
         let canonical_plan_facts = serde_jcs::to_vec(&entry.staged)
             .map_err(|e| EngineError::Invalid(format!("canonical plan facts: {e}")))?;
         let plan_facts_digest = Digest32::from_bytes(Sha256::digest(&canonical_plan_facts).into());

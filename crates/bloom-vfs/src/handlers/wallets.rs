@@ -5339,6 +5339,19 @@ impl WalletsHandler {
                     .read_restageable(wallet, chain, id)
                     .map_err(solana_outbox_err)?;
                 require_pinned(&expired.staged, id)?;
+                // While its approval can still send this entry, restaging it
+                // would retire a transfer the owner may approve, then ask
+                // them again for its replacement.
+                if expired.state == bloom_solana_tx::outbox::SolanaOutboxState::Pending
+                    && let Some(open_until) =
+                        self.solana_approval_open_until(wallet, &expired.dir).await
+                {
+                    return Err(HandlerError::invalid(format!(
+                        "pending/{id}: its approval can still send it until {}: Bloom sends \
+                         it if the owner approves. Restage it after that, if it was not sent",
+                        format_utc_rfc3339_ms(open_until)
+                    )));
+                }
                 // Staging checks the destination against the policy; the
                 // policy may have changed since, so a restage checks again
                 // rather than stage what Broker would refuse.
@@ -5595,6 +5608,30 @@ impl WalletsHandler {
             .is_some_and(|approval_id| {
                 self.solana_approval_watched(wallet, chain, id, &approval_id)
             })
+    }
+
+    /// Until when the approval named in the entry's `approval_challenge.json`
+    /// may still send the entry, if it may: while its page waits for the
+    /// owner, and once approved, for as long as Bloom's watch keeps trying
+    /// to send. A status that cannot be read counts as approved.
+    async fn solana_approval_open_until(&self, wallet: &str, entry_dir: &Path) -> Option<u64> {
+        use bloom_broker_api::ApprovalLifecycleState as S;
+        let challenge =
+            std::fs::read(entry_dir.join(bloom_solana_tx::outbox::APPROVAL_CHALLENGE_FILE))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())?;
+        let approval_id = challenge.get("approval_id")?.as_str()?;
+        let expiry_ms = challenge.get("expiry_ms")?.as_u64()?;
+        let until = match self
+            .approval_status_for_wallet(wallet, approval_id)
+            .await
+            .map(|status| status.state)
+        {
+            Ok(S::Prepared | S::AwaitingCeremony) => expiry_ms,
+            Ok(S::Active) | Err(_) => expiry_ms.saturating_add(SOLANA_COMPLETER_GRACE_MS as u64),
+            Ok(_) => return None,
+        };
+        (until > now_ms_u128() as u64).then_some(until)
     }
 
     /// When Bloom's own watch stops trying to send the entry, if it is
@@ -10826,6 +10863,39 @@ value = "0""#,
             );
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
+    }
+
+    /// While the owner can still approve an entry, restage refuses: it would
+    /// retire a transfer the owner may approve, then ask them again for its
+    /// replacement. Once the owner declines, restage is the engine's call.
+    #[tokio::test]
+    async fn solana_restage_waits_while_the_approval_can_still_send() {
+        let SolanaCompleterFixture {
+            handler,
+            broker,
+            id,
+            _tmp,
+            _solana_tmp,
+            _vfs,
+            ..
+        } = solana_completer_fixture(false).await;
+        let outbox_path = "/alice/0/chains/solana-devnet/outbox";
+        let confirm = VfsPath::parse(&format!("{outbox_path}/pending/{id}/confirm")).unwrap();
+        let restage = VfsPath::parse(&format!("{outbox_path}/pending/{id}/restage")).unwrap();
+        assert!(matches!(
+            handler.write(&confirm, b"y").await,
+            Err(HandlerError::ApprovalPending(_))
+        ));
+
+        let waiting = handler.write(&restage, b"y").await.unwrap_err().to_string();
+        assert!(waiting.contains("can still send it until"), "{waiting}");
+
+        broker
+            .declined
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let declined = handler.write(&restage, b"y").await.unwrap_err().to_string();
+        assert!(!declined.contains("can still send it"), "{declined}");
+        assert!(declined.contains("remains valid"), "{declined}");
     }
 
     #[tokio::test]

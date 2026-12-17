@@ -74,14 +74,14 @@ every half second and signs and broadcasts the moment the approval is active,
 because a Solana message is valid for only about a minute of block production
 and an agent's second confirm routinely lost that race.
 
-**Devnet gives the owner about 40 s, not a minute.** A blockhash is valid for
+**Devnet gives the owner about 36 s, not a minute.** A blockhash is valid for
 150 blocks, and devnet produces blocks faster than mainnet (roughly 250 a
-minute against mainnet's 130 to 150), so an approval that lands 45 s after
-staging finds the blockhash dead: Bloom refuses to sign it and the entry is
-swept to `failed/` with `restage.md`. Have the phone unlocked and the owner
-ready before you write `send.tx`; a rehearsal that fails this way has shown
-you the sweep, not a bug. Mainnet's window is the minute the agent docs
-describe.
+minute against mainnet's 130 to 150), so the approval page closes about 36 s
+after staging, when Bloom estimates the blockhash dies. An owner who has not
+approved by then finds the page closed, and the entry is swept to `failed/`
+with `restage.md`. Have the phone unlocked and the owner ready before you
+write `send.tx`; a rehearsal that fails this way has shown you the sweep, not
+a bug. Mainnet's window is the minute the agent docs describe.
 
 Watch it happen:
 
