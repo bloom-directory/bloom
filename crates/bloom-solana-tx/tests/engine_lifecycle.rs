@@ -550,6 +550,67 @@ async fn a_restage_given_the_same_blockhash_keeps_the_entry() {
     );
 }
 
+/// A swept entry restaged through an RPC still serving its blockhash gets no
+/// replacement written: one written with the old blockhash would be the
+/// expired message again, and would stay the reserved replacement for every
+/// later restage.
+#[tokio::test]
+async fn a_failed_entry_restaged_on_its_own_blockhash_writes_no_replacement() {
+    let endpoint = spawn_node_with_heights(500, 510).await;
+    let dir = tempfile::tempdir().unwrap();
+    let outbox = SolanaOutbox::new(dir.path().join("outbox")).unwrap();
+    let broker = Arc::new(BrokerFixture::new());
+    let signer =
+        SolanaTransferSigner::from_catalog(MachineBrokerClient::new(broker.clone()), &catalog())
+            .unwrap();
+    let engine =
+        SolanaTransferEngine::new(outbox.clone(), client(&endpoint), signer, "solana-devnet");
+    let fee_payer = broker.child_pubkey();
+    let staged = engine
+        .stage(
+            "wallet",
+            &fee_payer,
+            Default::default(),
+            &[0xbb; 32],
+            1_000_000,
+            1_000,
+        )
+        .await
+        .unwrap();
+    // The sweep's move, without waiting for the height to pass.
+    let mut entry = outbox
+        .read_in_state(
+            "wallet",
+            "solana-devnet",
+            &staged.id,
+            SolanaOutboxState::Pending,
+        )
+        .unwrap();
+    entry.staged.status = SolanaTxStatus::Expired;
+    entry.dir = outbox
+        .transition(&entry, SolanaOutboxState::Failed)
+        .unwrap();
+    entry.state = SolanaOutboxState::Failed;
+    outbox.rewrite_intent(&entry).unwrap();
+
+    for _ in 0..2 {
+        let refused = engine
+            .restage_expired("wallet", &staged.id, &fee_payer, 2_000)
+            .await
+            .unwrap_err();
+        assert!(
+            refused.to_string().contains("no newer blockhash"),
+            "{refused}"
+        );
+        assert!(
+            outbox
+                .list("wallet", "solana-devnet", SolanaOutboxState::Pending)
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
 /// `sign` and `restage` judge one blockhash at one slot rate, even when the
 /// cluster's samples read only some of the time: a transfer `sign` called
 /// too close to expiry to ask the owner is never one `restage` calls still
