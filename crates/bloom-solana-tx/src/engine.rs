@@ -560,6 +560,15 @@ impl SolanaTransferEngine {
         Ok(())
     }
 
+    /// Withdraw the owner's ceremony for `staged`, best effort: for a
+    /// ceremony Broker prepared whose challenge could not be recorded, so
+    /// neither the agent nor a later cancel can find it.
+    pub async fn withdraw_ceremony(&self, staged: &StagedSolanaTransfer) {
+        if let Ok(message) = base64::engine::general_purpose::STANDARD.decode(&staged.message_b64) {
+            self.signer.cancel_approval_ceremony(&message).await;
+        }
+    }
+
     /// Confirm and sign a staged transfer. On `Signed` the signature is
     /// recorded in the outbox, but the entry **stays `pending`** — it only
     /// moves to `sent` once [`Self::broadcast`] claims the submission before

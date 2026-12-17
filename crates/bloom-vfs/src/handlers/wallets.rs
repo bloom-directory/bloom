@@ -5986,10 +5986,15 @@ impl WalletsHandler {
                     "sends_on_approval": true,
                 }))
                 .map_err(|error| HandlerError::backend(error.to_string()))?;
-                engine
-                    .outbox()
-                    .write_approval_challenge(entry, &challenge)
-                    .map_err(solana_outbox_err)?;
+                // A cancel that lands between Broker's prepare and this write
+                // finds no challenge, so it cannot withdraw the ceremony; nor
+                // can anyone after a write that fails for another reason.
+                // Withdraw it here, or the owner keeps a live link for a
+                // transfer nothing will send.
+                if let Err(error) = engine.outbox().write_approval_challenge(entry, &challenge) {
+                    engine.withdraw_ceremony(&entry.staged).await;
+                    return Err(solana_outbox_err(error));
+                }
                 self.spawn_solana_approval_completer(
                     engine,
                     wallet,
@@ -11539,6 +11544,60 @@ value = "0""#,
             .unwrap();
         assert_eq!(*broker.cancelled_ceremonies.lock(), prepared);
         assert_eq!(broker.signs.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// A ceremony whose challenge cannot be recorded is withdrawn: nothing
+    /// could find it to cancel it later, and nothing would send on it. A
+    /// cancel landing between Broker's prepare and the challenge write is
+    /// one such case; an entry directory that refuses the write is another.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_solana_ceremony_whose_challenge_is_not_recorded_is_withdrawn() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let node = spawn_solana_node().await;
+        let broker = std::sync::Arc::new(SolanaApprovingBroker::new());
+        let (projection, _, _) =
+            bip39_projection_with_solana_account0(Address::repeat_byte(0x11), &broker.pubkey());
+        let (handler, outbox, _tmp) =
+            solana_handler_with_projection(projection, node, broker.clone());
+        let outbox_path = "/alice/0/chains/solana-devnet/outbox";
+        handler
+            .write(
+                &VfsPath::parse(&format!("{outbox_path}/new.tx")).unwrap(),
+                serde_json::to_vec(&serde_json::json!({
+                    "destination": bs58::encode([0xbbu8; 32]).into_string(),
+                    "lamports": 1_000_000
+                }))
+                .unwrap()
+                .as_slice(),
+            )
+            .await
+            .unwrap();
+        let pending = bloom_solana_tx::outbox::SolanaOutboxState::Pending;
+        let id = outbox
+            .list("alice", "solana-devnet", pending)
+            .unwrap()
+            .remove(0);
+        let dir = outbox
+            .read_in_state("alice", "solana-devnet", &id, pending)
+            .unwrap()
+            .dir;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let error = handler
+            .write(
+                &VfsPath::parse(&format!("{outbox_path}/pending/{id}/confirm")).unwrap(),
+                b"y",
+            )
+            .await
+            .unwrap_err();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            !matches!(error, HandlerError::ApprovalPending(_)),
+            "{error:?}"
+        );
+        let prepared = broker.prepared_operations.lock().clone();
+        assert_eq!(prepared.len(), 1, "{prepared:?}");
+        assert_eq!(*broker.cancelled_ceremonies.lock(), prepared);
     }
 
     /// A Solana handler over a stub node, approving Broker and the account-0

@@ -306,6 +306,14 @@ impl SolanaReconciler {
             &entry.id,
             crate::outbox::SolanaOutboxState::Sent,
         )?;
+        // No endpoint reports it now, so an earlier `processed` or
+        // `confirmed` view (of a fork since dropped, say) no longer holds:
+        // left beside this notice it would read as a landing.
+        match std::fs::remove_file(sent.dir.join(CONFIRMATION_FILE)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
         if sent.dir.join(UNRESOLVED_FILE).exists() {
             return Ok(());
         }

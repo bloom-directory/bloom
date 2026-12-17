@@ -394,6 +394,21 @@ async fn unanimous_absence_after_expiry_stays_unresolved() {
     let dir = TempDir::new().unwrap();
     let outbox = seed_sent(&dir);
 
+    // An earlier tick saw it `processed`, on a fork since dropped.
+    let entry = outbox
+        .read_in_state(
+            "alice",
+            "solana-devnet",
+            "0001-00001",
+            SolanaOutboxState::Sent,
+        )
+        .unwrap();
+    std::fs::write(
+        entry.dir.join("confirmation.json"),
+        br#"{"schema":"bloom.solana-confirmation/1","confirmation_status":"processed"}"#,
+    )
+    .unwrap();
+
     let registry = SolanaChainRegistry::new();
     registry.add(two_endpoint_client(&first, &second));
     let reconciler = SolanaReconciler::new(outbox.clone(), registry, audit(&dir));
@@ -405,16 +420,11 @@ async fn unanimous_absence_after_expiry_stays_unresolved() {
             .is_none()
     );
     assert_eq!(outbox.walk_all_sent().unwrap().len(), 1);
-    let entry = outbox
-        .read_in_state(
-            "alice",
-            "solana-devnet",
-            "0001-00001",
-            SolanaOutboxState::Sent,
-        )
-        .unwrap();
     let notice = std::fs::read_to_string(entry.dir.join("unresolved.md")).unwrap();
     assert!(notice.contains(sent_entry("x").signature.as_deref().unwrap()));
+    // The `processed` view no longer holds, so it is not left to read as a
+    // landing beside the notice.
+    assert!(!entry.dir.join("confirmation.json").exists());
 }
 
 #[tokio::test]
