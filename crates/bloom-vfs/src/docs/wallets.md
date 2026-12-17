@@ -50,8 +50,8 @@ include it, so a transfer can be rehearsed on devnet with free SOL.
 
 Devnet SOL is test SOL with no value: `solana-devnet` is for rehearsal, and a
 payment goes on `solana-mainnet`. Use devnet only when the user names it, and
-never report a devnet transfer as a payment. `holdings.json` marks a Solana
-test cluster's balance `test_network: true`.
+never report a devnet transfer as a payment. `holdings.json` marks a balance on
+any Solana cluster other than mainnet-beta `test_network: true`.
 
 ## Creating a wallet
 

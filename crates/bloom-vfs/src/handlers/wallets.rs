@@ -17429,21 +17429,32 @@ value = "0""#,
 
     /// A reads-only `solana-devnet` registry against `node`.
     fn solana_read_registry(node: String) -> bloom_solana::SolanaChainRegistry {
+        solana_read_registry_for(&[("solana-devnet", "test-genesis")], node)
+    }
+
+    /// A registry of Solana chains, each `(name, pinned genesis)`, all served
+    /// by `node`.
+    fn solana_read_registry_for(
+        chains: &[(&str, &str)],
+        node: String,
+    ) -> bloom_solana::SolanaChainRegistry {
         let registry = bloom_solana::SolanaChainRegistry::new();
-        registry.add(
-            bloom_solana::SolanaClient::build(&bloom_solana::SolanaSpec {
-                name: "solana-devnet".into(),
-                endpoints: vec![bloom_solana::EndpointSpec {
-                    url: node,
-                    weight: 100,
-                    cu_per_sec: None,
-                    max_rps: None,
-                    http_only: false,
-                }],
-                expected_genesis_base58: Some("test-genesis".into()),
-            })
-            .unwrap(),
-        );
+        for (name, genesis) in chains {
+            registry.add(
+                bloom_solana::SolanaClient::build(&bloom_solana::SolanaSpec {
+                    name: (*name).into(),
+                    endpoints: vec![bloom_solana::EndpointSpec {
+                        url: node.clone(),
+                        weight: 100,
+                        cu_per_sec: None,
+                        max_rps: None,
+                        http_only: false,
+                    }],
+                    expected_genesis_base58: Some((*genesis).into()),
+                })
+                .unwrap(),
+            );
+        }
         registry
     }
 
@@ -18030,6 +18041,39 @@ value = "0""#,
                 .await,
             Err(HandlerError::NotFound(_))
         ));
+    }
+
+    /// Test SOL is marked by the cluster the chain is pinned to, not by its
+    /// name: a devnet called anything is marked, and mainnet-beta never is.
+    #[tokio::test]
+    async fn solana_holdings_mark_test_sol_by_genesis_not_name() {
+        let f = make_handler();
+        let node = spawn_solana_node().await;
+        let mut handler = solana_reads_handler(&f, node.clone(), &[0xaa]);
+        handler = handler.with_solana_reads(solana_read_registry_for(
+            &[
+                (
+                    "solana-mainnet",
+                    bloom_proto::SOLANA_MAINNET_BETA_GENESIS_HASH,
+                ),
+                (
+                    "solana-rehearsal",
+                    bloom_proto::chain::SOLANA_DEVNET_GENESIS_HASH,
+                ),
+            ],
+            node,
+        ));
+        let w = &f.wallet_name;
+        for (chain, marked) in [("solana-mainnet", false), ("solana-rehearsal", true)] {
+            let body = handler
+                .read(&vfs(format!("/{w}/0/chains/{chain}/holdings.json")))
+                .await
+                .unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let row = &v["holdings"][0];
+            assert_eq!(row["symbol"], "SOL", "{v}");
+            assert_eq!(row["test_network"] == true, marked, "{chain}: {v}");
+        }
     }
 
     #[tokio::test]

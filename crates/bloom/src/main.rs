@@ -5925,24 +5925,26 @@ async fn wallet_confirm(
                         "{replacement}, which replaced {id}, waits for the owner, who has its approval page open; run `{replacement_retry}` to wait for their approval."
                     );
                 }
-                // The owner approved the replacement: nothing waits on them,
-                // and its result is not known yet. Bloom sends it only while
-                // its watch runs (the challenge says so); otherwise the
-                // replacement's own confirm sends it, or says what became of
-                // a used-up approval.
+                // The owner approved the replacement: nothing waits on them.
+                // Bloom sends it only while its watch runs (the challenge says
+                // so), and its result is not known yet. With no watch an
+                // active approval sends nothing until the replacement is
+                // confirmed, so that is a step to take, not a result to wait
+                // for. A used-up approval may already have sent it.
                 _ if matches!(replacement_state, Some("active" | "exhausted")) => {
-                    let sending = replacement_state == Some("active")
-                        && replacement_challenge
-                            .as_ref()
-                            .is_some_and(|challenge| challenge["sends_on_approval"] == true);
-                    if sending {
-                        println!(
+                    let watched = replacement_challenge
+                        .as_ref()
+                        .is_some_and(|challenge| challenge["sends_on_approval"] == true);
+                    match (replacement_state, watched) {
+                        (Some("active"), true) => println!(
                             "{replacement}, which replaced {id}, was approved, and Bloom is sending it; run `{replacement_retry}` to wait for its result."
-                        );
-                    } else {
-                        println!(
+                        ),
+                        (Some("active"), false) => anyhow::bail!(
+                            "{replacement}, which replaced {id}, was approved, but nothing is sending it; run `{replacement_retry}` to send it."
+                        ),
+                        _ => println!(
                             "{replacement}, which replaced {id}, was approved; run `{replacement_retry}` for its result."
-                        );
+                        ),
                     }
                     EXIT_CODE_OVERRIDE
                         .store(EXIT_RESULT_UNKNOWN, std::sync::atomic::Ordering::SeqCst);
@@ -5967,12 +5969,6 @@ async fn wallet_confirm(
                 ),
             }
             EXIT_CODE_OVERRIDE.store(EXIT_APPROVAL_PENDING, std::sync::atomic::Ordering::SeqCst);
-            Ok(())
-        }
-        // A cancel that went through: the expired entry is already retired,
-        // and its replacement is untouched by this write.
-        (Ok(_), Some(ConfirmProjection::Restaged { replacement })) => {
-            println!("Discarded entry {id}; its replacement {replacement} is still pending.");
             Ok(())
         }
         (Err((_, error)), Some(context)) => {
@@ -6011,7 +6007,9 @@ async fn wallet_confirm(
             println!("Entry: wallets/{wallet}/{account}/chains/{chain}/outbox/sent/{id}");
             print_receipt(client_endpoint, &wallet, account, &chain, &id, *solana).await
         }
-        (Ok(_), None) => {
+        // A restaged entry's cancel lands here only if the retired entry
+        // could still be discarded; its replacement is not touched.
+        (Ok(_), None | Some(ConfirmProjection::Restaged { .. })) => {
             if is_cancel {
                 println!("Discarded entry {id}.");
             } else {
