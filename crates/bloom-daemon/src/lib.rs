@@ -10005,7 +10005,9 @@ mod tests {
         // A real 32-byte base58 genesis hash: config validation rejects a
         // broadcast-enabled pin that cannot decode to 32 bytes.
         let genesis_hash = bloom_proto::SOLANA_MAINNET_BETA_GENESIS_HASH.to_string();
-        let signature = "sig-0001".to_string();
+        // Real-shaped: the reconciler leaves a malformed signature out of
+        // its status call, as a node would refuse the whole batch over it.
+        let signature = bs58::encode([7_u8; 64]).into_string();
         let rpc_endpoint = spawn_solana_node_stub(genesis_hash.clone()).await;
 
         let tmp = tempfile::TempDir::new().unwrap();
