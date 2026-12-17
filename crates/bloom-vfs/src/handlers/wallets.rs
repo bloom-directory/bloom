@@ -10873,13 +10873,16 @@ value = "0""#,
     }
 
     /// Wait for Bloom's own confirm to move `id` to `sent/` and finish.
+    ///
+    /// The budget is a count of polls, not a wall-clock deadline: a CI
+    /// runner that stalls for a minute would spend a deadline while Bloom's
+    /// watch, on this same runtime, never got to run.
     async fn await_solana_sent(
         outbox: &bloom_solana_tx::outbox::SolanaOutbox,
         id: &str,
         finished: &str,
     ) -> bloom_solana_tx::outbox::SolanaOutboxEntry {
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-        loop {
+        for _ in 0..100 {
             if let Ok(sent) = outbox.read_in_state(
                 "alice",
                 "solana-devnet",
@@ -10889,12 +10892,9 @@ value = "0""#,
             {
                 return sent;
             }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "Bloom must send the approved transfer without a second confirm"
-            );
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
+        panic!("Bloom must send the approved transfer without a second confirm")
     }
 
     /// While the owner can still approve an entry, restage refuses: it would
@@ -12098,14 +12098,14 @@ value = "0""#,
             .store(true, std::sync::atomic::Ordering::SeqCst);
         // Bloom's first confirm fails with nothing recorded; only then can
         // Broker report the operation, so any recovery is the watch's.
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-        while !last_error.exists() {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "the first confirm fails"
-            );
+        // Polls, not a deadline, as in `await_solana_sent`.
+        for _ in 0..500 {
+            if last_error.exists() {
+                break;
+            }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
+        assert!(last_error.exists(), "the first confirm fails");
         assert_eq!(broker.signs.load(std::sync::atomic::Ordering::SeqCst), 1);
         broker
             .hold_operation_status
