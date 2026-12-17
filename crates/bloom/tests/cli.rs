@@ -3102,7 +3102,7 @@ fn wallet_confirm_reports_an_approved_replacement_as_sending() {
     );
     files.insert(
         "/alice/0/chains/solana-devnet/outbox/pending/sol-0002/approval_challenge.json".to_string(),
-        b"{\"schema\":\"bloom.solana-approval-challenge/1\",\"state\":\"active\"}".to_vec(),
+        b"{\"schema\":\"bloom.solana-approval-challenge/1\",\"state\":\"active\",\"sends_on_approval\":true}".to_vec(),
     );
     let handler = Arc::new(ServingHandler {
         files,
@@ -3117,6 +3117,77 @@ fn wallet_confirm_reports_an_approved_replacement_as_sending() {
         .code(4)
         .stdout(predicate::str::contains(
             "sol-0002, which replaced sol-0001, was approved, and Bloom is sending it",
+        ))
+        .stderr(predicate::str::contains("ask the owner").not());
+
+    stop_ipc_server(server, server_thread);
+}
+
+/// A used-up approval of the replacement is no promise that Bloom is sending
+/// it: with no signature to send, nothing is. The command points at the
+/// replacement's own confirm, which reports what became of it.
+#[test]
+fn wallet_confirm_does_not_promise_a_send_for_a_used_approval() {
+    let home = fresh_home();
+    let mut files = std::collections::HashMap::new();
+    files.insert(
+        "/alice/0/chains/solana-devnet/outbox/failed/sol-0001/restage_advice.json".to_string(),
+        b"{\"schema\":\"bloom.solana-restage-advice/1\",\"reason\":\"blockhash_expired\",\"replacement_id\":\"sol-0002\"}".to_vec(),
+    );
+    files.insert(
+        "/alice/0/chains/solana-devnet/outbox/pending/sol-0002/approval_challenge.json".to_string(),
+        b"{\"schema\":\"bloom.solana-approval-challenge/1\",\"state\":\"exhausted\",\"sends_on_approval\":true}".to_vec(),
+    );
+    let handler = Arc::new(ServingHandler {
+        files,
+        write_error: HandlerError::NotFound("state mismatch".into()),
+    });
+    let vfs = bloom_vfs::Vfs::builder().mount("wallets", handler).build();
+    let (server, server_thread) = spawn_ipc_server(home.path(), vfs);
+
+    bloom_cmd(home.path())
+        .args(["wallet", "confirm", "alice", "solana-devnet", "sol-0001"])
+        .assert()
+        .code(4)
+        .stdout(predicate::str::contains(
+            "sol-0002, which replaced sol-0001, was approved; run `bloom wallet confirm alice solana-devnet sol-0002` for its result",
+        ))
+        .stdout(predicate::str::contains("Bloom is sending it").not());
+
+    stop_ipc_server(server, server_thread);
+}
+
+/// Broker withdraws the replacement's link once the owner opens its page,
+/// while their approval is still to come: a repeat confirm of the retired
+/// entry reports a wait, not "ask the owner".
+#[test]
+fn wallet_confirm_waits_while_the_owner_has_the_replacements_page_open() {
+    let home = fresh_home();
+    let mut files = std::collections::HashMap::new();
+    files.insert(
+        "/alice/0/chains/solana-devnet/outbox/failed/sol-0001/restage_advice.json".to_string(),
+        b"{\"schema\":\"bloom.solana-restage-advice/1\",\"reason\":\"blockhash_expired\",\"replacement_id\":\"sol-0002\"}".to_vec(),
+    );
+    files.insert(
+        "/alice/0/chains/solana-devnet/outbox/pending/sol-0002/approval_challenge.json".to_string(),
+        b"{\"schema\":\"bloom.solana-approval-challenge/1\",\"state\":\"awaiting_ceremony\",\"ceremony_url\":null}".to_vec(),
+    );
+    let handler = Arc::new(ServingHandler {
+        files,
+        write_error: HandlerError::ApprovalPending(
+            "wallets/alice/0/chains/solana-devnet/outbox/pending/sol-0002/approval_challenge.json"
+                .into(),
+        ),
+    });
+    let vfs = bloom_vfs::Vfs::builder().mount("wallets", handler).build();
+    let (server, server_thread) = spawn_ipc_server(home.path(), vfs);
+
+    bloom_cmd(home.path())
+        .args(["wallet", "confirm", "alice", "solana-devnet", "sol-0001"])
+        .assert()
+        .code(3)
+        .stdout(predicate::str::contains(
+            "sol-0002, which replaced sol-0001, waits for the owner, who has its approval page open",
         ))
         .stderr(predicate::str::contains("ask the owner").not());
 

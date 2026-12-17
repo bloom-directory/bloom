@@ -3960,19 +3960,24 @@ fn blockhash_expired(error: &std::io::Error) -> bool {
 }
 
 /// The state Bloom projects for a pending entry's approval, if it has one.
-async fn pending_approval_state(
+async fn pending_approval_challenge(
     endpoint: &ResolvedEndpoint,
     outbox: &str,
     id: &str,
-) -> Option<String> {
+) -> Option<serde_json::Value> {
     let bytes = ipc_read(
         endpoint,
         &format!("/{outbox}/pending/{id}/approval_challenge.json"),
     )
     .await
     .ok()?;
-    let challenge: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    Some(challenge.get("state")?.as_str()?.to_owned())
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// Whether a confirm was answered with an approval the owner has not given
+/// yet, as opposed to a refusal: both arrive as permission denied.
+fn awaits_owner(error: &std::io::Error) -> bool {
+    error.to_string().contains("owner approval pending")
 }
 
 fn confirm_context_note(projection: &ConfirmProjection) -> Option<String> {
@@ -5852,12 +5857,21 @@ async fn wallet_confirm(
                 Err((_, error)) => format!(" The confirm answered: {error}."),
                 Ok(_) => String::new(),
             };
+            let outbox = format!("wallets/{wallet}/{account}/chains/{chain}/outbox");
+            let replacement_challenge =
+                pending_approval_challenge(client_endpoint, &outbox, replacement).await;
+            let replacement_state = replacement_challenge
+                .as_ref()
+                .and_then(|challenge| challenge["state"].as_str());
+            // Broker withdraws the link once the owner opens the page, while
+            // the approval still awaits them: that is a wait without a link.
+            let page_open = replacement_state == Some("awaiting_ceremony");
             if let Err((IPC_ERR_PERMISSION_DENIED, error)) = outcome
                 && (blockhash_expired(&error)
-                    || !matches!(
+                    || !(matches!(
                         replacement_projection,
                         Some(ConfirmProjection::Ceremony { .. })
-                    ))
+                    ) || page_open && awaits_owner(&error)))
             {
                 if let Some(note) = projection.as_ref().and_then(confirm_context_note) {
                     eprintln!("Note: {note}");
@@ -5876,7 +5890,6 @@ async fn wallet_confirm(
                 "bloom wallet confirm {wallet} {chain} {replacement}{}{text_flag}",
                 account_flag(account)
             );
-            let outbox = format!("wallets/{wallet}/{account}/chains/{chain}/outbox");
             // Say where the replacement stands. Confirming it usually opened
             // its ceremony, and the owner can approve only from that link; a
             // later confirm of this retired entry may find it already sent,
@@ -5905,18 +5918,32 @@ async fn wallet_confirm(
                     )
                     .await;
                 }
-                // The owner approved the replacement and Bloom is sending
-                // it: nothing waits on them, and nothing failed.
-                _ if matches!(
-                    pending_approval_state(client_endpoint, &outbox, replacement)
-                        .await
-                        .as_deref(),
-                    Some("active" | "exhausted")
-                ) =>
-                {
+                // The owner has the replacement's page open: Broker has
+                // withdrawn its link, and their approval is still to come.
+                _ if page_open => {
                     println!(
-                        "{replacement}, which replaced {id}, was approved, and Bloom is sending it; run `{replacement_retry}` to wait for its result."
+                        "{replacement}, which replaced {id}, waits for the owner, who has its approval page open; run `{replacement_retry}` to wait for their approval."
                     );
+                }
+                // The owner approved the replacement: nothing waits on them,
+                // and its result is not known yet. Bloom sends it only while
+                // its watch runs (the challenge says so); otherwise the
+                // replacement's own confirm sends it, or says what became of
+                // a used-up approval.
+                _ if matches!(replacement_state, Some("active" | "exhausted")) => {
+                    let sending = replacement_state == Some("active")
+                        && replacement_challenge
+                            .as_ref()
+                            .is_some_and(|challenge| challenge["sends_on_approval"] == true);
+                    if sending {
+                        println!(
+                            "{replacement}, which replaced {id}, was approved, and Bloom is sending it; run `{replacement_retry}` to wait for its result."
+                        );
+                    } else {
+                        println!(
+                            "{replacement}, which replaced {id}, was approved; run `{replacement_retry}` for its result."
+                        );
+                    }
                     EXIT_CODE_OVERRIDE
                         .store(EXIT_RESULT_UNKNOWN, std::sync::atomic::Ordering::SeqCst);
                     return Ok(());

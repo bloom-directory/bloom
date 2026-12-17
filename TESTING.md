@@ -102,7 +102,7 @@ SOLANA_VALIDATOR_HTTP=http://127.0.0.1:8899 \
   --ignored --nocapture
 cargo test -p bloom-it --locked --test solana_workflow -- --ignored --nocapture
 cargo test -p bloom-it --locked --test solana_multi_account -- --ignored --nocapture
-cargo test -p bloom-it --locked --test solana_restage -- --ignored --nocapture
+cargo test -p bloom-it --locked --test solana_restage -- --ignored --nocapture --test-threads=1
 ```
 
 `local_validator` reads `SOLANA_VALIDATOR_HTTP`. The `bloom-it` suites use
