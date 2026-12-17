@@ -46,7 +46,7 @@ struct SimulationArtifact<'a> {
 /// The other clock, the blockhash, usually binds first: [`SolanaTransferEngine::sign`]
 /// asks for an approval that ends when the staged blockhash is estimated to
 /// expire, if that is sooner. 150 blocks are about 60 s on mainnet-beta and
-/// about 40 s on devnet, so without that cap an owner could approve a
+/// about 36 s on devnet, so without that cap an owner could approve a
 /// transfer whose blockhash had already gone, and be asked again for its
 /// replacement. A dead blockhash never gets through either way: `sign` and
 /// [`SolanaTransferEngine::broadcast`] both re-check the live block height
@@ -65,7 +65,7 @@ const MIN_APPROVAL_MS: u128 = 5_000;
 /// time; a block takes at least one slot, so the estimate errs short, closing
 /// an approval or reaping a stage a little early rather than late. Mainnet
 /// runs at about 400 ms a slot, devnet nearer 240 ms (150 blocks there last
-/// about 40 s, not a minute). The ceiling keeps the estimate short of a slow
+/// about 36 s, not a minute). The ceiling keeps the estimate short of a slow
 /// sample; the floor guards against a nonsense one.
 const MAX_SLOT_MS: u128 = 400;
 const MIN_SLOT_MS: u128 = 100;
@@ -152,7 +152,7 @@ pub enum EngineError {
     /// height has passed its last valid height. Typed so a caller can tell
     /// "stage it again" from every other refusal.
     #[error(
-        "{expired}, or expires too soon to ask the owner: it is valid until block height {last_valid_block_height}, and the current block height is {current}; restage the transfer",
+        "{expired}, or expires too soon to ask the owner: it is valid until block height {last_valid_block_height}, and the current block height is {current}; restage the transfer (while an approval of it can still send it, restage waits for block height {last_valid_block_height} to pass)",
         expired = BLOCKHASH_EXPIRED
     )]
     BlockhashExpired {

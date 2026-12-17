@@ -5324,9 +5324,12 @@ impl WalletsHandler {
                     && !engine.blockhash_passed(&expired).await.unwrap_or(false)
                 {
                     return Err(HandlerError::invalid(format!(
-                        "pending/{id}: its approval can still send it until {}: Bloom sends \
-                         it if the owner approves. Restage it after that, if it was not sent",
-                        format_utc_rfc3339_ms(open_until)
+                        "pending/{id}: its approval can still send it until {}, or until \
+                         the cluster passes block height {}, whichever comes first: Bloom \
+                         sends it if the owner approves. Restage it after that, if it was not \
+                         sent",
+                        format_utc_rfc3339_ms(open_until),
+                        expired.staged.last_valid_block_height
                     )));
                 }
                 // Staging checks the destination against the policy; the
@@ -6043,7 +6046,7 @@ impl WalletsHandler {
     ///
     /// Two clocks run here, and they end together. The message the owner
     /// approves is valid for about 150 blocks: roughly a minute on
-    /// mainnet-beta, about 40 s on devnet. The ceremony closes when that
+    /// mainnet-beta, about 36 s on devnet. The ceremony closes when that
     /// blockhash is estimated to expire, and never after 90 s. The
     /// signing and broadcast that follow the owner's approval therefore
     /// cannot wait for an agent to notice the approval and write `confirm`
