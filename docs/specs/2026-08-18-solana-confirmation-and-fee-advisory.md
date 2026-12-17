@@ -120,7 +120,7 @@ are not reused. A blockhash too close to expiry for `sign` to ask the owner
 counts as expired. Restage refuses while the entry's approval can still send
 it: its page awaits the owner, or the owner approved (or Bloom recorded the
 signature) and Bloom's watch is sending, and the cluster has not passed the
-entry's last valid block. It also refuses, writing nothing, when the RPC
+entry's last valid block. It also refuses, staging no replacement, when the RPC
 answers with the entry's own blockhash.
 
 A `sent` transfer gets a receipt only from a finalized observation, from the
