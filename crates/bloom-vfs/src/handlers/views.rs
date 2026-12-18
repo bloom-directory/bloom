@@ -105,6 +105,7 @@ pub struct ViewsHandler {
     /// the transfer engines is readable but cannot stage, and the pages only
     /// read. Absent it, Solana rows simply do not appear.
     solana: Option<bloom_solana::SolanaChainRegistry>,
+    bitcoin: Option<BTreeMap<String, Arc<bloom_bitcoin_tx::BitcoinTransferEngine>>>,
     /// Recent successful native-balance reads, shared by cloned handlers.
     /// Values are re-priced on each render; only the observed quantity is
     /// retained, and every fallback is disclosed in the page's coverage data.
@@ -125,6 +126,7 @@ impl ViewsHandler {
             outbox,
             address_book: Arc::new(AddressBook::default()),
             solana: None,
+            bitcoin: None,
             balance_cache: Arc::new(parking_lot::RwLock::new(BTreeMap::new())),
         }
     }
@@ -134,6 +136,16 @@ impl ViewsHandler {
     /// engines: chain listing and balance reads resolve here.
     pub fn with_solana_reads(mut self, chains: bloom_solana::SolanaChainRegistry) -> Self {
         self.solana = Some(chains);
+        self
+    }
+
+    /// Attach the Bitcoin transfer engines so the portfolio page reports the
+    /// same spendable BTC balance as `holdings.json` and `chains/bitcoin/balance`.
+    pub fn with_bitcoin_reads(
+        mut self,
+        engines: BTreeMap<String, Arc<bloom_bitcoin_tx::BitcoinTransferEngine>>,
+    ) -> Self {
+        self.bitcoin = Some(engines);
         self
     }
 
@@ -294,7 +306,10 @@ impl ViewsHandler {
             if projection.freshness == ProjectionFreshness::Stale {
                 portfolio.stale = true;
             }
-            if inventory.evm.is_empty() && inventory.solana.is_empty() {
+            if inventory.evm.is_empty()
+                && inventory.solana.is_empty()
+                && inventory.bitcoin.is_empty()
+            {
                 tracing::debug!(wallet = %wallet, "views.address_unavailable");
             }
             for (account, address_text) in inventory.evm {
@@ -310,6 +325,13 @@ impl ViewsHandler {
             }
             for (account, address) in inventory.solana {
                 jobs.push(BalanceJob::Solana {
+                    wallet: wallet.clone(),
+                    account,
+                    address,
+                });
+            }
+            for (account, address) in inventory.bitcoin {
+                jobs.push(BalanceJob::Bitcoin {
                     wallet: wallet.clone(),
                     account,
                     address,
@@ -404,6 +426,33 @@ impl ViewsHandler {
                             symbol: "SOL".to_owned(),
                             kind: NetworkReadKind::Solana {
                                 client,
+                                address: address.clone(),
+                            },
+                        });
+                    }
+                }
+                BalanceJob::Bitcoin {
+                    wallet,
+                    account,
+                    address,
+                } => {
+                    let Some(engines) = &self.bitcoin else {
+                        continue;
+                    };
+                    for chain in self.bitcoin_chain_names() {
+                        let Some(engine) = engines.get(&chain).cloned() else {
+                            continue;
+                        };
+                        reads.push(NetworkRead {
+                            job_index,
+                            wallet: wallet.clone(),
+                            account: account.clone(),
+                            address_text: address.clone(),
+                            chain: chain.clone(),
+                            label: "Bitcoin".to_owned(),
+                            symbol: "BTC".to_owned(),
+                            kind: NetworkReadKind::Bitcoin {
+                                engine,
                                 address: address.clone(),
                             },
                         });
@@ -552,6 +601,13 @@ impl ViewsHandler {
             .unwrap_or_default();
         chains.sort();
         chains
+    }
+
+    fn bitcoin_chain_names(&self) -> Vec<String> {
+        self.bitcoin
+            .as_ref()
+            .map(|engines| engines.keys().cloned().collect())
+            .unwrap_or_default()
     }
 
     /// Value what can be valued. A native asset is priced only on a chain
@@ -1199,11 +1255,31 @@ impl ViewsHandler {
                 account = html_escape(account),
             ));
         }
-        let families = match (inventory.evm.is_empty(), inventory.solana.is_empty()) {
-            (false, false) => "Ethereum & EVM · Solana",
-            (false, true) => "Ethereum & EVM",
-            (true, false) => "Solana",
-            (true, true) => "Addresses unavailable",
+        for (account, address) in &inventory.bitcoin {
+            card.push_str(&format!(
+                "<article class=\"card receiving-card\"><h3>{mark}</h3>{qr}\
+                 <code class=\"address\">{address}</code>\
+                 <p class=\"receiving-network\">Account <code>{account}</code>. Send on Bitcoin mainnet only (Native SegWit BIP-84).</p></article>",
+                mark = asset_label("Bitcoin"),
+                qr = receiving_qr(address),
+                address = html_escape(address),
+                account = html_escape(account),
+            ));
+        }
+        let mut family_names = Vec::new();
+        if !inventory.evm.is_empty() {
+            family_names.push("Ethereum & EVM");
+        }
+        if !inventory.solana.is_empty() {
+            family_names.push("Solana");
+        }
+        if !inventory.bitcoin.is_empty() {
+            family_names.push("Bitcoin");
+        }
+        let families = if family_names.is_empty() {
+            "Addresses unavailable".to_owned()
+        } else {
+            family_names.join(" · ")
         };
         format!(
             "<details class=\"receiving-wallet\" name=\"receiving-wallet\" id=\"wallet-{id_attr}\">\
@@ -1212,9 +1288,9 @@ impl ViewsHandler {
              <div class=\"grid\">{card}</div></details>",
             id_attr = html_escape(id),
             id_text = html_escape(id),
-            families = html_escape(families),
+            families = html_escape(&families),
             count = count_noun(
-                inventory.evm.len() + inventory.solana.len(),
+                inventory.evm.len() + inventory.solana.len() + inventory.bitcoin.len(),
                 "address",
                 "addresses"
             ),
@@ -1468,6 +1544,11 @@ enum BalanceJob {
         account: String,
         address: String,
     },
+    Bitcoin {
+        wallet: String,
+        account: String,
+        address: String,
+    },
 }
 
 struct NetworkRead {
@@ -1488,6 +1569,10 @@ enum NetworkReadKind {
     },
     Solana {
         client: bloom_solana::SolanaClient,
+        address: String,
+    },
+    Bitcoin {
+        engine: Arc<bloom_bitcoin_tx::BitcoinTransferEngine>,
         address: String,
     },
 }
@@ -1550,6 +1635,31 @@ impl NetworkRead {
                     wallet: self.wallet.clone(),
                     chain: self.chain.clone(),
                     price_key: is_mainnet_sol.then_some("coingecko:solana"),
+                    account: self.account.clone(),
+                    symbol: self.symbol.clone(),
+                    quantity,
+                    amount,
+                    value: None,
+                })
+            }
+            NetworkReadKind::Bitcoin { engine, address } => {
+                let breakdown = match engine
+                    .balance_breakdown(&self.wallet, &self.chain, address)
+                    .await
+                {
+                    Ok(breakdown) => breakdown,
+                    Err(error) => {
+                        tracing::debug!(chain = %self.chain, error = %error, "views.bitcoin_balance_unavailable");
+                        return None;
+                    }
+                };
+                let quantity = bloom_bitcoin_tx::format_btc(breakdown.spendable_sats);
+                let amount = quantity.parse::<f64>().unwrap_or(0.0);
+                Some(Holding {
+                    label: self.label.clone(),
+                    wallet: self.wallet.clone(),
+                    chain: self.chain.clone(),
+                    price_key: Some("coingecko:bitcoin"),
                     account: self.account.clone(),
                     symbol: self.symbol.clone(),
                     quantity,
@@ -1722,15 +1832,19 @@ struct WalletAddresses {
     /// `(account label, Solana base58 address)`, labelled by derivation path
     /// or by the projected key they came from.
     solana: Vec<(String, String)>,
+    /// `(account label, Bitcoin mainnet bc1q address)`, labelled by derivation path.
+    bitcoin: Vec<(String, String)>,
 }
 
 fn wallet_addresses(projection: &WalletProjection) -> WalletAddresses {
     let mut out = WalletAddresses {
         evm: Vec::new(),
         solana: Vec::new(),
+        bitcoin: Vec::new(),
     };
     let mut seen_evm = BTreeSet::new();
     let mut seen_sol = BTreeSet::new();
+    let mut seen_btc = BTreeSet::new();
     if let Ok(primary) = projection.primary_address()
         && primary.parse::<alloy::primitives::Address>().is_ok()
         && seen_evm.insert(primary.to_ascii_lowercase())
@@ -1744,6 +1858,12 @@ fn wallet_addresses(projection: &WalletProjection) -> WalletAddresses {
                 if chain.chain_family.as_str() == "solana" {
                     if is_solana_address(&chain.address) && seen_sol.insert(chain.address.clone()) {
                         out.solana.push((label.clone(), chain.address.clone()));
+                    }
+                } else if chain.chain_family.as_str() == "bitcoin" {
+                    if chain.address.starts_with("bc1q")
+                        && seen_btc.insert(chain.address.to_ascii_lowercase())
+                    {
+                        out.bitcoin.push((label.clone(), chain.address.clone()));
                     }
                 } else if chain.address.parse::<alloy::primitives::Address>().is_ok()
                     && seen_evm.insert(chain.address.to_ascii_lowercase())
@@ -4572,5 +4692,176 @@ mod tests {
         );
         assert!(html.contains("Sent · no hash recorded"), "{html}");
         assert!(html.contains("Activity coverage incomplete"), "{html}");
+    }
+
+    #[tokio::test]
+    async fn bitcoin_portfolio_reports_spendable_sats_excluding_unconfirmed_incoming_and_locked_utxos()
+     {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const BTC_ADDRESS: &str = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
+        let confirmed_txid = "11".repeat(32);
+        let locked_txid = "22".repeat(32);
+        let unconfirmed_txid = "33".repeat(32);
+
+        // Mock Esplora returning 3 UTXOs:
+        // - 100_000 sats confirmed & unlocked (spendable)
+        // - 200_000 sats confirmed & locked by a pending outbox transfer (not spendable)
+        // - 500_000 sats unconfirmed incoming (not spendable)
+        let utxos_json = format!(
+            r#"[
+              {{"txid":"{confirmed_txid}","vout":0,"status":{{"confirmed":true,"block_height":800000}},"value":100000}},
+              {{"txid":"{locked_txid}","vout":1,"status":{{"confirmed":true,"block_height":800001}},"value":200000}},
+              {{"txid":"{unconfirmed_txid}","vout":0,"status":{{"confirmed":false}},"value":500000}}
+            ]"#
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let (content_type, body) = if req.contains("GET /block-height/0 ") {
+                    ("text/plain", bloom_proto::BITCOIN_MAINNET_GENESIS_HASH)
+                } else {
+                    ("application/json", utxos_json.as_str())
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len(),
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        });
+
+        let fixture = fixture();
+        let mut projection = fixture
+            .handler
+            .projections
+            .list_wallets()
+            .await
+            .unwrap()
+            .remove(0);
+        projection.accounts = bloom_broker_api::WalletAccountsPublic {
+            wallet_id: bloom_broker_api::Token::new("alice").unwrap(),
+            seed_profile: bloom_broker_api::WalletSeedProfile::Bip39MulticurveV1,
+            accounts: vec![bloom_broker_api::DerivedAccountPublic {
+                key_ref: bloom_broker_api::KeyRef {
+                    backend: bloom_broker_api::Token::new("test").unwrap(),
+                    backend_instance: bloom_broker_api::Token::new("projection").unwrap(),
+                    locator: "alice/bitcoin-0".into(),
+                    key_spec: bloom_broker_api::KeySpec::Secp256k1,
+                    public_key_fingerprint: bloom_broker_api::Digest32::from_bytes([9; 32]),
+                    derivation: None,
+                },
+                wallet_seed_profile: bloom_broker_api::WalletSeedProfile::Bip39MulticurveV1,
+                derivation_profile: bloom_broker_api::DerivationProfile::Bip84BitcoinSecp256k1V1,
+                path: "m/84'/0'/0'/0/0".into(),
+                canonical_public_key: bloom_broker_api::Base64UrlBytes::from_bytes(&[2; 33]),
+                public_key_encoding: bloom_broker_api::PublicKeyEncoding::Secp256k1SpkiDer,
+                public_key_fingerprint: bloom_broker_api::Digest32::from_bytes([9; 32]),
+                supported_crypto_suites: vec![
+                    bloom_broker_api::CryptoSuite::Secp256k1Keccak256Recoverable,
+                ],
+                chain_projections: vec![bloom_broker_api::ChainAccountProjection {
+                    chain_family: bloom_broker_api::Token::new("bitcoin").unwrap(),
+                    caip2: "bip122:000000000019d6689c085ae165831e93".into(),
+                    caip10: format!("bip122:000000000019d6689c085ae165831e93:{BTC_ADDRESS}"),
+                    address: BTC_ADDRESS.to_owned(),
+                    address_encoding: bloom_broker_api::AddressEncoding::Bech32,
+                }],
+                lifecycle: bloom_broker_api::AccountLifecycleState::Active,
+            }],
+        };
+
+        let btc_outbox_dir = tempfile::tempdir().unwrap();
+        let btc_outbox =
+            bloom_bitcoin_tx::BitcoinOutbox::new(btc_outbox_dir.path().join(".bitcoin-outbox"))
+                .unwrap();
+        btc_outbox
+            .save(
+                bloom_bitcoin_tx::BitcoinOutboxState::Pending,
+                &bloom_bitcoin_tx::StagedBitcoinTransfer {
+                    id: "tx-locked".into(),
+                    wallet: "alice".into(),
+                    chain: "bitcoin".into(),
+                    sender_address: BTC_ADDRESS.into(),
+                    sender_compressed_pubkey_hex: "02".repeat(33),
+                    account_key_ref: projection.accounts.accounts[0].key_ref.clone(),
+                    to: BTC_ADDRESS.into(),
+                    amount_sats: 190_000,
+                    change_sats: 0,
+                    change_vout: None,
+                    fee_sats: 10_000,
+                    fee_rate_sat_vb: 10,
+                    estimated_vbytes: 141,
+                    inputs: vec![bloom_bitcoin_tx::BitcoinOutpoint {
+                        txid: locked_txid,
+                        vout: 1,
+                        value_sats: 200_000,
+                    }],
+                    unsigned_tx_hex: String::new(),
+                    prev_txs_hex: Vec::new(),
+                    preimage_sha256s_hex: Vec::new(),
+                    genesis_hash: bloom_proto::BITCOIN_MAINNET_GENESIS_HASH.into(),
+                    ancestor_depth: 0,
+                    parent_txids: Vec::new(),
+                    remaining_utxos: 1,
+                    replaces_unresolved_id: None,
+                    status: bloom_bitcoin_tx::BitcoinTxStatus::Pending,
+                    txid: None,
+                    signed_tx_hex: None,
+                    approval_id: None,
+                    approval_ceremony_url: None,
+                    approval_issued_at_ms: None,
+                    approval_expires_at_ms: None,
+                    approval_attempt: 0,
+                    created_at_ms: 1,
+                    broadcast_at_ms: None,
+                    error: None,
+                },
+                None,
+            )
+            .unwrap();
+
+        let client = Arc::new(
+            bloom_bitcoin::BitcoinClient::new(bloom_proto::BitcoinSpec {
+                name: "bitcoin".into(),
+                endpoints: vec![bloom_proto::EndpointSpec {
+                    url: base_url,
+                    weight: 100,
+                    cu_per_sec: None,
+                    max_rps: None,
+                    http_only: true,
+                }],
+                expected_genesis_hex: Some(bloom_proto::BITCOIN_MAINNET_GENESIS_HASH.into()),
+            })
+            .unwrap(),
+        );
+        let engine = Arc::new(bloom_bitcoin_tx::BitcoinTransferEngine::new(
+            client, btc_outbox, None,
+        ));
+        let mut bitcoin_engines = BTreeMap::new();
+        bitcoin_engines.insert("bitcoin".into(), engine);
+
+        let handler = ViewsHandler::new(
+            crate::test_support::wallet_projection_reader_from(projection),
+            ChainRegistry::default(),
+            bloom_prices::PricesClient::with_base_url("http://127.0.0.1:1"),
+            fixture.handler.outbox,
+        )
+        .with_bitcoin_reads(bitcoin_engines);
+
+        let portfolio = handler.portfolio().await;
+        let btc = portfolio
+            .holdings
+            .iter()
+            .find(|h| h.chain == "bitcoin" && h.symbol == "BTC")
+            .expect("bitcoin holding must be present");
+        assert_eq!(
+            btc.quantity, "0.00100000",
+            "portfolio must report spendable_sats (100_000 sats = 0.001 BTC), not raw UTXO sum (800_000 sats)"
+        );
     }
 }

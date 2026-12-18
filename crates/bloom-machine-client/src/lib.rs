@@ -1123,6 +1123,151 @@ impl MachineBrokerClient {
         self.exact_payload_batch(request, true).await
     }
 
+    /// Sign a multi-input exact system batch (such as a multi-input Bitcoin
+    /// P2WPKH transaction) with a proof-verified `SystemUseClaim`.
+    pub async fn sign_exact_system_batch_recovering(
+        &self,
+        request: ExactSystemBatchSignRequest,
+    ) -> Result<ExactPayloadSignOutcome, ProtocolError> {
+        if request.preimages.is_empty() || request.preimages.len() > 32 {
+            return Err(ProtocolError::new(
+                ProtocolErrorCode::MalformedFrame,
+                "system batch requires 1..=32 payloads",
+            ));
+        }
+        let wallet = self.wallet(request.wallet_id.clone()).await?;
+        let ordered_payload_digests = request
+            .preimages
+            .iter()
+            .map(|payload| Digest32::from_bytes(Sha256::digest(payload).into()))
+            .collect::<Vec<_>>();
+        let ordered_hashes = request
+            .preimages
+            .iter()
+            .map(|payload| suite_hash(request.crypto_suite, payload))
+            .collect::<Vec<_>>();
+        if request.claimed_hashes != ordered_hashes
+            || request.system_use_claim.ordered_hashes != ordered_hashes
+            || request.system_use_claim.crypto_suite != request.crypto_suite
+        {
+            return Err(ProtocolError::new(
+                ProtocolErrorCode::SelectorMismatch,
+                "system batch payload hashes do not match claim or CryptoSuite",
+            ));
+        }
+        let key_ref = self
+            .verified_signing_key(
+                &wallet,
+                request.crypto_suite,
+                request.account_key_ref.as_ref(),
+            )
+            .await?;
+        let activation_mode = request
+            .activation_mode
+            .clone()
+            .unwrap_or_else(|| default_activation_mode(&key_ref));
+        let system_use_claim_digest = Some(jcs_digest(&request.system_use_claim)?);
+        let claim_assurance_digest = Some(jcs_digest(&request.system_use_claim.claim_assurance)?);
+
+        if let Some(approval_id) = request.approval_id {
+            let operation_digest = SignOperationIdentity {
+                operation_id: request.signing_operation_id.clone(),
+                approval_id: approval_id.clone(),
+                key_ref: key_ref.clone(),
+                crypto_suite: request.crypto_suite,
+                ordered_payload_digests: ordered_payload_digests.clone(),
+                ordered_hashes: ordered_hashes.clone(),
+                petal_use_claim_digest: system_use_claim_digest,
+                claim_assurance_digest,
+                policy_version: wallet.policy_version,
+                policy_digest: wallet.policy_digest,
+            }
+            .digest()?;
+            let payloads = if request.preimages.len() == 1 {
+                SigningPayloads::Single {
+                    payload: Base64UrlBytes::from_bytes(&request.preimages[0]),
+                }
+            } else {
+                SigningPayloads::Batch {
+                    children: request
+                        .preimages
+                        .iter()
+                        .map(|payload| Base64UrlBytes::from_bytes(payload))
+                        .collect(),
+                }
+            };
+            return self
+                .sign_recovering_result(
+                    true,
+                    MachineSignRequest {
+                        operation_id: request.signing_operation_id,
+                        operation_digest,
+                        approval_id,
+                        key_ref,
+                        crypto_suite: request.crypto_suite,
+                        payloads,
+                        petal_use_claim: None,
+                        system_use_claim: Some(request.system_use_claim),
+                        claim_assurance_evidence: Some(Base64UrlBytes::from_bytes(
+                            &request.claim_assurance_evidence,
+                        )),
+                        provenance: request.provenance,
+                    },
+                )
+                .await
+                .map(ExactPayloadSignOutcome::Signed);
+        }
+
+        let signature_count = u64::try_from(request.preimages.len()).map_err(|_| {
+            ProtocolError::new(
+                ProtocolErrorCode::LimitExceededSignatures,
+                "system batch signature count exceeds protocol limits",
+            )
+        })?;
+        let terms = SealedApprovalTerms {
+            subject: approval_subject(&request.provenance),
+            wallet_id: request.wallet_id,
+            key_ref,
+            allowed_crypto_suites: vec![request.crypto_suite],
+            selector: ApprovalSelector::Exact {
+                ordered_payload_digests,
+                ordered_hashes,
+            },
+            limits: ApprovalLimits {
+                max_operations: DecimalU64::new(1),
+                max_signatures: DecimalU64::new(signature_count),
+                operation_rate_limits: Vec::new(),
+                signature_rate_limits: Vec::new(),
+                value_limits: request.approval_value_limits,
+            },
+            activation_mode,
+            wallet_revocation_epoch: wallet.wallet_revocation_epoch,
+            policy_version: wallet.policy_version,
+            policy_digest: wallet.policy_digest,
+            provenance_digest: request.provenance_digest,
+            request_nonce: request.request_nonce,
+            issued_at_ms: request.issued_at_ms.clone(),
+            not_before_ms: request.issued_at_ms,
+            expires_at_ms: request.expires_at_ms,
+            renewal_of: None,
+        };
+        terms.validate()?;
+        self.prepare_approval(ApprovalPrepareRequest {
+            evm_reported_token: None,
+            surface_selection: bloom_broker_api::CeremonySurfaceSelection::Default,
+            evm_review_payloads: Vec::new(),
+            safe_review_payloads: Vec::new(),
+            message_review_payloads: Vec::new(),
+            operation_id: request.approval_operation_id,
+            terms,
+            canonical_plan_facts_digest: request.canonical_plan_facts_digest,
+            petal_use_claim: None,
+            system_use_claim: Some(request.system_use_claim),
+        })
+        .await
+        .map(ExactPayloadSignOutcome::ApprovalRequired)
+    }
+
     async fn exact_payload_batch(
         &self,
         request: ExactPayloadBatchSignRequest,
@@ -1897,6 +2042,7 @@ impl MachineBrokerClient {
                     .filter(|account| {
                         account.lifecycle == bloom_broker_api::AccountLifecycleState::Active
                             && account.key_ref.key_spec == suite.key_spec()
+                            && account.supported_crypto_suites.contains(&suite)
                     })
                     .collect();
                 match selected {
@@ -1930,30 +2076,40 @@ impl MachineBrokerClient {
                             })?;
                         (chosen.key_ref.clone(), KeyRole::Derived)
                     }
-                    None => match matching.as_slice() {
-                        [account] => (account.key_ref.clone(), KeyRole::Derived),
-                        [] => {
-                            return Err(ProtocolError::new(
-                                ProtocolErrorCode::KeyrefMismatch,
-                                "BIP-39 wallet has no active derived child for the requested CryptoSuite",
-                            ));
+                    None => {
+                        let implicit: Vec<&DerivedAccountPublic> = matching
+                            .iter()
+                            .copied()
+                            .filter(|account| {
+                                account.derivation_profile
+                                    != bloom_broker_api::DerivationProfile::Bip84BitcoinSecp256k1V1
+                            })
+                            .collect();
+                        match implicit.as_slice() {
+                            [account] => (account.key_ref.clone(), KeyRole::Derived),
+                            [] => {
+                                return Err(ProtocolError::new(
+                                    ProtocolErrorCode::KeyrefMismatch,
+                                    "BIP-39 wallet has no active derived child for the requested CryptoSuite",
+                                ));
+                            }
+                            // Never fall back to the first match. The candidates
+                            // are named so the caller can pick one, because an
+                            // error that only says "ambiguous" leaves no way
+                            // forward.
+                            candidates => {
+                                return Err(ProtocolError::new(
+                                    ProtocolErrorCode::KeyrefMismatch,
+                                    format!(
+                                        "BIP-39 wallet has {} active derived children for the \
+                                         requested CryptoSuite; select one by account fingerprint: {}",
+                                        candidates.len(),
+                                        describe_accounts(candidates),
+                                    ),
+                                ));
+                            }
                         }
-                        // Never fall back to the first match. The candidates
-                        // are named so the caller can pick one, because an
-                        // error that only says "ambiguous" leaves no way
-                        // forward.
-                        candidates => {
-                            return Err(ProtocolError::new(
-                                ProtocolErrorCode::KeyrefMismatch,
-                                format!(
-                                    "BIP-39 wallet has {} active derived children for the \
-                                     requested CryptoSuite; select one by account fingerprint: {}",
-                                    candidates.len(),
-                                    describe_accounts(candidates),
-                                ),
-                            ));
-                        }
-                    },
+                    }
                 }
             }
         };
@@ -2239,6 +2395,28 @@ pub struct ExactPayloadSignRequest {
     /// The exact derived account to sign with. Required when the wallet is
     /// BIP-39 and holds more than one child for `crypto_suite`; `None` keeps
     /// the single-account and legacy-root behaviour.
+    pub account_key_ref: Option<KeyRef>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ExactSystemBatchSignRequest {
+    pub wallet_id: Token,
+    pub preimages: Vec<Vec<u8>>,
+    pub claimed_hashes: Vec<Digest32>,
+    pub crypto_suite: CryptoSuite,
+    pub provenance: ProvenanceSubject,
+    pub provenance_digest: Digest32,
+    pub activation_mode: Option<ActivationMode>,
+    pub approval_operation_id: OperationId,
+    pub signing_operation_id: OperationId,
+    pub request_nonce: RequestNonce,
+    pub issued_at_ms: DecimalU64,
+    pub expires_at_ms: DecimalU64,
+    pub canonical_plan_facts_digest: Digest32,
+    pub approval_id: Option<Digest32>,
+    pub system_use_claim: SystemUseClaim,
+    pub claim_assurance_evidence: Vec<u8>,
+    pub approval_value_limits: Vec<ValueLimit>,
     pub account_key_ref: Option<KeyRef>,
 }
 
