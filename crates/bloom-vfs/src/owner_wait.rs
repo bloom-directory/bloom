@@ -1038,6 +1038,20 @@ async fn sent_report(
             read => read.ok(),
         };
         let receipt: Option<Value> = raw.and_then(|raw| serde_json::from_slice(&raw).ok());
+        // A Solana transfer records the genesis it was staged on; one on a
+        // test cluster is said to be one beside its result.
+        let notice = match VfsPath::parse(&format!("/{sent}/intent.json")) {
+            Ok(intent) => vfs
+                .read(&intent)
+                .await
+                .ok()
+                .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
+                .and_then(|intent| {
+                    bloom_solana_tx::types::test_sol_notice(chain, intent["genesis_hash"].as_str()?)
+                }),
+            Err(_) => None,
+        };
+        lines.extend(notice);
         lines.push(match receipt {
             Some(receipt) => format!("{id}: {receipt}"),
             None => match broadcast_hash(vfs, &sent).await {
@@ -2913,6 +2927,15 @@ mod tests {
                     {
                         Ok(br#"{"signature":"sig-1","status":"finalized"}"#.to_vec())
                     }
+                    // Staged on devnet.
+                    "/w/0/chains/solana/outbox/sent/tx-1/intent.json"
+                        if self.sent.load(Ordering::SeqCst) =>
+                    {
+                        Ok(serde_json::to_vec(&serde_json::json!({
+                            "genesis_hash": bloom_proto::chain::SOLANA_DEVNET_GENESIS_HASH,
+                        }))
+                        .unwrap())
+                    }
                     other => Err(HandlerError::not_found(other)),
                 }
             }
@@ -3004,6 +3027,14 @@ mod tests {
         );
         assert!(outbox.sent.load(Ordering::SeqCst));
         assert!(report.contains("sig-1"), "{report}");
+        // Staged on a test cluster: the report says it is no payment, though
+        // the chain here is called plain `solana`.
+        assert!(
+            report.contains(
+                "solana moves test SOL with no value: this is a rehearsal, not a payment."
+            ),
+            "{report}"
+        );
     }
 
     #[tokio::test]

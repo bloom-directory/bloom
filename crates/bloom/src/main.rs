@@ -3909,6 +3909,22 @@ async fn print_receipt(
     solana: bool,
 ) -> Result<()> {
     let path = format!("/wallets/{wallet}/{account}/chains/{chain}/outbox/sent/{id}/receipt.json");
+    // A transfer on a Solana test cluster is said to be one before its
+    // result, which would otherwise read like a payment.
+    if solana
+        && let Ok(intent) = ipc_read(
+            endpoint,
+            &format!("/wallets/{wallet}/{account}/chains/{chain}/outbox/sent/{id}/intent.json"),
+        )
+        .await
+        && let Some(notice) = serde_json::from_slice::<serde_json::Value>(&intent)
+            .ok()
+            .and_then(|intent| {
+                bloom_solana_tx::types::test_sol_notice(chain, intent["genesis_hash"].as_str()?)
+            })
+    {
+        println!("{notice}");
+    }
     // The Machine's read already waits for a receipt that is due, so bound
     // the two waits together by the clock, not by a count of reads; a read
     // still running at the deadline is abandoned.

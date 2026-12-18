@@ -3653,6 +3653,54 @@ fn wallet_confirm_fails_on_a_failed_solana_receipt() {
     stop_ipc_server(server, server_thread);
 }
 
+/// A transfer staged on a Solana test cluster is said to be one before its
+/// receipt, which would otherwise read like a payment; one staged on
+/// mainnet-beta is not.
+#[test]
+fn wallet_confirm_says_a_devnet_transfer_is_no_payment() {
+    for (genesis, marked) in [
+        (bloom_proto::chain::SOLANA_DEVNET_GENESIS_HASH, true),
+        (bloom_proto::SOLANA_MAINNET_BETA_GENESIS_HASH, false),
+    ] {
+        let home = fresh_home();
+        let mut files = std::collections::HashMap::new();
+        files.insert(
+            "/alice/0/chains/solana-devnet/outbox/sent/sol-0002/broadcast_attempted.json"
+                .to_string(),
+            b"{\"signature\":\"5Sig\"}".to_vec(),
+        );
+        files.insert(
+            "/alice/0/chains/solana-devnet/outbox/sent/sol-0002/intent.json".to_string(),
+            format!("{{\"genesis_hash\":\"{genesis}\"}}").into_bytes(),
+        );
+        files.insert(
+            "/alice/0/chains/solana-devnet/outbox/sent/sol-0002/receipt.json".to_string(),
+            b"{\"outcome\":\"success\",\"signature\":\"5Sig\"}\n".to_vec(),
+        );
+        let handler = Arc::new(ServingHandler {
+            files,
+            write_error: HandlerError::NotFound("state mismatch".into()),
+        });
+        let vfs = bloom_vfs::Vfs::builder().mount("wallets", handler).build();
+        let (server, server_thread) = spawn_ipc_server(home.path(), vfs);
+
+        let notice = predicate::str::contains(
+            "solana-devnet moves test SOL with no value: this is a rehearsal, not a payment.",
+        );
+        let assert = bloom_cmd(home.path())
+            .args(["wallet", "confirm", "alice", "solana-devnet", "sol-0002"])
+            .assert()
+            .success();
+        if marked {
+            assert.stdout(notice);
+        } else {
+            assert.stdout(notice.not());
+        }
+
+        stop_ipc_server(server, server_thread);
+    }
+}
+
 #[test]
 fn wallet_confirm_surfaces_unrelated_failures_despite_an_existing_ceremony() {
     let home = fresh_home();
