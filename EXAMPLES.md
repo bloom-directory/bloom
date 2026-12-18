@@ -87,7 +87,7 @@ cat /bloom/wallets/alice/0/chains/solana-devnet/outbox/latest/approval_challenge
 cat /bloom/wallets/alice/0/chains/solana-devnet/outbox/latest/receipt.json   # finalized, ~15-30 s later
 ```
 
-`"test_network":true` is required on devnet and refused on mainnet, so a
+`"test_network":true` is required on any chain but mainnet and refused there, so a
 rehearsal body can never move real SOL. The owner has about 36 s to approve
 on devnet (about a minute on mainnet)
 before the blockhash expires, so have their phone ready before writing

@@ -5162,11 +5162,6 @@ impl WalletsHandler {
                 }
                 intent.account_fingerprint = Some(pinned.fingerprint.to_owned());
                 let destination = intent.destination_bytes().map_err(HandlerError::invalid)?;
-                // A destination the policy does not allow would be refused by
-                // the Broker after the owner approved; refuse it here, before
-                // anything is staged or anyone is asked.
-                self.solana_destination_preflight(wallet, &intent.destination, true)
-                    .await?;
                 let child = self
                     .resolve_solana_child(wallet, intent.account_fingerprint.as_deref(), true)
                     .await?;
@@ -5183,6 +5178,8 @@ impl WalletsHandler {
                 }
                 // Mainnet and test clusters never share an intent: the body
                 // says which it is for, and the cluster's genesis must agree.
+                // Checked before the policy, so a body on the wrong cluster
+                // is never sent to ask the owner for a policy change.
                 engine
                     .require_network(intent.test_network)
                     .await
@@ -5190,6 +5187,11 @@ impl WalletsHandler {
                         bloom_solana_tx::EngineError::Invalid(why) => HandlerError::invalid(why),
                         other => HandlerError::backend(other.to_string()),
                     })?;
+                // A destination the policy does not allow would be refused by
+                // the Broker after the owner approved; refuse it here, before
+                // anything is staged or anyone is asked.
+                self.solana_destination_preflight(wallet, &intent.destination, true)
+                    .await?;
                 let staged = engine
                     .stage(
                         wallet,
@@ -5202,6 +5204,7 @@ impl WalletsHandler {
                         },
                         &destination,
                         intent.lamports,
+                        intent.test_network,
                         now_ms_u128(),
                     )
                     .await
@@ -11698,6 +11701,20 @@ value = "0""#,
         bloom_solana_tx::outbox::SolanaOutbox,
         tempfile::TempDir,
     ) {
+        solana_handler_on_cluster(projection, node, broker, "test-genesis")
+    }
+
+    /// As [`solana_handler_with_projection`], its chain pinned to `genesis`.
+    fn solana_handler_on_cluster(
+        projection: Arc<dyn WalletProjectionReader>,
+        node: String,
+        broker: std::sync::Arc<SolanaApprovingBroker>,
+        genesis: &str,
+    ) -> (
+        WalletsHandler,
+        bloom_solana_tx::outbox::SolanaOutbox,
+        tempfile::TempDir,
+    ) {
         let f = make_handler_with_chain(true);
         let tmp = tempfile::tempdir().unwrap();
         let outbox =
@@ -11711,7 +11728,7 @@ value = "0""#,
                 max_rps: None,
                 http_only: false,
             }],
-            expected_genesis_base58: Some("test-genesis".into()),
+            expected_genesis_base58: Some(genesis.into()),
         })
         .unwrap();
         let signer = bloom_solana_tx::signing::SolanaTransferSigner::from_catalog(
@@ -11935,6 +11952,78 @@ value = "0""#,
                 .unwrap()
                 .is_empty(),
             "nothing is staged without the flag"
+        );
+        assert_eq!(broker.signs.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// A body that says `test_network` is refused on a mainnet-beta cluster,
+    /// whatever the chain is called: nothing is staged, and the policy is
+    /// never consulted for a destination the body did not mean to pay.
+    #[tokio::test]
+    async fn solana_new_tx_on_mainnet_refuses_the_test_network_flag() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let node = format!("http://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let _ = socket.read(&mut [0u8; 8192]).await;
+                    let payload = format!(
+                        r#"{{"jsonrpc":"2.0","id":1,"result":"{}"}}"#,
+                        bloom_proto::SOLANA_MAINNET_BETA_GENESIS_HASH
+                    );
+                    let _ = socket
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}",
+                                payload.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                });
+            }
+        });
+        let broker = std::sync::Arc::new(SolanaApprovingBroker::new());
+        let (projection, _, _) =
+            bip39_projection_with_solana_account0(Address::repeat_byte(0x11), &broker.pubkey());
+        let (handler, outbox, _tmp) = solana_handler_on_cluster(
+            projection,
+            node,
+            broker.clone(),
+            bloom_proto::SOLANA_MAINNET_BETA_GENESIS_HASH,
+        );
+
+        let error = handler
+            .write(
+                &VfsPath::parse("/alice/0/chains/solana-devnet/outbox/send.tx").unwrap(),
+                serde_json::to_vec(&serde_json::json!({
+                    // Not on the policy's list: the network is refused first.
+                    "destination": bs58::encode([0xeeu8; 32]).into_string(),
+                    "lamports": 1_000_000,
+                    "test_network": true,
+                }))
+                .unwrap()
+                .as_slice(),
+            )
+            .await
+            .unwrap_err();
+        let HandlerError::Invalid(message) = &error else {
+            panic!("{error:?}");
+        };
+        assert!(
+            message.contains("is Solana mainnet, where SOL is real money"),
+            "{message}"
+        );
+        assert!(
+            outbox
+                .list(
+                    "alice",
+                    "solana-devnet",
+                    bloom_solana_tx::outbox::SolanaOutboxState::Pending
+                )
+                .unwrap()
+                .is_empty()
         );
         assert_eq!(broker.signs.load(std::sync::atomic::Ordering::SeqCst), 0);
     }

@@ -369,7 +369,7 @@ print('ok' if after - before == 10**18 else 'bad')
 
 # 12. Account 1 signs a native Solana transfer through Broker approval and
 # Signer custody. The validator supplies independent transaction evidence.
-solana_intent="$(jq -nc --arg destination "$solana_recipient" '{destination:$destination,lamports:1000000}')"
+solana_intent="$(jq -nc --arg destination "$solana_recipient" '{destination:$destination,lamports:1000000,test_network:true}')"
 vwrite "/wallets/${wallet_id}/1/chains/solana-local/outbox/new.tx" "$solana_intent" ||
   die "staging the account-1 Solana transfer failed"
 solana_pending="/wallets/${wallet_id}/1/chains/solana-local/outbox/pending"

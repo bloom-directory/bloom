@@ -121,6 +121,8 @@ struct StageRequest<'a> {
     account_pin: SolanaAccountPin,
     destination: &'a [u8; 32],
     lamports: u64,
+    /// What the intent says it moves; checked against the cluster's genesis.
+    test_network: bool,
     now_ms: u128,
     /// A restage's expired blockhash: an RPC still serving it would stage
     /// the expired message again.
@@ -301,6 +303,7 @@ impl SolanaTransferEngine {
         account_pin: SolanaAccountPin,
         destination: &[u8; 32],
         lamports: u64,
+        test_network: bool,
         now_ms: u128,
     ) -> Result<StagedSolanaTransfer, EngineError> {
         // The empty id cannot collide with real outbox ids, so it names the
@@ -318,6 +321,7 @@ impl SolanaTransferEngine {
                 account_pin,
                 destination,
                 lamports,
+                test_network,
                 now_ms,
                 retired_blockhash: None,
             },
@@ -329,6 +333,10 @@ impl SolanaTransferEngine {
     /// as the cluster proves it by genesis, before anything is staged.
     pub async fn require_network(&self, test_network: bool) -> Result<(), EngineError> {
         let genesis = self.client.verify_genesis().await?;
+        self.check_network(&genesis, test_network)
+    }
+
+    fn check_network(&self, genesis: &str, test_network: bool) -> Result<(), EngineError> {
         let chain = &self.chain;
         match (
             genesis == bloom_proto::SOLANA_MAINNET_BETA_GENESIS_HASH,
@@ -359,6 +367,7 @@ impl SolanaTransferEngine {
             account_pin,
             destination,
             lamports,
+            test_network,
             now_ms,
             retired_blockhash,
         } = request;
@@ -367,6 +376,9 @@ impl SolanaTransferEngine {
         // blockhash or height error. Every configured endpoint must still
         // identify as the configured cluster before any transfer is staged.
         let genesis_hash = self.client.verify_genesis().await?;
+        // Mainnet and test clusters never share an intent; enforced here so
+        // no caller of `stage` can skip it.
+        self.check_network(&genesis_hash, test_network)?;
         let (blockhash_res, height_res, ms_per_block) = tokio::join!(
             self.client.get_latest_blockhash(),
             self.client.get_block_height(),
@@ -510,6 +522,16 @@ impl SolanaTransferEngine {
             .map_err(|error| EngineError::Invalid(format!("destination base58: {error}")))?
             .try_into()
             .map_err(|_| EngineError::Invalid("destination must be 32 bytes".into()))?;
+        // A replacement goes on the cluster the original was staged on and
+        // approved for, never one a changed pin now points at.
+        let live_genesis = self.client.verify_genesis().await?;
+        if live_genesis != entry.staged.genesis_hash {
+            return Err(EngineError::Invalid(format!(
+                "{} now identifies as cluster {live_genesis}, but {id} was staged on {}; \
+                 nothing was restaged. Stage a new transfer on the cluster you mean",
+                self.chain, entry.staged.genesis_hash
+            )));
+        }
         let replacement_id = self.outbox.reserve_restage_replacement(&entry)?;
         let replacement = match self.outbox.read(wallet, &self.chain, &replacement_id) {
             Ok(replacement) => replacement.staged,
@@ -528,6 +550,10 @@ impl SolanaTransferEngine {
                         },
                         destination: &destination,
                         lamports: entry.staged.lamports,
+                        // The original's own kind of SOL: the cluster was
+                        // just checked to be the one it was staged on.
+                        test_network: entry.staged.genesis_hash
+                            != bloom_proto::SOLANA_MAINNET_BETA_GENESIS_HASH,
                         now_ms,
                         retired_blockhash: Some(&entry.staged.blockhash),
                     },
