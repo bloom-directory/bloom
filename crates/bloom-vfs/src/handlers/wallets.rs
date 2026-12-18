@@ -11538,7 +11538,7 @@ value = "0""#,
                 &VfsPath::parse(&format!("{outbox_path}/new.tx")).unwrap(),
                 serde_json::to_vec(&serde_json::json!({
                     "destination": bs58::encode([0xbbu8; 32]).into_string(),
-                    "lamports": 1_000_000
+                    "lamports": 1_000_000, "test_network": true
                 }))
                 .unwrap()
                 .as_slice(),
@@ -11596,7 +11596,7 @@ value = "0""#,
                 &VfsPath::parse(&format!("{outbox_path}/new.tx")).unwrap(),
                 serde_json::to_vec(&serde_json::json!({
                     "destination": bs58::encode([0xbbu8; 32]).into_string(),
-                    "lamports": 1_000_000
+                    "lamports": 1_000_000, "test_network": true
                 }))
                 .unwrap()
                 .as_slice(),
@@ -11653,7 +11653,7 @@ value = "0""#,
                 &VfsPath::parse(&format!("{outbox_path}/new.tx")).unwrap(),
                 serde_json::to_vec(&serde_json::json!({
                     "destination": bs58::encode([0xbbu8; 32]).into_string(),
-                    "lamports": 1_000_000
+                    "lamports": 1_000_000, "test_network": true
                 }))
                 .unwrap()
                 .as_slice(),
