@@ -2066,3 +2066,77 @@ async fn sign_reuses_recorded_signature_without_reasking_broker() {
         other => panic!("expected recorded Signed outcome, got {other:?}"),
     }
 }
+
+/// A stub node that answers only `getGenesisHash`, with `genesis`.
+async fn spawn_genesis_node(genesis: &'static str) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut buf = vec![0u8; 8192];
+                let _ = socket.read(&mut buf).await;
+                let payload = format!(r#"{{"jsonrpc":"2.0","id":1,"result":"{genesis}"}}"#);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    format!("http://{addr}/")
+}
+
+/// Mainnet and test clusters never share an intent: off mainnet-beta the
+/// intent must say `test_network`, and on mainnet-beta it must not. The
+/// cluster's proven genesis decides, not the chain's name.
+#[tokio::test]
+async fn an_intent_must_name_the_kind_of_sol_it_moves() {
+    for (genesis, chain) in [
+        (bloom_proto::SOLANA_MAINNET_BETA_GENESIS_HASH, "solana"),
+        (bloom_proto::chain::SOLANA_DEVNET_GENESIS_HASH, "solana"),
+    ] {
+        let endpoint = spawn_genesis_node(genesis).await;
+        let client = SolanaClient::build(&SolanaSpec {
+            name: chain.into(),
+            endpoints: vec![EndpointSpec {
+                url: endpoint,
+                weight: 100,
+                cu_per_sec: None,
+                max_rps: None,
+                http_only: false,
+            }],
+            expected_genesis_base58: Some(genesis.into()),
+        })
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let outbox = SolanaOutbox::new(dir.path().join("outbox")).unwrap();
+        let broker = Arc::new(BrokerFixture::new());
+        let signer = SolanaTransferSigner::from_catalog(
+            MachineBrokerClient::new(broker.clone()),
+            &catalog(),
+        )
+        .unwrap();
+        let engine = SolanaTransferEngine::new(outbox, client, signer, chain);
+        let mainnet = genesis == bloom_proto::SOLANA_MAINNET_BETA_GENESIS_HASH;
+
+        engine
+            .require_network(!mainnet)
+            .await
+            .unwrap_or_else(|e| panic!("{genesis}: {e}"));
+        let refused = engine
+            .require_network(mainnet)
+            .await
+            .expect_err("the other kind of SOL is refused")
+            .to_string();
+        let expected = if mainnet {
+            "is Solana mainnet, where SOL is real money"
+        } else {
+            "is a test network: its SOL has no value"
+        };
+        assert!(refused.contains(expected), "{refused}");
+    }
+}

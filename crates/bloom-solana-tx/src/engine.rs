@@ -97,6 +97,11 @@ pub struct SolanaTransferIntent {
     /// first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_fingerprint: Option<String>,
+    /// Must be `true` to stage on any cluster but mainnet-beta, and is
+    /// refused there: an intent says which kind of SOL it moves, so a
+    /// rehearsal is never sent as a payment, nor a payment as a rehearsal.
+    #[serde(default)]
+    pub test_network: bool,
 }
 
 /// Optional exact child-account binding persisted with a staged transfer.
@@ -318,6 +323,29 @@ impl SolanaTransferEngine {
             },
         )
         .await
+    }
+
+    /// Refuse an intent whose `test_network` does not match the cluster,
+    /// as the cluster proves it by genesis, before anything is staged.
+    pub async fn require_network(&self, test_network: bool) -> Result<(), EngineError> {
+        let genesis = self.client.verify_genesis().await?;
+        let chain = &self.chain;
+        match (
+            genesis == bloom_proto::SOLANA_MAINNET_BETA_GENESIS_HASH,
+            test_network,
+        ) {
+            (false, false) => Err(EngineError::Invalid(format!(
+                "{chain} is a test network: its SOL has no value, so nothing was staged. \
+                 Add \"test_network\":true only when the user asked for a test-network \
+                 transfer; a payment goes on solana-mainnet"
+            ))),
+            (true, true) => Err(EngineError::Invalid(format!(
+                "{chain} is Solana mainnet, where SOL is real money, but the intent says \
+                 \"test_network\":true, so nothing was staged. A rehearsal goes on \
+                 solana-devnet; drop the flag only if the user asked for a real payment"
+            ))),
+            _ => Ok(()),
+        }
     }
 
     async fn stage_with_id(
