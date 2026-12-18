@@ -60,7 +60,12 @@ impl SolanaBroker {
             wallet_id: wallet_id.clone(),
             maximum_approval_lifetime_ms: 3_600_000,
             allowed_petal_packages: Vec::new(),
-            allowed_destinations: Vec::new(),
+            // Machine refuses a destination the policy does not allow before
+            // staging, as Broker would at signing: allow the one this test pays.
+            allowed_destinations: vec![PolicyDestination {
+                chain: tok("solana"),
+                destination: bs58::encode([0xbbu8; 32]).into_string(),
+            }],
             required_verifiers: Vec::new(),
         })
         .unwrap();
@@ -456,7 +461,7 @@ async fn solana_full_stage_confirm_flow() -> Result<()> {
         "stage and ask the owner in one write to outbox/send.tx",
     );
     let destination = bs58::encode([0xbbu8; 32]).into_string();
-    let intent = serde_json::json!({"destination": destination, "lamports": 250_000_000u64});
+    let intent = serde_json::json!({"destination": destination, "lamports": 250_000_000u64, "test_network": true});
     let send_tx = VfsPath::parse("/wallets/alice/0/chains/solana-local/outbox/send.tx").unwrap();
     let sent = daemon
         .vfs

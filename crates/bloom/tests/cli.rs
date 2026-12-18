@@ -550,6 +550,9 @@ impl bloom_daemon::ipc::MachineCommandService for RecordingMachineCommands {
             bloom_daemon::ipc::MachineCommand::WalletOutboxReplace { id, .. } => {
                 format!("replacement submitted for {id}\n")
             }
+            bloom_daemon::ipc::MachineCommand::WalletOutboxRestage { id, .. } => {
+                format!("restaged {id} as {id}-2\n")
+            }
             _ => String::new(),
         };
         self.commands.lock().unwrap().push(command);
@@ -1145,6 +1148,7 @@ fn wallet_help_lists_outbox_cancel_and_replace() {
         .success()
         .stdout(predicate::str::contains("cancel"))
         .stdout(predicate::str::contains("replace"))
+        .stdout(predicate::str::contains("restage"))
         .stdout(predicate::str::contains("confirm"));
 }
 
@@ -3013,6 +3017,690 @@ fn wallet_confirm_reports_an_already_broadcast_transaction_instead_of_not_found(
     stop_ipc_server(server, server_thread);
 }
 
+/// A Solana entry's public `intent.json` carries no `tx_hash`; its signature
+/// lives in `broadcast_attempted.json`. Confirm reports it from there and
+/// reads the finalized receipt.
+#[test]
+fn wallet_confirm_reports_a_solana_broadcast_by_its_signature() {
+    let home = fresh_home();
+    let mut files = std::collections::HashMap::new();
+    files.insert(
+        "/alice/0/chains/solana-devnet/outbox/sent/sol-0001/intent.json".to_string(),
+        b"{\"status\":\"sent\"}".to_vec(),
+    );
+    files.insert(
+        "/alice/0/chains/solana-devnet/outbox/sent/sol-0001/broadcast_attempted.json".to_string(),
+        b"{\"signature\":\"5SigSigSig\"}".to_vec(),
+    );
+    files.insert(
+        "/alice/0/chains/solana-devnet/outbox/sent/sol-0001/receipt.json".to_string(),
+        b"{\"outcome\":\"success\",\"signature\":\"5SigSigSig\",\"confirmation_status\":\"finalized\"}\n".to_vec(),
+    );
+    let handler = Arc::new(ServingHandler {
+        files,
+        write_error: HandlerError::NotFound("state mismatch".into()),
+    });
+    let vfs = bloom_vfs::Vfs::builder().mount("wallets", handler).build();
+    let (server, server_thread) = spawn_ipc_server(home.path(), vfs);
+
+    bloom_cmd(home.path())
+        .args(["wallet", "confirm", "alice", "solana-devnet", "sol-0001"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Already broadcast: 5SigSigSig"))
+        .stdout(predicate::str::contains("outbox/sent/sol-0001"))
+        .stdout(predicate::str::contains(
+            "\"confirmation_status\":\"finalized\"",
+        ));
+
+    stop_ipc_server(server, server_thread);
+}
+
+/// A Solana entry whose blockhash expired before the owner was asked is
+/// staged again by the confirm itself. A repeat confirm of the retired entry
+/// whose replacement has no approval open names the replacement and the
+/// confirm that asks the owner, and fails: nothing waits on the owner, so
+/// exit 3 (approval pending) would be wrong.
+#[test]
+fn wallet_confirm_reports_a_restaged_expired_entry() {
+    let home = fresh_home();
+    let mut files = std::collections::HashMap::new();
+    files.insert(
+        "/alice/0/chains/solana-devnet/outbox/failed/sol-0001/restage_advice.json".to_string(),
+        b"{\"schema\":\"bloom.solana-restage-advice/1\",\"reason\":\"blockhash_expired\",\"replacement_id\":\"sol-0002\"}".to_vec(),
+    );
+    let handler = Arc::new(ServingHandler {
+        files,
+        write_error: HandlerError::NotFound("state mismatch".into()),
+    });
+    let vfs = bloom_vfs::Vfs::builder().mount("wallets", handler).build();
+    let (server, server_thread) = spawn_ipc_server(home.path(), vfs);
+
+    bloom_cmd(home.path())
+        .args(["wallet", "confirm", "alice", "solana-devnet", "sol-0001"])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains("Restaged as sol-0002"))
+        .stdout(predicate::str::contains("Next:").not())
+        .stderr(predicate::str::contains(
+            "run `bloom wallet confirm alice solana-devnet sol-0002` to ask the owner",
+        ));
+
+    stop_ipc_server(server, server_thread);
+}
+
+/// A repeat confirm of the retired entry after the owner approved its
+/// replacement neither fails nor sends the agent to ask the owner again:
+/// Bloom is sending the replacement, and its result is not known yet.
+#[test]
+fn wallet_confirm_reports_an_approved_replacement_as_sending() {
+    let home = fresh_home();
+    let mut files = std::collections::HashMap::new();
+    files.insert(
+        "/alice/0/chains/solana-devnet/outbox/failed/sol-0001/restage_advice.json".to_string(),
+        b"{\"schema\":\"bloom.solana-restage-advice/1\",\"reason\":\"blockhash_expired\",\"replacement_id\":\"sol-0002\"}".to_vec(),
+    );
+    files.insert(
+        "/alice/0/chains/solana-devnet/outbox/pending/sol-0002/approval_challenge.json".to_string(),
+        b"{\"schema\":\"bloom.solana-approval-challenge/1\",\"state\":\"active\",\"sends_on_approval\":true}".to_vec(),
+    );
+    let handler = Arc::new(ServingHandler {
+        files,
+        write_error: HandlerError::NotFound("state mismatch".into()),
+    });
+    let vfs = bloom_vfs::Vfs::builder().mount("wallets", handler).build();
+    let (server, server_thread) = spawn_ipc_server(home.path(), vfs);
+
+    bloom_cmd(home.path())
+        .args(["wallet", "confirm", "alice", "solana-devnet", "sol-0001"])
+        .assert()
+        .code(4)
+        .stdout(predicate::str::contains(
+            "sol-0002, which replaced sol-0001, was approved, and Bloom is sending it",
+        ))
+        .stderr(predicate::str::contains("ask the owner").not());
+
+    stop_ipc_server(server, server_thread);
+}
+
+/// A used-up approval of the replacement is no promise that Bloom is sending
+/// it: with no signature to send, nothing is. The command points at the
+/// replacement's own confirm, which reports what became of it.
+#[test]
+fn wallet_confirm_does_not_promise_a_send_for_a_used_approval() {
+    let home = fresh_home();
+    let mut files = std::collections::HashMap::new();
+    files.insert(
+        "/alice/0/chains/solana-devnet/outbox/failed/sol-0001/restage_advice.json".to_string(),
+        b"{\"schema\":\"bloom.solana-restage-advice/1\",\"reason\":\"blockhash_expired\",\"replacement_id\":\"sol-0002\"}".to_vec(),
+    );
+    files.insert(
+        "/alice/0/chains/solana-devnet/outbox/pending/sol-0002/approval_challenge.json".to_string(),
+        b"{\"schema\":\"bloom.solana-approval-challenge/1\",\"state\":\"exhausted\",\"sends_on_approval\":true}".to_vec(),
+    );
+    let handler = Arc::new(ServingHandler {
+        files,
+        write_error: HandlerError::NotFound("state mismatch".into()),
+    });
+    let vfs = bloom_vfs::Vfs::builder().mount("wallets", handler).build();
+    let (server, server_thread) = spawn_ipc_server(home.path(), vfs);
+
+    bloom_cmd(home.path())
+        .args(["wallet", "confirm", "alice", "solana-devnet", "sol-0001"])
+        .assert()
+        .code(4)
+        .stdout(predicate::str::contains(
+            "sol-0002, which replaced sol-0001, was approved; run `bloom wallet confirm alice solana-devnet sol-0002` for its result",
+        ))
+        .stdout(predicate::str::contains("Bloom is sending it").not());
+
+    stop_ipc_server(server, server_thread);
+}
+
+/// Broker withdraws the replacement's link once the owner opens its page,
+/// while their approval is still to come: a repeat confirm of the retired
+/// entry reports a wait, not "ask the owner".
+#[test]
+fn wallet_confirm_waits_while_the_owner_has_the_replacements_page_open() {
+    let home = fresh_home();
+    let mut files = std::collections::HashMap::new();
+    files.insert(
+        "/alice/0/chains/solana-devnet/outbox/failed/sol-0001/restage_advice.json".to_string(),
+        b"{\"schema\":\"bloom.solana-restage-advice/1\",\"reason\":\"blockhash_expired\",\"replacement_id\":\"sol-0002\"}".to_vec(),
+    );
+    files.insert(
+        "/alice/0/chains/solana-devnet/outbox/pending/sol-0002/approval_challenge.json".to_string(),
+        b"{\"schema\":\"bloom.solana-approval-challenge/1\",\"state\":\"awaiting_ceremony\",\"ceremony_url\":null}".to_vec(),
+    );
+    let handler = Arc::new(ServingHandler {
+        files,
+        write_error: HandlerError::ApprovalPending(
+            "wallets/alice/0/chains/solana-devnet/outbox/pending/sol-0002/approval_challenge.json"
+                .into(),
+        ),
+    });
+    let vfs = bloom_vfs::Vfs::builder().mount("wallets", handler).build();
+    let (server, server_thread) = spawn_ipc_server(home.path(), vfs);
+
+    bloom_cmd(home.path())
+        .args(["wallet", "confirm", "alice", "solana-devnet", "sol-0001"])
+        .assert()
+        .code(3)
+        .stdout(predicate::str::contains(
+            "sol-0002, which replaced sol-0001, waits for the owner, who has its approval page open",
+        ))
+        .stderr(predicate::str::contains("ask the owner").not());
+
+    stop_ipc_server(server, server_thread);
+}
+
+/// A repeat confirm of the retired entry answers "not found" whatever the
+/// replacement's state; with the owner on the replacement's page it is still
+/// a wait.
+#[test]
+fn wallet_confirm_repeat_waits_while_the_owner_has_the_replacements_page_open() {
+    let home = fresh_home();
+    let mut files = std::collections::HashMap::new();
+    files.insert(
+        "/alice/0/chains/solana-devnet/outbox/failed/sol-0001/restage_advice.json".to_string(),
+        b"{\"schema\":\"bloom.solana-restage-advice/1\",\"reason\":\"blockhash_expired\",\"replacement_id\":\"sol-0002\"}".to_vec(),
+    );
+    files.insert(
+        "/alice/0/chains/solana-devnet/outbox/pending/sol-0002/approval_challenge.json".to_string(),
+        b"{\"schema\":\"bloom.solana-approval-challenge/1\",\"state\":\"awaiting_ceremony\",\"ceremony_url\":null}".to_vec(),
+    );
+    let handler = Arc::new(ServingHandler {
+        files,
+        write_error: HandlerError::NotFound("state mismatch".into()),
+    });
+    let vfs = bloom_vfs::Vfs::builder().mount("wallets", handler).build();
+    let (server, server_thread) = spawn_ipc_server(home.path(), vfs);
+
+    bloom_cmd(home.path())
+        .args(["wallet", "confirm", "alice", "solana-devnet", "sol-0001"])
+        .assert()
+        .code(3)
+        .stdout(predicate::str::contains(
+            "sol-0002, which replaced sol-0001, waits for the owner, who has its approval page open",
+        ));
+
+    stop_ipc_server(server, server_thread);
+}
+
+/// A replacement sent after the confirm read its state is reported as sent,
+/// with its receipt, not as one with no approval open.
+#[test]
+fn wallet_confirm_reports_a_replacement_sent_in_the_meantime() {
+    let home = fresh_home();
+    let mut files = std::collections::HashMap::new();
+    files.insert(
+        "/alice/0/chains/solana-devnet/outbox/failed/sol-0001/restage_advice.json".to_string(),
+        b"{\"schema\":\"bloom.solana-restage-advice/1\",\"reason\":\"blockhash_expired\",\"replacement_id\":\"sol-0002\"}".to_vec(),
+    );
+    files.insert(
+        "/alice/0/chains/solana-devnet/outbox/sent/sol-0002/intent.json".to_string(),
+        b"{}".to_vec(),
+    );
+    files.insert(
+        "/alice/0/chains/solana-devnet/outbox/sent/sol-0002/receipt.json".to_string(),
+        b"{\"outcome\":\"success\",\"signature\":\"5Sig\"}".to_vec(),
+    );
+    let handler = Arc::new(ServingHandler {
+        files,
+        write_error: HandlerError::NotFound("state mismatch".into()),
+    });
+    let vfs = bloom_vfs::Vfs::builder().mount("wallets", handler).build();
+    let (server, server_thread) = spawn_ipc_server(home.path(), vfs);
+
+    bloom_cmd(home.path())
+        .args(["wallet", "confirm", "alice", "solana-devnet", "sol-0001"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "sol-0002, which replaced sol-0001, was sent.",
+        ))
+        .stdout(predicate::str::contains("\"outcome\":\"success\""));
+
+    stop_ipc_server(server, server_thread);
+}
+
+/// An approved replacement with no watch running (Machine restarted, say)
+/// sends nothing until it is confirmed: that is a step to take, so the
+/// command fails and names it, rather than exit 4 sending a script to wait
+/// for a result that will not come.
+#[test]
+fn wallet_confirm_fails_when_nothing_sends_an_approved_replacement() {
+    let home = fresh_home();
+    let mut files = std::collections::HashMap::new();
+    files.insert(
+        "/alice/0/chains/solana-devnet/outbox/failed/sol-0001/restage_advice.json".to_string(),
+        b"{\"schema\":\"bloom.solana-restage-advice/1\",\"reason\":\"blockhash_expired\",\"replacement_id\":\"sol-0002\"}".to_vec(),
+    );
+    files.insert(
+        "/alice/0/chains/solana-devnet/outbox/pending/sol-0002/approval_challenge.json".to_string(),
+        b"{\"schema\":\"bloom.solana-approval-challenge/1\",\"state\":\"active\",\"sends_on_approval\":false}".to_vec(),
+    );
+    let handler = Arc::new(ServingHandler {
+        files,
+        write_error: HandlerError::NotFound("state mismatch".into()),
+    });
+    let vfs = bloom_vfs::Vfs::builder().mount("wallets", handler).build();
+    let (server, server_thread) = spawn_ipc_server(home.path(), vfs);
+
+    bloom_cmd(home.path())
+        .args(["wallet", "confirm", "alice", "solana-devnet", "sol-0001"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(
+            "sol-0002, which replaced sol-0001, was approved, but nothing is sending it; run `bloom wallet confirm alice solana-devnet sol-0002` to send it",
+        ));
+
+    stop_ipc_server(server, server_thread);
+}
+
+/// The replacement's own blockhash can expire too: the command fails with
+/// that, and hands on neither its link nor a wait.
+#[test]
+fn wallet_confirm_fails_when_the_replacements_blockhash_expired() {
+    let home = fresh_home();
+    let mut files = std::collections::HashMap::new();
+    files.insert(
+        "/alice/0/chains/solana-devnet/outbox/failed/sol-0001/restage_advice.json".to_string(),
+        b"{\"schema\":\"bloom.solana-restage-advice/1\",\"reason\":\"blockhash_expired\",\"replacement_id\":\"sol-0002\"}".to_vec(),
+    );
+    files.insert(
+        "/alice/0/chains/solana-devnet/outbox/pending/sol-0002/approval_challenge.json".to_string(),
+        b"{\"schema\":\"bloom.solana-approval-challenge/1\",\"ceremony_url\":\"https://approve.example/c/2\",\"expiry_ms\":32503680000000}".to_vec(),
+    );
+    let handler = Arc::new(ServingHandler {
+        files,
+        write_error: HandlerError::Refused(
+            "staged blockhash expired, or expires too soon to ask the owner: it is valid until block height 10, and the current block height is 11; restage the transfer".into(),
+        ),
+    });
+    let vfs = bloom_vfs::Vfs::builder().mount("wallets", handler).build();
+    let (server, server_thread) = spawn_ipc_server(home.path(), vfs);
+
+    bloom_cmd(home.path())
+        .args(["wallet", "confirm", "alice", "solana-devnet", "sol-0001"])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains("approve.example").not())
+        .stdout(predicate::str::contains("Restaged as sol-0002").not())
+        .stderr(predicate::str::contains("staged blockhash expired"));
+
+    stop_ipc_server(server, server_thread);
+}
+
+/// A confirm refused because the blockhash expired is no approval wait,
+/// though the page's estimated close is still ahead: the command fails
+/// without handing on a link that can no longer approve anything.
+#[test]
+fn wallet_confirm_fails_when_the_blockhash_expired_under_a_live_link() {
+    let home = fresh_home();
+    let mut files = std::collections::HashMap::new();
+    files.insert(
+        "/alice/0/chains/solana-devnet/outbox/pending/sol-0001/approval_challenge.json"
+            .to_string(),
+        b"{\"schema\":\"bloom.solana-approval-challenge/1\",\"ceremony_url\":\"https://approve.example/c/1\",\"expiry_ms\":32503680000000}".to_vec(),
+    );
+    let handler = Arc::new(ServingHandler {
+        files,
+        write_error: HandlerError::Refused(
+            "staged blockhash expired, or expires too soon to ask the owner: it is valid until block height 10, and the current block height is 11; restage the transfer".into(),
+        ),
+    });
+    let vfs = bloom_vfs::Vfs::builder().mount("wallets", handler).build();
+    let (server, server_thread) = spawn_ipc_server(home.path(), vfs);
+
+    bloom_cmd(home.path())
+        .args(["wallet", "confirm", "alice", "solana-devnet", "sol-0001"])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains("approve.example").not())
+        .stderr(predicate::str::contains("staged blockhash expired"))
+        .stderr(predicate::str::contains("approve.example").not());
+
+    stop_ipc_server(server, server_thread);
+}
+
+/// The confirm named for the replacement repeats this confirm's body: a bare
+/// `y` would refuse a warning the owner was asked to override.
+#[test]
+fn wallet_confirm_names_the_replacement_with_the_same_text() {
+    let home = fresh_home();
+    let mut files = std::collections::HashMap::new();
+    files.insert(
+        "/alice/0/chains/solana-devnet/outbox/failed/sol-0001/restage_advice.json".to_string(),
+        b"{\"schema\":\"bloom.solana-restage-advice/1\",\"reason\":\"blockhash_expired\",\"replacement_id\":\"sol-0002\"}".to_vec(),
+    );
+    let handler = Arc::new(ServingHandler {
+        files,
+        write_error: HandlerError::NotFound("state mismatch".into()),
+    });
+    let vfs = bloom_vfs::Vfs::builder().mount("wallets", handler).build();
+    let (server, server_thread) = spawn_ipc_server(home.path(), vfs);
+
+    bloom_cmd(home.path())
+        .args([
+            "wallet",
+            "confirm",
+            "alice",
+            "solana-devnet",
+            "sol-0001",
+            "--text",
+            "override",
+        ])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(
+            "run `bloom wallet confirm alice solana-devnet sol-0002 --text 'override'` to ask the owner",
+        ));
+
+    stop_ipc_server(server, server_thread);
+}
+
+/// An approval wait with no live link for the replacement cannot be shown to
+/// the owner, so it is not reported as a wait the CLI can hand on: the
+/// command fails with the error, which names the challenge to read.
+#[test]
+fn wallet_confirm_fails_when_the_replacement_has_no_live_link() {
+    let home = fresh_home();
+    let mut files = std::collections::HashMap::new();
+    files.insert(
+        "/alice/0/chains/solana-devnet/outbox/failed/sol-0001/restage_advice.json".to_string(),
+        b"{\"schema\":\"bloom.solana-restage-advice/1\",\"reason\":\"blockhash_expired\",\"replacement_id\":\"sol-0002\"}".to_vec(),
+    );
+    let handler = Arc::new(ServingHandler {
+        files,
+        write_error: HandlerError::ApprovalPending(
+            "wallets/alice/0/chains/solana-devnet/outbox/pending/sol-0002/approval_challenge.json"
+                .into(),
+        ),
+    });
+    let vfs = bloom_vfs::Vfs::builder().mount("wallets", handler).build();
+    let (server, server_thread) = spawn_ipc_server(home.path(), vfs);
+
+    bloom_cmd(home.path())
+        .args(["wallet", "confirm", "alice", "solana-devnet", "sol-0001"])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains("Next:").not())
+        .stderr(predicate::str::contains(
+            "pending/sol-0002/approval_challenge.json",
+        ));
+
+    stop_ipc_server(server, server_thread);
+}
+
+/// Confirming the replacement opens its ceremony, so the CLI must print that
+/// link: a confirm of the replacement would otherwise wait on an approval the
+/// owner was never shown.
+#[test]
+fn wallet_confirm_gives_the_replacements_approval_link() {
+    let home = fresh_home();
+    let expires = (std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis()
+        + 90_000) as u64;
+    let mut files = std::collections::HashMap::new();
+    files.insert(
+        "/alice/2/chains/solana-devnet/outbox/failed/sol-0001/restage_advice.json".to_string(),
+        b"{\"schema\":\"bloom.solana-restage-advice/1\",\"reason\":\"blockhash_expired\",\"replacement_id\":\"sol-0002\"}".to_vec(),
+    );
+    files.insert(
+        "/alice/2/chains/solana-devnet/outbox/pending/sol-0002/approval_challenge.json"
+            .to_string(),
+        format!(
+            "{{\"schema\":\"bloom.solana-approval-challenge/1\",\"state\":\"awaiting_ceremony\",\"ceremony_url\":\"http://localhost:18734/c/replacement\",\"expiry_ms\":{expires}}}"
+        )
+        .into_bytes(),
+    );
+    let handler = Arc::new(ServingHandler {
+        files,
+        write_error: HandlerError::ApprovalPending(
+            "wallets/alice/2/chains/solana-devnet/outbox/pending/sol-0002/approval_challenge.json"
+                .into(),
+        ),
+    });
+    let vfs = bloom_vfs::Vfs::builder().mount("wallets", handler).build();
+    let (server, server_thread) = spawn_ipc_server(home.path(), vfs);
+
+    bloom_cmd(home.path())
+        .args([
+            "wallet",
+            "confirm",
+            "alice",
+            "solana-devnet",
+            "sol-0001",
+            "--account",
+            "2",
+        ])
+        .assert()
+        .code(3)
+        .stdout(predicate::str::contains("Restaged as sol-0002"))
+        .stdout(predicate::str::contains(
+            "Approval required: http://localhost:18734/c/replacement",
+        ))
+        .stdout(predicate::str::contains(
+            "Next: bloom wallet confirm alice solana-devnet sol-0002 --account 2 (waits",
+        ));
+
+    stop_ipc_server(server, server_thread);
+}
+
+/// A repeat confirm of the retired entry, once its replacement went out,
+/// answers with that send and its receipt, not "approval pending".
+#[test]
+fn wallet_confirm_of_a_retired_entry_reports_its_sent_replacement() {
+    let home = fresh_home();
+    let mut files = std::collections::HashMap::new();
+    files.insert(
+        "/alice/0/chains/solana-devnet/outbox/failed/sol-0001/restage_advice.json".to_string(),
+        b"{\"schema\":\"bloom.solana-restage-advice/1\",\"reason\":\"blockhash_expired\",\"replacement_id\":\"sol-0002\"}".to_vec(),
+    );
+    files.insert(
+        "/alice/0/chains/solana-devnet/outbox/sent/sol-0002/broadcast_attempted.json".to_string(),
+        b"{\"signature\":\"5SigSigSig\"}".to_vec(),
+    );
+    files.insert(
+        "/alice/0/chains/solana-devnet/outbox/sent/sol-0002/receipt.json".to_string(),
+        b"{\"outcome\":\"success\",\"signature\":\"5SigSigSig\",\"confirmation_status\":\"finalized\"}\n".to_vec(),
+    );
+    let handler = Arc::new(ServingHandler {
+        files,
+        write_error: HandlerError::NotFound("pending/sol-0001".into()),
+    });
+    let vfs = bloom_vfs::Vfs::builder().mount("wallets", handler).build();
+    let (server, server_thread) = spawn_ipc_server(home.path(), vfs);
+
+    bloom_cmd(home.path())
+        .args(["wallet", "confirm", "alice", "solana-devnet", "sol-0001"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Restaged as sol-0002"))
+        .stdout(predicate::str::contains("Already broadcast: 5SigSigSig"))
+        .stdout(predicate::str::contains("outbox/sent/sol-0002"))
+        .stdout(predicate::str::contains("Next:").not());
+
+    stop_ipc_server(server, server_thread);
+}
+
+/// One whose replacement failed is a failure to report, not a wait.
+#[test]
+fn wallet_confirm_of_a_retired_entry_reports_its_failed_replacement() {
+    let home = fresh_home();
+    let mut files = std::collections::HashMap::new();
+    files.insert(
+        "/alice/0/chains/solana-devnet/outbox/failed/sol-0001/restage_advice.json".to_string(),
+        b"{\"schema\":\"bloom.solana-restage-advice/1\",\"reason\":\"blockhash_expired\",\"replacement_id\":\"sol-0002\"}".to_vec(),
+    );
+    files.insert(
+        "/alice/0/chains/solana-devnet/outbox/failed/sol-0002/intent.json".to_string(),
+        b"{\"status\":\"expired\"}".to_vec(),
+    );
+    let handler = Arc::new(ServingHandler {
+        files,
+        write_error: HandlerError::NotFound("pending/sol-0001".into()),
+    });
+    let vfs = bloom_vfs::Vfs::builder().mount("wallets", handler).build();
+    let (server, server_thread) = spawn_ipc_server(home.path(), vfs);
+
+    bloom_cmd(home.path())
+        .args(["wallet", "confirm", "alice", "solana-devnet", "sol-0001"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(
+            "sol-0002, which replaced sol-0001, did not go out",
+        ))
+        .stderr(predicate::str::contains("outbox/failed/sol-0002/"));
+
+    stop_ipc_server(server, server_thread);
+}
+
+/// If confirming the replacement failed for an unrelated reason (e.g. Broker or
+/// RPC backend error), the error must propagate instead of being masked as
+/// approval-pending restage guidance.
+#[test]
+fn wallet_confirm_surfaces_unrelated_failures_despite_restage_advice() {
+    let home = fresh_home();
+    let mut files = std::collections::HashMap::new();
+    files.insert(
+        "/alice/0/chains/solana-devnet/outbox/failed/sol-0001/restage_advice.json".to_string(),
+        b"{\"schema\":\"bloom.solana-restage-advice/1\",\"reason\":\"blockhash_expired\",\"replacement_id\":\"sol-0002\"}".to_vec(),
+    );
+    let handler = Arc::new(ServingHandler {
+        files,
+        write_error: HandlerError::Backend("broker unavailable for replacement".into()),
+    });
+    let vfs = bloom_vfs::Vfs::builder().mount("wallets", handler).build();
+    let (server, server_thread) = spawn_ipc_server(home.path(), vfs);
+
+    bloom_cmd(home.path())
+        .args(["wallet", "confirm", "alice", "solana-devnet", "sol-0001"])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains("Restaged as sol-0002").not())
+        .stderr(predicate::str::contains(
+            "broker unavailable for replacement",
+        ))
+        .stderr(predicate::str::contains("staged again as sol-0002"));
+
+    stop_ipc_server(server, server_thread);
+}
+
+/// A refusal of the replacement (here, Broker policy) shares the IPC code of
+/// an approval wait. With no ceremony open for the replacement it is a
+/// refusal: the command fails with it, instead of exiting 3 and pointing at
+/// a `Next:` confirm that waits for an approval nobody was asked for.
+#[test]
+fn wallet_confirm_reports_a_refused_replacement() {
+    let home = fresh_home();
+    let mut files = std::collections::HashMap::new();
+    files.insert(
+        "/alice/0/chains/solana-devnet/outbox/failed/sol-0001/restage_advice.json".to_string(),
+        b"{\"schema\":\"bloom.solana-restage-advice/1\",\"reason\":\"blockhash_expired\",\"replacement_id\":\"sol-0002\"}".to_vec(),
+    );
+    let handler = Arc::new(ServingHandler {
+        files,
+        write_error: HandlerError::Refused("policy refused the replacement".into()),
+    });
+    let vfs = bloom_vfs::Vfs::builder().mount("wallets", handler).build();
+    let (server, server_thread) = spawn_ipc_server(home.path(), vfs);
+
+    bloom_cmd(home.path())
+        .args(["wallet", "confirm", "alice", "solana-devnet", "sol-0001"])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains("Next:").not())
+        .stdout(predicate::str::contains("Restaged as sol-0002").not())
+        .stderr(predicate::str::contains("policy refused the replacement"))
+        .stderr(predicate::str::contains("staged again as sol-0002"));
+
+    stop_ipc_server(server, server_thread);
+}
+
+/// A Solana transfer that landed but failed reports `failed`, not
+/// `reverted`; confirm must not exit 0 for it either.
+#[test]
+fn wallet_confirm_fails_on_a_failed_solana_receipt() {
+    let home = fresh_home();
+    let mut files = std::collections::HashMap::new();
+    files.insert(
+        "/alice/0/chains/solana-devnet/outbox/sent/sol-0002/broadcast_attempted.json".to_string(),
+        b"{\"signature\":\"5BadBadBad\"}".to_vec(),
+    );
+    files.insert(
+        "/alice/0/chains/solana-devnet/outbox/sent/sol-0002/receipt.json".to_string(),
+        b"{\"outcome\":\"failed\",\"signature\":\"5BadBadBad\",\"err\":{\"InstructionError\":[0,\"Custom\"]}}\n".to_vec(),
+    );
+    let handler = Arc::new(ServingHandler {
+        files,
+        write_error: HandlerError::NotFound("state mismatch".into()),
+    });
+    let vfs = bloom_vfs::Vfs::builder().mount("wallets", handler).build();
+    let (server, server_thread) = spawn_ipc_server(home.path(), vfs);
+
+    bloom_cmd(home.path())
+        .args(["wallet", "confirm", "alice", "solana-devnet", "sol-0002"])
+        .assert()
+        .failure()
+        .stdout(predicate::str::contains("Already broadcast: 5BadBadBad"))
+        .stderr(predicate::str::contains("landed but failed"))
+        .stderr(predicate::str::contains("InstructionError"));
+
+    stop_ipc_server(server, server_thread);
+}
+
+/// A transfer staged on a Solana test cluster is said to be one before its
+/// receipt, which would otherwise read like a payment; one staged on
+/// mainnet-beta is not.
+#[test]
+fn wallet_confirm_says_a_devnet_transfer_is_no_payment() {
+    for (genesis, marked) in [
+        (bloom_proto::chain::SOLANA_DEVNET_GENESIS_HASH, true),
+        (bloom_proto::SOLANA_MAINNET_BETA_GENESIS_HASH, false),
+    ] {
+        let home = fresh_home();
+        let mut files = std::collections::HashMap::new();
+        files.insert(
+            "/alice/0/chains/solana-devnet/outbox/sent/sol-0002/broadcast_attempted.json"
+                .to_string(),
+            b"{\"signature\":\"5Sig\"}".to_vec(),
+        );
+        files.insert(
+            "/alice/0/chains/solana-devnet/outbox/sent/sol-0002/intent.json".to_string(),
+            format!("{{\"genesis_hash\":\"{genesis}\"}}").into_bytes(),
+        );
+        files.insert(
+            "/alice/0/chains/solana-devnet/outbox/sent/sol-0002/receipt.json".to_string(),
+            b"{\"outcome\":\"success\",\"signature\":\"5Sig\"}\n".to_vec(),
+        );
+        let handler = Arc::new(ServingHandler {
+            files,
+            write_error: HandlerError::NotFound("state mismatch".into()),
+        });
+        let vfs = bloom_vfs::Vfs::builder().mount("wallets", handler).build();
+        let (server, server_thread) = spawn_ipc_server(home.path(), vfs);
+
+        let notice = predicate::str::contains(
+            "solana-devnet moves test SOL with no value: this is a rehearsal, not a payment.",
+        );
+        let assert = bloom_cmd(home.path())
+            .args(["wallet", "confirm", "alice", "solana-devnet", "sol-0002"])
+            .assert()
+            .success();
+        if marked {
+            assert.stdout(notice);
+        } else {
+            assert.stdout(notice.not());
+        }
+
+        stop_ipc_server(server, server_thread);
+    }
+}
+
 #[test]
 fn wallet_confirm_surfaces_unrelated_failures_despite_an_existing_ceremony() {
     let home = fresh_home();
@@ -3134,6 +3822,7 @@ impl Handler for ServingHandler {
             HandlerError::NotFound(what) => HandlerError::NotFound(what.clone()),
             HandlerError::Backend(what) => HandlerError::Backend(what.clone()),
             HandlerError::ApprovalPending(what) => HandlerError::ApprovalPending(what.clone()),
+            HandlerError::Refused(what) => HandlerError::Refused(what.clone()),
             HandlerError::OperationNotPermitted => HandlerError::OperationNotPermitted,
             _ => HandlerError::PermissionDenied,
         })
@@ -3294,6 +3983,43 @@ fn wallet_cancel_uses_daemon_owned_machine_command_while_home_lock_is_live() {
             "chain": "base",
             "id": "0001-deadbeef",
             "text": "approve"
+        }])
+    );
+}
+
+#[test]
+fn wallet_restage_uses_daemon_owned_machine_command_while_home_lock_is_live() {
+    let home = fresh_home();
+    let _permit = bloom_proto::HomeWritePermit::acquire(&bloom_proto::HomeDir::at(home.path()))
+        .expect("hold home write permit");
+    let commands = Arc::new(RecordingMachineCommands::default());
+    let (server, server_thread) = spawn_machine_ipc_server(home.path(), commands.clone());
+
+    bloom_cmd(home.path())
+        .args([
+            "wallet",
+            "restage",
+            "alice",
+            "solana-devnet",
+            "sol-0001",
+            "--account",
+            "1",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::eq("restaged sol-0001 as sol-0001-2\n"))
+        .stderr(predicate::str::contains("already open for writing").not());
+
+    stop_ipc_server(server, server_thread);
+    assert_eq!(
+        serde_json::to_value(commands.commands()).unwrap(),
+        serde_json::json!([{
+            "command": "wallet_outbox_restage",
+            "wallet": "alice",
+            "account": 1,
+            "chain": "solana-devnet",
+            "id": "sol-0001",
+            "text": "y"
         }])
     );
 }

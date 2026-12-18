@@ -1038,6 +1038,20 @@ async fn sent_report(
             read => read.ok(),
         };
         let receipt: Option<Value> = raw.and_then(|raw| serde_json::from_slice(&raw).ok());
+        // A Solana transfer records the genesis it was staged on; one on a
+        // test cluster is said to be one beside its result.
+        let notice = match VfsPath::parse(&format!("/{sent}/intent.json")) {
+            Ok(intent) => vfs
+                .read(&intent)
+                .await
+                .ok()
+                .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
+                .and_then(|intent| {
+                    bloom_solana_tx::types::test_sol_notice(chain, intent["genesis_hash"].as_str()?)
+                }),
+            Err(_) => None,
+        };
+        lines.extend(notice);
         lines.push(match receipt {
             Some(receipt) => format!("{id}: {receipt}"),
             None => match broadcast_hash(vfs, &sent).await {
@@ -1303,7 +1317,10 @@ async fn await_approval(
             // challenge that disappears mid-wait means the entry left
             // `pending/` (sent, cancelled, expired): report where it went.
             if first {
-                return Err(denied.into());
+                return Err(match replacement_link(vfs, &denied, challenge_path).await {
+                    Some(answer) => answer,
+                    None => denied.into(),
+                });
             }
             match sent_elsewhere(vfs, path).await {
                 // Another confirm may have moved the Solana entry into `sent/`
@@ -1424,6 +1441,41 @@ async fn await_approval(
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         tokio::time::sleep(APPROVAL_POLL.min(remaining)).await;
     }
+}
+
+/// The approval link of the entry that replaced this one, when the confirm
+/// staged it again and asked the owner for the replacement instead (a Solana
+/// blockhash that expired before the owner was asked). The confirm's error
+/// names the replacement's challenge, not this entry's, which has left
+/// `pending/`. The answer gives that link at once, as a first confirm does,
+/// and the confirm to write next; it does not wait on the replacement, whose
+/// own confirm does.
+async fn replacement_link(
+    vfs: &Vfs,
+    denied: &HandlerError,
+    challenge_path: &VfsPath,
+) -> Option<WriteError> {
+    let HandlerError::ApprovalPending(named) = denied else {
+        return None;
+    };
+    let named = named.trim_start_matches('/');
+    let replacement = VfsPath::parse(&format!("/{named}")).ok()?;
+    if replacement == *challenge_path {
+        return None;
+    }
+    let confirm = named.strip_suffix("approval_challenge.json")?;
+    let challenge: Value = serde_json::from_slice(&vfs.read(&replacement).await.ok()?).ok()?;
+    let url = challenge["ceremony_url"]
+        .as_str()
+        .filter(|url| !url.is_empty())?;
+    let then = if challenge["sends_on_approval"] == true {
+        "Bloom signs and sends it the moment they approve"
+    } else {
+        "It sends once they approve"
+    };
+    Some(WriteError::Approval(format!(
+        "permission denied: owner approval required: {url} . This entry expired before the owner was asked and was staged again as {confirm}; the link is for that replacement. {then}; write confirm to {confirm}confirm, not this entry, to wait for the outcome."
+    )))
 }
 
 /// The hash of a sent entry's broadcast: an EVM entry's `tx_hash`, or the
@@ -1944,6 +1996,51 @@ mod tests {
         assert!(
             message.contains("http://localhost/c/sol")
                 && message.contains("Bloom signs and sends it the moment they approve"),
+            "{message}"
+        );
+    }
+
+    /// A confirm that staged its expired entry again and asked the owner for
+    /// the replacement: its error names the replacement's challenge.
+    struct RestagedOnConfirm;
+
+    #[async_trait::async_trait]
+    impl Handler for RestagedOnConfirm {
+        async fn lookup(&self, p: &VfsPath) -> Result<Entry, HandlerError> {
+            Ok(Entry::file(p.segments().last().unwrap()))
+        }
+        async fn read(&self, p: &VfsPath) -> Result<Vec<u8>, HandlerError> {
+            if p.to_string_path()
+                .ends_with("/pending/tx-2/approval_challenge.json")
+            {
+                return Ok(br#"{"approval_id":"a2","state":"awaiting_ceremony","ceremony_url":"http://localhost/c/sol-2","sends_on_approval":true}"#.to_vec());
+            }
+            Err(HandlerError::not_found(p.to_string_path()))
+        }
+        async fn write(&self, _p: &VfsPath, _data: &[u8]) -> Result<(), HandlerError> {
+            Err(HandlerError::ApprovalPending(
+                "wallets/w/0/chains/sol/outbox/pending/tx-2/approval_challenge.json".into(),
+            ))
+        }
+    }
+
+    /// Every first confirm answers with the owner's link, including one that
+    /// asked for a replacement: the link is the replacement's, and the answer
+    /// names the confirm to write next.
+    #[tokio::test]
+    async fn a_restaging_confirm_gives_the_replacements_link() {
+        let vfs = Vfs::builder()
+            .mount("wallets", Arc::new(RestagedOnConfirm))
+            .build();
+        let path = VfsPath::parse("/wallets/w/0/chains/sol/outbox/pending/tx-1/confirm").unwrap();
+        let Err(WriteError::Approval(message)) =
+            write(&vfs, &path, b"y", Duration::from_secs(50), &|| false, true).await
+        else {
+            panic!("the confirm must report the replacement's approval link");
+        };
+        assert!(
+            message.contains("http://localhost/c/sol-2")
+                && message.contains("wallets/w/0/chains/sol/outbox/pending/tx-2/confirm"),
             "{message}"
         );
     }
@@ -2830,6 +2927,15 @@ mod tests {
                     {
                         Ok(br#"{"signature":"sig-1","status":"finalized"}"#.to_vec())
                     }
+                    // Staged on devnet.
+                    "/w/0/chains/solana/outbox/sent/tx-1/intent.json"
+                        if self.sent.load(Ordering::SeqCst) =>
+                    {
+                        Ok(serde_json::to_vec(&serde_json::json!({
+                            "genesis_hash": bloom_proto::chain::SOLANA_DEVNET_GENESIS_HASH,
+                        }))
+                        .unwrap())
+                    }
                     other => Err(HandlerError::not_found(other)),
                 }
             }
@@ -2921,6 +3027,14 @@ mod tests {
         );
         assert!(outbox.sent.load(Ordering::SeqCst));
         assert!(report.contains("sig-1"), "{report}");
+        // Staged on a test cluster: the report says it is no payment, though
+        // the chain here is called plain `solana`.
+        assert!(
+            report.contains(
+                "solana moves test SOL with no value: this is a rehearsal, not a payment."
+            ),
+            "{report}"
+        );
     }
 
     #[tokio::test]

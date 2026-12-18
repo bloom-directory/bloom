@@ -97,6 +97,11 @@ pub struct SolanaTransferIntent {
     /// first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_fingerprint: Option<String>,
+    /// Must be `true` to stage on any cluster but mainnet-beta, and is
+    /// refused there: an intent says which kind of SOL it moves, so a
+    /// rehearsal is never sent as a payment, nor a payment as a rehearsal.
+    #[serde(default)]
+    pub test_network: bool,
 }
 
 /// Optional exact child-account binding persisted with a staged transfer.
@@ -116,6 +121,8 @@ struct StageRequest<'a> {
     account_pin: SolanaAccountPin,
     destination: &'a [u8; 32],
     lamports: u64,
+    /// What the intent says it moves; checked against the cluster's genesis.
+    test_network: bool,
     now_ms: u128,
     /// A restage's expired blockhash: an RPC still serving it would stage
     /// the expired message again.
@@ -134,6 +141,10 @@ impl SolanaTransferIntent {
     }
 }
 
+/// How [`EngineError::BlockhashExpired`] begins, so a caller that sees only
+/// the message (the CLI, across IPC) can tell it from an approval wait.
+pub const BLOCKHASH_EXPIRED: &str = "staged blockhash expired";
+
 #[derive(Debug, Error)]
 pub enum EngineError {
     #[error("outbox: {0}")]
@@ -148,7 +159,8 @@ pub enum EngineError {
     /// height has passed its last valid height. Typed so a caller can tell
     /// "stage it again" from every other refusal.
     #[error(
-        "staged blockhash expired, or expires too soon to ask the owner: it is valid until block height {last_valid_block_height}, and the current block height is {current}; restage the transfer (while an approval of it can still send it, restage waits for block height {last_valid_block_height} to pass)"
+        "{expired}, or expires too soon to ask the owner: it is valid until block height {last_valid_block_height}, and the current block height is {current}; restage the transfer (while an approval of it can still send it, restage waits for block height {last_valid_block_height} to pass)",
+        expired = BLOCKHASH_EXPIRED
     )]
     BlockhashExpired {
         last_valid_block_height: u64,
@@ -284,6 +296,7 @@ impl SolanaTransferEngine {
     /// Solana transaction with one deterministic signature, so the existing
     /// entry is returned instead of creating a second receipt-eligible
     /// outbox identity for the same payment.
+    #[allow(clippy::too_many_arguments)]
     pub async fn stage(
         &self,
         wallet: &str,
@@ -291,6 +304,7 @@ impl SolanaTransferEngine {
         account_pin: SolanaAccountPin,
         destination: &[u8; 32],
         lamports: u64,
+        test_network: bool,
         now_ms: u128,
     ) -> Result<StagedSolanaTransfer, EngineError> {
         // The empty id cannot collide with real outbox ids, so it names the
@@ -308,11 +322,39 @@ impl SolanaTransferEngine {
                 account_pin,
                 destination,
                 lamports,
+                test_network,
                 now_ms,
                 retired_blockhash: None,
             },
         )
         .await
+    }
+
+    /// Refuse an intent whose `test_network` does not match the cluster,
+    /// as the cluster proves it by genesis, before anything is staged.
+    pub async fn require_network(&self, test_network: bool) -> Result<(), EngineError> {
+        let genesis = self.client.verify_genesis().await?;
+        self.check_network(&genesis, test_network)
+    }
+
+    fn check_network(&self, genesis: &str, test_network: bool) -> Result<(), EngineError> {
+        let chain = &self.chain;
+        match (
+            genesis == bloom_proto::SOLANA_MAINNET_BETA_GENESIS_HASH,
+            test_network,
+        ) {
+            (false, false) => Err(EngineError::Invalid(format!(
+                "{chain} is a test network: its SOL has no value, so nothing was staged. \
+                 Add \"test_network\":true only when the user asked for a test-network \
+                 transfer; a payment goes on solana-mainnet"
+            ))),
+            (true, true) => Err(EngineError::Invalid(format!(
+                "{chain} is Solana mainnet, where SOL is real money, but the intent says \
+                 \"test_network\":true, so nothing was staged. A rehearsal goes on \
+                 solana-devnet; drop the flag only if the user asked for a real payment"
+            ))),
+            _ => Ok(()),
+        }
     }
 
     async fn stage_with_id(
@@ -326,6 +368,7 @@ impl SolanaTransferEngine {
             account_pin,
             destination,
             lamports,
+            test_network,
             now_ms,
             retired_blockhash,
         } = request;
@@ -334,6 +377,9 @@ impl SolanaTransferEngine {
         // blockhash or height error. Every configured endpoint must still
         // identify as the configured cluster before any transfer is staged.
         let genesis_hash = self.client.verify_genesis().await?;
+        // Mainnet and test clusters never share an intent; enforced here so
+        // no caller of `stage` can skip it.
+        self.check_network(&genesis_hash, test_network)?;
         let (blockhash_res, height_res, ms_per_block) = tokio::join!(
             self.client.get_latest_blockhash(),
             self.client.get_block_height(),
@@ -413,10 +459,13 @@ impl SolanaTransferEngine {
             expires_ms,
             status: SolanaTxStatus::Pending,
         };
+        let notice = crate::types::test_sol_notice(&staged.chain, &staged.genesis_hash)
+            .map(|notice| format!("{notice}\n"))
+            .unwrap_or_default();
         self.outbox.write_pending(
             &staged,
             &format!(
-                "Solana native transfer: {} → {} ({lamports} lamports)\nblockhash {} valid through block {}\n",
+                "{notice}Solana native transfer: {} → {} ({lamports} lamports)\nblockhash {} valid through block {}\n",
                 staged.fee_payer,
                 staged.destination,
                 staged.blockhash,
@@ -474,6 +523,16 @@ impl SolanaTransferEngine {
             .map_err(|error| EngineError::Invalid(format!("destination base58: {error}")))?
             .try_into()
             .map_err(|_| EngineError::Invalid("destination must be 32 bytes".into()))?;
+        // A replacement goes on the cluster the original was staged on and
+        // approved for, never one a changed pin now points at.
+        let live_genesis = self.client.verify_genesis().await?;
+        if live_genesis != entry.staged.genesis_hash {
+            return Err(EngineError::Invalid(format!(
+                "{} now identifies as cluster {live_genesis}, but {id} was staged on {}; \
+                 nothing was restaged. Stage a new transfer on the cluster you mean",
+                self.chain, entry.staged.genesis_hash
+            )));
+        }
         let replacement_id = self.outbox.reserve_restage_replacement(&entry)?;
         let replacement = match self.outbox.read(wallet, &self.chain, &replacement_id) {
             Ok(replacement) => replacement.staged,
@@ -492,6 +551,10 @@ impl SolanaTransferEngine {
                         },
                         destination: &destination,
                         lamports: entry.staged.lamports,
+                        // The original's own kind of SOL: the cluster was
+                        // just checked to be the one it was staged on.
+                        test_network: entry.staged.genesis_hash
+                            != bloom_proto::SOLANA_MAINNET_BETA_GENESIS_HASH,
                         now_ms,
                         retired_blockhash: Some(&entry.staged.blockhash),
                     },

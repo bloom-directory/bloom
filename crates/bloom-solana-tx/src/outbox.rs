@@ -831,6 +831,41 @@ impl SolanaOutbox {
             expired.state = state;
             expired.dir = dir;
             self.rewrite_intent(&expired)?;
+            if state == SolanaOutboxState::Failed {
+                // The entry carried no signature, so nothing can have landed.
+                // Say so beside it, and say how to send the same transfer:
+                // the sweep is the only writer that retires an entry nobody
+                // is watching.
+                self.write_artefact(
+                    &expired.dir,
+                    "restage.md",
+                    format!(
+                        "This transfer expired before it was signed: its blockhash stopped being \
+                         valid at block {}. Nothing was sent.\n\n\
+                         To send it, write `y` to `restage` beside this file, or run \
+                         `bloom wallet restage {} {} {} [--account <n>]` with the number of \
+                         the account it was staged from{}: that stages the same account, \
+                         destination and amount again with a fresh blockhash. It does not \
+                         ask the owner: `restage_advice.json` here then names the \
+                         replacement, and writing `y` to its `confirm` asks them.\n",
+                        expired.staged.last_valid_block_height,
+                        expired.staged.wallet,
+                        expired.staged.chain,
+                        expired.staged.id,
+                        expired
+                            .staged
+                            .account_fingerprint
+                            .as_deref()
+                            .map(|fingerprint| format!(
+                                " (the one whose fingerprint is {fingerprint} in \
+                                 `wallets/{}/accounts.json`)",
+                                expired.staged.wallet
+                            ))
+                            .unwrap_or_default(),
+                    )
+                    .as_bytes(),
+                )?;
+            }
             count += 1;
         }
         Ok(count)
@@ -920,6 +955,48 @@ impl SolanaOutbox {
             }
         }
         Ok(expired)
+    }
+
+    /// Chains that currently have at least one pending entry whose wall-clock
+    /// `expires_ms` estimate has passed. Used by the expiry sweep to avoid
+    /// polling RPC block heights on chains with nothing due to expire.
+    pub fn chains_with_pending_past_expiry(
+        &self,
+        now_ms: u128,
+    ) -> Result<std::collections::HashSet<String>, OutboxError> {
+        let mut chains = std::collections::HashSet::new();
+        if !self.inner.root.exists() {
+            return Ok(chains);
+        }
+        for w in fs::read_dir(&self.inner.root)? {
+            let w = w?;
+            if !w.file_type()?.is_dir() {
+                continue;
+            }
+            for c in fs::read_dir(w.path())? {
+                let c = c?;
+                if !c.file_type()?.is_dir() {
+                    continue;
+                }
+                let pending = c.path().join("pending");
+                if !pending.exists() {
+                    continue;
+                }
+                for ent in fs::read_dir(&pending)? {
+                    let ent = ent?;
+                    let intent_path = ent.path().join("intent.json");
+                    if !intent_path.exists() {
+                        continue;
+                    }
+                    let staged: StagedSolanaTransfer =
+                        serde_json::from_slice(&fs::read(&intent_path)?)?;
+                    if staged.expires_ms != 0 && now_ms >= staged.expires_ms {
+                        chains.insert(staged.chain);
+                    }
+                }
+            }
+        }
+        Ok(chains)
     }
 }
 
