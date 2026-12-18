@@ -1140,6 +1140,7 @@ fn parse_sent_entry(
         lamports: staged.lamports,
         blockhash: staged.blockhash,
         last_valid_block_height: staged.last_valid_block_height,
+        genesis_hash: staged.genesis_hash,
         sent_at,
         mined,
     })

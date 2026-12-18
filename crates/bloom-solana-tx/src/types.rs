@@ -86,6 +86,8 @@ pub struct SolanaSentEntry {
     pub lamports: u64,
     pub blockhash: String,
     pub last_valid_block_height: u64,
+    /// The genesis the transfer was staged on, which the cluster proved.
+    pub genesis_hash: String,
     /// `intent.json` mtime — the stable "sent at" proxy (the directory mtime
     /// is unreliable because scanners write sibling artefacts into it).
     pub sent_at: std::time::SystemTime,

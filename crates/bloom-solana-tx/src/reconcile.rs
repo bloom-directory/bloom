@@ -236,7 +236,7 @@ impl SolanaReconciler {
                 .iter()
                 .find(|s| s.confirmation_status.as_deref() == Some("finalized"))
             {
-                return self.write_outcome_receipt(chain, entry, status);
+                return self.write_outcome_receipt(entry, status);
             }
             // Publish the most advanced view: a lagging endpoint may still
             // say `processed` of what a peer reports `confirmed`.
@@ -258,7 +258,7 @@ impl SolanaReconciler {
             // entry stays `sent`; tell the operator how to settle it, and back
             // off asking so an unresolved record does not load the RPCs on
             // every tick.
-            self.write_unresolved_notice(chain, entry, current_height)?;
+            self.write_unresolved_notice(entry, current_height)?;
             if let Ok(mut backoff) = self.unresolved_next_at.lock() {
                 backoff.insert(
                     Self::entry_key(entry),
@@ -276,7 +276,7 @@ impl SolanaReconciler {
             self.write_confirmation(entry, &status)?;
             return Ok(None);
         }
-        self.write_outcome_receipt(chain, entry, &status)
+        self.write_outcome_receipt(entry, &status)
     }
 
     /// Record the cluster's latest non-final view of a sent transfer. Not an
@@ -331,7 +331,6 @@ impl SolanaReconciler {
     /// its blockhash expired.
     fn write_unresolved_notice(
         &self,
-        chain: &SolanaClient,
         entry: &crate::types::SolanaSentEntry,
         current_height: u64,
     ) -> Result<(), OutboxError> {
@@ -352,20 +351,23 @@ impl SolanaReconciler {
         if sent.dir.join(UNRESOLVED_FILE).exists() {
             return Ok(());
         }
-        let explorer = chain
-            .configured_genesis()
-            .and_then(|genesis| crate::types::explorer_url(genesis, &entry.signature))
+        let explorer = crate::types::explorer_url(&entry.genesis_hash, &entry.signature)
             .map(|url| format!(" ({url})"))
             .unwrap_or_default();
+        // On a test cluster this was a rehearsal: say so first, and never
+        // call its landing a payment.
+        let notice = crate::types::test_sol_notice(&entry.chain, &entry.genesis_hash)
+            .map(|notice| format!("{notice}\n\n"))
+            .unwrap_or_default();
         let text = format!(
-            "Unresolved: no configured RPC reports signature `{signature}`, and its \
+            "{notice}Unresolved: no configured RPC reports signature `{signature}`, and its \
 blockhash expired at block height {last_valid} (observed {current_height}).\n\n\
 This does not prove the transfer failed. RPC history can miss a landed \
 transaction, so Bloom will not mark it failed or restage it.\n\n\
 Look up `{signature}` in a block explorer{explorer} or an archival RPC for this chain.\n\
-- If it landed, the payment is done: do not pay again. Bloom records the receipt \
+- If it landed, the transfer is done: do not send it again. Bloom records the receipt \
 once a configured RPC reports it.\n\
-- If it did not land, it can no longer land. Stage a new transfer to pay again. \
+- If it did not land, it can no longer land. Stage a new transfer to send it again. \
 This entry stays in `sent` as a record.\n",
             signature = entry.signature,
             last_valid = entry.last_valid_block_height,
@@ -377,7 +379,6 @@ This entry stays in `sent` as a record.\n",
     /// Record a receipt from a finalized on-chain observation.
     fn write_outcome_receipt(
         &self,
-        chain: &SolanaClient,
         entry: &crate::types::SolanaSentEntry,
         status: &bloom_solana::SignatureStatus,
     ) -> Result<Option<SolanaReceipt>, OutboxError> {
@@ -392,9 +393,7 @@ This entry stays in `sent` as a record.\n",
             slot: Some(status.slot),
             err: status.err.clone(),
             confirmation_status: status.confirmation_status.clone(),
-            explorer_url: chain
-                .configured_genesis()
-                .and_then(|genesis| crate::types::explorer_url(genesis, &entry.signature)),
+            explorer_url: crate::types::explorer_url(&entry.genesis_hash, &entry.signature),
         };
         let bytes = serde_json::to_vec_pretty(&receipt)?;
         // Bring the non-final view up to the final one first, so a reader of

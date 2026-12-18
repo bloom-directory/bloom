@@ -148,7 +148,7 @@ failover endpoint or from any configured endpoint asked directly. If no
 endpoint reports it after the blockhash window closes, it stays in `sent`
 without a receipt, and Bloom writes `unresolved.md` beside it. The notice
 names the signature and tells the operator to look it up in a block explorer
-or archival RPC. If it landed, the payment is done. If it did not, it can no
+or archival RPC. If it landed, the transfer is done. If it did not, it can no
 longer land, and the operator stages a new transfer; the old entry stays in
 `sent` as a record.
 

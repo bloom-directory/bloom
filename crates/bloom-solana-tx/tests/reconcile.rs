@@ -349,14 +349,16 @@ async fn processed_signature_stays_unreconciled() {
     assert_eq!(confirmation["signature"], s.signature.as_deref().unwrap());
 }
 
-/// A finalized receipt on a cluster Bloom pins links the explorer; a local
-/// validator has none to link.
+/// A finalized receipt of a transfer staged on a cluster Bloom pins links
+/// the explorer; a local validator has none to link. The link follows the
+/// genesis the transfer was staged on, which the cluster proved.
 #[tokio::test]
 async fn a_finalized_receipt_links_the_explorer_for_a_pinned_cluster() {
     let endpoint = spawn_status_stub(Some(32), false, true, 2).await;
     let dir = TempDir::new().unwrap();
     let outbox = SolanaOutbox::new(dir.path().join("outbox")).unwrap();
-    let s = sent_entry("0001-00001");
+    let mut s = sent_entry("0001-00001");
+    s.genesis_hash = bloom_proto::chain::SOLANA_DEVNET_GENESIS_HASH.into();
     outbox.write_pending(&s, "plan").unwrap();
     let entry = outbox.read("alice", "solana-devnet", "0001-00001").unwrap();
     outbox
@@ -442,6 +444,14 @@ async fn unanimous_absence_after_expiry_stays_unresolved() {
     assert_eq!(outbox.walk_all_sent().unwrap().len(), 1);
     let notice = std::fs::read_to_string(entry.dir.join("unresolved.md")).unwrap();
     assert!(notice.contains(sent_entry("x").signature.as_deref().unwrap()));
+    // Staged on a test cluster: a rehearsal, never called a payment.
+    assert!(
+        notice.starts_with(
+            "solana-devnet moves test SOL with no value: this is a rehearsal, not a payment."
+        ),
+        "{notice}"
+    );
+    assert!(!notice.contains("payment is done"), "{notice}");
     // The `processed` view no longer holds, so it is not left to read as a
     // landing beside the notice.
     assert!(!entry.dir.join("confirmation.json").exists());
