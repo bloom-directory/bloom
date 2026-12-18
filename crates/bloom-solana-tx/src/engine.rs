@@ -418,10 +418,13 @@ impl SolanaTransferEngine {
             expires_ms,
             status: SolanaTxStatus::Pending,
         };
+        let notice = crate::types::test_sol_notice(&staged.chain, &staged.genesis_hash)
+            .map(|notice| format!("{notice}\n"))
+            .unwrap_or_default();
         self.outbox.write_pending(
             &staged,
             &format!(
-                "Solana native transfer: {} → {} ({lamports} lamports)\nblockhash {} valid through block {}\n",
+                "{notice}Solana native transfer: {} → {} ({lamports} lamports)\nblockhash {} valid through block {}\n",
                 staged.fee_payer,
                 staged.destination,
                 staged.blockhash,

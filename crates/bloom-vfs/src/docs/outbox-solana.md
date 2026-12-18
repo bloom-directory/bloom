@@ -7,7 +7,8 @@ Write one JSON body to `send.tx` to send SOL:
 ```
 
 `solana-devnet` moves test SOL with no value: use it only when the user names
-devnet. A payment goes on `solana-mainnet`.
+devnet. A payment goes on `solana-mainnet`. A transfer on any other cluster
+says so in its plan and its result; never report one as a payment.
 
 The write asks the owner and gives their approval link. Then write `y` to
 the `confirm` it names: it sends once they have approved. Writing `cancel`

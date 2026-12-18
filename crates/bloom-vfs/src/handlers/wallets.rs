@@ -10975,6 +10975,36 @@ value = "0""#,
             .expect("the replacement is pending");
     }
 
+    /// A transfer staged on a test cluster says in its plan, which the
+    /// staging reply repeats, that it moves valueless test SOL.
+    #[tokio::test]
+    async fn a_solana_plan_on_a_test_cluster_says_it_is_no_payment() {
+        let SolanaCompleterFixture {
+            handler,
+            id,
+            _tmp,
+            _solana_tmp,
+            _vfs,
+            ..
+        } = solana_completer_fixture(false).await;
+        let plan = handler
+            .read(
+                &VfsPath::parse(&format!(
+                    "/alice/0/chains/solana-devnet/outbox/pending/{id}/plan.md"
+                ))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let plan = String::from_utf8(plan).unwrap();
+        assert!(
+            plan.starts_with(
+                "solana-devnet moves test SOL with no value: this is a rehearsal, not a payment.\n"
+            ),
+            "{plan}"
+        );
+    }
+
     /// An approval used up by a sign whose signature Bloom recorded but has
     /// not sent still sends the entry: Bloom's watch keeps broadcasting it.
     #[tokio::test]
