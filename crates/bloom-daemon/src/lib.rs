@@ -730,6 +730,21 @@ impl DaemonPetalHost {
         )
     }
 
+    /// When Broker refuses a new ceremony with `CEREMONY_RATE_LIMITED` while
+    /// a policy change is waiting for the owner, surface that waiting change
+    /// (and its link) instead of a bare denial.
+    async fn waiting_policy_update_on_rate_limit(
+        &self,
+        wallet: &str,
+        reason: &str,
+    ) -> Option<bloom_machine_client::PendingPolicyUpdate> {
+        if !reason.contains("CEREMONY_RATE_LIMITED") {
+            return None;
+        }
+        let wallets = self.wallets.as_ref()?;
+        wallets.waiting_policy_update(wallet).await.ok().flatten()
+    }
+
     fn with_provenance_catalog(
         mut self,
         provenance_catalog: Option<bloom_broker_api::ProvenanceCatalog>,
@@ -1677,7 +1692,7 @@ impl PetalHost for DaemonPetalHost {
                         }
                     }
                 }
-                let (reusable, authority_expires_at_ms) = self
+                let (reusable, authority_expires_at_ms) = match self
                     .prepare_petal_key_reusable_approval(
                         broker,
                         &wallet,
@@ -1687,7 +1702,22 @@ impl PetalHost for DaemonPetalHost {
                             HostError::Denied("Petal provenance digest is missing".into())
                         })?,
                     )
-                    .await?;
+                    .await
+                {
+                    Ok(prepared) => prepared,
+                    Err(error) => {
+                        if let Some(pending) = self
+                            .waiting_policy_update_on_rate_limit(&req.wallet_id, &error.to_string())
+                            .await
+                        {
+                            return Ok(bloom_petals::PetalKeyOutcome::Pending {
+                                operation_id: pending.operation_id.as_str().to_owned(),
+                                scope_digest: scope_digest.as_str().to_owned(),
+                            });
+                        }
+                        return Err(error);
+                    }
+                };
                 stored.reusable_approval_id = Some(reusable.approval_id);
                 stored.authority_expires_at_ms = Some(authority_expires_at_ms);
                 stored.status = "awaiting_user".into();
@@ -1797,7 +1827,7 @@ impl PetalHost for DaemonPetalHost {
             }
         }
 
-        let prepared = broker
+        let prepared = match broker
             .prepare_custody(
                 bloom_machine_client::CustodyPrepareMethod::KeyDerive,
                 bloom_broker_api::CustodyPrepareRequest {
@@ -1820,9 +1850,25 @@ impl PetalHost for DaemonPetalHost {
                 },
             )
             .await
-            .map_err(|error| {
-                HostError::Denied(format!("{}: {}", error.code.as_str(), error.message))
-            })?;
+        {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                if let Some(pending) = self
+                    .waiting_policy_update_on_rate_limit(&req.wallet_id, error.code.as_str())
+                    .await
+                {
+                    return Ok(bloom_petals::PetalKeyOutcome::Pending {
+                        operation_id: pending.operation_id.as_str().to_owned(),
+                        scope_digest: scope_digest.as_str().to_owned(),
+                    });
+                }
+                return Err(HostError::Denied(format!(
+                    "{}: {}",
+                    error.code.as_str(),
+                    error.message
+                )));
+            }
+        };
         if prepared.ceremony_kind != bloom_broker_api::CeremonyKind::KeyDerive
             || prepared.custody_operation_id != custody_operation_id
         {
@@ -2211,8 +2257,24 @@ impl PetalHost for DaemonPetalHost {
                     req.claim_assurance_evidence.as_deref(),
                     review_payload,
                 )
-                .await
-                .map_err(|reason| {
+                .await;
+            let outcome = match outcome {
+                Ok(outcome) => outcome,
+                Err(reason) => {
+                    if let bloom_vfs::ExactSigningError::Refused(ref text) = reason
+                        && let Some(pending) = self
+                            .waiting_policy_update_on_rate_limit(&req.wallet, text)
+                            .await
+                    {
+                        return Ok(SignOutcome::ApprovalPending(ApprovalPending {
+                            action_id: pending.operation_id.as_str().to_owned(),
+                            expires_ms: pending
+                                .prepare
+                                .as_ref()
+                                .map(|prepare| prepare.ceremony_expires_at_ms.get())
+                                .unwrap_or(0),
+                        }));
+                    }
                     // Host-side only. The Petal guest and the mount both
                     // collapse this to an unqualified permission error, so
                     // without this line an operator cannot tell which
@@ -2228,8 +2290,9 @@ impl PetalHost for DaemonPetalHost {
                         reason = %reason,
                         "petal.sign_payload_denied"
                     );
-                    exact_signing_host_error(reason)
-                })?;
+                    return Err(exact_signing_host_error(reason));
+                }
+            };
             return match outcome {
                 bloom_vfs::ExactPayloadOutcome::ApprovalRequired {
                     approval_id,
@@ -2616,8 +2679,27 @@ impl PetalHost for DaemonPetalHost {
                     review_payload,
                 )
                 .await
-        }
-        .map_err(exact_signing_host_error)?;
+        };
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(reason) => {
+                if let bloom_vfs::ExactSigningError::Refused(ref text) = reason
+                    && let Some(pending) = self
+                        .waiting_policy_update_on_rate_limit(&req.wallet, text)
+                        .await
+                {
+                    return Ok(PayloadBatchSignOutcome::ApprovalPending(ApprovalPending {
+                        action_id: pending.operation_id.as_str().to_owned(),
+                        expires_ms: pending
+                            .prepare
+                            .as_ref()
+                            .map(|prepare| prepare.ceremony_expires_at_ms.get())
+                            .unwrap_or(0),
+                    }));
+                }
+                return Err(exact_signing_host_error(reason));
+            }
+        };
         match outcome {
             bloom_vfs::ExactPayloadBatchOutcome::ApprovalRequired {
                 approval_id,
@@ -2980,7 +3062,29 @@ impl PetalHost for DaemonPetalHost {
             Err(error @ bloom_tx::TxEngineError::ApprovalDenied(_)) => {
                 Err(HostError::Denied(format!("confirm EVM outbox: {error}")))
             }
-            Err(error) => Err(HostError::Backend(format!("confirm EVM outbox: {error}"))),
+            Err(error) => {
+                if let Some(pending) = self
+                    .waiting_policy_update_on_rate_limit(&wallet, &error.to_string())
+                    .await
+                    && let Some(prepare) = pending.prepare
+                {
+                    return petal_outbox_outcome(
+                        &service.tx_engine,
+                        &wallet,
+                        &chain_name,
+                        &outbox_id,
+                        Some(bloom_tx::ApprovalRequirement {
+                            action_id: pending.operation_id.as_str().to_owned(),
+                            ceremony_url: prepare.ceremony_url,
+                            expires_ms: prepare.ceremony_expires_at_ms.get(),
+                            reason:
+                                "another policy change for this wallet is waiting for the owner"
+                                    .into(),
+                        }),
+                    );
+                }
+                Err(HostError::Backend(format!("confirm EVM outbox: {error}")))
+            }
         }
     }
 

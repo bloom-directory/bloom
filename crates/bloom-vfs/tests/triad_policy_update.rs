@@ -1719,22 +1719,21 @@ async fn expired_petal_policy_approval_is_replaced_on_retry() {
     );
 }
 
-/// While another policy change waits for the owner, Broker keeps one live
-/// ceremony per wallet, so a Petal
-/// operation that would need an approval is pointed at that change: told it
+/// While another policy change waits for the owner, the committed policy is
+/// still the wallet's: a Petal the committed policy already allows proceeds in
+/// both `AwaitingUser` and `Verifying` ceremony states (for example, a Petal
+/// signing under an existing reusable approval needs no ceremony). A Petal the
+/// committed policy does not allow is pointed at that waiting change: told it
 /// does not allow the operation, and to have it approved or refused first.
-/// Once its ceremony is no longer open, as while the owner's approval is
-/// being verified, the committed policy is still the wallet's and a Petal it
-/// allows proceeds; one it does not allow keeps waiting.
 #[tokio::test]
-async fn a_petal_waits_on_another_change_only_while_its_ceremony_is_open() {
+async fn a_petal_already_allowed_by_committed_policy_proceeds_while_another_change_waits() {
     let temp = tempfile::tempdir().unwrap();
     let allowed = Digest32::from_bytes([9; 32]);
     let mut current = policy(60_000);
     current.allowed_petal_packages = vec![allowed.clone()];
     let fixture = broker_fixture_with_policy(false, current, 2);
     let handler = eligibility_handler(temp.path(), fixture.clone());
-    // Another change, for another Petal.
+    // Another change, for another Petal, is waiting for the owner (AwaitingUser).
     let other = Digest32::from_bytes([7; 32]);
     let PetalEligibility::AwaitingPolicyApproval(pending) = handler
         .ensure_petal_eligibility("alice", &other)
@@ -1744,6 +1743,30 @@ async fn a_petal_waits_on_another_change_only_while_its_ceremony_is_open() {
         panic!("the other change is proposed");
     };
 
+    // Already allowed by the committed policy: proceeds even while AwaitingUser.
+    handler
+        .require_petal_eligibility("alice", &allowed)
+        .await
+        .unwrap();
+    assert!(matches!(
+        handler
+            .ensure_petal_packages_allowed("alice", std::slice::from_ref(&allowed), &[])
+            .await,
+        Ok(PetalEligibility::Allowed(_))
+    ));
+    // If an already-allowed Petal still needs a new Broker ceremony and Broker
+    // refuses with CEREMONY_RATE_LIMITED, waiting_policy_update returns the
+    // waiting policy change and its link so the caller can surface it.
+    let waiting = handler
+        .waiting_policy_update("alice")
+        .await
+        .unwrap()
+        .expect("waiting policy change is returned while AwaitingUser");
+    assert_eq!(waiting.operation_id, pending.operation_id);
+    assert!(!waiting.includes_requested);
+    assert!(waiting.prepare.is_some());
+
+    // Not in the committed policy: pointed at the waiting change.
     let unlisted = Digest32::from_bytes([8; 32]);
     let refused = handler.require_petal_eligibility("alice", &unlisted).await;
     let Err(HandlerError::Backend(message)) = refused else {
@@ -1761,7 +1784,7 @@ async fn a_petal_waits_on_another_change_only_while_its_ceremony_is_open() {
     );
     assert!(message.contains(pending.operation_id.as_str()), "{message}");
 
-    // The owner is approving: the ceremony is no longer open.
+    // The owner is approving (Verifying): same behavior.
     *fixture.ceremony_state_override.lock() = Some(CeremonyState::Verifying);
     handler
         .require_petal_eligibility("alice", &allowed)
