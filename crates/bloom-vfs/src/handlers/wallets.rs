@@ -5181,6 +5181,15 @@ impl WalletsHandler {
                         intent.destination
                     )));
                 }
+                // Mainnet and test clusters never share an intent: the body
+                // says which it is for, and the cluster's genesis must agree.
+                engine
+                    .require_network(intent.test_network)
+                    .await
+                    .map_err(|e| match e {
+                        bloom_solana_tx::EngineError::Invalid(why) => HandlerError::invalid(why),
+                        other => HandlerError::backend(other.to_string()),
+                    })?;
                 let staged = engine
                     .stage(
                         wallet,
@@ -8823,7 +8832,7 @@ value = "0""#
                 &vfs(format!("/{w}/0/chains/solana-devnet/outbox/new.tx")),
                 serde_json::to_vec(&serde_json::json!({
                     "destination": bs58::encode([0xbbu8; 32]).into_string(),
-                    "lamports": 1_000_000u64,
+                    "lamports": 1_000_000u64, "test_network": true,
                     "account_fingerprint": fp1,
                 }))
                 .unwrap()
@@ -8892,7 +8901,7 @@ value = "0""#
                 &vfs(format!("/{w}/0/chains/solana-devnet/outbox/new.tx")),
                 serde_json::to_vec(&serde_json::json!({
                     "destination": bs58::encode([0xbbu8; 32]).into_string(),
-                    "lamports": 1_000_000u64,
+                    "lamports": 1_000_000u64, "test_network": true,
                 }))
                 .unwrap()
                 .as_slice(),
@@ -10331,9 +10340,9 @@ value = "0""#,
         // Write a native-transfer intent to new.tx: the write path resolves
         // the derived Solana child as fee payer and stages the message.
         let destination = bs58::encode([0xbbu8; 32]).into_string();
-        let intent = serde_json::json!({ "destination": destination, "lamports": 1_000_000 });
+        let intent = serde_json::json!({ "destination": destination, "lamports": 1_000_000, "test_network": true });
         let mismatched = serde_json::json!({
-            "destination": destination, "lamports": 1_000_000, "account_fingerprint": "ffff"
+            "destination": destination, "lamports": 1_000_000, "test_network": true, "account_fingerprint": "ffff"
         });
         let error = handler
             .write(
@@ -10848,7 +10857,7 @@ value = "0""#,
             .write(
                 &VfsPath::parse(&format!("{outbox_path}/new.tx")).unwrap(),
                 serde_json::to_vec(&serde_json::json!({
-                    "destination": destination, "lamports": 1_000_000
+                    "destination": destination, "lamports": 1_000_000, "test_network": true
                 }))
                 .unwrap()
                 .as_slice(),
@@ -11281,7 +11290,7 @@ value = "0""#,
                 &VfsPath::parse(&format!("{outbox_path}/new.tx")).unwrap(),
                 serde_json::to_vec(&serde_json::json!({
                     "destination": bs58::encode([0xbbu8; 32]).into_string(),
-                    "lamports": 1_000_000
+                    "lamports": 1_000_000, "test_network": true
                 }))
                 .unwrap()
                 .as_slice(),
@@ -11369,7 +11378,7 @@ value = "0""#,
                 &VfsPath::parse(&format!("{outbox_path}/new.tx")).unwrap(),
                 serde_json::to_vec(&serde_json::json!({
                     "destination": bs58::encode([0xbbu8; 32]).into_string(),
-                    "lamports": 1_000_000
+                    "lamports": 1_000_000, "test_network": true
                 }))
                 .unwrap()
                 .as_slice(),
@@ -11424,7 +11433,7 @@ value = "0""#,
                 &VfsPath::parse(&format!("{outbox_path}/new.tx")).unwrap(),
                 serde_json::to_vec(&serde_json::json!({
                     "destination": bs58::encode([0xbbu8; 32]).into_string(),
-                    "lamports": 1_000_000
+                    "lamports": 1_000_000, "test_network": true
                 }))
                 .unwrap()
                 .as_slice(),
@@ -11474,7 +11483,7 @@ value = "0""#,
                 &VfsPath::parse(&format!("{outbox_path}/new.tx")).unwrap(),
                 serde_json::to_vec(&serde_json::json!({
                     "destination": bs58::encode([0xbbu8; 32]).into_string(),
-                    "lamports": 1_000_000
+                    "lamports": 1_000_000, "test_network": true
                 }))
                 .unwrap()
                 .as_slice(),
@@ -11789,7 +11798,7 @@ value = "0""#,
             .write(
                 &new_tx,
                 serde_json::to_vec(&serde_json::json!({
-                    "destination": unlisted, "lamports": 1_000_000
+                    "destination": unlisted, "lamports": 1_000_000, "test_network": true
                 }))
                 .unwrap()
                 .as_slice(),
@@ -11824,7 +11833,7 @@ value = "0""#,
             .write(
                 &new_tx,
                 serde_json::to_vec(&serde_json::json!({
-                    "destination": allowed, "lamports": 1_000_000
+                    "destination": allowed, "lamports": 1_000_000, "test_network": true
                 }))
                 .unwrap()
                 .as_slice(),
@@ -11857,7 +11866,7 @@ value = "0""#,
             .write(
                 &VfsPath::parse("/alice/0/chains/solana-devnet/outbox/new.tx").unwrap(),
                 serde_json::to_vec(&serde_json::json!({
-                    "destination": self_address, "lamports": 1_000_000
+                    "destination": self_address, "lamports": 1_000_000, "test_network": true
                 }))
                 .unwrap()
                 .as_slice(),
@@ -11885,6 +11894,51 @@ value = "0""#,
         assert_eq!(broker.signs.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
+    /// A body for a test cluster must say so: without `test_network`,
+    /// nothing is staged and the Broker is never asked.
+    #[tokio::test]
+    async fn solana_new_tx_on_a_test_cluster_requires_the_test_network_flag() {
+        let node = spawn_solana_node().await;
+        let broker = std::sync::Arc::new(SolanaApprovingBroker::new());
+        let (projection, _, _) =
+            bip39_projection_with_solana_account0(Address::repeat_byte(0x11), &broker.pubkey());
+        let (handler, outbox, _tmp) =
+            solana_handler_with_projection(projection, node, broker.clone());
+
+        let error = handler
+            .write(
+                &VfsPath::parse("/alice/0/chains/solana-devnet/outbox/send.tx").unwrap(),
+                serde_json::to_vec(&serde_json::json!({
+                    "destination": bs58::encode([0xbbu8; 32]).into_string(),
+                    "lamports": 1_000_000,
+                }))
+                .unwrap()
+                .as_slice(),
+            )
+            .await
+            .unwrap_err();
+        let HandlerError::Invalid(message) = &error else {
+            panic!("{error:?}");
+        };
+        assert!(
+            message.contains("solana-devnet is a test network")
+                && message.contains("\"test_network\":true"),
+            "{message}"
+        );
+        assert!(
+            outbox
+                .list(
+                    "alice",
+                    "solana-devnet",
+                    bloom_solana_tx::outbox::SolanaOutboxState::Pending
+                )
+                .unwrap()
+                .is_empty(),
+            "nothing is staged without the flag"
+        );
+        assert_eq!(broker.signs.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
     /// The policy can change between staging and the confirm that asks the
     /// owner. The confirm re-checks it before preparing a ceremony, records
     /// the refusal beside the entry, and asks the Broker for nothing.
@@ -11904,7 +11958,7 @@ value = "0""#,
                 &VfsPath::parse(&format!("{outbox_path}/new.tx")).unwrap(),
                 serde_json::to_vec(&serde_json::json!({
                     "destination": bs58::encode([0xbbu8; 32]).into_string(),
-                    "lamports": 1_000_000
+                    "lamports": 1_000_000, "test_network": true
                 }))
                 .unwrap()
                 .as_slice(),
@@ -17533,7 +17587,7 @@ value = "0""#,
         ));
         let intent = serde_json::json!({
             "destination": bs58::encode([0xbbu8; 32]).into_string(),
-            "lamports": 1_000_000,
+            "lamports": 1_000_000, "test_network": true,
         });
         assert!(
             matches!(

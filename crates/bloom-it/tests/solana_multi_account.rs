@@ -573,7 +573,7 @@ async fn two_active_solana_children_select_sign_and_reconcile_independently() ->
     );
     let ambiguous = serde_json::json!({
         "destination": destination,
-        "lamports": 250_000_000u64,
+        "lamports": 250_000_000u64, "test_network": true,
     });
 
     // 5a. Wallet level, no selector: the canonical account 0 child is the
@@ -633,7 +633,7 @@ async fn two_active_solana_children_select_sign_and_reconcile_independently() ->
             &numbered_tx,
             serde_json::to_vec(&serde_json::json!({
                 "destination": destination,
-                "lamports": 250_000_000u64,
+                "lamports": 250_000_000u64, "test_network": true,
                 "account_fingerprint": account0.fingerprint_hex(),
             }))?
             .as_slice(),
@@ -656,7 +656,7 @@ async fn two_active_solana_children_select_sign_and_reconcile_independently() ->
             &numbered_tx,
             serde_json::to_vec(&serde_json::json!({
                 "destination": numbered_destination,
-                "lamports": 250_000_000u64,
+                "lamports": 250_000_000u64, "test_network": true,
             }))?
             .as_slice(),
         )
@@ -823,7 +823,7 @@ async fn two_active_solana_children_select_sign_and_reconcile_independently() ->
             &new_tx,
             serde_json::to_vec(&serde_json::json!({
                 "destination": destination,
-                "lamports": 250_000_000u64,
+                "lamports": 250_000_000u64, "test_network": true,
                 "account_fingerprint": foreign,
             }))?
             .as_slice(),
@@ -845,7 +845,7 @@ async fn two_active_solana_children_select_sign_and_reconcile_independently() ->
             .unwrap_or(0);
     let override_intent = serde_json::json!({
         "destination": destination,
-        "lamports": 250_000_000u64,
+        "lamports": 250_000_000u64, "test_network": true,
         "account_fingerprint": account1.fingerprint_hex(),
     });
     let override_refused = daemon
@@ -870,7 +870,7 @@ async fn two_active_solana_children_select_sign_and_reconcile_independently() ->
     // The numbered path pins its own account and settles it.
     let intent = serde_json::json!({
         "destination": destination,
-        "lamports": 250_000_000u64,
+        "lamports": 250_000_000u64, "test_network": true,
         "account_fingerprint": account1.fingerprint_hex(),
     });
     daemon
@@ -1146,7 +1146,7 @@ async fn two_active_solana_children_select_sign_and_reconcile_independently() ->
             &new_tx,
             serde_json::to_vec(&serde_json::json!({
                 "destination": destination,
-                "lamports": 100_000_000u64,
+                "lamports": 100_000_000u64, "test_network": true,
                 "account_fingerprint": account0.fingerprint_hex(),
             }))?
             .as_slice(),

@@ -62,10 +62,14 @@ second account you control, or the incinerator
 
 ```sh
 cd $BLOOM/wallets/<wallet>/<n>/chains/solana-devnet/outbox
-printf '%s' '{"destination":"<destination address>","lamports":10000000}' > send.tx
+printf '%s' '{"destination":"<destination address>","lamports":10000000,"test_network":true}' > send.tx
 cat latest/plan.md
 cat latest/approval_challenge.json
 ```
+
+`"test_network":true` says the body is meant for a test cluster: devnet
+refuses a body without it, and `solana-mainnet` refuses one with it, so a
+rehearsal body can never move real SOL.
 
 `send.tx` stages and asks the owner in one write; the error carries the
 approval link, and `approval_challenge.json` repeats it with `expiry_ms`. Give
@@ -123,7 +127,7 @@ without confirming. The expiry sweep moves the entry to `failed/` with status
 the same restage as a command:
 
 ```sh
-printf '%s' '{"destination":"<destination address>","lamports":10000000}' > new.tx
+printf '%s' '{"destination":"<destination address>","lamports":10000000,"test_network":true}' > new.tx
 sleep 150
 ls failed/
 cat failed/<id>/restage.md

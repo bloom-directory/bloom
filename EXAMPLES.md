@@ -81,13 +81,15 @@ A Solana outbox takes one JSON body and asks the owner in the same write;
 Bloom then signs and sends as soon as they approve:
 
 ```sh
-printf '%s' '{"destination":"<address>","lamports":10000000}' \
+printf '%s' '{"destination":"<address>","lamports":10000000,"test_network":true}' \
   > /bloom/wallets/alice/0/chains/solana-devnet/outbox/send.tx
 cat /bloom/wallets/alice/0/chains/solana-devnet/outbox/latest/approval_challenge.json
 cat /bloom/wallets/alice/0/chains/solana-devnet/outbox/latest/receipt.json   # finalized, ~15-30 s later
 ```
 
-The owner has about 36 s to approve on devnet (about a minute on mainnet)
+`"test_network":true` is required on devnet and refused on mainnet, so a
+rehearsal body can never move real SOL. The owner has about 36 s to approve
+on devnet (about a minute on mainnet)
 before the blockhash expires, so have their phone ready before writing
 `send.tx`. The destination must be allowed in the wallet policy as
 `{"chain":"solana",…}`;

@@ -461,7 +461,7 @@ async fn solana_full_stage_confirm_flow() -> Result<()> {
         "stage and ask the owner in one write to outbox/send.tx",
     );
     let destination = bs58::encode([0xbbu8; 32]).into_string();
-    let intent = serde_json::json!({"destination": destination, "lamports": 250_000_000u64});
+    let intent = serde_json::json!({"destination": destination, "lamports": 250_000_000u64, "test_network": true});
     let send_tx = VfsPath::parse("/wallets/alice/0/chains/solana-local/outbox/send.tx").unwrap();
     let sent = daemon
         .vfs

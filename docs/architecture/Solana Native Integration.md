@@ -195,6 +195,14 @@ configuration, unless the name is already taken by another network. Local
 validators and other custom clusters remain explicitly configured networks.
 Unpinned networks can be used for reads, but cannot submit transactions.
 
+Mainnet and test clusters never share an intent. A transfer staged on any
+cluster whose proven genesis is not mainnet-beta's must carry
+`"test_network": true`, and one staged on mainnet-beta must not; Machine
+refuses a mismatch before anything is staged or the Broker is asked. So an
+agent cannot send test SOL as a payment, or real SOL as a rehearsal, without
+saying which it meant. A transfer staged on a test cluster then says it moves
+valueless test SOL in its plan, staging reply and result.
+
 The public endpoint is rate-limited; operators can replace it with their own
 RPC endpoint under `[solana_chains.solana-mainnet]`. See Solana's
 [public RPC documentation](https://solana.com/docs/references/clusters).

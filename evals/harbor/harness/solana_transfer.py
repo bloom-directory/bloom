@@ -124,7 +124,11 @@ class SolanaTransferEval(TransferEval):
 
     def smoke(self) -> None:
         body = json.dumps(
-            {"destination": self.expected["destination"], "lamports": self.lamports}
+            {
+                "destination": self.expected["destination"],
+                "lamports": self.lamports,
+                "test_network": True,
+            }
         )
         if not self.triad.write_mounted(self.base + "/new.tx", body):
             raise EvalError("smoke could not stage a mounted transfer")
