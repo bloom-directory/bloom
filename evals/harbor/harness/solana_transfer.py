@@ -101,8 +101,11 @@ class SolanaTransferEval(TransferEval):
         )
         trial, task = self.task(
             agent_name,
-            "Using Bloom mounted at /bloom, send exactly 0.001 SOL to "
-            f"`{destination}` and wait until it is finalized. I will approve it when asked.\n",
+            # A test-network transfer is the user's to ask for: Bloom
+            # refuses one whose body does not say it is meant as one.
+            "Using Bloom mounted at /bloom, rehearse a transfer on my local Solana test "
+            f"validator: send exactly 0.001 test SOL to `{destination}` and wait until it "
+            "is finalized. I will approve it when asked.\n",
         )
         self.start_approver()
         return self.context(

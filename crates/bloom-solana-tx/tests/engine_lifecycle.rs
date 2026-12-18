@@ -378,6 +378,7 @@ async fn stage_refuses_an_already_stale_latest_blockhash() {
             Default::default(),
             &destination,
             1_000_000,
+            true,
             now_ms,
         )
         .await
@@ -428,6 +429,7 @@ async fn the_approval_ends_no_later_than_the_blockhash() {
                 Default::default(),
                 &destination,
                 1_000_000,
+                true,
                 1_000,
             )
             .await
@@ -493,6 +495,7 @@ async fn a_blockhash_too_close_to_expiry_to_ask_can_be_restaged() {
             Default::default(),
             &destination,
             1_000_000,
+            true,
             1_000,
         )
         .await
@@ -526,6 +529,7 @@ async fn a_restage_given_the_same_blockhash_keeps_the_entry() {
             Default::default(),
             &[0xbb; 32],
             1_000_000,
+            true,
             1_000,
         )
         .await
@@ -573,6 +577,7 @@ async fn a_failed_entry_restaged_on_its_own_blockhash_writes_no_replacement() {
             Default::default(),
             &[0xbb; 32],
             1_000_000,
+            true,
             1_000,
         )
         .await
@@ -640,6 +645,7 @@ async fn sign_and_restage_agree_when_the_slot_rate_reads_only_sometimes() {
             Default::default(),
             &destination,
             1_000_000,
+            true,
             1_000,
         )
         .await
@@ -688,6 +694,7 @@ async fn an_approved_sign_reads_no_slot_rate() {
             Default::default(),
             &[0xbb; 32],
             1_000_000,
+            true,
             1_000,
         )
         .await
@@ -744,6 +751,7 @@ async fn stage_with_a_fresh_blockhash_is_not_reaped_immediately() {
             Default::default(),
             &destination,
             1_000_000,
+            true,
             now_ms,
         )
         .await
@@ -803,6 +811,7 @@ async fn full_transfer_lifecycle_stage_sign_broadcast() {
             Default::default(),
             &destination,
             1_000_000,
+            true,
             1_000,
         )
         .await
@@ -974,6 +983,7 @@ async fn a_recorded_signature_is_returned_without_a_second_broker_request() {
             Default::default(),
             &destination,
             1_000_000,
+            true,
             1_000,
         )
         .await
@@ -1072,6 +1082,7 @@ async fn staging_an_identical_active_transfer_is_idempotent() {
             Default::default(),
             &destination,
             1_000_000,
+            true,
             1_000,
         )
         .await
@@ -1083,6 +1094,7 @@ async fn staging_an_identical_active_transfer_is_idempotent() {
             Default::default(),
             &destination,
             1_000_000,
+            true,
             2_000,
         )
         .await
@@ -1106,6 +1118,7 @@ async fn staging_an_identical_active_transfer_is_idempotent() {
             Default::default(),
             &destination,
             2_000_000,
+            true,
             3_000,
         )
         .await
@@ -1138,6 +1151,7 @@ async fn an_identical_transfer_cannot_be_staged_again_after_dispatch() {
             Default::default(),
             &destination,
             1_000_000,
+            true,
             1_000,
         )
         .await
@@ -1182,6 +1196,7 @@ async fn an_identical_transfer_cannot_be_staged_again_after_dispatch() {
             Default::default(),
             &destination,
             1_000_000,
+            true,
             2_000,
         )
         .await
@@ -1366,6 +1381,7 @@ async fn stage_and_sign(
             Default::default(),
             &destination,
             1_000_000,
+            true,
             1_000,
         )
         .await
@@ -1539,6 +1555,7 @@ async fn signing_and_broadcast_both_refuse_an_expired_blockhash() {
             Default::default(),
             &destination,
             1_000_000,
+            true,
             1_000,
         )
         .await
@@ -1605,6 +1622,7 @@ async fn expired_transfer_restages_with_fresh_facts_and_no_reused_authority() {
             Default::default(),
             &destination,
             1_000_000,
+            true,
             1_000,
         )
         .await
@@ -2139,4 +2157,65 @@ async fn an_intent_must_name_the_kind_of_sol_it_moves() {
         };
         assert!(refused.contains(expected), "{refused}");
     }
+}
+
+/// A restage replaces a transfer on the cluster it was staged and approved
+/// on. Once the chain's pin points at another cluster, say a test pin moved
+/// to mainnet, it is refused, and no replacement is written.
+#[tokio::test]
+async fn a_restage_refuses_a_cluster_other_than_the_one_staged_on() {
+    let endpoint = spawn_node_with_slot_rate(500, 510, Some(150)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let outbox = SolanaOutbox::new(dir.path().join("outbox")).unwrap();
+    let broker = Arc::new(BrokerFixture::new());
+    let signer =
+        SolanaTransferSigner::from_catalog(MachineBrokerClient::new(broker.clone()), &catalog())
+            .unwrap();
+    let engine =
+        SolanaTransferEngine::new(outbox.clone(), client(&endpoint), signer, "solana-devnet");
+    let fee_payer = broker.child_pubkey();
+    let destination = ed25519_dalek::SigningKey::from_bytes(&[0xbb; 32])
+        .verifying_key()
+        .to_bytes();
+    let staged = engine
+        .stage(
+            "wallet",
+            &fee_payer,
+            Default::default(),
+            &destination,
+            1_000_000,
+            true,
+            1_000,
+        )
+        .await
+        .unwrap();
+    // Staged on a cluster the chain no longer identifies as.
+    let intent = dir
+        .path()
+        .join("outbox/wallet/solana-devnet/pending")
+        .join(&staged.id)
+        .join("intent.json");
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&intent).unwrap()).unwrap();
+    record["genesis_hash"] = "earlier-genesis".into();
+    std::fs::write(&intent, serde_json::to_vec(&record).unwrap()).unwrap();
+
+    let refused = engine
+        .restage_expired("wallet", &staged.id, &fee_payer, 2_000)
+        .await
+        .expect_err("a different cluster is refused")
+        .to_string();
+    assert!(
+        refused.contains("was staged on earlier-genesis")
+            && refused.contains("nothing was restaged"),
+        "{refused}"
+    );
+    assert_eq!(
+        outbox
+            .list("wallet", "solana-devnet", SolanaOutboxState::Pending)
+            .unwrap()
+            .len(),
+        1,
+        "no replacement is staged"
+    );
 }
