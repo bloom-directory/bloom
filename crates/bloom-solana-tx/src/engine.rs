@@ -296,6 +296,7 @@ impl SolanaTransferEngine {
     /// Solana transaction with one deterministic signature, so the existing
     /// entry is returned instead of creating a second receipt-eligible
     /// outbox identity for the same payment.
+    #[allow(clippy::too_many_arguments)]
     pub async fn stage(
         &self,
         wallet: &str,
