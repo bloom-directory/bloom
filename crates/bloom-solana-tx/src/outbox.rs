@@ -112,6 +112,9 @@ pub struct SolanaBroadcastAttempt {
     pub lamports: u64,
     pub blockhash: String,
     pub created_ms: u128,
+    /// Where to look the signature up, when the cluster has a public explorer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explorer_url: Option<String>,
 }
 
 pub const BROADCAST_ATTEMPT_FILE: &str = "broadcast_attempted.json";
@@ -272,6 +275,7 @@ impl SolanaOutbox {
             lamports: entry.staged.lamports,
             blockhash: entry.staged.blockhash.clone(),
             created_ms,
+            explorer_url: crate::types::explorer_url(&entry.staged.genesis_hash, signature),
         };
         // The marker makes this entry non-cancellable and discoverable by
         // reconciliation, so publish it only after the complete private raw
@@ -293,8 +297,19 @@ impl SolanaOutbox {
         entry: &SolanaOutboxEntry,
         new_state: SolanaOutboxState,
     ) -> Result<PathBuf, OutboxError> {
+        self.transition_dropping_challenge(entry, new_state)
+            .map(|(target, _)| target)
+    }
+
+    /// [`Self::transition`], also saying whether the entry carried an
+    /// approval challenge when it moved (one leaving `pending` drops it).
+    fn transition_dropping_challenge(
+        &self,
+        entry: &SolanaOutboxEntry,
+        new_state: SolanaOutboxState,
+    ) -> Result<(PathBuf, bool), OutboxError> {
         if entry.state == new_state {
-            return Ok(entry.dir.clone());
+            return Ok((entry.dir.clone(), false));
         }
         let target_parent = self.state_dir(&entry.staged.wallet, &entry.staged.chain, new_state)?;
         fs::create_dir_all(&target_parent)?;
@@ -320,12 +335,19 @@ impl SolanaOutbox {
             let _ = fs::remove_file(target.join(BROADCAST_RAW_TX));
             // Retain the transaction identifier for later status queries.
         }
+        let mut dropped_challenge = false;
         if matches!(
             new_state,
             SolanaOutboxState::Sent | SolanaOutboxState::Failed
         ) {
             let _ = fs::remove_file(target.join(PRIVATE_APPROVAL_FILE));
-            let _ = fs::remove_file(target.join(APPROVAL_CHALLENGE_FILE));
+            // Any answer but "not there" counts as a challenge: withdrawing
+            // a ceremony that does not exist is harmless, leaving a live one
+            // is not.
+            dropped_challenge = !matches!(
+                fs::remove_file(target.join(APPROVAL_CHALLENGE_FILE)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound
+            );
         }
         // Persist the move in both directories, or a crash can resurrect
         // the source entry beside (or instead of) the target.
@@ -333,7 +355,7 @@ impl SolanaOutbox {
         if let Some(source_parent) = entry.dir.parent() {
             sync_dir(source_parent)?;
         }
-        Ok(target)
+        Ok((target, dropped_challenge))
     }
 
     /// Overwrite `intent.json` for an already-located entry in place (same
@@ -755,9 +777,11 @@ impl SolanaOutbox {
         )
     }
 
-    /// Cancel a still-pending entry. A locally recorded signature does not
-    /// imply submission, so signed pending entries remain cancellable.
-    pub fn cancel(&self, wallet: &str, chain: &str, id: &str) -> Result<(), OutboxError> {
+    /// Cancel a still-pending entry, returning whether it carried an approval
+    /// challenge when it moved to `failed/`. A locally recorded signature
+    /// does not imply submission, so signed pending entries remain
+    /// cancellable.
+    pub fn cancel(&self, wallet: &str, chain: &str, id: &str) -> Result<bool, OutboxError> {
         let entry = self.read_in_state(wallet, chain, id, SolanaOutboxState::Pending)?;
         if entry.dir.join(BROADCAST_ATTEMPT_FILE).exists() {
             return Err(OutboxError::BroadcastAttempted(id.to_owned()));
@@ -769,7 +793,9 @@ impl SolanaOutbox {
             staged: staged.clone(),
             dir: entry.dir.clone(),
         };
-        let new_dir = self.transition(&entry, SolanaOutboxState::Failed)?;
+        let (new_dir, had_challenge) =
+            self.transition_dropping_challenge(&entry, SolanaOutboxState::Failed)?;
+        let _ = fs::remove_file(new_dir.join(PRIVATE_SIGNATURE_FILE));
         let mut public = staged;
         public.signature = None;
         write_atomic(
@@ -777,7 +803,7 @@ impl SolanaOutbox {
             &serde_json::to_vec_pretty(&public)?,
         )?;
         write_atomic(new_dir.join("cancel.txt"), b"cancelled by user")?;
-        Ok(())
+        Ok(had_challenge)
     }
 
     /// Remove pending entries whose expiry has elapsed.
@@ -1114,6 +1140,7 @@ fn parse_sent_entry(
         lamports: staged.lamports,
         blockhash: staged.blockhash,
         last_valid_block_height: staged.last_valid_block_height,
+        genesis_hash: staged.genesis_hash,
         sent_at,
         mined,
     })

@@ -586,11 +586,45 @@ impl SolanaTransferEngine {
     }
 
     /// Cancel a transfer only while no broadcast attempt can be in flight.
+    /// When a ceremony was prepared for the entry, best-effort cancels it on
+    /// the Broker after the outbox transition succeeds (matching EVM).
     pub async fn cancel(&self, wallet: &str, id: &str) -> Result<(), EngineError> {
         let operation_lock = self.operation_lock(wallet, id);
-        let _operation_guard = operation_lock.lock().await;
-        self.outbox.cancel(wallet, &self.chain, id)?;
+        let operation_guard = operation_lock.lock().await;
+        let message = self
+            .outbox
+            .read_in_state(wallet, &self.chain, id, SolanaOutboxState::Pending)
+            .ok()
+            .and_then(|entry| {
+                base64::engine::general_purpose::STANDARD
+                    .decode(&entry.staged.message_b64)
+                    .ok()
+            });
+        // A confirm records the challenge outside this lock, so whether the
+        // entry has one is read as it moves: one recorded before the move
+        // goes with it, and one attempted after finds no entry, fails, and
+        // withdraws the ceremony itself. Looking before the move would miss
+        // one recorded in between, leaving the owner a live link.
+        let had_challenge = self.outbox.cancel(wallet, &self.chain, id)?;
+        let ceremony_message = message.filter(|_| had_challenge);
+        // The entry is already in `failed/`, so other work on it need not
+        // wait for Broker. This cancel still waits for Broker to withdraw the
+        // ceremony (up to the client's request timeout) before it returns,
+        // as an EVM cancel does.
+        drop(operation_guard);
+        if let Some(message) = ceremony_message {
+            self.signer.cancel_approval_ceremony(&message).await;
+        }
         Ok(())
+    }
+
+    /// Withdraw the owner's ceremony for `staged`, best effort: for a
+    /// ceremony Broker prepared whose challenge could not be recorded, so
+    /// neither the agent nor a later cancel can find it.
+    pub async fn withdraw_ceremony(&self, staged: &StagedSolanaTransfer) {
+        if let Ok(message) = base64::engine::general_purpose::STANDARD.decode(&staged.message_b64) {
+            self.signer.cancel_approval_ceremony(&message).await;
+        }
     }
 
     /// Confirm and sign a staged transfer. On `Signed` the signature is

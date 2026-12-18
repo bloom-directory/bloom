@@ -77,6 +77,67 @@ fn interrupted_terminal_move_preserves_the_reason_and_restage_lookup() {
     }
 }
 
+/// A cancel says whether the entry carried an approval challenge as it
+/// moved, which is when a confirm can no longer record one: the engine
+/// withdraws the owner's ceremony on that answer.
+#[test]
+fn a_cancel_reports_the_challenge_it_carried() {
+    let (_dir, outbox) = outbox();
+    outbox.write_pending(&staged("0001-plain"), "plan").unwrap();
+    assert!(
+        !outbox
+            .cancel("alice", "solana-devnet", "0001-plain")
+            .unwrap()
+    );
+
+    outbox.write_pending(&staged("0001-asked"), "plan").unwrap();
+    let entry = outbox.read("alice", "solana-devnet", "0001-asked").unwrap();
+    outbox
+        .write_approval_challenge(&entry, br#"{"ceremony_url":"http://localhost/owner"}"#)
+        .unwrap();
+    assert!(
+        outbox
+            .cancel("alice", "solana-devnet", "0001-asked")
+            .unwrap()
+    );
+    let cancelled = outbox
+        .read_in_state(
+            "alice",
+            "solana-devnet",
+            "0001-asked",
+            SolanaOutboxState::Failed,
+        )
+        .unwrap();
+    assert!(!cancelled.dir.join("approval_challenge.json").exists());
+}
+
+/// A cancelled entry keeps no replayable signature: what was signed is
+/// discarded with it, so nothing can broadcast it later.
+#[test]
+fn a_cancel_forgets_the_recorded_signature() {
+    let (_dir, outbox) = outbox();
+    outbox
+        .write_pending(&staged("0001-cancel"), "plan")
+        .unwrap();
+    outbox
+        .record_signature("alice", "solana-devnet", "0001-cancel", "SIGSIGSIG")
+        .unwrap();
+    outbox
+        .cancel("alice", "solana-devnet", "0001-cancel")
+        .unwrap();
+    let cancelled = outbox
+        .read_in_state(
+            "alice",
+            "solana-devnet",
+            "0001-cancel",
+            SolanaOutboxState::Failed,
+        )
+        .unwrap();
+    assert_eq!(cancelled.staged.status, SolanaTxStatus::Cancelled);
+    assert_eq!(outbox.recorded_signature(&cancelled).unwrap(), None);
+    assert!(!cancelled.dir.join(".signature").exists());
+}
+
 #[test]
 fn stage_and_read_roundtrip() {
     let (_dir, outbox) = outbox();
