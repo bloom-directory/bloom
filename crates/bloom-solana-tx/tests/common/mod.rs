@@ -21,6 +21,8 @@ pub fn digest(byte: u8) -> Digest32 {
 pub struct BrokerFixture {
     pub child_signing_key: ed25519_dalek::SigningKey,
     pub child_key_ref: KeyRef,
+    /// How many `signing.sign` requests reached the Broker.
+    pub signs: std::sync::atomic::AtomicUsize,
 }
 
 impl BrokerFixture {
@@ -29,6 +31,7 @@ impl BrokerFixture {
         let pubkey = child_signing_key.verifying_key().to_bytes();
         Self {
             child_signing_key,
+            signs: std::sync::atomic::AtomicUsize::new(0),
             child_key_ref: KeyRef {
                 backend: token("local"),
                 backend_instance: token("primary"),
@@ -98,6 +101,7 @@ impl MachineBrokerService for BrokerFixture {
                     }))
                 }
                 MachineBrokerRequest::SigningSign(sign_request) => {
+                    self.signs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     let SigningPayloads::Single { payload } = &sign_request.payloads else {
                         return Err(ProtocolError::new(
                             ProtocolErrorCode::MalformedFrame,

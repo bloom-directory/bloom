@@ -448,8 +448,8 @@ fn refresh_developer_provenance_catalog(
         // leave the operator stuck at the one moment this message is their
         // only output.
         //
-        // It does not say the launcher will not do this, because for the only
-        // Petal in the table it does: triad-dev-launch.sh re-enrols the
+        // It does not say the launcher will not do this, because for Hyperliquid
+        // it does: triad-dev-launch.sh re-enrols the
         // Hyperliquid package on every launch when
         // BLOOM_TRIAD_DEV_HYPERLIQUID_PACKAGE is set, a few lines after the
         // refresh that produced this warning. That enrolment re-derives from
@@ -768,11 +768,37 @@ const HYPERLIQUID_BUILDER_ORDER_CLASS: &str = "hyperliquid.builder_order";
 /// does not, and what Broker must bound first are recorded under
 /// "Operation-class granularity and `fee_asset`" in
 /// `docs/architecture/Sealed Approvals.md`.
-const FEE_BEARING_OPERATION_CLASSES: &[CataloguedFeeAsset] = &[CataloguedFeeAsset {
-    operation_class: HYPERLIQUID_BUILDER_ORDER_CLASS,
-    chain: "hyperliquid",
-    asset: "usdc",
-}];
+const FEE_BEARING_OPERATION_CLASSES: &[CataloguedFeeAsset] = &[
+    CataloguedFeeAsset {
+        operation_class: HYPERLIQUID_BUILDER_ORDER_CLASS,
+        chain: "hyperliquid",
+        asset: "usdc",
+    },
+    // Pump.fun Solana trades and launches declare their Solana network fee on
+    // every claim. Broker independently decodes the signed Solana message for
+    // all four classes (`bloom_broker_api::pumpfun_review_required`) and
+    // refuses a claim declaring less than its base + priority fee bound.
+    CataloguedFeeAsset {
+        operation_class: "pumpfun.buy",
+        chain: "solana",
+        asset: "native",
+    },
+    CataloguedFeeAsset {
+        operation_class: "pumpfun.sell",
+        chain: "solana",
+        asset: "native",
+    },
+    CataloguedFeeAsset {
+        operation_class: "pumpfun.close_token_account",
+        chain: "solana",
+        asset: "native",
+    },
+    CataloguedFeeAsset {
+        operation_class: "pumpfun.launch",
+        chain: "solana",
+        asset: "native",
+    },
+];
 
 /// A fee-bearing operation class and the asset its declared fee must name.
 struct CataloguedFeeAsset {
@@ -796,9 +822,9 @@ struct CataloguedFeeAsset {
 /// leverage updates, and plain orders under `hyperliquid.agent_action`
 /// (sessions) and `hyperliquid.order` (owner) with `{"kind":"none"}`, and
 /// Polymarket signs plain CLOB orders under `polymarket.order.poly1271` the
-/// same way, so those stay fee-free. A builder-bearing order is the one claim
-/// that declares a fee, and it signs under its own class through a dedicated
-/// route, which is what makes the fee asset safe to assert.
+/// same way, so those stay fee-free. A fee-bearing operation (such as a
+/// Hyperliquid builder order or a Pump.fun Solana write) signs under its own
+/// class, which is what makes the fee asset safe to assert.
 ///
 /// Every Petal class absent from `FEE_BEARING_OPERATION_CLASSES` stays `None`,
 /// so enrollment cannot outrun what the Petals actually declare. This governs
@@ -1811,7 +1837,7 @@ mod tests {
     }
 
     #[test]
-    fn only_builder_order_petal_classes_are_catalogued_with_a_fee_asset() {
+    fn only_catalogued_fee_bearing_petal_classes_have_a_fee_asset() {
         // Every Hyperliquid class Broker registers for message review, plus
         // the session class and Polymarket's. Listing them individually is
         // not enough on its own — a row added for a class absent from this
@@ -1847,13 +1873,12 @@ mod tests {
             );
         }
 
-        // Hyperliquid's builder-order class is the only catalogued row, now
-        // that Polymarket's is deliberately fee-free. Pinned by count as well
-        // as by name, so that cataloguing any further class has to come here
-        // and be argued for rather than ride in on a table edit alone.
+        // Pinned by count as well as by name, so that cataloguing any further
+        // class has to come here and be argued for rather than ride in on a
+        // table edit alone.
         assert_eq!(
             FEE_BEARING_OPERATION_CLASSES.len(),
-            1,
+            5,
             "a new fee-bearing row needs its own case in this test"
         );
         let class = "hyperliquid.builder_order";
@@ -1862,6 +1887,19 @@ mod tests {
             .unwrap_or_else(|| panic!("{class} declares a fee on every claim"));
         assert_eq!(fee.chain.as_str(), "hyperliquid", "{class} fee chain");
         assert_eq!(fee.asset, "usdc", "{class} fee asset");
+
+        for class in [
+            "pumpfun.buy",
+            "pumpfun.sell",
+            "pumpfun.close_token_account",
+            "pumpfun.launch",
+        ] {
+            let fee = catalogued_fee_asset(class)
+                .unwrap()
+                .unwrap_or_else(|| panic!("{class} declares a Solana network fee on every claim"));
+            assert_eq!(fee.chain.as_str(), "solana", "{class} fee chain");
+            assert_eq!(fee.asset, "native", "{class} fee asset");
+        }
     }
 
     fn release_catalog_for(

@@ -154,13 +154,11 @@ async fn solana_full_stage_confirm_flow() -> Result<()> {
     }
 
     // 8. Owner completes the ceremony; retry confirms, signs, broadcasts.
+    //    Bloom also sends the entry itself as soon as it sees the approval
+    //    active, so the retry may instead learn that it was already sent.
     step("8", "owner approves; confirm again -> sign + broadcast");
     broker.approval_active.store(true, Ordering::SeqCst);
-    daemon
-        .vfs
-        .write(&confirm, b"y\n")
-        .await
-        .map_err(|e| anyhow!("second confirm: {e}"))?;
+    confirm_or_already_sent(&daemon, &confirm).await?;
     println!("    confirm accepted");
 
     let sent = daemon

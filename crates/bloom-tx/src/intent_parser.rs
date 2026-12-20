@@ -329,12 +329,91 @@ pub fn parse(input: &str) -> Result<RawIntent, ParseError> {
             "this write holds {bodies} bodies; `send.tx` takes several, one per line, under one approval"
         )));
     }
+    let opens = |line: &str| line.starts_with("send ") || line.starts_with('{');
+    let bad_body_line = || -> Option<usize> {
+        let non_empty: Vec<(usize, &str)> = input
+            .lines()
+            .enumerate()
+            .map(|(i, l)| (i + 1, l.trim()))
+            .filter(|(_, l)| !l.is_empty())
+            .collect();
+        if non_empty.len() > 1 && non_empty.iter().any(|(_, l)| opens(l)) {
+            let start = if non_empty[0].1.starts_with("send ") {
+                // Skip continuation lines of a wrapped `send` (`to ...`,
+                // `on ...`, `--...`) so shell parse errors on those lines
+                // are not hidden behind "is not a transaction body".
+                let continues_send = |line: &str| {
+                    line.starts_with("to ") || line.starts_with("on ") || line.starts_with("--")
+                };
+                let mut idx = 1;
+                while idx < non_empty.len() && continues_send(non_empty[idx].1) {
+                    idx += 1;
+                }
+                if idx == 1 && non_empty[0].1.split_whitespace().count() < 4 {
+                    let combined = format!("{} {}", non_empty[0].1, non_empty[1].1);
+                    if ShellIntent::parse(&combined).is_ok() {
+                        2
+                    } else {
+                        return None;
+                    }
+                } else {
+                    idx
+                }
+            } else {
+                0
+            };
+            non_empty[start..]
+                .iter()
+                .find(|(_, l)| !opens(l))
+                .map(|(line, _)| *line)
+        } else {
+            None
+        }
+    };
+    let bad_line_err = |line: usize| {
+        ParseError::Invalid(format!(
+            "line {line} is not a transaction body; write one JSON object or 'send ...' per line with no header or comment lines"
+        ))
+    };
     if s.starts_with('{') {
-        let loose: LooseIntent = serde_json::from_str(s)?;
-        return loose.into_raw();
+        match serde_json::from_str::<LooseIntent>(s) {
+            Ok(loose) => return loose.into_raw(),
+            Err(json_err) => {
+                let mut json_end = None;
+                let mut stream =
+                    serde_json::Deserializer::from_str(s).into_iter::<serde::de::IgnoredAny>();
+                while let Some(Ok(_)) = stream.next() {
+                    json_end = Some(stream.byte_offset());
+                }
+                if let Some(end) = json_end
+                    && !s[end..].trim().is_empty()
+                {
+                    let rest = &s[end..];
+                    let leading_ws = rest.len() - rest.trim_start().len();
+                    if rest[..leading_ws].contains('\n') {
+                        let prefix_offset = input.len() - input.trim_start().len();
+                        let trailing_start = prefix_offset + end + leading_ws;
+                        let line = 1 + input[..trailing_start]
+                            .bytes()
+                            .filter(|&b| b == b'\n')
+                            .count();
+                        return Err(bad_line_err(line));
+                    }
+                }
+                return Err(json_err.into());
+            }
+        }
     }
     if s.starts_with("send ") {
-        let shell = ShellIntent::parse(s).map_err(ParseError::Shell)?;
+        let shell = match ShellIntent::parse(s) {
+            Ok(shell) => shell,
+            Err(shell_err) => {
+                if let Some(line) = bad_body_line() {
+                    return Err(bad_line_err(line));
+                }
+                return Err(ParseError::Shell(shell_err));
+            }
+        };
         return Ok(RawIntent {
             body: RawIntentBody::Send {
                 to: shell.to,
@@ -382,9 +461,26 @@ pub fn parse(input: &str) -> Result<RawIntent, ParseError> {
     if s.starts_with("nft ") {
         return parse_nft_shell(s);
     }
+    if let Some(line) = bad_body_line() {
+        return Err(bad_line_err(line));
+    }
+    if !s.contains('=') {
+        return Err(ParseError::Invalid(format!(
+            "unrecognized intent; expected {SHAPES}"
+        )));
+    }
     // Try TOML.
     let loose: LooseIntent = toml::from_str(s)?;
     loose.into_raw()
+}
+
+/// Validate every body in a multi-line batch before staging any of them.
+pub fn validate_batch(bodies: &[&str]) -> Result<(), ParseError> {
+    for (n, body) in bodies.iter().enumerate() {
+        parse(body)
+            .map_err(|e| ParseError::Invalid(format!("line {} of {}: {e}", n + 1, bodies.len())))?;
+    }
+    Ok(())
 }
 
 /// Parse the shell-style NFT intents:
@@ -896,5 +992,147 @@ usd_value_hint = "42.5""#,
     fn shell_send_has_no_usd_value_hint() {
         let r = parse("send 1 eth to 0xabc on base").unwrap();
         assert!(r.usd_value_hint.is_none());
+    }
+
+    #[test]
+    fn header_line_above_json_reports_invalid_not_toml() {
+        let input = "repay all Aave USDC debt\n{\"kind\":\"approve\",\"token\":\"0xUSDC\",\"spender\":\"0xPool\",\"amount\":\"100\"}";
+        let err = parse(input).unwrap_err();
+        assert!(matches!(err, ParseError::Invalid(_)), "{err}");
+        let msg = err.to_string();
+        assert!(msg.contains("line 1 is not a transaction body"), "{msg}");
+        assert!(!msg.contains("toml"), "{msg}");
+    }
+
+    #[test]
+    fn trailing_comment_after_bodies_reports_invalid() {
+        let send = "send 1 USDC to 0x1111111111111111111111111111111111111111";
+        let json = r#"{"kind":"send","to":"0x1111111111111111111111111111111111111111","token":"USDC","amount":"1"}"#;
+        for input in [
+            format!("{send}\n{send}\n# note"),
+            format!("{json}\n{json}\n# note"),
+        ] {
+            let err = parse(&input).unwrap_err();
+            assert!(
+                err.to_string().contains("line 3 is not a transaction body"),
+                "{err}"
+            );
+        }
+        // A comment line between two JSON bodies also names that line instead
+        // of failing inside serde_json with `trailing characters`.
+        let between = format!("{json}\n# note\n{json}");
+        let err = parse(&between).unwrap_err();
+        assert!(matches!(err, ParseError::Invalid(_)), "{err}");
+        assert!(
+            err.to_string().contains("line 2 is not a transaction body"),
+            "{err}"
+        );
+        // One pretty-printed object is a single body.
+        assert!(parse("{\n  \"kind\": \"send\",\n  \"to\": \"0x1111111111111111111111111111111111111111\",\n  \"token\": \"USDC\",\n  \"amount\": \"1\"\n}").is_ok());
+    }
+
+    #[test]
+    fn pretty_printed_json_with_trailing_text_names_trailing_line() {
+        let input = "{\n  \"kind\": \"send\",\n  \"to\": \"0x1111111111111111111111111111111111111111\",\n  \"token\": \"USDC\",\n  \"amount\": \"1\"\n}\n# trailing note";
+        let err = parse(input).unwrap_err();
+        assert!(matches!(err, ParseError::Invalid(_)), "{err}");
+        let msg = err.to_string();
+        assert!(msg.contains("line 7 is not a transaction body"), "{msg}");
+        assert!(!msg.contains("line 2"), "{msg}");
+    }
+
+    #[test]
+    fn multiline_json_syntax_error_reports_json_not_header_line() {
+        let broken = "{\n  \"kind\": \"send\",\n  \"to\": \"0x1111111111111111111111111111111111111111\",\n}";
+        let err = parse(broken).unwrap_err();
+        assert!(matches!(err, ParseError::Json(_)), "{err}");
+    }
+
+    #[test]
+    fn plain_text_without_equals_reports_invalid_not_toml() {
+        let err = parse("repay all Aave USDC debt").unwrap_err();
+        assert!(matches!(err, ParseError::Invalid(_)), "{err}");
+        assert!(!err.to_string().contains("toml"), "{err}");
+    }
+
+    #[test]
+    fn batch_allows_mixed_shell_and_json_send() {
+        let distinct = "send 100 USDC to 0x1111111111111111111111111111111111111111\n{\"kind\":\"send\",\"to\":\"0x2222222222222222222222222222222222222222\",\"token\":\"USDC\",\"amount\":\"100\"}";
+        let parts = bodies(distinct);
+        assert_eq!(parts.len(), 2);
+        validate_batch(&parts).unwrap();
+    }
+
+    #[test]
+    fn batch_allows_uniform_sends_and_approve_plus_call() {
+        let shell_sends = "send 100 USDC to 0x1111111111111111111111111111111111111111\nsend 200 USDC to 0x2222222222222222222222222222222222222222";
+        validate_batch(&bodies(shell_sends)).unwrap();
+
+        let defi = "{\"kind\":\"approve\",\"token\":\"0xUSDC\",\"spender\":\"0xPool\",\"amount\":\"100\"}\n{\"kind\":\"call\",\"contract\":\"0xPool\",\"method\":\"supply(address,uint256)\",\"args\":[\"0xUSDC\",\"100\"]}";
+        validate_batch(&bodies(defi)).unwrap();
+    }
+
+    #[test]
+    fn wrapped_multiline_send_still_parses() {
+        let wrapped = "send 1 USDC\nto 0x1111111111111111111111111111111111111111\non base";
+        let intent = parse(wrapped).unwrap();
+        assert_eq!(intent.chain.as_deref(), Some("base"));
+        match intent.body {
+            RawIntentBody::Send {
+                to, token, amount, ..
+            } => {
+                assert_eq!(to, "0x1111111111111111111111111111111111111111");
+                assert_eq!(token.as_deref(), Some("USDC"));
+                assert_eq!(amount, "1");
+            }
+            other => panic!("expected send body, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bad_body_line_preserves_original_line_numbers_across_blank_lines() {
+        let send = "send 1 USDC to 0x1111111111111111111111111111111111111111";
+        let json = r#"{"kind":"send","to":"0x1111111111111111111111111111111111111111","token":"USDC","amount":"1"}"#;
+
+        let err = parse(&format!("\n{send}\n\n# trailing comment")).unwrap_err();
+        assert!(
+            err.to_string().contains("line 4 is not a transaction body"),
+            "{err}"
+        );
+
+        let err = parse(&format!("\n\nheader\n{json}")).unwrap_err();
+        assert!(
+            err.to_string().contains("line 3 is not a transaction body"),
+            "{err}"
+        );
+
+        let err = parse(&format!("\n{json}\n\n# trailing note")).unwrap_err();
+        assert!(
+            err.to_string().contains("line 4 is not a transaction body"),
+            "{err}"
+        );
+
+        let wrapped_trailing =
+            "send 1 USDC\nto 0x1111111111111111111111111111111111111111\n# trailing comment";
+        let err = parse(wrapped_trailing).unwrap_err();
+        assert!(
+            err.to_string().contains("line 3 is not a transaction body"),
+            "{err}"
+        );
+
+        let wrapped_shell_err = "send 1 USDC\nfrom 0x1111111111111111111111111111111111111111";
+        let err = parse(wrapped_shell_err).unwrap_err();
+        assert!(
+            !err.to_string().contains("line 2 is not a transaction body"),
+            "{err}"
+        );
+
+        let wrapped_bad_flag =
+            "send 1 USDC\nto 0x1111111111111111111111111111111111111111\non base --foo";
+        let err = parse(wrapped_bad_flag).unwrap_err();
+        assert!(
+            !err.to_string().contains("is not a transaction body"),
+            "wrapped send should surface shell error, got: {err}"
+        );
     }
 }

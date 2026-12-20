@@ -189,8 +189,12 @@ pub enum HandlerError {
     /// own agent-facing prose — which approval is required, which policy
     /// forbids the write, why the venue cannot be asked — and that reason is
     /// what the caller needs next; a bare `PermissionDenied` hides it in the
-    /// Machine log. The text is logged, so like every error here it must
-    /// never carry a ceremony link.
+    /// Machine log. The text is the Petal's, not Machine's. Before it lands
+    /// here, the Petal router caps it, makes it one line of ASCII (other
+    /// characters show as `\u{…}` escapes), withholds links, and puts it in
+    /// backticks after `<name> Petal:`. It cannot read as a prompt Machine
+    /// writes, or end early so that text after it does. A bare domain can remain, and it is
+    /// never Bloom's.
     #[error("permission denied: {0}")]
     Denied(String),
     #[error("operation not permitted")]
@@ -300,6 +304,22 @@ pub trait Handler: Send + Sync {
     /// immediately and runs the command away from the request path; callers
     /// observe its outcome through status projections.
     fn is_async_write_command(&self, path: &VfsPath) -> bool {
+        let _ = path;
+        false
+    }
+
+    /// Called once the router this handler is mounted in at `prefix` is
+    /// built. A handler that starts writes of its own, away from any
+    /// caller's request, keeps `router` to run them through the router's
+    /// effect journal and gates. Default: ignored.
+    fn attach_router(&self, prefix: &str, router: crate::router::WeakVfs) {
+        let _ = (prefix, router);
+    }
+
+    /// Whether `path` is a command sink whose read only explains what to
+    /// write. A mount reports it empty, so an append or a read-write open
+    /// writes at offset 0 instead of after that text.
+    fn is_write_sink(&self, path: &VfsPath) -> bool {
         let _ = path;
         false
     }

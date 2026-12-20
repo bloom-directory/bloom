@@ -294,9 +294,7 @@ async fn two_active_solana_children_select_sign_and_reconcile_independently() ->
         .map_err(|e| anyhow!("read advertised plan_path {plan_path}: {e}"))?;
     assert!(!plan.is_empty(), "the advertised plan must be readable");
     broker.approval_active.store(true, Ordering::SeqCst);
-    daemon
-        .vfs
-        .write(&VfsPath::parse(&format!("/{retry_path}")).unwrap(), b"y\n")
+    confirm_or_already_sent(&daemon, &VfsPath::parse(&format!("/{retry_path}")).unwrap())
         .await
         .map_err(|e| anyhow!("confirm via advertised retry_path {retry_path}: {e}"))?;
     let mut numbered_receipt = None;
@@ -454,11 +452,7 @@ async fn two_active_solana_children_select_sign_and_reconcile_independently() ->
     println!("    pre-approval confirm correctly refused");
 
     broker.approval_active.store(true, Ordering::SeqCst);
-    daemon
-        .vfs
-        .write(&confirm, b"y\n")
-        .await
-        .map_err(|e| anyhow!("confirm: {e}"))?;
+    confirm_or_already_sent(&daemon, &confirm).await?;
     println!("    confirm accepted");
 
     // 9. The Broker was asked to sign with account 1's key, and with exactly
