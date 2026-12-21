@@ -352,6 +352,85 @@ async fn spawn_node_with_sampled_slot_rate(
 // sweep_expired's `!= 0` guard treats as "never expires". A staged transfer
 // whose blockhash has already gone (or is about to go) stale must get a
 // real, reapable expiry instead.
+/// A stub node that answers everything staging asks but has no fee quote
+/// for the message, as a lagging endpoint may.
+async fn spawn_unquoting_node() -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut buf = vec![0u8; 8192];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                let body = request.split("\r\n\r\n").nth(1).unwrap_or_default();
+                let method = serde_json::from_str::<serde_json::Value>(body)
+                    .ok()
+                    .and_then(|v| v.get("method")?.as_str().map(String::from))
+                    .unwrap_or_default();
+                let result = match method.as_str() {
+                    "getGenesisHash" => r#""test-genesis""#.to_string(),
+                    "getLatestBlockhash" => format!(
+                        r#"{{"context":{{"slot":1}},"value":{{"blockhash":"{}","lastValidBlockHeight":100}}}}"#,
+                        bs58::encode([0x42u8; 32]).into_string()
+                    ),
+                    "getBlockHeight" => "1".to_string(),
+                    _ => r#"{"context":{"slot":1},"value":null}"#.to_string(),
+                };
+                let payload = format!(r#"{{"jsonrpc":"2.0","id":1,"result":{result}}}"#);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    format!("http://{addr}/")
+}
+
+/// An endpoint with no fee quote is the RPC's failure, not the request's:
+/// staging fails as a chain error a retry may clear, and stages nothing.
+#[tokio::test]
+async fn a_missing_fee_quote_is_an_rpc_failure() {
+    let endpoint = spawn_unquoting_node().await;
+    let dir = tempfile::tempdir().unwrap();
+    let outbox = SolanaOutbox::new(dir.path().join("outbox")).unwrap();
+    let broker = Arc::new(BrokerFixture::new());
+    let signer =
+        SolanaTransferSigner::from_catalog(MachineBrokerClient::new(broker.clone()), &catalog())
+            .unwrap();
+    let engine =
+        SolanaTransferEngine::new(outbox.clone(), client(&endpoint), signer, "solana-devnet");
+    let destination = ed25519_dalek::SigningKey::from_bytes(&[0xbb; 32])
+        .verifying_key()
+        .to_bytes();
+    let error = engine
+        .stage(
+            "wallet",
+            &broker.child_pubkey(),
+            Default::default(),
+            &destination,
+            1_000_000,
+            true,
+            1_000_000,
+        )
+        .await
+        .expect_err("no fee quote, no staged entry");
+    assert!(
+        matches!(error, bloom_solana_tx::engine::EngineError::Chain(_)) && !error.is_permanent(),
+        "{error:?}"
+    );
+    assert!(
+        outbox
+            .list("wallet", "solana-devnet", SolanaOutboxState::Pending)
+            .unwrap()
+            .is_empty()
+    );
+}
+
 #[tokio::test]
 async fn stage_refuses_an_already_stale_latest_blockhash() {
     // The blockhash's last-valid height is already behind the current
