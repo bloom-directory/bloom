@@ -169,6 +169,11 @@ pub enum EngineError {
     /// The cluster answering is not the one the transfer was staged on.
     #[error("live cluster genesis {observed} differs from staged genesis {staged}")]
     GenesisChanged { observed: String, staged: String },
+
+    /// Refused for now: the cluster has not moved far enough yet, and time,
+    /// not a change to the request, clears it. Retry the same request later.
+    #[error("{0}")]
+    NotYet(String),
 }
 
 impl EngineError {
@@ -184,7 +189,7 @@ impl EngineError {
             | Self::Invalid(_)
             | Self::Chain(SolanaRpcError::GenesisMismatch { .. }) => true,
             Self::Signer(error) => error.is_permanent(),
-            Self::Outbox(_) | Self::Chain(_) => false,
+            Self::NotYet(_) | Self::Outbox(_) | Self::Chain(_) => false,
         }
     }
 }
@@ -405,7 +410,7 @@ impl SolanaTransferEngine {
         // old blockhash would be the expired message again, and would stay
         // the reserved replacement for every later restage.
         if retired_blockhash == Some(blockhash.blockhash.as_str()) {
-            return Err(EngineError::Invalid(NO_NEWER_BLOCKHASH.into()));
+            return Err(EngineError::NotYet(NO_NEWER_BLOCKHASH.into()));
         }
         let current_height = check_fresh_blockhash(height_res?, blockhash.last_valid_block_height)?;
         // What the RPC answered, not the request, is at fault below: a
@@ -520,7 +525,7 @@ impl SolanaTransferEngine {
         let left_ms = u128::from(entry.staged.last_valid_block_height.saturating_sub(current))
             * self.ms_per_block().await;
         if current <= entry.staged.last_valid_block_height && left_ms >= MIN_APPROVAL_MS {
-            return Err(EngineError::Invalid(format!(
+            return Err(EngineError::NotYet(format!(
                 "staged blockhash remains valid through block {}; current block height is {current}",
                 entry.staged.last_valid_block_height
             )));
@@ -575,7 +580,7 @@ impl SolanaTransferEngine {
         // replacement already on disk is held to the same rule, since
         // retiring the entry for its own message would leave nothing to send.
         if replacement.blockhash == entry.staged.blockhash {
-            return Err(EngineError::Invalid(NO_NEWER_BLOCKHASH.into()));
+            return Err(EngineError::NotYet(NO_NEWER_BLOCKHASH.into()));
         }
 
         let mut expired = entry;
