@@ -70,7 +70,7 @@ Bloom gives an agent a safe wallet workspace:
 - inspect a generated `plan.md` before anything is signed;
 - confirm a staged transaction only after user approval;
 - enforce policy: destination and Petal allow lists, spending limits on signed
-  approvals, contract-call gates, and hash-chained audit logging.
+  approvals, and hash-chained audit logging.
 
 Bloom ships read-ready RPC defaults for major EVM networks — Ethereum,
 Base, Tempo, Robinhood Chain, Arbitrum, Optimism, Polygon, BNB Smart Chain,

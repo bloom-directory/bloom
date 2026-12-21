@@ -79,6 +79,13 @@ keeps the previous one live. The Propose Release workflow sets the plugin's
 when that `version` advances, so edits merged between releases apply to
 existing installs at the next release.
 
+Existing installs of the old `bloom` plugin name migrate through the
+marketplace `renames` map only after the marketplace refreshes: run
+`/plugin marketplace update bloom` and then `/reload-plugins` to avoid a
+`not cached` error. The skill ID changes from `bloom:bloom` to
+`bloom-wallet:bloom`, so update any permission rules referencing `bloom:bloom`;
+admins managing `enabledPlugins` must also rename those entries manually.
+
 ## Codex, Antigravity, Hermes and other Agent Plugins clients
 
 `plugins/bloom/plugin.json` makes the same folder an
