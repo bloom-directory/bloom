@@ -408,11 +408,13 @@ impl SolanaTransferEngine {
             return Err(EngineError::Invalid(NO_NEWER_BLOCKHASH.into()));
         }
         let current_height = check_fresh_blockhash(height_res?, blockhash.last_valid_block_height)?;
+        // What the RPC answered, not the request, is at fault below: a
+        // retry, or another endpoint, may answer properly.
         let blockhash_bytes: [u8; 32] = bs58::decode(&blockhash.blockhash)
             .into_vec()
-            .map_err(|e| EngineError::Invalid(format!("blockhash base58: {e}")))?
+            .map_err(|e| SolanaRpcError::Decode(format!("blockhash base58: {e}")))?
             .try_into()
-            .map_err(|_| EngineError::Invalid("blockhash must be 32 bytes".into()))?;
+            .map_err(|_| SolanaRpcError::Decode("blockhash must be 32 bytes".into()))?;
         let message = build_transfer_message(fee_payer, destination, lamports, &blockhash_bytes)
             .map_err(|e| EngineError::Invalid(e.to_string()))?;
         let message_b64 = base64::engine::general_purpose::STANDARD.encode(&message);
@@ -421,7 +423,7 @@ impl SolanaTransferEngine {
             .get_fee_for_message(&message_b64)
             .await?
             .ok_or_else(|| {
-                EngineError::Invalid("RPC could not quote the exact message fee".into())
+                SolanaRpcError::Decode("RPC could not quote the exact message fee".into())
             })?;
         let payload_digest_hex = hex::encode(Sha256::digest(&message));
         // One message is one chain transaction: the Ed25519 signature over

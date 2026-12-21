@@ -3709,11 +3709,6 @@ fn format_utc_rfc3339_ms(ms: u64) -> String {
     )
 }
 
-/// An engine error from signing or broadcasting a Solana entry, as a
-/// confirm reports it. One that no retry can fix (the staged blockhash
-/// expired, or the cluster is not the one the entry was staged on) is a
-/// refusal by rule, so whoever retries, Bloom's own approval watch among
-/// them, tells it from a transient failure by its type and not its wording.
 /// A staging or restage error: Bloom's own refusal of the request is the
 /// caller's to fix (invalid input), anything else may pass (backend).
 fn solana_stage_err(error: bloom_solana_tx::engine::EngineError) -> HandlerError {
@@ -3723,6 +3718,11 @@ fn solana_stage_err(error: bloom_solana_tx::engine::EngineError) -> HandlerError
     }
 }
 
+/// An engine error from signing or broadcasting a Solana entry, as a
+/// confirm reports it. One that no retry can fix (the staged blockhash
+/// expired, or the cluster is not the one the entry was staged on) is a
+/// refusal by rule, so whoever retries, Bloom's own approval watch among
+/// them, tells it from a transient failure by its type and not its wording.
 fn solana_confirm_err(error: &bloom_solana_tx::engine::EngineError) -> HandlerError {
     if error.is_permanent() {
         HandlerError::Refused(error.to_string())
@@ -11823,9 +11823,6 @@ value = "0""#,
         assert_eq!(broker.signs.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
-    /// The policy can change between staging and the confirm that asks the
-    /// owner. The confirm re-checks it before preparing a ceremony, records
-    /// the refusal beside the entry, and asks the Broker for nothing.
     /// A restage on a chain re-pinned to another cluster is told the cluster
     /// changed, before any policy check: a policy change could not make it
     /// restage, so the caller is never sent to ask the owner for one.
@@ -11883,6 +11880,9 @@ value = "0""#,
         );
     }
 
+    /// The policy can change between staging and the confirm that asks the
+    /// owner. The confirm re-checks it before preparing a ceremony, records
+    /// the refusal beside the entry, and asks the Broker for nothing.
     #[tokio::test]
     async fn solana_confirm_rechecks_the_destination_before_a_ceremony() {
         let node = spawn_solana_node().await;
