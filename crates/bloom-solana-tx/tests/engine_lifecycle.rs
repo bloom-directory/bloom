@@ -2138,7 +2138,7 @@ async fn an_intent_must_name_the_kind_of_sol_it_moves() {
             &catalog(),
         )
         .unwrap();
-        let engine = SolanaTransferEngine::new(outbox, client, signer, chain);
+        let engine = SolanaTransferEngine::new(outbox.clone(), client, signer, chain);
         let mainnet = genesis == bloom_proto::SOLANA_MAINNET_BETA_GENESIS_HASH;
 
         engine
@@ -2156,6 +2156,32 @@ async fn an_intent_must_name_the_kind_of_sol_it_moves() {
             "is a test network: its SOL has no value"
         };
         assert!(refused.contains(expected), "{refused}");
+
+        // `stage` holds the same line itself, whoever calls it: the other
+        // kind of SOL stages nothing.
+        let destination = ed25519_dalek::SigningKey::from_bytes(&[0xbb; 32])
+            .verifying_key()
+            .to_bytes();
+        let refused = engine
+            .stage(
+                "wallet",
+                &broker.child_pubkey(),
+                Default::default(),
+                &destination,
+                1_000_000,
+                mainnet,
+                1_000,
+            )
+            .await
+            .expect_err("stage refuses the other kind of SOL")
+            .to_string();
+        assert!(refused.contains(expected), "{refused}");
+        assert!(
+            outbox
+                .list("wallet", chain, SolanaOutboxState::Pending)
+                .unwrap()
+                .is_empty()
+        );
     }
 }
 

@@ -337,6 +337,21 @@ impl SolanaTransferEngine {
         self.check_network(&genesis, test_network)
     }
 
+    /// Refuse to replace `staged` unless the chain still identifies as the
+    /// cluster it was staged and approved on, never one a changed pin now
+    /// points at.
+    pub async fn require_cluster(&self, staged: &StagedSolanaTransfer) -> Result<(), EngineError> {
+        let live = self.client.verify_genesis().await?;
+        if live == staged.genesis_hash {
+            return Ok(());
+        }
+        Err(EngineError::Invalid(format!(
+            "{} now identifies as cluster {live}, but {} was staged on {}; nothing was \
+             restaged. Stage a new transfer on the cluster you mean",
+            self.chain, staged.id, staged.genesis_hash
+        )))
+    }
+
     fn check_network(&self, genesis: &str, test_network: bool) -> Result<(), EngineError> {
         let chain = &self.chain;
         match (
@@ -523,16 +538,7 @@ impl SolanaTransferEngine {
             .map_err(|error| EngineError::Invalid(format!("destination base58: {error}")))?
             .try_into()
             .map_err(|_| EngineError::Invalid("destination must be 32 bytes".into()))?;
-        // A replacement goes on the cluster the original was staged on and
-        // approved for, never one a changed pin now points at.
-        let live_genesis = self.client.verify_genesis().await?;
-        if live_genesis != entry.staged.genesis_hash {
-            return Err(EngineError::Invalid(format!(
-                "{} now identifies as cluster {live_genesis}, but {id} was staged on {}; \
-                 nothing was restaged. Stage a new transfer on the cluster you mean",
-                self.chain, entry.staged.genesis_hash
-            )));
-        }
+        self.require_cluster(&entry.staged).await?;
         let replacement_id = self.outbox.reserve_restage_replacement(&entry)?;
         let replacement = match self.outbox.read(wallet, &self.chain, &replacement_id) {
             Ok(replacement) => replacement.staged,

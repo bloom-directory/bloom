@@ -3714,6 +3714,15 @@ fn format_utc_rfc3339_ms(ms: u64) -> String {
 /// expired, or the cluster is not the one the entry was staged on) is a
 /// refusal by rule, so whoever retries, Bloom's own approval watch among
 /// them, tells it from a transient failure by its type and not its wording.
+/// A staging or restage error: Bloom's own refusal of the request is the
+/// caller's to fix (invalid input), anything else may pass (backend).
+fn solana_stage_err(error: bloom_solana_tx::engine::EngineError) -> HandlerError {
+    match error {
+        bloom_solana_tx::engine::EngineError::Invalid(why) => HandlerError::invalid(why),
+        other => HandlerError::backend(other.to_string()),
+    }
+}
+
 fn solana_confirm_err(error: &bloom_solana_tx::engine::EngineError) -> HandlerError {
     if error.is_permanent() {
         HandlerError::Refused(error.to_string())
@@ -5132,7 +5141,7 @@ impl WalletsHandler {
                 let mut intent: bloom_solana_tx::SolanaTransferIntent =
                     serde_json::from_slice(data).map_err(|e| {
                         HandlerError::invalid(format!(
-                            "invalid Solana intent: {e} (expected JSON like {{\"destination\":\"<base58>\",\"lamports\":250000000}})"
+                            "invalid Solana intent: {e} (expected JSON like {{\"destination\":\"<base58>\",\"lamports\":250000000}}, plus \"test_network\":true on any chain but solana-mainnet)"
                         ))
                     })?;
                 if let Some(named) = intent.account_fingerprint.as_deref()
@@ -5166,10 +5175,7 @@ impl WalletsHandler {
                 engine
                     .require_network(intent.test_network)
                     .await
-                    .map_err(|e| match e {
-                        bloom_solana_tx::EngineError::Invalid(why) => HandlerError::invalid(why),
-                        other => HandlerError::backend(other.to_string()),
-                    })?;
+                    .map_err(solana_stage_err)?;
                 // A destination the policy does not allow would be refused by
                 // the Broker after the owner approved; refuse it here, before
                 // anything is staged or anyone is asked.
@@ -5191,7 +5197,7 @@ impl WalletsHandler {
                         now_ms_u128(),
                     )
                     .await
-                    .map_err(|e| HandlerError::backend(e.to_string()))?;
+                    .map_err(solana_stage_err)?;
                 tracing::info!(wallet, chain, id = %staged.id, "solana_outbox.staged");
                 if s == "send.tx" {
                     let confirm = ["pending".to_owned(), staged.id, "confirm".to_owned()];
@@ -5343,6 +5349,13 @@ impl WalletsHandler {
                         expired.staged.last_valid_block_height
                     )));
                 }
+                // A chain re-pinned to another cluster is refused before the
+                // policy, so the caller is told the cluster changed rather
+                // than to ask the owner for a policy change.
+                engine
+                    .require_cluster(&expired.staged)
+                    .await
+                    .map_err(solana_stage_err)?;
                 // Staging checks the destination against the policy; the
                 // policy may have changed since, so a restage checks again
                 // rather than stage what Broker would refuse.
@@ -11813,6 +11826,63 @@ value = "0""#,
     /// The policy can change between staging and the confirm that asks the
     /// owner. The confirm re-checks it before preparing a ceremony, records
     /// the refusal beside the entry, and asks the Broker for nothing.
+    /// A restage on a chain re-pinned to another cluster is told the cluster
+    /// changed, before any policy check: a policy change could not make it
+    /// restage, so the caller is never sent to ask the owner for one.
+    #[tokio::test]
+    async fn a_restage_on_a_repinned_chain_says_so_before_the_policy() {
+        let node = spawn_solana_node().await;
+        let broker = std::sync::Arc::new(SolanaApprovingBroker::new());
+        let (fixed, _, _) =
+            bip39_projection_with_solana_account0(Address::repeat_byte(0x11), &broker.pubkey());
+        let value = fixed.get_wallet(&token("alice")).await.unwrap();
+        let swappable = Arc::new(SwappableProjection(parking_lot::RwLock::new(value.clone())));
+        let (handler, outbox, _tmp) =
+            solana_handler_with_projection(swappable.clone(), node, broker.clone());
+        let outbox_path = "/alice/0/chains/solana-devnet/outbox";
+        handler
+            .write(
+                &VfsPath::parse(&format!("{outbox_path}/new.tx")).unwrap(),
+                serde_json::to_vec(&serde_json::json!({
+                    "destination": bs58::encode([0xbbu8; 32]).into_string(),
+                    "lamports": 1_000_000, "test_network": true
+                }))
+                .unwrap()
+                .as_slice(),
+            )
+            .await
+            .unwrap();
+        let pending = bloom_solana_tx::outbox::SolanaOutboxState::Pending;
+        let id = outbox
+            .list("alice", "solana-devnet", pending)
+            .unwrap()
+            .remove(0);
+        // Staged on a cluster the chain no longer identifies as, and the
+        // owner has since removed the destination from the policy.
+        let entry = outbox.read("alice", "solana-devnet", &id).unwrap();
+        let mut record: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(entry.dir.join("intent.json")).unwrap()).unwrap();
+        record["genesis_hash"] = "earlier-genesis".into();
+        std::fs::write(
+            entry.dir.join("intent.json"),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+        *swappable.0.write() = with_solana_destinations(value, &[[0xccu8; 32]]);
+
+        let restage = VfsPath::parse(&format!("{outbox_path}/pending/{id}/restage")).unwrap();
+        let error = handler.write(&restage, b"y").await.unwrap_err();
+        assert!(
+            matches!(&error, HandlerError::Invalid(message)
+                if message.contains("was staged on earlier-genesis")),
+            "{error:?}"
+        );
+        assert_eq!(
+            outbox.list("alice", "solana-devnet", pending).unwrap(),
+            vec![id]
+        );
+    }
+
     #[tokio::test]
     async fn solana_confirm_rechecks_the_destination_before_a_ceremony() {
         let node = spawn_solana_node().await;
