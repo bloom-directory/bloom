@@ -1,45 +1,24 @@
-//! Saved records the agent asks Bloom to use on its own page.
-//! Contact/profile info stays encrypted at rest in Signer; one passkey tap
-//! unlocks it in memory for the session (8 hours, across sites), so shopping
-//! never prompts repeatedly for shipping or contact details.
+//! Saved contact/profile records unlocked once per session.
+//! Records stay encrypted at rest in Signer; one passkey tap unlocks non-document
+//! fields in RAM for 8 hours so the agent can fill any form directly with normal
+//! `type` and `select` actions. Plaintext values are never persisted to SQLite.
 use super::*;
-use crate::travelers::TravelerDiscovery;
-use bloom_signer_api::{RecordField, RecordKind, RecordPublic};
+use bloom_signer_api::{Digest32, FillScope, RecordField, RecordKind};
 use std::collections::BTreeMap;
-
-/// Field parts `traveler-fill.js` can fill separately.
-const PARTS: [&str; 8] = [
-    "born_on.day",
-    "born_on.month",
-    "born_on.year",
-    "document_expiry.day",
-    "document_expiry.month",
-    "document_expiry.year",
-    "phone.area",
-    "phone.local",
-];
 
 /// One passkey unlocks a saved profile in memory for the shopping session.
 /// A restart forgets it; Signer keeps the data encrypted at rest.
 const SESSION_UNLOCK: Duration = Duration::from_secs(8 * 60 * 60);
 
-/// A record the person unlocked, kept in memory for [`SESSION_UNLOCK`].
-/// A restart forgets it.
+/// A record the person unlocked, kept in RAM for [`SESSION_UNLOCK`].
 pub(super) struct Kept {
     pub(super) record_id: String,
     pub(super) revision: String,
+    /// Operations that returned this unlocked record, so `status.json` attaches
+    /// the in-memory values without writing plaintext to SQLite.
+    pub(super) operations: Vec<String>,
     pub(super) values: BTreeMap<String, zeroize::Zeroizing<String>>,
     pub(super) until: tokio::time::Instant,
-}
-
-enum Prepared {
-    /// The person must approve once to unlock this record for the session.
-    Ask(Box<TravelerDiscovery>, String, String, Recipient, String),
-    /// Already unlocked in this session.
-    Kept(
-        TravelerDiscovery,
-        BTreeMap<String, zeroize::Zeroizing<String>>,
-    ),
 }
 
 fn refused(detail: impl Into<String>) -> anyhow::Error {
@@ -49,40 +28,39 @@ fn refused(detail: impl Into<String>) -> anyhow::Error {
     .into()
 }
 
-/// The agent's mapping as `{ref, field, part}` entries, after checking that
-/// each field is saved in `record`.
-fn wanted(record: &RecordPublic, fields: &BTreeMap<String, String>) -> Result<Vec<Value>> {
-    if fields.is_empty() {
-        return Err(refused(
-            "\"fields\" is empty: map each saved field to its element_ref",
-        ));
-    }
+/// Non-document person fields safe to return to the agent after passkey unlock.
+/// Document numbers (passports/IDs) stay private and are handled via take-over.
+fn agent_safe_fields(fields: &[RecordField]) -> Vec<RecordField> {
     fields
         .iter()
-        .map(|(key, reference)| {
-            let (name, part) = match key.split_once('.') {
-                Some((name, part)) if PARTS.contains(&key.as_str()) => (name, Some(part)),
-                Some(_) => return Err(refused(format!("{key} is not a field part Bloom fills"))),
-                None => (key.as_str(), None),
-            };
-            let field: RecordField = serde_json::from_value(json!(name))
-                .map_err(|_| refused(format!("{key} is not a record field")))?;
-            if !record.fields.contains(&field) {
-                return Err(refused(format!("{key} is not saved in this record")));
-            }
-            Ok(json!({"ref":reference,"field":name,"part":part}))
+        .copied()
+        .filter(|f| {
+            !matches!(
+                f,
+                RecordField::DocumentNumber | RecordField::Username | RecordField::Password
+            )
         })
         .collect()
 }
 
+fn public_values(
+    values: &BTreeMap<String, zeroize::Zeroizing<String>>,
+) -> BTreeMap<String, String> {
+    values
+        .iter()
+        .filter(|(k, _)| !matches!(k.as_str(), "document_number" | "username" | "password"))
+        .map(|(k, v)| (k.clone(), v.as_str().to_owned()))
+        .collect()
+}
+
 impl CheckoutService {
-    /// Fills a saved record into the agent's page. Prompts once per session to
-    /// unlock the encrypted record from Signer, then reuses it across forms.
+    /// Unlocks a saved contact/profile record for the session. Prompts once per
+    /// session (8 hours) to decrypt from Signer, then returns non-document fields
+    /// directly in `status.values` so the agent fills forms with normal browsing.
     pub(super) async fn request_record(
         self: &Arc<Self>,
         operation_id: String,
         record_id: String,
-        fields: BTreeMap<String, String>,
         agent_description: String,
     ) -> Result<Value> {
         Token::new(&record_id).map_err(|_| Refusal::InvalidRecordId)?;
@@ -106,9 +84,12 @@ impl CheckoutService {
                 "Saved logins are handled in a take-over so 2FA and cookies stay intact",
             ));
         }
-        let mut wanted = wanted(&record, &fields)?;
-        let refs = fields.values().cloned().collect::<Vec<_>>();
-        let (tab, bound) = self.browser.handoff_with(&refs).await?;
+        let safe_fields = agent_safe_fields(&record.fields);
+        if safe_fields.is_empty() {
+            return Err(refused(
+                "This record contains only private document fields; use a take-over",
+            ));
+        }
         let mut status = Status {
             operation_id: operation_id.clone(),
             state: "requested".into(),
@@ -120,121 +101,48 @@ impl CheckoutService {
             reason: None,
             view_url: None,
             shop_text: None,
+            values: None,
         };
-        let prepared: Result<Prepared> = async {
-            let bound = bound.context("Element refs unavailable")?;
-            for (entry, index) in wanted.iter_mut().zip(&bound.indexes) {
-                entry["index"] = json!(index);
-            }
-            let page_origin = if bound.top {
-                None
-            } else {
-                let tree = tab
-                    .cdp
-                    .call(Some(&tab.session), "Page.getFrameTree", json!({}))
-                    .await?;
-                let url = tree["frameTree"]["frame"]["url"]
-                    .as_str()
-                    .context("Page unavailable")?;
-                Some(
-                    url::Url::parse(url)
-                        .context("Page unavailable")?
-                        .origin()
-                        .ascii_serialization(),
-                )
-            };
-            let discovery = TravelerDiscovery::bind(
-                &tab,
-                &bound.session,
-                bound.world,
-                json!(wanted),
-                &record.fields,
-                page_origin.as_deref(),
-            )
-            .await?;
-            if let Some(page) = &page_origin {
-                #[cfg(test)]
-                let fixture = tab.fixture_payment_hosts;
-                #[cfg(not(test))]
-                let fixture = false;
-                let frame = &discovery.scope.frame_origins[0];
-                if !crate::discovery::frame_chain_reviewed(
-                    frame,
-                    &discovery.ancestors,
-                    page,
-                    fixture,
-                ) {
-                    return Err(refused(format!(
-                        "{} is inside an insecure frame",
-                        refs.first().map(String::as_str).unwrap_or("The field")
-                    )));
-                }
-            }
-            if let Some(values) = self.kept_values(&record_id, &record.revision, &discovery) {
-                return Ok(Prepared::Kept(discovery, values));
-            }
-            let mut scope = discovery.scope.clone();
-            scope.fields = record.fields.clone();
-            let recipient = Recipient::generate();
-            let challenge = format!("http://127.0.0.1:{}/view", self.view_port);
-            let response = self
-                .intake(json!({
-                    "method": "record",
-                    "operation_id": operation_id,
-                    "record_id": record_id,
-                    "scope": scope,
-                    "recipient_key": recipient.public,
-                    "agent_visible": true,
-                    "agent_description": agent_description,
-                    "challenge_url": challenge,
-                }))
-                .await;
-            let Ok(IntakeResponse::Prepared { ceremony_url }) = response else {
-                let _ = self
-                    .intake(json!({"method":"cancel","operation_id":operation_id}))
-                    .await;
-                return Err(Refusal::ApprovalUnavailable.into());
-            };
-            Ok(Prepared::Ask(
-                Box::new(discovery),
-                record_id.clone(),
-                record.revision,
-                recipient,
-                ceremony_url,
-            ))
+        if let Some(values) = self.kept_values_for(&record_id, &record.revision, &operation_id) {
+            status.state = "details_unlocked".into();
+            status.filled_fields = values.keys().cloned().collect();
+            self.store.insert(&status, "record", &agent_description)?;
+            status.values = Some(values);
+            return Ok(serde_json::to_value(status)?);
         }
-        .await;
-        let (discovery, record_id, revision, recipient, ceremony_url) = match prepared {
-            Ok(Prepared::Ask(discovery, record_id, revision, recipient, ceremony_url)) => {
-                (discovery, record_id, revision, recipient, ceremony_url)
-            }
-            Ok(Prepared::Kept(discovery, values)) => {
-                let _gate = self.action_gate.lock().await;
-                let filled = self.type_details(&tab, &discovery, &values).await;
-                match filled {
-                    Ok(filled) => {
-                        status.unfilled_fields = discovery
-                            .field_names()
-                            .into_iter()
-                            .filter(|f| !filled.contains(f))
-                            .collect();
-                        status.filled_fields = filled;
-                        status.state = "details_filled".into();
-                    }
-                    Err(error) => {
-                        eprintln!("kept record not used: {error:#}");
-                        status.state = "disclosure_unknown".into();
-                    }
-                }
-                let stored = self.store.insert(&status, "record", &agent_description);
-                self.browser.resume().await;
-                stored?;
-                return Ok(serde_json::to_value(status)?);
-            }
-            Err(error) => {
-                self.browser.resume().await;
-                return Err(error);
-            }
+        let origin = self
+            .browser
+            .shopping_scope()
+            .await
+            .ok()
+            .map(|(_, o)| o)
+            .filter(|o| bloom_signer_api::is_https_origin(o))
+            .unwrap_or_else(|| "https://bloom.local".into());
+        let scope = FillScope {
+            origin: origin.clone(),
+            frame_origins: vec![origin],
+            document_binding: Digest32::from_bytes(rand::random()),
+            fields: safe_fields,
+        };
+        let recipient = Recipient::generate();
+        let challenge = format!("http://127.0.0.1:{}/view", self.view_port);
+        let response = self
+            .intake(json!({
+                "method": "record",
+                "operation_id": operation_id,
+                "record_id": record_id,
+                "scope": scope,
+                "recipient_key": recipient.public,
+                "agent_visible": true,
+                "agent_description": agent_description,
+                "challenge_url": challenge,
+            }))
+            .await;
+        let Ok(IntakeResponse::Prepared { ceremony_url }) = response else {
+            let _ = self
+                .intake(json!({"method":"cancel","operation_id":operation_id}))
+                .await;
+            return Err(Refusal::ApprovalUnavailable.into());
         };
         status.state = "awaiting_approval".into();
         status.ceremony_url = Some(ceremony_url);
@@ -242,21 +150,19 @@ impl CheckoutService {
             let _ = self
                 .intake(json!({"method":"cancel","operation_id":operation_id}))
                 .await;
-            self.browser.resume().await;
             return Err(error);
         }
         let service = self.clone();
         let operation = operation_id.clone();
+        let revision = record.revision;
         tokio::spawn(async move {
             service
-                .finish_record(operation, tab, *discovery, record_id, revision, recipient)
+                .finish_record(operation, record_id, revision, recipient)
                 .await;
         });
         Ok(serde_json::to_value(status)?)
     }
 
-    /// Withdraws an approval the person has not given. The finisher then
-    /// returns the page.
     pub(super) async fn cancel_record(&self, operation_id: &str) -> Result<Value> {
         let mut status = self.store.get(operation_id)?;
         if status.state != "awaiting_approval" {
@@ -286,8 +192,6 @@ impl CheckoutService {
     async fn finish_record(
         self: Arc<Self>,
         operation: String,
-        tab: PrivateTab,
-        discovery: TravelerDiscovery,
         record_id: String,
         revision: String,
         recipient: Recipient,
@@ -296,38 +200,32 @@ impl CheckoutService {
         let _gate = self.action_gate.lock().await;
         let not_released = matches!(released, Some(None));
         let timed_out = released.is_none();
-        let outcome = match released {
-            None | Some(None) => Ok(None),
-            Some(Some(delivered)) => self
-                .use_record(
-                    &operation, &tab, discovery, record_id, revision, recipient, delivered,
-                )
-                .await
-                .map(Some),
-        };
-        self.browser.resume().await;
-        match outcome {
-            Ok(Some(status)) => {
-                if let Err(error) = self.store.update(&status) {
-                    eprintln!("saved record status not updated: {error:#}");
-                    self.set_state(&operation, "disclosure_unknown");
+        match released {
+            Some(Some(delivered)) => {
+                match self.unlock_record(&operation, record_id, revision, recipient, delivered) {
+                    Ok(status) => {
+                        if let Err(error) = self.store.update(&status) {
+                            eprintln!("saved record status not updated: {error:#}");
+                            self.set_state(&operation, "disclosure_unknown");
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!("saved record not unlocked: {error:#}");
+                        self.set_state(&operation, "disclosure_unknown");
+                    }
                 }
             }
-            Ok(None) if timed_out => self.set_state(&operation, "disclosure_unknown"),
-            Ok(None) if not_released => {
-                if self
-                    .store
-                    .get(&operation)
-                    .is_ok_and(|s| s.state == "awaiting_approval")
-                {
-                    self.set_state(&operation, "failed_before_release");
-                }
+            None if timed_out => self.set_state(&operation, "disclosure_unknown"),
+            Some(None)
+                if not_released
+                    && self
+                        .store
+                        .get(&operation)
+                        .is_ok_and(|s| s.state == "awaiting_approval") =>
+            {
+                self.set_state(&operation, "failed_before_release");
             }
-            Ok(None) => {}
-            Err(error) => {
-                eprintln!("saved record not used: {error:#}");
-                self.set_state(&operation, "disclosure_unknown");
-            }
+            _ => {}
         }
     }
 
@@ -336,47 +234,37 @@ impl CheckoutService {
         self.kept.lock().retain(|k| k.until > now);
     }
 
-    fn kept_values(
+    /// Attaches in-memory unlocked values for `operation_id` without ever
+    /// persisting plaintext contact info to SQLite.
+    pub(super) fn unlocked_values_for_operation(
+        &self,
+        operation_id: &str,
+    ) -> Option<BTreeMap<String, String>> {
+        let mut kept = self.kept.lock();
+        kept.retain(|k| k.until > tokio::time::Instant::now());
+        kept.iter()
+            .find(|k| k.operations.iter().any(|op| op == operation_id))
+            .map(|k| public_values(&k.values))
+    }
+
+    fn kept_values_for(
         &self,
         record_id: &str,
         revision: &str,
-        discovery: &TravelerDiscovery,
-    ) -> Option<BTreeMap<String, zeroize::Zeroizing<String>>> {
+        operation_id: &str,
+    ) -> Option<BTreeMap<String, String>> {
         let mut kept = self.kept.lock();
         kept.retain(|k| k.until > tokio::time::Instant::now());
-        let names = discovery.field_names();
-        kept.iter()
-            .find(|k| {
-                k.record_id == record_id
-                    && k.revision == revision
-                    && names.iter().all(|field| k.values.contains_key(field))
-            })
-            .map(|k| k.values.clone())
+        let entry = kept
+            .iter_mut()
+            .find(|k| k.record_id == record_id && k.revision == revision)?;
+        entry.operations.push(operation_id.to_owned());
+        Some(public_values(&entry.values))
     }
 
-    /// Types the released values the form asks for. Returns the fields the
-    /// page took.
-    pub(super) async fn type_details(
-        &self,
-        tab: &PrivateTab,
-        discovery: &TravelerDiscovery,
-        values: &BTreeMap<String, zeroize::Zeroizing<String>>,
-    ) -> Result<Vec<String>> {
-        let names = discovery.field_names();
-        let typed: BTreeMap<String, zeroize::Zeroizing<String>> = values
-            .iter()
-            .filter(|(field, _)| names.contains(field))
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        discovery.fill(tab, &typed).await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn use_record(
+    fn unlock_record(
         &self,
         operation: &str,
-        tab: &PrivateTab,
-        discovery: TravelerDiscovery,
         record_id: String,
         revision: String,
         recipient: Recipient,
@@ -384,22 +272,21 @@ impl CheckoutService {
     ) -> Result<Status> {
         let mut status = self.store.consume(operation)?;
         let values = Self::open_release(operation, recipient, delivered)?;
-        status.filled_fields = self.type_details(tab, &discovery, &values).await?;
+        let safe = public_values(&values);
         let mut kept = self.kept.lock();
         kept.retain(|k| k.until > tokio::time::Instant::now() && k.record_id != record_id);
         kept.push(Kept {
             record_id,
             revision,
+            operations: vec![operation.to_owned()],
             values,
             until: tokio::time::Instant::now() + SESSION_UNLOCK,
         });
         drop(kept);
-        status.unfilled_fields = discovery
-            .field_names()
-            .into_iter()
-            .filter(|f| !status.filled_fields.contains(f))
-            .collect();
-        status.state = "details_filled".into();
+        status.filled_fields = safe.keys().cloned().collect();
+        status.state = "details_unlocked".into();
+        // Keep `status.values` None when writing to SQLite so plaintext stays in RAM only.
+        status.values = None;
         Ok(status)
     }
 }

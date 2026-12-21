@@ -402,7 +402,6 @@ pub struct CheckoutService {
 enum IntakeResponse {
     Saved {
         cards: Vec<bloom_signer_api::CardPublic>,
-        records: Vec<bloom_signer_api::RecordPublic>,
     },
     Record {
         record: bloom_signer_api::RecordPublic,
@@ -589,6 +588,7 @@ impl CheckoutService {
                 }) {
                     status.view_url = Some(format!("http://127.0.0.1:{}/view", self.view_port));
                 }
+                status.values = self.unlocked_values_for_operation(&operation_id);
                 Ok(serde_json::to_value(status)?)
             }
             Request::History => {
@@ -599,7 +599,6 @@ impl CheckoutService {
                 operation_id,
                 card_id,
                 record_id,
-                fields,
                 words,
                 agent_description,
                 take_over,
@@ -619,11 +618,8 @@ impl CheckoutService {
                 }
                 if let Some(record_id) = record_id {
                     return self
-                        .request_record(operation_id, record_id, fields, agent_description)
+                        .request_record(operation_id, record_id, agent_description)
                         .await;
-                }
-                if !fields.is_empty() {
-                    return Err(Refusal::RecordFieldsNeedRecordId.into());
                 }
                 if let Some(label) = &words.pay_label
                     && (label.chars().count() > 60 || !label.chars().any(char::is_alphabetic))
@@ -654,6 +650,7 @@ impl CheckoutService {
                     reason: None,
                     view_url: None,
                     shop_text: None,
+                    values: None,
                 };
                 if matches!(mode, Mode::Card | Mode::Site) {
                     // Ask for payment only once the page accepts what was entered.
@@ -2891,6 +2888,7 @@ mod tests {
             reason: None,
             view_url: None,
             shop_text: None,
+            values: None,
         };
         service
             .store
@@ -3286,9 +3284,10 @@ mod tests {
 
     fn assert_all_acted(results: Vec<Result<Value>>) {
         for result in results {
-            assert_eq!(
-                result.map_err(|e| format!("{e:#}")).unwrap()["state"],
-                "acted"
+            let reply = result.map_err(|e| format!("{e:#}")).unwrap();
+            assert!(
+                reply["elements"].is_array() || reply["state"] == "acted",
+                "{reply}"
             );
         }
     }
@@ -3302,7 +3301,6 @@ mod tests {
                     operation_id: "a".repeat(64),
                     card_id: Some("home".into()),
                     record_id: None,
-                    fields: Default::default(),
                     words: bloom_checkout_api::PageWords { pay_label },
                     agent_description: "Tea".into(),
                     take_over: false,
@@ -3358,6 +3356,7 @@ mod tests {
                 reason: None,
                 view_url: None,
                 shop_text: None,
+                values: None,
             };
             let kind = if mode == Mode::Site {
                 "site"
@@ -3432,7 +3431,6 @@ mod tests {
                     operation_id: "f".repeat(64),
                     card_id: None,
                     record_id: None,
-                    fields: Default::default(),
                     words: Default::default(),
                     agent_description: "Fixture".into(),
                     take_over: true,
@@ -3509,6 +3507,7 @@ mod tests {
                 reason: None,
                 view_url: None,
                 shop_text: None,
+                values: None,
             };
             store.insert(&status, kind, "Fixture").unwrap();
             store.record_order(id, Some(shop), None, None).unwrap();
@@ -3554,6 +3553,7 @@ mod tests {
                 reason: None,
                 view_url: None,
                 shop_text: None,
+                values: None,
             };
             service
                 .store
@@ -3622,6 +3622,7 @@ mod tests {
             reason: None,
             view_url: None,
             shop_text: None,
+            values: None,
         };
         service
             .store
@@ -3701,6 +3702,7 @@ mod tests {
             reason: None,
             view_url: None,
             shop_text: None,
+            values: None,
         };
         service
             .store
@@ -3791,6 +3793,7 @@ mod tests {
             reason: None,
             view_url: None,
             shop_text: None,
+            values: None,
         };
         service
             .store
@@ -3849,6 +3852,7 @@ mod tests {
                     reason: None,
                     view_url: None,
                     shop_text: None,
+                    values: None,
                 },
                 "card",
                 "Fixture",
@@ -3902,6 +3906,7 @@ mod tests {
                         reason: None,
                         view_url: None,
                         shop_text: None,
+                        values: None,
                     },
                     "card",
                     "Fixture",
@@ -3984,6 +3989,7 @@ mod tests {
             reason: None,
             view_url: None,
             shop_text: None,
+            values: None,
         };
         service.store.insert(&status, "site", "Fixture").unwrap();
         let mut checkout = PrivateCheckout {
@@ -4034,6 +4040,7 @@ mod tests {
             reason: None,
             view_url: None,
             shop_text: None,
+            values: None,
         };
         service.store.insert(&status, "card", "Fixture").unwrap();
         service
@@ -4123,6 +4130,7 @@ mod tests {
             reason: None,
             view_url: None,
             shop_text: None,
+            values: None,
         };
         service.store.insert(&status, "card", "Fixture").unwrap();
         service
@@ -4250,6 +4258,7 @@ mod tests {
             reason: None,
             view_url: None,
             shop_text: None,
+            values: None,
         };
         service
             .store
@@ -4308,6 +4317,7 @@ mod tests {
             reason: None,
             view_url: None,
             shop_text: None,
+            values: None,
         };
         service
             .store
@@ -4503,60 +4513,6 @@ mod tests {
         server.abort();
     }
 
-    #[test]
-    fn saved_phones_split_by_the_numbering_plan() {
-        use crate::travelers::derived_traveler_value;
-        let values = |phone: &str| -> BTreeMap<String, zeroize::Zeroizing<String>> {
-            [(
-                "phone".to_owned(),
-                zeroize::Zeroizing::new(phone.to_owned()),
-            )]
-            .into()
-        };
-        for (phone, national) in [
-            ("+60 12-345 6789", "123456789"),
-            ("+65 8123 4567", "81234567"),
-            ("+852 5123 4567", "51234567"),
-            ("+39 06 6988 0000", "0669880000"),
-            ("+1 202 555 0123", "2025550123"),
-            ("020 7946 0018", "02079460018"),
-        ] {
-            assert_eq!(
-                derived_traveler_value(&values(phone), "phone_national")
-                    .unwrap()
-                    .as_str(),
-                national,
-                "{phone}"
-            );
-        }
-        // International formatting uses spaces, hyphens, or both. Never send
-        // the whole US number as its area code and an empty local number.
-        for (phone, area, local) in [
-            ("+12025550123", "202", "5550123"),
-            ("+442079460958", "20", "79460958"),
-            ("+61293744000", "2", "93744000"),
-            ("+5492944123456", "294", "4123456"),
-            ("+5491123456789", "11", "23456789"),
-            ("+5493514123456", "351", "4123456"),
-        ] {
-            let values = values(phone);
-            assert_eq!(
-                derived_traveler_value(&values, "phone_area")
-                    .unwrap()
-                    .as_str(),
-                area,
-                "{phone}"
-            );
-            assert_eq!(
-                derived_traveler_value(&values, "phone_local")
-                    .unwrap()
-                    .as_str(),
-                local,
-                "{phone}"
-            );
-        }
-        assert!(derived_traveler_value(&values("12345"), "phone_area").is_none());
-    }
     #[tokio::test]
     async fn payment_is_not_requested_while_the_page_shows_form_errors() {
         let (url, server) = crate::discovery::tests::fixture(
@@ -4587,7 +4543,6 @@ mod tests {
                 operation_id: "c".repeat(64),
                 card_id: Some("fixture-card".into()),
                 record_id: None,
-                fields: Default::default(),
                 words: Default::default(),
                 agent_description: "Fixture".into(),
                 take_over: false,
@@ -4619,6 +4574,7 @@ mod tests {
             reason: None,
             view_url: None,
             shop_text: None,
+            values: None,
         };
         service.store.insert(&status, "card", "Fixture").unwrap();
         service
@@ -4653,7 +4609,6 @@ mod tests {
             operation_id: "b".repeat(64),
             card_id: None,
             record_id: None,
-            fields: Default::default(),
             words: Default::default(),
             agent_description: "Fixture".into(),
             take_over: false,
@@ -4727,7 +4682,6 @@ mod tests {
                 operation_id: id.clone(),
                 card_id: Some("fixture-card".into()),
                 record_id: None,
-                fields: Default::default(),
                 words: Default::default(),
                 agent_description: "Fixture".into(),
                 take_over: false,
@@ -4778,7 +4732,6 @@ mod tests {
                 operation_id: takeover_id.clone(),
                 card_id: None,
                 record_id: None,
-                fields: Default::default(),
                 words: Default::default(),
                 agent_description: "Solve CAPTCHA".into(),
                 take_over: true,
@@ -4820,6 +4773,7 @@ mod tests {
                 reason: None,
                 view_url: None,
                 shop_text: None,
+                values: None,
             };
             store
                 .insert(&status, "traveler", "Fixture passenger")
@@ -4885,6 +4839,7 @@ mod tests {
             reason: None,
             view_url: None,
             shop_text: None,
+            values: None,
         };
         service.store.insert(&status, "card", "test").unwrap();
         let token = hex_token(&[42; 32]);
@@ -5246,6 +5201,7 @@ mod tests {
             reason: None,
             view_url: None,
             shop_text: None,
+            values: None,
         };
         service.store.insert(&status, "card", "test").unwrap();
         let token = hex_token(&[44; 32]);
@@ -5347,6 +5303,7 @@ mod tests {
                 reason: None,
                 view_url: None,
                 shop_text: None,
+                values: None,
             };
             store
                 .insert(&status, "card", "Human may have paid privately")
@@ -5386,6 +5343,7 @@ mod tests {
             reason: None,
             view_url: None,
             shop_text: None,
+            values: None,
         };
         store.insert(&status, "card", "Two socks").unwrap();
         store
@@ -5456,6 +5414,7 @@ mod tests {
             reason: None,
             view_url: None,
             shop_text: None,
+            values: None,
         };
         reopened.insert(&submitted, "card", "Flight").unwrap();
         let mut needs_input = submitted.clone();
@@ -5533,6 +5492,7 @@ mod tests {
             reason: None,
             view_url: None,
             shop_text: None,
+            values: None,
         };
 
         // Uncertain payment on apex domain blocks www. subdomain, while

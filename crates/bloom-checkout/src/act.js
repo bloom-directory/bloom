@@ -1,4 +1,4 @@
-(index, kind, value) => {
+(index, kind, value, guardPay) => {
   const e = globalThis.__bloomRefs?.[index];
   if (!e || !e.isConnected || e.disabled || e.getAttribute('aria-disabled') === 'true' || !e.getClientRects().length) throw Error('stale');
   // Order and payment verbs beyond the pay-control list. Labels are a
@@ -21,6 +21,7 @@
     if (labels.some(ordering)) throw Error('payment requires approval');
   };
   const guardPayment = () => {
+    if (!guardPay) return;
     const targets = [e];
     // Clicking a label can activate its submit/button control, even when that
     // control is hidden and the label itself says only "Continue".
@@ -32,12 +33,14 @@
   const guardPoint = (x, y) => {
     const hit = document.elementFromPoint(x, y);
     if (!hit) throw Error('stale');
-    const interactive = hit.closest?.('button,a,label,input,summary,[role=button],[role=link]');
-    guardTarget(hit);
-    if (interactive && interactive !== hit) {
-      guardTarget(interactive);
-      if (interactive.tagName === 'LABEL' && interactive.control?.matches('button,input[type=submit],input[type=button],input[type=image]')) {
-        guardTarget(interactive.control);
+    if (guardPay) {
+      const interactive = hit.closest?.('button,a,label,input,summary,[role=button],[role=link]');
+      guardTarget(hit);
+      if (interactive && interactive !== hit) {
+        guardTarget(interactive);
+        if (interactive.tagName === 'LABEL' && interactive.control?.matches('button,input[type=submit],input[type=button],input[type=image]')) {
+          guardTarget(interactive.control);
+        }
       }
     }
     if (!(e.contains(hit) || hit.contains(e))) throw Error('stale');

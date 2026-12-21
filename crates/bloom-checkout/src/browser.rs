@@ -13,22 +13,11 @@ use tokio::sync::Mutex;
 
 pub use bloom_checkout_api::BrowseRequest;
 
-/// The document that holds the agent's element refs.
-pub(crate) struct Bound {
-    pub session: String,
-    pub world: i64,
-    pub indexes: Vec<usize>,
-    /// The top document, not a frame.
-    pub top: bool,
-}
-
 #[derive(Clone)]
 struct ElementRef {
     session: String,
     world: i64,
     index: usize,
-    /// In the top document, not a frame.
-    top: bool,
 }
 
 struct Tab {
@@ -48,6 +37,9 @@ pub struct Browser {
     revoked: AtomicBool,
     unusable: AtomicBool,
     private_traveler_used: AtomicBool,
+    /// True once a human take-over kept cookies/storage, so 1-Click pay buttons
+    /// on signed-in shops are guarded against accidental agent clicks.
+    signed_in: AtomicBool,
     #[cfg(test)]
     fixture_payment_hosts: bool,
 }
@@ -70,6 +62,11 @@ impl Browser {
 
     pub(crate) fn has_private_traveler_data(&self) -> bool {
         self.private_traveler_used.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_signed_in(&self, signed_in: bool) {
+        self.signed_in.store(signed_in, Ordering::SeqCst);
     }
 
     pub fn needs_restart(&self) -> bool {
@@ -153,6 +150,7 @@ impl Browser {
             revoked: AtomicBool::new(false),
             unusable: AtomicBool::new(false),
             private_traveler_used: AtomicBool::new(false),
+            signed_in: AtomicBool::new(false),
         }))
     }
 
@@ -215,140 +213,12 @@ impl Browser {
                 .await;
                 tab.refs.clear();
                 tab.generation += 1;
-                Ok(json!({"state":"opened"}))
+                Ok(self
+                    .capture_snapshot(&mut tab)
+                    .await
+                    .unwrap_or_else(|_| json!({"state":"opened"})))
             }
-            BrowseRequest::Snapshot => {
-                // Booking sites may create the tab after the click has returned.
-                self.follow_popup(&mut tab).await?;
-                tab.generation += 1;
-                tab.refs.clear();
-                let contexts = self.cdp.contexts(&tab.session, "bloom-shopping").await?;
-                let mut elements = Vec::new();
-                let mut text = String::new();
-                let mut url = String::new();
-                let mut checkout_platform: Option<String> = None;
-                let mut blocked_reason: Option<String> = None;
-                for (position, frame) in contexts.into_iter().enumerate() {
-                    let parsed = url::Url::parse(&frame.url)?;
-                    if !matches!(parsed.scheme(), "http" | "https") && frame.url != "about:blank" {
-                        if position == 0 {
-                            if parsed.scheme() == "chrome-error" {
-                                bail!(
-                                    "The site returned a browser error or blocked automated access"
-                                );
-                            }
-                            bail!("Only ordinary shopping documents can be observed");
-                        }
-                        continue;
-                    }
-                    let result=self.cdp.call(Some(&frame.session),"Runtime.evaluate",json!({
-                        "contextId":frame.world,"returnByValue":true,"expression":crate::scripts::prepare(include_str!("snapshot.js"))
-                    })).await?;
-                    if result.get("exceptionDetails").is_some() {
-                        bail!("Shopping document changed; request a new snapshot");
-                    }
-                    let snapshot = &result["result"]["value"];
-                    if position == 0 {
-                        url = snapshot["url"].as_str().unwrap_or("").into();
-                        checkout_platform = snapshot["platform"].as_str().map(str::to_string);
-                        blocked_reason = snapshot["blocked_reason"].as_str().map(str::to_string);
-                    } else if checkout_platform.is_none()
-                        && let Some(host) = parsed.host_str()
-                    {
-                        if host.ends_with(".stripe.com") || host == "js.stripe.com" {
-                            checkout_platform = Some("stripe".into());
-                        } else if host.ends_with(".shopifycs.com")
-                            || host.ends_with(".shopifyinc.com")
-                        {
-                            checkout_platform = Some("shopify".into());
-                        }
-                    }
-                    let projected = snapshot["elements"]
-                        .as_array()
-                        .context("Missing shopping elements")?;
-                    let limit = if position == 0 { 300 } else { 20 };
-                    // Large pages need no AX serialization beyond the public
-                    // text budget; they use the control projection.
-                    let outline = if snapshot["large_page"] == true {
-                        None
-                    } else {
-                        match self
-                            .cdp
-                            .call(
-                                Some(&frame.session),
-                                "Accessibility.getFullAXTree",
-                                json!({"frameId":frame.frame_id}),
-                            )
-                            .await
-                        {
-                            Ok(tree) => Some(accessibility_text(&tree)?),
-                            Err(error) if error.is::<OversizedReply>() => {
-                                eprintln!(
-                                    "checkout accessibility outline exceeded the reply limit"
-                                );
-                                None
-                            }
-                            Err(error) => return Err(error),
-                        }
-                    };
-                    if let Some(outline) = outline {
-                        text.push_str(&outline);
-                    } else {
-                        text.push_str("Large page: text is limited to the listed controls.\n");
-                        for element in projected.iter().take(limit) {
-                            if let Some(label) = element["label"].as_str() {
-                                text.push_str(label);
-                                text.push('\n');
-                            }
-                            if let Some(context) = element["context"].as_str() {
-                                text.push_str(context);
-                                text.push('\n');
-                            }
-                        }
-                    }
-                    text.push('\n');
-                    for (index, element) in projected.iter().enumerate() {
-                        // A long page must not crowd out its payment and
-                        // other embedded frames, which get their own share.
-                        if index >= limit || elements.len() >= 400 {
-                            break;
-                        }
-                        let mut element = element.clone();
-                        element["ref"] = json!(format!("{}:{}", tab.generation, tab.refs.len()));
-                        element["frame_origin"] = json!(parsed.origin().ascii_serialization());
-                        tab.refs.push(ElementRef {
-                            session: frame.session.clone(),
-                            world: frame.world,
-                            index,
-                            top: position == 0,
-                        });
-                        elements.push(element);
-                    }
-                }
-                let mut snapshot = json!({"url":url,"text":text,"elements":elements});
-                if let Some(platform) = checkout_platform {
-                    snapshot["checkout_platform"] = json!(platform);
-                }
-                if let Some(reason) = blocked_reason {
-                    snapshot["blocked_reason"] = json!(reason);
-                }
-                if let Some(text) = snapshot["text"].as_str() {
-                    let cut: String = text.chars().take(30000).collect();
-                    snapshot["text"] = json!(cut);
-                }
-                if let Some(elements) = snapshot["elements"].as_array_mut() {
-                    for element in elements.iter_mut().filter_map(Value::as_object_mut) {
-                        for field in ["label", "value"] {
-                            if let Some(text) = element.get(field).and_then(Value::as_str) {
-                                let cut: String = text.chars().take(200).collect();
-                                element.insert(field.into(), json!(cut));
-                            }
-                        }
-                    }
-                }
-                fit_snapshot(&mut snapshot, SNAPSHOT_BYTES);
-                Ok(snapshot)
-            }
+            BrowseRequest::Snapshot => self.capture_snapshot(&mut tab).await,
             BrowseRequest::Back => {
                 let history = self
                     .cdp
@@ -363,10 +233,14 @@ impl Browser {
                             json!({"entryId":history["entries"][index as usize-1]["id"]}),
                         )
                         .await?;
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 }
                 tab.refs.clear();
                 tab.generation += 1;
-                Ok(json!({"state":"navigated"}))
+                Ok(self
+                    .capture_snapshot(&mut tab)
+                    .await
+                    .unwrap_or_else(|_| json!({"state":"navigated"})))
             }
             BrowseRequest::Click { element_ref } => {
                 self.act(&mut tab, &element_ref, "click", "").await
@@ -401,12 +275,6 @@ impl Browser {
         Ok(result["result"]["value"].clone())
     }
 
-    #[cfg(test)]
-    pub(crate) async fn shopping_origin(&self) -> Result<String> {
-        let tab = self.tab.lock().await;
-        self.origin(&tab).await
-    }
-
     pub(crate) async fn shopping_scope(&self) -> Result<(String, String)> {
         let tab = self.tab.lock().await;
         Ok((journey_context(&tab), self.origin(&tab).await?))
@@ -430,6 +298,137 @@ impl Browser {
         Ok(url.origin().ascii_serialization())
     }
 
+    async fn capture_snapshot(&self, tab: &mut Tab) -> Result<Value> {
+        // Booking sites may create the tab after the click has returned.
+        self.follow_popup(tab).await?;
+        tab.generation += 1;
+        tab.refs.clear();
+        let contexts = self.cdp.contexts(&tab.session, "bloom-shopping").await?;
+        let mut elements = Vec::new();
+        let mut text = String::new();
+        let mut url = String::new();
+        let mut checkout_platform: Option<String> = None;
+        let mut blocked_reason: Option<String> = None;
+        for (position, frame) in contexts.into_iter().enumerate() {
+            let parsed = url::Url::parse(&frame.url)?;
+            if !matches!(parsed.scheme(), "http" | "https") && frame.url != "about:blank" {
+                if position == 0 {
+                    if parsed.scheme() == "chrome-error" {
+                        bail!("The site returned a browser error or blocked automated access");
+                    }
+                    bail!("Only ordinary shopping documents can be observed");
+                }
+                continue;
+            }
+            let result = self
+                .cdp
+                .call(
+                    Some(&frame.session),
+                    "Runtime.evaluate",
+                    json!({
+                        "contextId": frame.world,
+                        "returnByValue": true,
+                        "expression": crate::scripts::prepare(include_str!("snapshot.js"))
+                    }),
+                )
+                .await?;
+            if result.get("exceptionDetails").is_some() {
+                bail!("Shopping document changed; request a new snapshot");
+            }
+            let snapshot = &result["result"]["value"];
+            if position == 0 {
+                url = snapshot["url"].as_str().unwrap_or("").into();
+                checkout_platform = snapshot["platform"].as_str().map(str::to_string);
+                blocked_reason = snapshot["blocked_reason"].as_str().map(str::to_string);
+            } else if checkout_platform.is_none()
+                && let Some(host) = parsed.host_str()
+            {
+                if host.ends_with(".stripe.com") || host == "js.stripe.com" {
+                    checkout_platform = Some("stripe".into());
+                } else if host.ends_with(".shopifycs.com") || host.ends_with(".shopifyinc.com") {
+                    checkout_platform = Some("shopify".into());
+                }
+            }
+            let projected = snapshot["elements"]
+                .as_array()
+                .context("Missing shopping elements")?;
+            let limit = if position == 0 { 300 } else { 20 };
+            let outline = if snapshot["large_page"] == true {
+                None
+            } else {
+                match self
+                    .cdp
+                    .call(
+                        Some(&frame.session),
+                        "Accessibility.getFullAXTree",
+                        json!({"frameId": frame.frame_id}),
+                    )
+                    .await
+                {
+                    Ok(tree) => Some(accessibility_text(&tree)?),
+                    Err(error) if error.is::<OversizedReply>() => {
+                        eprintln!("checkout accessibility outline exceeded the reply limit");
+                        None
+                    }
+                    Err(error) => return Err(error),
+                }
+            };
+            if let Some(outline) = outline {
+                text.push_str(&outline);
+            } else {
+                text.push_str("Large page: text is limited to the listed controls.\n");
+                for element in projected.iter().take(limit) {
+                    if let Some(label) = element["label"].as_str() {
+                        text.push_str(label);
+                        text.push('\n');
+                    }
+                    if let Some(context) = element["context"].as_str() {
+                        text.push_str(context);
+                        text.push('\n');
+                    }
+                }
+            }
+            text.push('\n');
+            for (index, element) in projected.iter().enumerate() {
+                if index >= limit || elements.len() >= 400 {
+                    break;
+                }
+                let mut element = element.clone();
+                element["ref"] = json!(format!("{}:{}", tab.generation, tab.refs.len()));
+                element["frame_origin"] = json!(parsed.origin().ascii_serialization());
+                tab.refs.push(ElementRef {
+                    session: frame.session.clone(),
+                    world: frame.world,
+                    index,
+                });
+                elements.push(element);
+            }
+        }
+        let mut snapshot = json!({"url": url, "text": text, "elements": elements});
+        if let Some(platform) = checkout_platform {
+            snapshot["checkout_platform"] = json!(platform);
+        }
+        if let Some(reason) = blocked_reason {
+            snapshot["blocked_reason"] = json!(reason);
+        }
+        if let Some(text) = snapshot["text"].as_str() {
+            let cut: String = text.chars().take(30000).collect();
+            snapshot["text"] = json!(cut);
+        }
+        if let Some(elements) = snapshot["elements"].as_array_mut() {
+            for element in elements.iter_mut().filter_map(Value::as_object_mut) {
+                for field in ["label", "value"] {
+                    if let Some(text) = element.get(field).and_then(Value::as_str) {
+                        let cut: String = text.chars().take(200).collect();
+                        element.insert(field.into(), json!(cut));
+                    }
+                }
+            }
+        }
+        fit_snapshot(&mut snapshot, SNAPSHOT_BYTES);
+        Ok(snapshot)
+    }
+
     async fn act(&self, tab: &mut Tab, reference: &str, kind: &str, value: &str) -> Result<Value> {
         let (generation, index) = reference
             .split_once(':')
@@ -448,8 +447,9 @@ impl Browser {
             .clone();
         let index = binding.index;
         let world = binding.world;
+        let guard_pay = self.signed_in.load(Ordering::SeqCst);
         let expression = format!(
-            "({})({index},{},{})",
+            "({})({index},{},{},{guard_pay})",
             crate::scripts::prepare(include_str!("act.js")),
             serde_json::to_string(kind)?,
             serde_json::to_string(value)?
@@ -503,7 +503,7 @@ impl Browser {
                 .await?;
             let point_arg = serde_json::to_string(&json!({"x": x, "y": y}).to_string())?;
             let guard_expr = format!(
-                "({})({index},\"guard_click\",{point_arg})",
+                "({})({index},\"guard_click\",{point_arg},{guard_pay})",
                 crate::scripts::prepare(include_str!("act.js"))
             );
             // Re-run payment and hit-target guard right before mousePressed in
@@ -557,14 +557,16 @@ impl Browser {
         }
         // Every action invalidates refs, including same-document replacement.
         tab.generation += 1;
-        // The click was dispatched: report it even if a popup cannot be
-        // followed, so the agent never repeats it. Snapshot reports the popup.
-        if kind == "click"
-            && let Err(error) = self.follow_popup(tab).await
-        {
-            eprintln!("checkout did not follow a popup after a click: {error:#}");
+        if kind == "click" {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            if let Err(error) = self.follow_popup(tab).await {
+                eprintln!("checkout did not follow a popup after a click: {error:#}");
+            }
         }
-        Ok(json!({"state":"acted"}))
+        Ok(self
+            .capture_snapshot(tab)
+            .await
+            .unwrap_or_else(|_| json!({"state":"acted"})))
     }
 
     async fn follow_popup(&self, tab: &mut Tab) -> Result<()> {
@@ -668,76 +670,20 @@ impl Browser {
     }
 
     pub(crate) async fn handoff(&self) -> Result<PrivateTab> {
-        Ok(self.handoff_with(&[]).await?.0)
-    }
-
-    /// Hands the tab to Checkout after resolving the agent's element refs
-    /// from its latest snapshot. Returns the one document that holds them
-    /// and each ref's index there; refs in different documents or from an
-    /// older snapshot are refused and shopping continues.
-    pub(crate) async fn handoff_with(
-        &self,
-        refs: &[String],
-    ) -> Result<(PrivateTab, Option<Bound>)> {
         self.available()?;
         if self.revoked.swap(true, Ordering::SeqCst) {
             bail!("Checkout is already private");
         }
         let mut tab = self.tab.lock().await; // Drain the one in-flight command.
-        let bound = (|| {
-            let mut bound: Option<Bound> = None;
-            for reference in refs {
-                let refused = |reason: &str| bloom_checkout_api::Refusal::FieldRefused {
-                    detail: format!("{reference} {reason}"),
-                };
-                let binding = reference
-                    .split_once(':')
-                    .filter(|(generation, _)| generation.parse() == Ok(tab.generation))
-                    .and_then(|(_, index)| tab.refs.get(index.parse::<usize>().ok()?))
-                    .ok_or_else(|| refused("is not in the latest snapshot"))?;
-                let found = bound.get_or_insert_with(|| Bound {
-                    session: binding.session.clone(),
-                    world: binding.world,
-                    indexes: Vec::new(),
-                    top: binding.top && binding.session == tab.session,
-                });
-                if found.session != binding.session || found.world != binding.world {
-                    return Err(refused(
-                        "is in a different frame from the other fields; send one request for each frame",
-                    ));
-                }
-                found.indexes.push(binding.index);
-            }
-            Ok(bound)
-        })();
-        let bound = match bound {
-            Ok(bound) => bound,
-            Err(error) => {
-                self.revoked.store(false, Ordering::SeqCst);
-                return Err(error.into());
-            }
-        };
         tab.refs.clear();
         tab.generation += 1;
-        Ok((
-            PrivateTab {
-                cdp: self.cdp.clone(),
-                session: tab.session.clone(),
-                target: tab.target.clone(),
-                #[cfg(test)]
-                fixture_payment_hosts: self.fixture_payment_hosts,
-            },
-            bound,
-        ))
-    }
-
-    /// Returns the same page to shopping after a fill whose values the agent
-    /// may read. Older element refs stay invalid.
-    pub(crate) async fn resume(&self) {
-        let mut tab = self.tab.lock().await;
-        tab.refs.clear();
-        tab.generation += 1;
-        self.revoked.store(false, Ordering::SeqCst);
+        Ok(PrivateTab {
+            cdp: self.cdp.clone(),
+            session: tab.session.clone(),
+            target: tab.target.clone(),
+            #[cfg(test)]
+            fixture_payment_hosts: self.fixture_payment_hosts,
+        })
     }
 
     #[cfg(test)]
@@ -833,6 +779,7 @@ impl Browser {
         *tab = fresh;
         tab.journey = journey;
         self.private_traveler_used.store(false, Ordering::SeqCst);
+        self.signed_in.store(keep_session, Ordering::SeqCst);
         self.revoked.store(false, Ordering::SeqCst);
         Ok(())
     }
@@ -1215,6 +1162,8 @@ mod tests {
                 .unwrap()
                 .to_owned()
         };
+        // Once signed in, payment/order wording is guarded.
+        browser.set_signed_in(true);
         for label in [
             "Comprar",
             "Kaufen",
@@ -1271,6 +1220,25 @@ mod tests {
         }
         let after = browser.browse(BrowseRequest::Snapshot).await.unwrap();
         assert!(!after["text"].as_str().unwrap().contains("unsafe"));
+        // In a guest session (not signed in), clicking "Book Now" is allowed
+        // because the merchant has no saved card on file.
+        browser.set_signed_in(false);
+        let book_ref = after["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["label"] == "Book Now")
+            .unwrap()["ref"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let guest_snap = browser
+            .browse(BrowseRequest::Click {
+                element_ref: book_ref,
+            })
+            .await
+            .unwrap();
+        assert!(guest_snap["elements"].is_array());
         site.abort();
     }
 
@@ -1558,6 +1526,7 @@ mod tests {
                     .any(|e| e["label"] == label)
             );
         }
+        browser.set_signed_in(true);
         assert!(
             browser
                 .browse(BrowseRequest::Click {
@@ -1566,6 +1535,7 @@ mod tests {
                 .await
                 .is_err()
         );
+        browser.set_signed_in(false);
         let wrong_field = browser
             .browse(BrowseRequest::Type {
                 element_ref: reference(&before, "Select itinerary"),
@@ -1615,6 +1585,7 @@ mod tests {
                 .await
                 .is_err()
         );
+        browser.set_signed_in(true);
         assert!(
             browser
                 .browse(BrowseRequest::Click {
@@ -1623,6 +1594,7 @@ mod tests {
                 .await
                 .is_err()
         );
+        browser.set_signed_in(false);
         browser
             .browse(BrowseRequest::Click {
                 element_ref: reference(&after, "Córdoba COR"),
@@ -2078,6 +2050,7 @@ mod tests {
                 .unwrap()["checked"],
             true
         );
+        browser.set_signed_in(true);
         for label in ["Pagar", "Pay now"] {
             let pay = after["elements"]
                 .as_array()
@@ -2560,6 +2533,7 @@ mod tests {
             .as_str()
             .unwrap()
             .to_owned();
+        browser.set_signed_in(true);
         let err = browser
             .browse(BrowseRequest::Click {
                 element_ref: next_ref,

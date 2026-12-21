@@ -36,11 +36,10 @@ approval uses. Because CVC is stored encrypted in Signer, the human does not
 retype it at checkout.
 
 If the card passkey is lost, existing saved cards and records cannot be
-recovered or replaced with a new passkey. An administrator can reset them by
-stopping the login's Triad services and activation sockets and moving
-`cards.sqlite3` (and any `cards.sqlite3-journal`) out of the Signer state
-directory (`/var/lib/bloom/<login-uid>/signer/` on Linux,
-`/private/var/db/bloom/<login-uid>/signer/` on macOS) before restarting.
+recovered or replaced with a new passkey. Stop the login's Triad services and
+run `bloom-signer reset-cards --state-dir <dir> --yes` (`/var/lib/bloom/<login-uid>/signer/`
+on Linux, `/private/var/db/bloom/<login-uid>/signer/` on macOS) to delete only
+`cards.sqlite3*` without touching `signer.db` (wallet keys), then restart.
 
 ## Checkout modes
 
@@ -66,12 +65,13 @@ name, or expiry fields.
 
 Saved person records stay encrypted at rest in Signer. On first use in a
 shopping session, the human taps their passkey once to unlock the record;
-`bloom-checkout` keeps the unlocked fields in memory for 8 hours across sites
-(cleared on restart or record revision change) so later forms fill immediately
-without another passkey prompt.
+`bloom-checkout` strips `document_number`, keeps the unlocked non-document
+fields in RAM for 8 hours (never persisted to SQLite, cleared on restart or
+revision change), and returns them directly in `status.values` so the agent
+fills any form with normal `type` and `select` actions.
 
-Logins and strictly private secrets (passwords, 2FA codes, sensitive IDs) are
-handled in a take-over so 2FA steps and cookies stay intact.
+Logins and strictly private secrets (passwords, 2FA codes, passport/ID numbers)
+are handled in a take-over so 2FA steps and cookies stay intact.
 
 ## Private view
 
@@ -90,8 +90,10 @@ nothing and releases no card.
 ## Agent browsing and egress
 
 Machine may `click`, `type`, and `select` on merchant pages to search, choose
-options, and build the basket. Every session refuses card fields, password
-fields, and recognized payment buttons.
+options, and build the basket. Actions return the updated snapshot directly.
+Every session refuses typing into card and password fields; payment-button
+wording is guarded only on signed-in sessions (where the merchant may have a
+saved payment method on file).
 
 Checkout's Chromium reaches the network only through an in-process proxy that
 resolves each host itself and refuses loopback, private, link-local, CGNAT,

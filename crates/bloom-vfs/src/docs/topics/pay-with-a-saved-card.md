@@ -4,9 +4,9 @@ When `cards/` and `checkout/` are present, shop in Bloom's browser through
 `checkout/browse`. Do not use another browser tool or the desktop for this.
 Never ask for card numbers, expiry, cardholder name, CVC, legal names, birth
 dates, documents, or passwords in chat, shell, or VFS. The person enters them
-only on Bloom's private ceremony page or in a take-over. Every operation and
-slot ID is a new 64-character lowercase hex string. A `card_id` or `record_id`
-is a short name that starts with a lowercase letter (`home`).
+only on Bloom's private ceremony page or in a take-over. Every request operation
+ID is a new 64-character lowercase hex string. A browse slot, `card_id`, or
+`record_id` is a short name that starts with a lowercase letter (`s1`, `home`).
 
 ## Saved cards and contact details
 
@@ -30,16 +30,14 @@ changes; repeat it while the state is `awaiting_approval`.
 
 ## Browse
 
-Write `checkout/browse/<slot>/in.json`, then read `out.json` (kept five
-minutes). Reuse the slot. Actions: `open` + `url`, `snapshot`, `back`,
-`click` + `element_ref`, `type` + `element_ref` + `text`, `select` +
-`element_ref` + `value`. Do the browsing, signup forms, and configuration
-yourself. Card fields, password fields, and recognized pay buttons are refused;
-the person handles those in a take-over or a payment.
+Write `checkout/browse/<slot>/in.json` (any short slot name like `s1`), then
+read `out.json` (kept five minutes). Reuse the slot. Actions: `open` + `url`,
+`snapshot`, `back`, `click` + `element_ref`, `type` + `element_ref` + `text`,
+`select` + `element_ref` + `value`. Each action returns the updated snapshot
+directly (with fresh `element_ref`s); call `snapshot` again only if a page
+loads slowly in stages. Card and password fields are always refused; recognized
+pay buttons are guarded on signed-in sessions.
 
-- Take a fresh snapshot after every action; refs expire. Pages load in stages:
-  if a control is missing or the page changed, snapshot again before calling it
-  unavailable.
 - `context` is the text around an element. Use it to tell apart identical
   buttons. Radio buttons and labels report `checked`.
 - `blocked_reason` (such as `cloudflare_challenge` or `waf_blocked`) means the
@@ -47,16 +45,13 @@ the person handles those in a take-over or a payment.
 
 ## Saved contact details
 
-At an address, contact, or passenger form, write a request with `record_id`
-and `fields`: map each field name from the record (`postal_code`, or a part:
-`born_on.day`, `phone.area`) to its `element_ref`. If shipping and billing
-forms both show, choose "same as delivery" first.
-
-Contact records stay encrypted at rest in Signer. The first use in a session
-asks for one passkey tap; after that, Bloom keeps the unlocked record in memory
-for 8 hours across sites so later forms fill immediately (`details_filled`, no
-link). `unfilled_fields` lists what the page did not take: complete those
-yourself. For logins, 2FA codes, or strictly private IDs, use a take-over.
+To unlock saved contact and shipping details, write a request with `record_id`
+and `agent_description` (no field mapping needed). Contact records stay
+encrypted at rest in Signer. The first unlock in a session asks for one passkey
+tap; after that, Bloom keeps the non-document fields in RAM for 8 hours and
+returns them directly in `status.json` `values` (`state: details_unlocked`) so
+you can fill any form with normal `type` and `select` actions. Document numbers,
+logins, and 2FA codes stay private—use a take-over for those.
 
 ## Pay
 
@@ -94,7 +89,7 @@ confirmed; Bloom has not seen the bank charge.
 
 | State | Meaning and next step |
 | --- | --- |
-| `details_filled` | Saved details are on the page. Continue there. |
+| `details_unlocked` | Saved non-document contact fields are in `values` (RAM-only for 8 hours). Fill forms with `type` / `select`. |
 | `booked`, `paid` | Merchant reported success, or the person confirmed in the private view. |
 | `requested`, `preparing`, `awaiting_approval`, `release_started` | In progress. Read status; do not submit another payment. |
 | `filled`, `submitted`, `needs_input`, `uncertain`, `manual_required`, `human_control` | Payment may be in progress or need human completion in the private view. Check `checkout/history.json` before retrying. |

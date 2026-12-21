@@ -86,6 +86,15 @@ fn operation(id: &str) -> Result<OperationId, HandlerError> {
     OperationId::new(id)
         .map_err(|_| HandlerError::invalid("Operation ID must be 64 hexadecimal characters"))
 }
+fn browse_slot(id: &str) -> Result<(), HandlerError> {
+    if bloom_broker_api::Token::new(id).is_ok() || OperationId::new(id).is_ok() {
+        Ok(())
+    } else {
+        Err(HandlerError::invalid(
+            "Browse slot must be a short name (a-z, 0-9, '.', '_' or '-') or 64-hex ID",
+        ))
+    }
+}
 fn record(
     root: &std::path::Path,
     id: &str,
@@ -346,8 +355,6 @@ struct CheckoutInput {
     #[serde(default)]
     record_id: Option<String>,
     #[serde(default)]
-    fields: std::collections::BTreeMap<String, String>,
-    #[serde(default)]
     pay_label: Option<String>,
     #[serde(default)]
     agent_description: String,
@@ -369,15 +376,27 @@ impl Handler for CheckoutHandler {
                 Ok(Entry::dir(s.last().copied().unwrap_or("checkout")))
             }
             ["history.json"] => Ok(Entry::file("history.json")),
-            ["browse" | "requests", id] => {
+            ["browse", id] => {
+                browse_slot(id)?;
+                Ok(Entry::dir(id))
+            }
+            ["requests", id] => {
                 operation(id)?;
                 Ok(Entry::dir(id))
             }
-            ["browse" | "requests", id, "in.json"] | ["requests", id, "cancel"] => {
+            ["browse", id, "in.json"] => {
+                browse_slot(id)?;
+                Ok(Entry::writable_file(s[2]))
+            }
+            ["requests", id, "in.json" | "cancel"] => {
                 operation(id)?;
                 Ok(Entry::writable_file(s[2]))
             }
-            ["browse", id, "out.json"] | ["requests", id, "status.json"] => {
+            ["browse", id, "out.json"] => {
+                browse_slot(id)?;
+                Ok(Entry::file(s[2]))
+            }
+            ["requests", id, "status.json"] => {
                 operation(id)?;
                 Ok(Entry::file(s[2]))
             }
@@ -393,7 +412,7 @@ impl Handler for CheckoutHandler {
         match segments.as_slice() {
             ["history.json"] => safe_json(self.call(Request::History).await?),
             ["browse", id, "out.json"] => {
-                operation(id)?;
+                browse_slot(id)?;
                 self.browse
                     .lock()
                     .get(*id)
@@ -440,7 +459,7 @@ impl Handler for CheckoutHandler {
             .collect::<Vec<_>>();
         match segments.as_slice() {
             ["browse", id, "in.json"] => {
-                operation(id)?;
+                browse_slot(id)?;
                 let request: BrowseRequest = input(bytes)?;
                 let full = {
                     let mut browse = self.browse.lock();
@@ -468,7 +487,6 @@ impl Handler for CheckoutHandler {
                         operation_id: (*id).into(),
                         card_id: request.card_id,
                         record_id: request.record_id,
-                        fields: request.fields,
                         words: bloom_checkout_api::PageWords {
                             pay_label: request.pay_label,
                         },
@@ -506,7 +524,7 @@ impl Handler for CheckoutHandler {
             ["requests"] => Ok(operations(&self.root)),
             ["browse"] => Ok(self.browse.lock().keys().map(|id| Entry::dir(id)).collect()),
             ["browse", id] => {
-                operation(id)?;
+                browse_slot(id)?;
                 Ok(vec![
                     Entry::writable_file("in.json"),
                     Entry::file("out.json"),
@@ -658,6 +676,18 @@ mod tests {
             dir.path().join("requests"),
         );
         let id = "a".repeat(64);
+        assert!(
+            handler
+                .lookup(&VfsPath::parse("/browse/s1/in.json").unwrap())
+                .await
+                .is_ok()
+        );
+        assert!(
+            handler
+                .lookup(&VfsPath::parse("/requests/s1/in.json").unwrap())
+                .await
+                .is_err()
+        );
         assert!(
             handler
                 .lookup(&VfsPath::parse("/profile.json").unwrap())

@@ -39,10 +39,6 @@ pub enum Request {
         card_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         record_id: Option<String>,
-        /// For saved details: each record field (`postal_code`, or
-        /// `born_on.day`) and the `element_ref` it goes into.
-        #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-        fields: std::collections::BTreeMap<String, String>,
         /// For a payment: the page's own words, when Bloom may not know them.
         #[serde(default)]
         words: PageWords,
@@ -113,6 +109,10 @@ pub struct Status {
     /// payment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shop_text: Option<String>,
+    /// Unlocked non-document contact/profile fields kept in RAM for the session
+    /// so the agent can fill forms directly with normal `type` / `select`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub values: Option<std::collections::BTreeMap<String, String>>,
 }
 
 /// Why Checkout could not prepare the payment itself, so the person finishes
@@ -176,8 +176,6 @@ pub enum Refusal {
     InvalidRecordId,
     /// The named saved record does not exist or could not be fetched.
     RecordUnavailable,
-    /// `fields` was sent without `record_id`.
-    RecordFieldsNeedRecordId,
     /// `total_label` or `pay_label` is too long or lacks letters.
     InvalidPageLabels,
     /// Broker rejected or could not prepare the approval request.
@@ -205,7 +203,6 @@ impl std::fmt::Display for Refusal {
             Self::RecordUnavailable => {
                 f.write_str("Saved record unavailable; read saved/index.json")
             }
-            Self::RecordFieldsNeedRecordId => f.write_str("\"fields\" needs a record_id"),
             Self::InvalidPageLabels => {
                 f.write_str("\"total_label\" and \"pay_label\" are the page's own short labels")
             }
@@ -257,6 +254,12 @@ pub struct Snapshot {
     /// Text, element details or trailing elements were left out to fit the reply.
     #[serde(default, skip_serializing_if = "skip_false")]
     pub truncated: bool,
+    /// Detected storefront platform (e.g. `shopify`, `stripe`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkout_platform: Option<String>,
+    /// Detected bot/WAF block (e.g. `cloudflare_challenge`, `waf_blocked`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_reason: Option<String>,
 }
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -315,5 +318,18 @@ mod tests {
             assert_eq!(serde_json::to_value(parsed).unwrap(), entry);
         }
         assert!(serde_json::from_value::<PreparationReason>(json!("merchant text")).is_err());
+    }
+
+    #[test]
+    fn snapshot_accepts_checkout_platform_and_blocked_reason() {
+        let raw = json!({
+            "url": "https://shop.example/checkouts/cn/123",
+            "text": "Shop",
+            "elements": [],
+            "checkout_platform": "shopify",
+            "blocked_reason": "cloudflare_challenge"
+        });
+        let parsed: BrowseResponse = serde_json::from_value(raw.clone()).unwrap();
+        assert_eq!(serde_json::to_value(parsed).unwrap(), raw);
     }
 }

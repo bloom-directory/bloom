@@ -1,6 +1,4 @@
 use super::*;
-use crate::travelers::TravelerDiscovery;
-use bloom_signer_api::RecordKind;
 use zeroize::Zeroize;
 #[cfg(test)]
 pub(super) mod tests;
@@ -8,8 +6,6 @@ pub(super) mod tests;
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SavedAction {
-    /// Fill saved person details into the page.
-    Record { record_id: String },
     Pay {
         card_id: String,
         unpaid_checked: bool,
@@ -36,7 +32,6 @@ pub(super) type Delivered = (
 );
 
 enum Release {
-    Traveler(TravelerDiscovery, Recipient),
     Card(Discovery, Recipient),
 }
 
@@ -76,9 +71,7 @@ impl CheckoutService {
             authorize_view(private.as_ref().context("Private view unavailable")?, token)?;
         }
         match self.intake(json!({"method":"saved"})).await? {
-            // The private view fills people; a login signs in only by request.
-            IntakeResponse::Saved { cards, records } => Ok(json!({"cards":cards,
-                "records":records.into_iter().filter(|r| r.kind == RecordKind::Person).collect::<Vec<_>>()})),
+            IntakeResponse::Saved { cards, .. } => Ok(json!({"cards": cards, "records": []})),
             _ => bail!("Saved details unavailable"),
         }
     }
@@ -115,31 +108,6 @@ impl CheckoutService {
         let recipient = Recipient::generate();
         let challenge = format!("http://127.0.0.1:{}/view", self.view_port);
         let (release, request, origin, payment) = match action {
-            SavedAction::Record { record_id } => {
-                Token::new(&record_id)?;
-                let metadata = match self
-                    .intake(json!({"method":"record_info","record_id":record_id}))
-                    .await?
-                {
-                    IntakeResponse::Record { record }
-                        if record.record_id.as_str() == record_id
-                            && record.kind == RecordKind::Person =>
-                    {
-                        record
-                    }
-                    _ => bail!("Traveler unavailable"),
-                };
-                let discovery = TravelerDiscovery::read(&tab, &metadata.fields).await?;
-                let origin = discovery.scope.origin.clone();
-                let request = json!({"method":"record","operation_id":operation,"record_id":record_id,
-                    "scope":discovery.scope,"recipient_key":recipient.public,"challenge_url":challenge});
-                (
-                    Release::Traveler(discovery, recipient),
-                    request,
-                    origin,
-                    false,
-                )
-            }
             SavedAction::Pay {
                 card_id,
                 unpaid_checked,
@@ -176,21 +144,18 @@ impl CheckoutService {
             reason: None,
             view_url: None,
             shop_text: None,
+            values: None,
         };
-        self.store.insert(
-            &status,
-            if payment { "card" } else { "traveler" },
-            "Requested in private browser",
-        )?;
-        let facts = match &release {
-            Release::Card(d, _) => Some(&d.facts),
-            _ => None,
-        };
+        self.store
+            .insert(&status, "card", "Requested in private browser")?;
+        let Release::Card(ref d, _) = release;
         self.store.record_order(
             &operation,
             Some(&origin),
-            facts.and_then(|f| Some((f.total_minor?, f.currency.as_deref()?))),
-            facts.and_then(renewal_terms),
+            d.facts
+                .total_minor
+                .and_then(|t| Some((t, d.facts.currency.as_deref()?))),
+            renewal_terms(&d.facts),
         )?;
         let response = self.intake(request).await;
         let Ok(IntakeResponse::Prepared { ceremony_url }) = response else {
@@ -255,10 +220,6 @@ impl CheckoutService {
         let parent_state = self.store.get(&parent).map(|s| s.state);
         let stay_signed_in = checkout.stay_signed_in;
         let filled = match release {
-            Release::Traveler(discovery, recipient) => {
-                self.fill_saved_traveler(&operation, &tab, discovery, recipient, receipt, aad)
-                    .await
-            }
             Release::Card(discovery, recipient) => {
                 // The fresh passkey approval follows the person's explicit
                 // unpaid-order check, not a generic Done action.
@@ -378,26 +339,5 @@ impl CheckoutService {
             &aad.canonical_bytes()?,
         )?;
         Ok(serde_json::from_slice(&plaintext)?)
-    }
-
-    async fn fill_saved_traveler(
-        &self,
-        operation: &str,
-        tab: &PrivateTab,
-        discovery: TravelerDiscovery,
-        recipient: Recipient,
-        receipt: Option<Box<CustodyResult>>,
-        aad: Option<Box<CustodyOutputHpkeAad>>,
-    ) -> Result<()> {
-        let mut status = self.store.consume(operation)?;
-        let values = Self::open_release(operation, recipient, (receipt, aad))?;
-        // The discovery's nonce, document and field mapping are rechecked by
-        // the fill script. A navigation during approval cannot retarget it.
-        // Mark the session first: a fill that fails part-way leaves values.
-        self.browser.remember_private_traveler_use();
-        status.filled_fields = discovery.fill(tab, &values).await?;
-        status.state = "traveler_filled".into();
-        status.ceremony_url = None;
-        self.store.update(&status)
     }
 }
