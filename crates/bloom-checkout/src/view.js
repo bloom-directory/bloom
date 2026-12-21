@@ -224,19 +224,15 @@ async function refresh() {
     // leave "Close without paying" on screen.
     const note = document.getElementById('note');
     const finishBtn = document.getElementById('finish');
-    const showVerdict = !state.closed && (
-      (!state.human_control && ['submitted','needs_input','manual_required','uncertain'].includes(state.state)) ||
-      Boolean(state.resolving)
-    );
+    const showVerdict = !state.closed &&
+      !state.human_control && ['submitted','needs_input','manual_required','uncertain'].includes(state.state);
     document.getElementById('verdict-row').hidden = !showVerdict;
-    document.getElementById('verdict-failed').hidden = !Boolean(state.resolving);
+    document.getElementById('verdict-failed').hidden = true;
     finishBtn.classList.toggle('primary', !showVerdict);
     finishBtn.textContent = showVerdict ? 'Close (unsure)' : 'Close';
     note.textContent = state.state==='needs_input'
       ? 'A form error does not prove no payment was sent. Check the merchant and your bank before paying again.'
-      : showVerdict
-        ? 'Confirm what you see on the page, or close as unsure to keep this shop locked until you check your bank.'
-        : 'Closing before the site confirms leaves the result unknown. Check your email and bank before paying again.';
+      : 'Closing before the site confirms leaves the result unknown. Check your email and bank before paying again.';
     note.hidden = false;
     if(state.state==='human_control' || (state.human_control && state.state==='uncertain')){
       status.textContent="You're in control. The agent can't see this view.";
@@ -255,12 +251,11 @@ async function refresh() {
     const blankPage = state.pages.find(page=>page.target===state.selected_page)?.origin==='null';
     const win = document.querySelector('.window');
     if (blankPage) {
-      // Never show an empty black about:blank frame. When resolving a prior
-      // payment after a restart, show the verdict controls directly.
+      // Never show an empty black about:blank frame.
       win.hidden = true;
       screen.hidden = true;
       document.getElementById('controls').disabled = approvalBusy;
-      if (!state.resolving) status.textContent='This tab has no site open. Click Done and ask the agent to open the site, then start again.';
+      status.textContent='This tab has no site open. Click Done and ask the agent to open the site, then start again.';
     } else {
       win.hidden = false;
       const frame = await privateFetch('/frame');

@@ -31,14 +31,6 @@ impl std::fmt::Display for OversizedReply {
 
 impl std::error::Error for OversizedReply {}
 
-pub(crate) struct ProcessorResponse {
-    pub session: String,
-    pub request: String,
-    pub frame: String,
-    pub loader: String,
-    pub link: String,
-}
-
 pub(crate) struct FrameContext {
     pub session: String,
     pub world: i64,
@@ -74,7 +66,6 @@ fn tree_frames(
 
 /// Chrome's debugging channel is inherited pipe descriptors, never a TCP port.
 pub(crate) struct Cdp {
-    pub(crate) processor_responses: Arc<Mutex<Vec<ProcessorResponse>>>,
     child: Mutex<Child>,
     writer: Mutex<File>,
     replies: Replies,
@@ -310,12 +301,10 @@ impl Cdp {
         drop(command_read);
         drop(event_write);
         let replies: Replies = Arc::new(Mutex::new(HashMap::new()));
-        let processor_responses = Arc::new(Mutex::new(Vec::<ProcessorResponse>::new()));
         let browser = Arc::new(Self {
             child: Mutex::new(child),
             writer: Mutex::new(File::from(command_write)),
             replies: replies.clone(),
-            processor_responses: processor_responses.clone(),
             iframe_sessions: Mutex::new(HashMap::new()),
             sequence: AtomicU64::new(1),
         });
@@ -336,55 +325,11 @@ impl Cdp {
                                 discarding = false;
                                 continue;
                             }
-                            if let Ok(value) = serde_json::from_slice::<Value>(&frame) {
-                                if value["method"] == "Network.responseReceived" {
-                                    let params = &value["params"];
-                                    if params["response"]["status"] == 200
-                                        && let Some(url) = params["response"]["url"]
-                                            .as_str()
-                                            .and_then(|url| url::Url::parse(url).ok())
-                                        && url.origin().ascii_serialization()
-                                            == "https://merchant-ui-api.stripe.com"
-                                        && url.query().is_none()
-                                        && let Some(link) = url
-                                            .path()
-                                            .strip_prefix("/payment-links/")
-                                            .filter(|link| {
-                                                !link.is_empty()
-                                                    && link.bytes().all(|b| {
-                                                        b.is_ascii_alphanumeric() || b == b'_'
-                                                    })
-                                            })
-                                        && let (
-                                            Some(session),
-                                            Some(request),
-                                            Some(frame),
-                                            Some(loader),
-                                        ) = (
-                                            value["sessionId"].as_str(),
-                                            params["requestId"].as_str(),
-                                            params["frameId"].as_str(),
-                                            params["loaderId"].as_str(),
-                                        )
-                                    {
-                                        let mut responses = processor_responses.lock();
-                                        if responses.len() == 16 {
-                                            responses.remove(0);
-                                        }
-                                        responses.push(ProcessorResponse {
-                                            session: session.into(),
-                                            request: request.into(),
-                                            frame: frame.into(),
-                                            loader: loader.into(),
-                                            link: link.into(),
-                                        });
-                                    }
-                                }
-                                if let Some(id) = value["id"].as_u64()
-                                    && let Some(reply) = replies.lock().remove(&id)
-                                {
-                                    let _ = reply.send(Ok(value));
-                                }
+                            if let Ok(value) = serde_json::from_slice::<Value>(&frame)
+                                && let Some(id) = value["id"].as_u64()
+                                && let Some(reply) = replies.lock().remove(&id)
+                            {
+                                let _ = reply.send(Ok(value));
                             }
                             frame.clear();
                         } else if discarding {
