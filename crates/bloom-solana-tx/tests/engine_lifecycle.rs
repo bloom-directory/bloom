@@ -348,10 +348,6 @@ async fn spawn_node_with_sampled_slot_rate(
     format!("http://{addr}/")
 }
 
-// Fix D (PLAN-SOLANA-PR-FIXES.md): stage() hardcoded expires_ms: 0, which
-// sweep_expired's `!= 0` guard treats as "never expires". A staged transfer
-// whose blockhash has already gone (or is about to go) stale must get a
-// real, reapable expiry instead.
 /// A stub node that answers everything staging asks but has no fee quote
 /// for the message, as a lagging endpoint may.
 async fn spawn_unquoting_node() -> String {
@@ -431,6 +427,10 @@ async fn a_missing_fee_quote_is_an_rpc_failure() {
     );
 }
 
+// Fix D (PLAN-SOLANA-PR-FIXES.md): stage() hardcoded expires_ms: 0, which
+// sweep_expired's `!= 0` guard treats as "never expires". A staged transfer
+// whose blockhash has already gone (or is about to go) stale must get a
+// real, reapable expiry instead.
 #[tokio::test]
 async fn stage_refuses_an_already_stale_latest_blockhash() {
     // The blockhash's last-valid height is already behind the current

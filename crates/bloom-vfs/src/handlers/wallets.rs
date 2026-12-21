@@ -5415,7 +5415,7 @@ impl WalletsHandler {
                 let replacement = engine
                     .restage_expired(wallet, id, &child.pubkey, now_ms_u128())
                     .await
-                    .map_err(|error| HandlerError::invalid(error.to_string()))?;
+                    .map_err(solana_stage_err)?;
                 tracing::info!(
                     wallet,
                     chain,
@@ -10151,6 +10151,10 @@ value = "0""#,
     /// up to height 100 is valid to height 100, and a newer one after that.
     /// No signature is ever reported, so once a test moves the height past
     /// 100 the reconciler finds a sent transfer unresolved.
+    /// At this height the stub, like a lagging endpoint, has no fee quote;
+    /// the newer blockhash it offers past 100 is still valid here.
+    const UNQUOTED_FEE_HEIGHT: u64 = 300;
+
     async fn spawn_solana_node_with_failures(
         simulation_fails: bool,
         transient_genesis_failures: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -10204,6 +10208,12 @@ value = "0""#,
                             r#"{"context":{"slot":1},"value":[null]}"#.to_string()
                         }
                         "getBalance" => r#"{"context":{"slot":1},"value":1500000000}"#.to_string(),
+                        "getFeeForMessage"
+                            if block_height.load(std::sync::atomic::Ordering::SeqCst)
+                                == UNQUOTED_FEE_HEIGHT =>
+                        {
+                            r#"{"context":{"slot":1},"value":null}"#.to_string()
+                        }
                         "getFeeForMessage" => r#"{"context":{"slot":1},"value":5000}"#.to_string(),
                         "simulateTransaction" if simulation_fails => {
                             r#"{"context":{"slot":1},"value":{"err":{"InstructionError":[0,"InsufficientFunds"]},"logs":[],"unitsConsumed":150}}"#
@@ -11017,6 +11027,38 @@ value = "0""#,
             .read(&VfsPath::parse(&format!("{outbox_path}/pending/{replacement}/plan.md")).unwrap())
             .await
             .expect("the replacement is pending");
+    }
+
+    /// A restage an endpoint cannot quote a fee for fails as a backend error
+    /// the caller may retry, not as invalid input, and replaces nothing.
+    #[tokio::test]
+    async fn a_restage_without_a_fee_quote_is_a_backend_failure() {
+        let SolanaCompleterFixture {
+            handler,
+            block_height,
+            id,
+            _tmp,
+            _solana_tmp,
+            _vfs,
+            ..
+        } = solana_completer_fixture(false).await;
+        let outbox_path = "/alice/0/chains/solana-devnet/outbox";
+        let confirm = VfsPath::parse(&format!("{outbox_path}/pending/{id}/confirm")).unwrap();
+        let restage = VfsPath::parse(&format!("{outbox_path}/pending/{id}/restage")).unwrap();
+        assert!(matches!(
+            handler.write(&confirm, b"y").await,
+            Err(HandlerError::ApprovalPending(_))
+        ));
+        block_height.store(UNQUOTED_FEE_HEIGHT, std::sync::atomic::Ordering::SeqCst);
+        let error = handler.write(&restage, b"y").await.unwrap_err();
+        assert!(
+            matches!(&error, HandlerError::Backend(why) if why.contains("could not quote")),
+            "{error:?}"
+        );
+        handler
+            .read(&VfsPath::parse(&format!("{outbox_path}/pending/{id}/plan.md")).unwrap())
+            .await
+            .expect("the entry stays pending");
     }
 
     /// A transfer staged on a test cluster says in its plan, which the
