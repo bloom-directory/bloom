@@ -5303,6 +5303,10 @@ impl WalletsHandler {
             // a successful cancel can never race an on-chain submission.
             [state, id, fname] if state == "pending" && fname == "cancel" => {
                 self.write_permit()?;
+                // Looked up first: an entry that already left `pending/` has
+                // no `cancel` to open, so a mount creates one with an empty
+                // write, and that write must say where the entry went.
+                self.solana_pending_entry(engine, wallet, chain, id, &pinned)?;
                 // A mount creates the sink with an empty write before the
                 // body arrives; only the body may discard the entry.
                 let cancel_text = std::str::from_utf8(data)
@@ -5313,7 +5317,6 @@ impl WalletsHandler {
                         "cancel requires non-empty content (e.g. 'y')",
                     ));
                 }
-                self.solana_pending_entry(engine, wallet, chain, id, &pinned)?;
                 engine
                     .cancel(wallet, id)
                     .await
@@ -6001,9 +6004,16 @@ impl WalletsHandler {
                 // finds no challenge, so it cannot withdraw the ceremony; nor
                 // can anyone after a write that fails for another reason.
                 // Withdraw it here, or the owner keeps a live link for a
-                // transfer nothing will send.
+                // transfer nothing will send; unless an earlier confirm's
+                // challenge still advertises this same ceremony, as a repeat
+                // confirm gets back, which the owner can still approve.
                 if let Err(error) = engine.outbox().write_approval_challenge(entry, &challenge) {
-                    engine.withdraw_ceremony(&entry.staged).await;
+                    if !engine
+                        .outbox()
+                        .advertises_approval(entry, approval_id.as_str())
+                    {
+                        engine.withdraw_ceremony(&entry.staged).await;
+                    }
                     return Err(solana_outbox_err(error));
                 }
                 self.spawn_solana_approval_completer(
@@ -11579,6 +11589,79 @@ value = "0""#,
             bloom_solana_tx::SolanaTxStatus::Cancelled
         );
         assert_eq!(broker.signs.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // Once the entry has left `pending/`, its `cancel` is not listed, so
+        // a mount creates it with an empty write: that write says where the
+        // entry went, not that the body was empty.
+        let error = handler.write(&cancel, b"").await.unwrap_err();
+        assert!(
+            matches!(&error, HandlerError::NotFound(message)
+                if message.contains("no longer pending") && message.contains(&format!("failed/{id}/"))),
+            "{error:?}"
+        );
+    }
+
+    /// A cancel written after Bloom sent the entry, as a mount writes it (an
+    /// empty create, then the body), is told the entry is in `sent/`, and
+    /// cancels nothing.
+    #[tokio::test]
+    async fn a_cancel_after_the_send_says_where_the_entry_went() {
+        let node = spawn_solana_node().await;
+        let broker = std::sync::Arc::new(SolanaApprovingBroker::new());
+        let (projection, _, _) =
+            bip39_projection_with_solana_account0(Address::repeat_byte(0x11), &broker.pubkey());
+        let (handler, outbox, _tmp) =
+            solana_handler_with_projection(projection, node, broker.clone());
+        let outbox_path = "/alice/0/chains/solana-devnet/outbox";
+        handler
+            .write(
+                &VfsPath::parse(&format!("{outbox_path}/new.tx")).unwrap(),
+                serde_json::to_vec(&serde_json::json!({
+                    "destination": bs58::encode([0xbbu8; 32]).into_string(),
+                    "lamports": 1_000_000, "test_network": true
+                }))
+                .unwrap()
+                .as_slice(),
+            )
+            .await
+            .unwrap();
+        let id = outbox
+            .list(
+                "alice",
+                "solana-devnet",
+                bloom_solana_tx::outbox::SolanaOutboxState::Pending,
+            )
+            .unwrap()
+            .remove(0);
+        // Bloom sent it.
+        let entry = outbox.read("alice", "solana-devnet", &id).unwrap();
+        let signature = bs58::encode([7u8; 64]).into_string();
+        outbox
+            .write_broadcast_attempt(&entry, &signature, b"raw", 1)
+            .unwrap();
+        outbox
+            .transition(&entry, bloom_solana_tx::outbox::SolanaOutboxState::Sent)
+            .unwrap();
+
+        let cancel = VfsPath::parse(&format!("{outbox_path}/pending/{id}/cancel")).unwrap();
+        for body in [&b""[..], b"y"] {
+            let error = handler.write(&cancel, body).await.unwrap_err();
+            assert!(
+                matches!(&error, HandlerError::NotFound(message)
+                    if message.contains("no longer pending") && message.contains(&format!("sent/{id}/"))),
+                "{body:?}: {error:?}"
+            );
+        }
+        assert_eq!(
+            outbox
+                .list(
+                    "alice",
+                    "solana-devnet",
+                    bloom_solana_tx::outbox::SolanaOutboxState::Sent
+                )
+                .unwrap(),
+            vec![id]
+        );
     }
 
     /// Cancelling an entry whose owner was asked also withdraws that request

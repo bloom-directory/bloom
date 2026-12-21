@@ -111,6 +111,54 @@ fn a_cancel_reports_the_challenge_it_carried() {
     assert!(!cancelled.dir.join("approval_challenge.json").exists());
 }
 
+/// A pending entry advertises the approval its challenge names, and no
+/// other; once it has left `pending/` it advertises none.
+#[test]
+fn an_entry_advertises_only_the_approval_its_challenge_names() {
+    let (_dir, outbox) = outbox();
+    outbox.write_pending(&staged("0001-asked"), "plan").unwrap();
+    let entry = outbox.read("alice", "solana-devnet", "0001-asked").unwrap();
+    assert!(!outbox.advertises_approval(&entry, "ap-1"));
+    outbox
+        .write_approval_challenge(&entry, br#"{"approval_id":"ap-1"}"#)
+        .unwrap();
+    assert!(outbox.advertises_approval(&entry, "ap-1"));
+    assert!(!outbox.advertises_approval(&entry, "ap-2"));
+
+    outbox
+        .cancel("alice", "solana-devnet", "0001-asked")
+        .unwrap();
+    assert!(!outbox.advertises_approval(&entry, "ap-1"));
+}
+
+/// Recording a cancel can fail after the entry has moved; the cancel still
+/// reports the challenge it took, so its ceremony is withdrawn.
+#[test]
+fn a_cancel_that_cannot_record_itself_still_reports_its_challenge() {
+    let (_dir, outbox) = outbox();
+    outbox.write_pending(&staged("0001-asked"), "plan").unwrap();
+    let entry = outbox.read("alice", "solana-devnet", "0001-asked").unwrap();
+    outbox
+        .write_approval_challenge(&entry, br#"{"ceremony_url":"http://localhost/owner"}"#)
+        .unwrap();
+    // `cancel.txt` cannot be written: a directory holds its name.
+    std::fs::create_dir(entry.dir.join("cancel.txt")).unwrap();
+
+    assert!(
+        outbox
+            .cancel("alice", "solana-devnet", "0001-asked")
+            .expect("the entry moved, so the cancel stands")
+    );
+    outbox
+        .read_in_state(
+            "alice",
+            "solana-devnet",
+            "0001-asked",
+            SolanaOutboxState::Failed,
+        )
+        .unwrap();
+}
+
 /// A cancelled entry keeps no replayable signature: what was signed is
 /// discarded with it, so nothing can broadcast it later.
 #[test]

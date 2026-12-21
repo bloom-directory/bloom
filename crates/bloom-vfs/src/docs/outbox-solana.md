@@ -14,8 +14,8 @@ never report one as a payment.
 
 The write asks the owner and gives their approval link. Then write `y` to
 the `confirm` it names: it sends once they have approved. Writing `cancel`
-there, or `y` to `pending/<id>/cancel`, discards the entry and closes its
-approval page. The approval page closes when the message it
+there, or `y` to `pending/<id>/cancel`, discards the entry and asks Broker
+to close its approval page. The approval page closes when the message it
 approves expires, after about a minute of blocks (about 36 s on devnet), so
 the owner should approve promptly; a `confirm` written after Bloom has sent
 the entry, at `pending/<id>/` or `latest/`, answers with that send and sends

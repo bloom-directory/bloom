@@ -738,6 +738,17 @@ impl SolanaOutbox {
         self.write_artefact(&entry.dir, APPROVAL_CHALLENGE_FILE, body)
     }
 
+    /// Whether `entry`, still in `pending/`, already advertises approval
+    /// `approval_id` in its challenge: an earlier confirm recorded the same
+    /// ceremony, which the owner can still open from that link.
+    pub fn advertises_approval(&self, entry: &SolanaOutboxEntry, approval_id: &str) -> bool {
+        entry.state == SolanaOutboxState::Pending
+            && fs::read(entry.dir.join(APPROVAL_CHALLENGE_FILE))
+                .ok()
+                .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
+                .is_some_and(|challenge| challenge["approval_id"] == approval_id)
+    }
+
     /// Remove a completed or superseded approval projection so a stale
     /// ceremony URL is never advertised after signing succeeds.
     pub fn clear_approval_challenge(&self, entry: &SolanaOutboxEntry) -> Result<(), OutboxError> {
@@ -795,14 +806,24 @@ impl SolanaOutbox {
         };
         let (new_dir, had_challenge) =
             self.transition_dropping_challenge(&entry, SolanaOutboxState::Failed)?;
+        // The move to `failed/` is the cancel: nothing sends from there.
+        // What follows only records it, so a failure here must not hide the
+        // challenge the move took, or its ceremony would never be withdrawn
+        // and no retry could find it.
         let _ = fs::remove_file(new_dir.join(PRIVATE_SIGNATURE_FILE));
         let mut public = staged;
         public.signature = None;
-        write_atomic(
-            new_dir.join("intent.json"),
-            &serde_json::to_vec_pretty(&public)?,
-        )?;
-        write_atomic(new_dir.join("cancel.txt"), b"cancelled by user")?;
+        let recorded = serde_json::to_vec_pretty(&public)
+            .map_err(OutboxError::from)
+            .and_then(|intent| write_atomic(new_dir.join("intent.json"), &intent))
+            .and_then(|()| write_atomic(new_dir.join("cancel.txt"), b"cancelled by user"));
+        if let Err(error) = recorded {
+            tracing::warn!(
+                %error,
+                path = %new_dir.display(),
+                "solana_outbox.cancel.record_failed"
+            );
+        }
         Ok(had_challenge)
     }
 
