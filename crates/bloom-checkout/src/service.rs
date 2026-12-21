@@ -3270,6 +3270,7 @@ mod tests {
                 "input" => BrowseRequest::Type {
                     element_ref,
                     text: "test".into(),
+                    submit: false,
                 },
                 "select" => BrowseRequest::Select {
                     element_ref,

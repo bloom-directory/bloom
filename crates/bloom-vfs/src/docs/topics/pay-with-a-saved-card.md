@@ -32,16 +32,20 @@ changes; repeat it while the state is `awaiting_approval`.
 
 Write `checkout/browse/<slot>/in.json` (any short slot name like `s1`), then
 read `out.json` (kept five minutes). Reuse the slot. Actions: `open` + `url`,
-`snapshot`, `back`, `click` + `element_ref`, `type` + `element_ref` + `text`,
-`select` + `element_ref` + `value`. Each action returns the updated snapshot
-directly (with fresh `element_ref`s); call `snapshot` again only if a page
-loads slowly in stages. Card and password fields are always refused; recognized
-pay buttons are guarded on signed-in sessions.
+`snapshot`, `back`, `click` + `element_ref`, `type` + `element_ref` + `text`
+(optional `"submit": true` to press Enter), `select` + `element_ref` + `value`,
+`press` + `key` (`Enter`, `Escape`, `Tab`, `ArrowDown`, `ArrowUp`, `Backspace`,
+`PageDown`, `PageUp`), `scroll` + `direction` (`down`, `up`, `top`, `bottom`).
+Each action returns the updated snapshot directly (with fresh `element_ref`s);
+call `snapshot` again only if a page loads slowly in stages. Card and password
+fields are always refused; recognized pay buttons are guarded on signed-in
+sessions.
 
 - `context` is the text around an element. Use it to tell apart identical
   buttons. Radio buttons and labels report `checked`.
-- `blocked_reason` (such as `cloudflare_challenge` or `waf_blocked`) means the
-  page shows a bot or WAF block; use a take-over so the person can pass it.
+- `blocked_reason` (`cloudflare_challenge`, `fastly_challenge`, `bot_challenge`,
+  or `waf_blocked`) means the page shows a bot or WAF block; use a take-over so
+  the person can pass it.
 
 ## Saved contact details
 

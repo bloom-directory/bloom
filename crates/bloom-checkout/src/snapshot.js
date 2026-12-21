@@ -167,9 +167,12 @@
     ? 'cloudflare_challenge'
     : (/client challenge/i.test(title) || cookie.includes('_fs_ch_'))
       ? 'fastly_challenge'
-      : (/access denied|403 forbidden|406 not acceptable|request blocked|pardon our interruption/i.test(title + ' ' + bodyHead.slice(0, 300)))
-        ? 'waf_blocked'
-        : null;
+      : (/human verification|press\s*(?:&|and)\s*hold|device check|robot or human|enter the characters you see/i.test(title + ' ' + bodyHead)
+        || Boolean(document.querySelector('#px-captcha,iframe[src*="captcha-delivery.com"]')))
+        ? 'bot_challenge'
+        : (/access denied|403 forbidden|406 not acceptable|request blocked|pardon our interruption/i.test(title + ' ' + bodyHead.slice(0, 300)))
+          ? 'waf_blocked'
+          : null;
   // Child frames are observed separately; their contents are never merged here.
   return {url: location.href === 'about:blank' ? 'about:blank' : location.origin + location.pathname,
     elements, large_page: document.body.innerText.length > 30000, platform, blocked_reason};
