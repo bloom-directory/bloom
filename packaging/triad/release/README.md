@@ -16,8 +16,8 @@ This committed file is the source of truth for
 the Broker and Signer revisions: candidate builds require the supplied
 checkouts to match its exact pins and never rewrite them.
 
-`build-bundle.sh` accepts the three service binaries, the bounded
-`bloom-signer-migrate` staging tool, and an ephemeral candidate key. It verifies semantic versions, scans every
+`build-bundle.sh` accepts the three service binaries and an ephemeral
+candidate key. It verifies semantic versions, scans every
 staged and generated bundle file for release-blocking markers, records all
 three Git revisions, embeds both platform installers, signs the internal
 payload manifest for post-elevation verification, normalizes metadata, and
@@ -296,16 +296,58 @@ entries fail preflight, and legacy cleanup runs only after authenticated health
 has committed; users may need `hash -r`, `rehash`, or a new terminal to clear a
 cached command location.
 
-The legacy command migration does not remove old wallet data. If the resolved
-login home contains `~/.bloom/keystore`, the installer prints that exact
-location and a principal-bound two-command conversion for each detected v1
-passkey wallet. The first command runs the packaged `bloom-signer-migrate` as
-an administrator because it must read the Signer-owned configuration, stage
-data in Signer's private state, and set the isolated Signer ownership. The
-second `/usr/local/bin/bloom wallet migrate-passkey RECEIPT` command runs as
-the login user and opens the normal Broker ceremony. Unsupported legacy wallet
-kinds are identified but never modified; the staging tool supports only the
-single v1 passkey format.
+Legacy v1 wallets in `~/.bloom/keystore` are not supported; the installer
+reports that location and never modifies it.
+
+### Upgrading from v0.5.x with legacy v1 passkey wallets
+
+Before mutating installed state, both `install-linux.sh` and `install-macos.sh`
+inspect `~/.bloom/keystore` for the target login and every other active
+enrolled login. If any unmigrated v1 passkey wallet is present, or if
+`~/.bloom/keystore` is a symlink, preflight exits `65`.
+
+To migrate a v1 passkey wallet while running Bloom v0.5.x, stage it with
+`sudo` and then complete the passkey ceremony as the login user:
+
+```sh
+# Linux
+sudo /usr/libexec/bloom/current/bloom-signer-migrate stage \
+  --source "$HOME/.bloom/keystore/<wallet>" \
+  --config "/etc/bloom/<LOGIN_UID>/signer/config.json" \
+  --source-uid "<LOGIN_UID>" \
+  --signer-uid "$(id -u "bloom-signer-<LOGIN_UID>")" \
+  --signer-gid "$(id -g "bloom-signer-<LOGIN_UID>")" \
+  --receipt "$HOME/.bloom/<wallet>.triad-migration-receipt.json"
+bloom wallet migrate-passkey "$HOME/.bloom/<wallet>.triad-migration-receipt.json"
+
+# macOS
+sudo /usr/local/libexec/bloom/current/bloom-signer-migrate stage \
+  --source "$HOME/.bloom/keystore/<wallet>" \
+  --config "/Library/Application Support/BloomTriad/config/<LOGIN_UID>/signer/config.json" \
+  --source-uid "<LOGIN_UID>" \
+  --signer-uid "$(id -u "bloom-signer-<LOGIN_UID>")" \
+  --signer-gid "$(id -g "bloom-signer-<LOGIN_UID>")" \
+  --receipt "$HOME/.bloom/<wallet>.triad-migration-receipt.json"
+/usr/local/bin/bloom wallet migrate-passkey "$HOME/.bloom/<wallet>.triad-migration-receipt.json"
+```
+
+If the installer exits `65`, an agent must stop and ask the human before moving
+`~/.bloom/keystore` aside or passing `--allow-unmigrated-v1-passkey`. If the
+human no longer needs those wallets, they can move the old keystore aside
+(`mv ~/.bloom/keystore ~/.bloom/keystore.v1.bak`), or bypass the preflight check
+by placing `--allow-unmigrated-v1-passkey` immediately after `install` (or
+`restore` on macOS):
+
+```sh
+install-linux.sh install --allow-unmigrated-v1-passkey / LOGIN_UID LOGIN_USER PAYLOAD_DIR
+install-macos.sh install --allow-unmigrated-v1-passkey / LOGIN_UID LOGIN_USER PAYLOAD_DIR
+```
+
+Passing `--allow-unmigrated-v1-passkey` is permanent once upgraded v0.6.0+
+stores are opened: v0.6.0+ cannot migrate v1 passkey wallets, and state-schema
+upgrades refuse downgrading back to v0.5.x to migrate them later. Once Bloom
+v0.6.0+ is installed, subsequent repairs, re-enrollments, and 0.6.x upgrades
+skip this preflight check.
 
 `uninstall --retain-custody` removes runtime integration while preserving the
 exact service principals, private configuration, and custody state. `restore`

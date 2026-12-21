@@ -398,12 +398,7 @@ fn authenticate_installer_payload(payload: &Path, private_key: &Path) {
 fn make_staging(root: &Path) -> PathBuf {
     let staging = root.join("staging");
     fs::create_dir_all(staging.join("bin")).unwrap();
-    for binary in [
-        "bloom",
-        "bloom-broker",
-        "bloom-signer",
-        "bloom-signer-migrate",
-    ] {
+    for binary in ["bloom", "bloom-broker", "bloom-signer"] {
         let path = staging.join("bin").join(binary);
         let version = if binary == "bloom" {
             env!("CARGO_PKG_VERSION")
@@ -1848,20 +1843,6 @@ fn bundle_rejects_a_service_outside_the_current_only_matrix() {
     let built = build(&staging, &directory.path().join("old-signer.tar.gz"), &key);
     assert!(!built.status.success());
     assert!(String::from_utf8_lossy(&built.stderr).contains("compatibility matrix"));
-
-    let staging = make_staging(&directory.path().join("migration-skew"));
-    fs::write(
-        staging.join("bin/bloom-signer-migrate"),
-        b"#!/bin/sh\necho bloom-signer-migrate 0.0.9\n",
-    )
-    .unwrap();
-    let built = build(
-        &staging,
-        &directory.path().join("old-migration-tool.tar.gz"),
-        &key,
-    );
-    assert!(!built.status.success());
-    assert!(String::from_utf8_lossy(&built.stderr).contains("compatibility matrix"));
 }
 
 #[test]
@@ -2275,6 +2256,30 @@ fn linux_installer_authenticates_payload_before_mutating_existing_files() {
     assert!(
         String::from_utf8_lossy(&bad_signature.stderr)
             .contains("payload release signature is invalid")
+    );
+    assert_eq!(fs::read(&installed_binary).unwrap(), b"existing-install");
+
+    authenticate_installer_payload(&payload, &private_key);
+    fs::write(payload.join("extra-unlisted.txt"), b"unlisted").unwrap();
+    let extra_file = Command::new(&installer)
+        .args(["install"])
+        .arg(&root)
+        .args(["1000", "alice"])
+        .arg(&payload)
+        .env("BLOOM_ALLOW_TEST_UNCLAIMED", "true")
+        .env("BLOOM_TEST_VERIFY_RELEASE_PAYLOAD", "true")
+        .env("BLOOM_RELEASE_PUBLIC_KEY", &pinned_key)
+        .output()
+        .unwrap();
+    assert!(!extra_file.status.success());
+    let extra_stderr = String::from_utf8_lossy(&extra_file.stderr);
+    assert!(
+        extra_stderr.contains("payload contains files not listed in SHA256SUMS"),
+        "{extra_stderr}"
+    );
+    assert!(
+        extra_stderr.contains("payload file authentication failed"),
+        "{extra_stderr}"
     );
     assert_eq!(fs::read(&installed_binary).unwrap(), b"existing-install");
 }
@@ -5417,12 +5422,7 @@ fn linux_legacy_interrupted_upgrade_recovers_without_operator_intervention() {
     // previous installer opened with `rewrite_linux_release_set activating`.
     let releases = root.join("usr/libexec/bloom/releases").join(&new_digest);
     fs::create_dir_all(&releases).unwrap();
-    for binary in [
-        "bloom",
-        "bloom-broker",
-        "bloom-signer",
-        "bloom-signer-migrate",
-    ] {
+    for binary in ["bloom", "bloom-broker", "bloom-signer"] {
         fs::copy(payload_b.join("bin").join(binary), releases.join(binary)).unwrap();
         set_linux_mode(&releases.join(binary), 0o755);
     }
@@ -5658,4 +5658,254 @@ fn installers_wait_for_a_slow_machine_and_report_a_plain_timeout() {
     // restoring it failed.
     let installer = fs::read_to_string(release_script("install-macos.sh")).unwrap();
     assert!(installer.contains("previous Bloom release is reinstated and its services are loaded"));
+}
+
+#[test]
+fn linux_installer_preflight_refuses_unmigrated_v1_passkey_and_skips_migrated() {
+    let directory = tempfile::tempdir().unwrap();
+    let payload = make_installer_payload(&directory.path().join("payload"));
+
+    // 1. Unmigrated v1 passkey wallet is refused before any state changes.
+    let root = directory.path().join("root-unmigrated");
+    let keystore = root.join("home/alice/.bloom/keystore");
+    fs::create_dir_all(keystore.join("pending")).unwrap();
+    fs::write(keystore.join("pending/kind"), "passkey\n").unwrap();
+    fs::write(
+        keystore.join("pending/address"),
+        "0x1111111111111111111111111111111111111111\n",
+    )
+    .unwrap();
+
+    let refused = Command::new(release_script("install-linux.sh"))
+        .args(["install"])
+        .arg(&root)
+        .args(["1000", "alice"])
+        .arg(&payload)
+        .env("BLOOM_ALLOW_TEST_UNCLAIMED", "true")
+        .output()
+        .unwrap();
+    assert_eq!(refused.status.code(), Some(65), "{refused:?}");
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("pending"), "{stderr}");
+    assert!(
+        stderr.contains("Migrate those wallets on Bloom v0.5.x before upgrading"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("permanent once upgraded stores are opened"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("Upgrading from v0.5.x with legacy v1 passkey wallets"),
+        "{stderr}"
+    );
+    assert!(
+        !root.join("usr/libexec/bloom").exists(),
+        "refused install must not mutate installed state"
+    );
+
+    // 2. Explicit --allow-unmigrated-v1-passkey override allows install to proceed.
+    let allowed = Command::new(release_script("install-linux.sh"))
+        .args(["install", "--allow-unmigrated-v1-passkey"])
+        .arg(&root)
+        .args(["1000", "alice"])
+        .arg(&payload)
+        .env("BLOOM_ALLOW_TEST_UNCLAIMED", "true")
+        .output()
+        .unwrap();
+    assert!(
+        allowed.status.success(),
+        "override must succeed: {}",
+        String::from_utf8_lossy(&allowed.stderr)
+    );
+
+    // 3. Another enrolled login's unmigrated v1 passkey wallet is also refused
+    // before any state changes (R41).
+    let root_multi = directory.path().join("root-multi-login");
+    fs::create_dir_all(&root_multi).unwrap();
+    let first_install = Command::new(release_script("install-linux.sh"))
+        .args(["install"])
+        .arg(&root_multi)
+        .args(["1001", "bob"])
+        .arg(&payload)
+        .env("BLOOM_ALLOW_TEST_UNCLAIMED", "true")
+        .output()
+        .unwrap();
+    assert!(
+        first_install.status.success(),
+        "initial bob enrollment must succeed: {}",
+        String::from_utf8_lossy(&first_install.stderr)
+    );
+    let bob_ks = root_multi.join("home/bob/.bloom/keystore/bob-pending");
+    fs::create_dir_all(&bob_ks).unwrap();
+    fs::write(bob_ks.join("kind"), "passkey\n").unwrap();
+    fs::write(
+        bob_ks.join("address"),
+        "0x3333333333333333333333333333333333333333\n",
+    )
+    .unwrap();
+    let multi_refused = Command::new(release_script("install-linux.sh"))
+        .args(["install"])
+        .arg(&root_multi)
+        .args(["1000", "alice"])
+        .arg(&payload)
+        .env("BLOOM_ALLOW_TEST_UNCLAIMED", "true")
+        .output()
+        .unwrap();
+    assert_eq!(multi_refused.status.code(), Some(65), "{multi_refused:?}");
+    let multi_stderr = String::from_utf8_lossy(&multi_refused.stderr);
+    assert!(multi_stderr.contains("bob-pending"), "{multi_stderr}");
+
+    // 4. Symlink keystore path is refused in preflight (R55).
+    let root_symlink = directory.path().join("root-symlink");
+    let symlink_bloom = root_symlink.join("home/alice/.bloom");
+    let symlink_target = root_symlink.join("tmp/real-keystore");
+    fs::create_dir_all(&symlink_bloom).unwrap();
+    fs::create_dir_all(&symlink_target).unwrap();
+    std::os::unix::fs::symlink(&symlink_target, symlink_bloom.join("keystore")).unwrap();
+    let symlink_refused = Command::new(release_script("install-linux.sh"))
+        .args(["install"])
+        .arg(&root_symlink)
+        .args(["1000", "alice"])
+        .arg(&payload)
+        .env("BLOOM_ALLOW_TEST_UNCLAIMED", "true")
+        .output()
+        .unwrap();
+    assert_eq!(
+        symlink_refused.status.code(),
+        Some(65),
+        "{symlink_refused:?}"
+    );
+    let symlink_stderr = String::from_utf8_lossy(&symlink_refused.stderr);
+    assert!(
+        symlink_stderr.contains("keystore path is a symlink"),
+        "{symlink_stderr}"
+    );
+
+    // 5. Already-migrated v1 passkey wallet (matching live Machine address)
+    // is NOT refused even without --allow-unmigrated-v1-passkey.
+    let source = fs::read_to_string(release_script("install-linux.sh")).unwrap();
+    let start = source
+        .find("# A legacy v1 passkey wallet has finished migrating")
+        .unwrap();
+    let end = source[start..]
+        .find("\ncase \"$action\" in\n")
+        .map(|offset| start + offset)
+        .unwrap();
+    let functions = &source[start..end];
+    let migrated_home = directory.path().join("migrated-home");
+    let migrated_ks = migrated_home.join(".bloom/keystore/migrated");
+    fs::create_dir_all(&migrated_ks).unwrap();
+    fs::write(migrated_ks.join("kind"), "passkey\n").unwrap();
+    fs::write(
+        migrated_ks.join("address"),
+        "0x2222222222222222222222222222222222222222\n",
+    )
+    .unwrap();
+    let harness = format!(
+        r#"set -Eeuo pipefail
+{functions}
+linux_current_bloom_address() {{
+  [[ "$2" == "migrated" ]] && echo "0x2222222222222222222222222222222222222222"
+}}
+preflight_linux_legacy_wallets '{home}' 1000 alice / false
+"#,
+        home = migrated_home.display(),
+    );
+    let migrated = Command::new("bash")
+        .arg("-c")
+        .arg(harness)
+        .output()
+        .unwrap();
+    assert!(
+        migrated.status.success(),
+        "already-migrated wallet must not be refused: {}",
+        String::from_utf8_lossy(&migrated.stderr)
+    );
+
+    // 6. When installed Bloom is already >= 0.6.0, preflight skips the v1
+    // passkey check so repairs, re-enrollments, and 0.6.x upgrades do not exit
+    // 65 again after an earlier override. Exercise the real
+    // linux_installed_bloom_at_least_060 check against a fake executable at
+    // <install_root>/usr/libexec/bloom/current/bloom (no stub).
+    let v060_root = directory.path().join("v060-root");
+    let v060_bin = v060_root.join("usr/libexec/bloom/current/bloom");
+    fs::create_dir_all(v060_bin.parent().unwrap()).unwrap();
+    fs::write(&v060_bin, "#!/bin/sh\necho 'bloom 0.6.0'\n").unwrap();
+    fs::set_permissions(&v060_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    let v060_harness = format!(
+        r#"set -Eeuo pipefail
+{functions}
+linux_current_bloom_address() {{ return 1; }}
+preflight_all_linux_legacy_wallets '{home}' 1000 alice '{root}' false
+"#,
+        home = migrated_home.display(),
+        root = v060_root.display(),
+    );
+    let v060_skipped = Command::new("bash")
+        .arg("-c")
+        .arg(v060_harness)
+        .output()
+        .unwrap();
+    assert!(
+        v060_skipped.status.success(),
+        "already-0.6.0+ install must skip legacy v1 preflight: {}",
+        String::from_utf8_lossy(&v060_skipped.stderr)
+    );
+
+    // 6b. When installed Bloom is v0.5.x at the same path, preflight still
+    // refuses with v0.5.x migration advice and warns the override is permanent.
+    let v052_root = directory.path().join("v052-root");
+    let v052_bin = v052_root.join("usr/libexec/bloom/current/bloom");
+    fs::create_dir_all(v052_bin.parent().unwrap()).unwrap();
+    fs::write(&v052_bin, "#!/bin/sh\necho 'bloom 0.5.2'\n").unwrap();
+    fs::set_permissions(&v052_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    let v052_harness = format!(
+        r#"set -Eeuo pipefail
+{functions}
+linux_current_bloom_address() {{ return 1; }}
+preflight_linux_legacy_wallets '{home}' 1000 alice '{root}' false
+"#,
+        home = migrated_home.display(),
+        root = v052_root.display(),
+    );
+    let v052_refused = Command::new("bash")
+        .arg("-c")
+        .arg(v052_harness)
+        .output()
+        .unwrap();
+    assert_eq!(v052_refused.status.code(), Some(65), "{v052_refused:?}");
+    let v052_stderr = String::from_utf8_lossy(&v052_refused.stderr);
+    assert!(
+        v052_stderr.contains("Migrate those wallets on Bloom v0.5.x before upgrading"),
+        "{v052_stderr}"
+    );
+    assert!(
+        v052_stderr.contains("permanent once upgraded stores are opened"),
+        "{v052_stderr}"
+    );
+
+    // 7. Interrupted-upgrade recovery runs before the legacy-wallet preflight
+    // in both Linux and macOS installers.
+    let recover_pos = source
+        .find("recover_interrupted_linux_upgrade \"$root\"")
+        .unwrap();
+    let preflight_pos = source
+        .find("preflight_all_linux_legacy_wallets \"${root%/}$login_home\"")
+        .unwrap();
+    assert!(
+        recover_pos < preflight_pos,
+        "Linux installer must run interrupted-upgrade recovery before legacy-wallet preflight"
+    );
+    let macos_source = fs::read_to_string(release_script("install-macos.sh")).unwrap();
+    let macos_recover_pos = macos_source
+        .find("\n    find_interrupted_upgrade\n")
+        .unwrap();
+    let macos_preflight_pos = macos_source
+        .find("\n    preflight_legacy_wallets\n")
+        .unwrap();
+    assert!(
+        macos_recover_pos < macos_preflight_pos,
+        "macOS installer must run find_interrupted_upgrade before legacy-wallet preflight"
+    );
 }

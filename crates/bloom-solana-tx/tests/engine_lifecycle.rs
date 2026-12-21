@@ -3,176 +3,15 @@
 
 use std::sync::Arc;
 
-use bloom_broker_api::{
-    ApprovalPrepareRequest, ApprovalPrepareState, Base64UrlBytes, CryptoSuite, DecimalU64,
-    Digest32, KeyPublic, KeyRef, KeyRequest, KeyRole, KeySpec, MachineBrokerRequest,
-    MachineBrokerResponse, MachineBrokerService, NormalizedSignature, ProtocolError,
-    ProtocolErrorCode, ProvenanceCatalog, ProvenanceOperationClass, ProvenanceRecord,
-    ProvenanceSubject, SealedApprovalPrepareResponse, ServiceFuture, SigningPayloads,
-    SigningResult, Token, WalletPublic, WalletRequest,
-};
 use bloom_machine_client::MachineBrokerClient;
 use bloom_solana::{EndpointSpec, SolanaClient, SolanaSpec};
 use bloom_solana_tx::engine::{SolanaSentOutcome, SolanaTransferEngine};
 use bloom_solana_tx::outbox::{SolanaOutbox, SolanaOutboxState};
 use bloom_solana_tx::signing::SolanaTransferSigner;
 use bloom_solana_tx::types::SolanaTxStatus;
-use sha2::{Digest as _, Sha256};
 
-fn token(s: &str) -> Token {
-    Token::new(s).unwrap()
-}
-fn digest(byte: u8) -> Digest32 {
-    Digest32::from_bytes([byte; 32])
-}
-
-struct BrokerFixture {
-    child_signing_key: ed25519_dalek::SigningKey,
-    child_key_ref: KeyRef,
-    /// How many `signing.sign` requests reached the Broker.
-    signs: std::sync::atomic::AtomicUsize,
-}
-
-impl BrokerFixture {
-    fn new() -> Self {
-        let child_signing_key = ed25519_dalek::SigningKey::from_bytes(&[0xaa; 32]);
-        let pubkey = child_signing_key.verifying_key().to_bytes();
-        Self {
-            child_signing_key,
-            signs: std::sync::atomic::AtomicUsize::new(0),
-            child_key_ref: KeyRef {
-                backend: token("local"),
-                backend_instance: token("primary"),
-                locator: "wallet/derived/solana-0".into(),
-                key_spec: KeySpec::Ed25519,
-                public_key_fingerprint: Digest32::from_bytes(Sha256::digest(pubkey).into()),
-                derivation: None,
-            },
-        }
-    }
-    fn child_pubkey(&self) -> [u8; 32] {
-        self.child_signing_key.verifying_key().to_bytes()
-    }
-}
-
-impl MachineBrokerService for BrokerFixture {
-    fn dispatch<'a>(
-        &'a self,
-        request: MachineBrokerRequest,
-    ) -> ServiceFuture<'a, MachineBrokerResponse> {
-        Box::pin(async move {
-            match request {
-                MachineBrokerRequest::WalletGetPublic(WalletRequest { wallet_id }) => {
-                    Ok(MachineBrokerResponse::WalletGetPublic(WalletPublic {
-                        wallet_id,
-                        wallet_kind: token("local"),
-                        root_key_ref: None,
-                        key_refs: vec![self.child_key_ref.clone()],
-                        policy_version: DecimalU64::new(1),
-                        policy_digest: digest(1),
-                        wallet_revocation_epoch: DecimalU64::new(1),
-                    }))
-                }
-                // Selection resolves candidates from the fresh account
-                // projection; serve the fixture's single active child.
-                MachineBrokerRequest::WalletAccounts(WalletRequest { wallet_id }) => Ok(
-                    MachineBrokerResponse::WalletAccounts(bloom_broker_api::WalletAccountsPublic {
-                        wallet_id,
-                        seed_profile: bloom_broker_api::WalletSeedProfile::Bip39MulticurveV1,
-                        accounts: vec![bloom_broker_api::DerivedAccountPublic {
-                            key_ref: self.child_key_ref.clone(),
-                            wallet_seed_profile:
-                                bloom_broker_api::WalletSeedProfile::Bip39MulticurveV1,
-                            derivation_profile:
-                                bloom_broker_api::DerivationProfile::Bip44SolanaSlip10Ed25519V1,
-                            path: "m/44'/501'/0'/0'".into(),
-                            canonical_public_key: Base64UrlBytes::from_bytes(&self.child_pubkey()),
-                            public_key_encoding:
-                                bloom_broker_api::PublicKeyEncoding::Ed25519SpkiDer,
-                            public_key_fingerprint: self
-                                .child_key_ref
-                                .public_key_fingerprint
-                                .clone(),
-                            supported_crypto_suites: vec![CryptoSuite::Ed25519Message],
-                            chain_projections: vec![],
-                            lifecycle: bloom_broker_api::AccountLifecycleState::Active,
-                        }],
-                    }),
-                ),
-                MachineBrokerRequest::KeyGetPublic(KeyRequest { key_ref }) => {
-                    Ok(MachineBrokerResponse::KeyGetPublic(KeyPublic {
-                        role: KeyRole::Derived,
-                        key_ref,
-                        canonical_public_key: Base64UrlBytes::from_bytes(&self.child_pubkey()),
-                        addresses: vec![],
-                        supported_crypto_suites: vec![CryptoSuite::Ed25519Message],
-                    }))
-                }
-                MachineBrokerRequest::SigningSign(sign_request) => {
-                    self.signs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    let SigningPayloads::Single { payload } = &sign_request.payloads else {
-                        return Err(ProtocolError::new(
-                            ProtocolErrorCode::MalformedFrame,
-                            "expected single payload",
-                        ));
-                    };
-                    use ed25519_dalek::Signer as _;
-                    let signature = self.child_signing_key.sign(payload.decode().as_slice());
-                    Ok(MachineBrokerResponse::SigningSign(SigningResult {
-                        operation_id: sign_request.operation_id,
-                        operation_digest: sign_request.operation_digest,
-                        signatures: vec![NormalizedSignature {
-                            crypto_suite: CryptoSuite::Ed25519Message,
-                            bytes: Base64UrlBytes::from_bytes(&signature.to_bytes()),
-                        }],
-                        signer_receipt_digest: digest(90),
-                        broker_receipt_digest: digest(91),
-                    }))
-                }
-                MachineBrokerRequest::SealedApprovalPrepare(ApprovalPrepareRequest {
-                    surface_selection: bloom_broker_api::CeremonySurfaceSelection::Default,
-                    terms,
-                    ..
-                }) => Ok(MachineBrokerResponse::SealedApprovalPrepare(
-                    SealedApprovalPrepareResponse {
-                        approval_id: terms.approval_id().unwrap_or_else(|_| digest(7)),
-                        state: ApprovalPrepareState::AwaitingCeremony,
-                        ceremony_url: "http://localhost:18734/ceremony".into(),
-                        ceremony_expires_at_ms: terms.expires_at_ms,
-                        review_manifest_digest: digest(92),
-                    },
-                )),
-                other => Err(ProtocolError::new(
-                    ProtocolErrorCode::UnknownMethod,
-                    format!("unhandled {other:?}"),
-                )),
-            }
-        })
-    }
-}
-
-fn catalog() -> ProvenanceCatalog {
-    ProvenanceCatalog {
-        schema: bloom_broker_api::PROVENANCE_CATALOG_SCHEMA.into(),
-        records: vec![ProvenanceRecord {
-            subject: ProvenanceSubject::System {
-                component_id: token("bloom-machine"),
-                operation_class: token("solana.transfer.confirm"),
-            },
-            publisher: token("bloom-installer"),
-            petal_lineage: None,
-            operation_classes: vec![ProvenanceOperationClass {
-                operation_class: token("solana.native-transfer"),
-                fee_asset: Some(bloom_broker_api::ProvenanceFeeAsset {
-                    chain: token("solana"),
-                    asset: "native".into(),
-                }),
-            }],
-            installer_key_id: token("installer-key"),
-            installer_signature: Base64UrlBytes::from_bytes(&[11; 64]),
-        }],
-    }
-}
+mod common;
+use common::{BrokerFixture, catalog};
 
 fn submitted_transaction_signature(request: &serde_json::Value) -> String {
     let tx_b64 = request["params"][0]
@@ -185,7 +24,14 @@ fn submitted_transaction_signature(request: &serde_json::Value) -> String {
 }
 
 /// A stub Solana JSON-RPC node answering blockhash + sendTransaction.
-async fn spawn_node() -> String {
+/// Serve JSON-RPC over HTTP on a random local port; `respond` maps each
+/// request body to the full response payload.
+async fn spawn_rpc_stub<F, Fut>(respond: F) -> String
+where
+    F: Fn(serde_json::Value) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = String> + Send + 'static,
+{
+    let respond = Arc::new(respond);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -193,6 +39,7 @@ async fn spawn_node() -> String {
             let Ok((mut socket, _)) = listener.accept().await else {
                 break;
             };
+            let respond = respond.clone();
             tokio::spawn(async move {
                 use tokio::io::{AsyncReadExt, AsyncWriteExt};
                 let mut buf = vec![0u8; 8192];
@@ -201,6 +48,22 @@ async fn spawn_node() -> String {
                 let body = request.split("\r\n\r\n").nth(1).unwrap_or_default();
                 let request_json = serde_json::from_str::<serde_json::Value>(body)
                     .unwrap_or(serde_json::Value::Null);
+                let payload = respond(request_json).await;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    format!("http://{addr}/")
+}
+
+async fn spawn_node() -> String {
+    spawn_rpc_stub(move |request_json| {
+            async move {
                 let method = request_json
                     .get("method")
                     .and_then(|m| m.as_str())
@@ -223,17 +86,10 @@ async fn spawn_node() -> String {
                     .unwrap(),
                     _ => r#"{"code":-32601,"message":"method not found"}"#.to_string(),
                 };
-                let payload = format!(r#"{{"jsonrpc":"2.0","id":1,"result":{result}}}"#);
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-                    payload.len(),
-                    payload
-                );
-                let _ = socket.write_all(response.as_bytes()).await;
-            });
-        }
-    });
-    format!("http://{addr}/")
+                format!(r#"{{"jsonrpc":"2.0","id":1,"result":{result}}}"#)
+            }
+        })
+    .await
 }
 
 /// A stub node answering `getLatestBlockhash` (with a configurable
@@ -285,24 +141,11 @@ async fn spawn_node_with_sampled_slot_rate(
     samples: Arc<std::sync::atomic::AtomicUsize>,
     rotate_blockhash: bool,
 ) -> String {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let blockhashes = Arc::new(std::sync::atomic::AtomicU8::new(0x42));
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        loop {
-            let Ok((mut socket, _)) = listener.accept().await else {
-                break;
-            };
-            let samples = samples.clone();
-            let blockhashes = blockhashes.clone();
-            tokio::spawn(async move {
-                use tokio::io::{AsyncReadExt, AsyncWriteExt};
-                let mut buf = vec![0u8; 8192];
-                let n = socket.read(&mut buf).await.unwrap_or(0);
-                let request = String::from_utf8_lossy(&buf[..n]).to_string();
-                let body = request.split("\r\n\r\n").nth(1).unwrap_or_default();
-                let request_json = serde_json::from_str::<serde_json::Value>(body)
-                    .unwrap_or(serde_json::Value::Null);
+    spawn_rpc_stub(move |request_json| {
+        let samples = samples.clone();
+        let blockhashes = blockhashes.clone();
+        async move {
                 let method = request_json
                     .get("method")
                     .and_then(|m| m.as_str())
@@ -335,17 +178,10 @@ async fn spawn_node_with_sampled_slot_rate(
                     }
                     _ => r#"{"code":-32601,"message":"method not found"}"#.to_string(),
                 };
-                let payload = format!(r#"{{"jsonrpc":"2.0","id":1,"result":{result}}}"#);
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-                    payload.len(),
-                    payload
-                );
-                let _ = socket.write_all(response.as_bytes()).await;
-            });
-        }
-    });
-    format!("http://{addr}/")
+                format!(r#"{{"jsonrpc":"2.0","id":1,"result":{result}}}"#)
+            }
+        })
+    .await
 }
 
 // Fix D (PLAN-SOLANA-PR-FIXES.md): stage() hardcoded expires_ms: 0, which
@@ -1202,28 +1038,15 @@ async fn an_identical_transfer_cannot_be_staged_again_after_dispatch() {
 /// fails after a successful `sign()`" window (Fix C,
 /// PLAN-SOLANA-PR-FIXES.md).
 async fn spawn_node_with_flaky_broadcast(fail_times: Arc<std::sync::atomic::AtomicU64>) -> String {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        loop {
-            let Ok((mut socket, _)) = listener.accept().await else {
-                break;
-            };
+    spawn_rpc_stub(move |request_json| {
             let fail_times = fail_times.clone();
-            tokio::spawn(async move {
-                use tokio::io::{AsyncReadExt, AsyncWriteExt};
-                let mut buf = vec![0u8; 8192];
-                let n = socket.read(&mut buf).await.unwrap_or(0);
-                let request = String::from_utf8_lossy(&buf[..n]).to_string();
-                let body = request.split("\r\n\r\n").nth(1).unwrap_or_default();
-                let request_json = serde_json::from_str::<serde_json::Value>(body)
-                    .unwrap_or(serde_json::Value::Null);
+            async move {
                 let method = request_json
                     .get("method")
                     .and_then(|m| m.as_str())
                     .map(String::from)
                     .unwrap_or_default();
-                let payload = match method.as_str() {
+                match method.as_str() {
                     "getGenesisHash" => {
                         r#"{"jsonrpc":"2.0","id":1,"result":"test-genesis"}"#.to_string()
                     }
@@ -1258,17 +1081,10 @@ async fn spawn_node_with_flaky_broadcast(fail_times: Arc<std::sync::atomic::Atom
                         }
                     }
                     _ => r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"method not found"}}"#.to_string(),
-                };
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-                    payload.len(),
-                    payload
-                );
-                let _ = socket.write_all(response.as_bytes()).await;
-            });
-        }
-    });
-    format!("http://{addr}/")
+                }
+            }
+        })
+    .await
 }
 
 async fn spawn_node_with_controls(
@@ -1277,23 +1093,10 @@ async fn spawn_node_with_controls(
     mismatched_signature: bool,
     requests: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
 ) -> String {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        loop {
-            let Ok((mut socket, _)) = listener.accept().await else {
-                break;
-            };
+    spawn_rpc_stub(move |request_json| {
             let block_height = block_height.clone();
             let requests = requests.clone();
-            tokio::spawn(async move {
-                use tokio::io::{AsyncReadExt, AsyncWriteExt};
-                let mut buf = vec![0u8; 8192];
-                let n = socket.read(&mut buf).await.unwrap_or(0);
-                let request = String::from_utf8_lossy(&buf[..n]).to_string();
-                let body = request.split("\r\n\r\n").nth(1).unwrap_or_default();
-                let request_json = serde_json::from_str::<serde_json::Value>(body)
-                    .unwrap_or(serde_json::Value::Null);
+            async move {
                 requests.lock().unwrap().push(request_json.clone());
                 let method = request_json["method"].as_str().unwrap_or_default();
                 let result = match method {
@@ -1333,20 +1136,13 @@ async fn spawn_node_with_controls(
                     }
                     _ => serde_json::Value::Null,
                 };
-                let payload = serde_json::json!({
+                serde_json::json!({
                     "jsonrpc": "2.0", "id": 1, "result": result
                 })
-                .to_string();
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-                    payload.len(),
-                    payload
-                );
-                let _ = socket.write_all(response.as_bytes()).await;
-            });
-        }
-    });
-    format!("http://{addr}/")
+                .to_string()
+            }
+        })
+    .await
 }
 
 /// Stage + sign (through the two-step approval ceremony) a transfer and
@@ -1895,67 +1691,47 @@ async fn spawn_node_with_held_simulation(
     release: Arc<tokio::sync::Notify>,
     requests: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
 ) -> String {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        loop {
-            let Ok((mut socket, _)) = listener.accept().await else {
-                break;
+    spawn_rpc_stub(move |request_json| {
+        let block_height = block_height.clone();
+        let simulation_started = simulation_started.clone();
+        let release = release.clone();
+        let requests = requests.clone();
+        async move {
+            requests.lock().unwrap().push(request_json.clone());
+            let height = block_height.load(std::sync::atomic::Ordering::SeqCst);
+            let result = match request_json["method"].as_str().unwrap_or_default() {
+                "getGenesisHash" => serde_json::json!("test-genesis"),
+                "getLatestBlockhash" => serde_json::json!({
+                    "context": { "slot": height },
+                    "value": {
+                        "blockhash": bs58::encode([0x42u8; 32]).into_string(),
+                        "lastValidBlockHeight": height + 100
+                    }
+                }),
+                "getBlockHeight" => serde_json::json!(height),
+                "getFeeForMessage" => serde_json::json!({
+                    "context": { "slot": 1 }, "value": 5_000
+                }),
+                "simulateTransaction" => {
+                    simulation_started.notify_one();
+                    release.notified().await;
+                    serde_json::json!({
+                        "context": { "slot": 1 },
+                        "value": { "err": null, "logs": [], "unitsConsumed": 150 }
+                    })
+                }
+                "sendTransaction" => {
+                    serde_json::json!(submitted_transaction_signature(&request_json))
+                }
+                _ => serde_json::Value::Null,
             };
-            let block_height = block_height.clone();
-            let simulation_started = simulation_started.clone();
-            let release = release.clone();
-            let requests = requests.clone();
-            tokio::spawn(async move {
-                use tokio::io::{AsyncReadExt, AsyncWriteExt};
-                let mut buf = vec![0u8; 8192];
-                let n = socket.read(&mut buf).await.unwrap_or(0);
-                let request = String::from_utf8_lossy(&buf[..n]).to_string();
-                let body = request.split("\r\n\r\n").nth(1).unwrap_or_default();
-                let request_json = serde_json::from_str::<serde_json::Value>(body)
-                    .unwrap_or(serde_json::Value::Null);
-                requests.lock().unwrap().push(request_json.clone());
-                let height = block_height.load(std::sync::atomic::Ordering::SeqCst);
-                let result = match request_json["method"].as_str().unwrap_or_default() {
-                    "getGenesisHash" => serde_json::json!("test-genesis"),
-                    "getLatestBlockhash" => serde_json::json!({
-                        "context": { "slot": height },
-                        "value": {
-                            "blockhash": bs58::encode([0x42u8; 32]).into_string(),
-                            "lastValidBlockHeight": height + 100
-                        }
-                    }),
-                    "getBlockHeight" => serde_json::json!(height),
-                    "getFeeForMessage" => serde_json::json!({
-                        "context": { "slot": 1 }, "value": 5_000
-                    }),
-                    "simulateTransaction" => {
-                        simulation_started.notify_one();
-                        release.notified().await;
-                        serde_json::json!({
-                            "context": { "slot": 1 },
-                            "value": { "err": null, "logs": [], "unitsConsumed": 150 }
-                        })
-                    }
-                    "sendTransaction" => {
-                        serde_json::json!(submitted_transaction_signature(&request_json))
-                    }
-                    _ => serde_json::Value::Null,
-                };
-                let payload = serde_json::json!({
-                    "jsonrpc": "2.0", "id": 1, "result": result
-                })
-                .to_string();
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-                    payload.len(),
-                    payload
-                );
-                let _ = socket.write_all(response.as_bytes()).await;
-            });
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "result": result
+            })
+            .to_string()
         }
-    });
-    format!("http://{addr}/")
+    })
+    .await
 }
 
 #[tokio::test]

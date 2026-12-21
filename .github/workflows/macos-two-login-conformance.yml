@@ -130,8 +130,6 @@ jobs:
           for name in baseline failing; do
             cp "$RUNNER_TEMP/candidate-target/release/bloom-signer" \
               "$RUNNER_TEMP/$name-staging/bin/bloom-signer"
-            cp "$RUNNER_TEMP/candidate-target/release/bloom-signer-migrate" \
-              "$RUNNER_TEMP/$name-staging/bin/bloom-signer-migrate"
           done
           printf '%s\n' bloom-valid-digest-distinct-baseline-v1 \
             > "$RUNNER_TEMP/baseline-staging/W0_BASELINE_VARIANT"
