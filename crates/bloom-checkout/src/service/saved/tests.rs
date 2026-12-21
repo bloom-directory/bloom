@@ -330,7 +330,7 @@ async fn cancelled_payment_preserves_seller_then_changed_price_requires_fresh_ap
     tab.cdp
         .evaluate(
             &tab.session,
-            "document.getElementById('price').textContent='4.99'".into(),
+            "document.querySelector('[autocomplete=cc-number]').style.display='none'".into(),
         )
         .await
         .unwrap();

@@ -100,10 +100,7 @@ fn checkout_refusal(line: &str) -> Option<String> {
     let value: Value = serde_json::from_str(line).ok()?;
     let fields = value.as_object()?;
     // Unit variants ignore extra fields when parsed, so count them here.
-    let carries_one = matches!(
-        fields.get("error_code")?.as_str()?,
-        "blocked" | "field_refused"
-    );
+    let carries_one = matches!(fields.get("error_code")?.as_str()?, "field_refused");
     if fields.len() != 1 + usize::from(carries_one) {
         return None;
     }
@@ -111,14 +108,6 @@ fn checkout_refusal(line: &str) -> Option<String> {
         // Checkout's own short words about a ref or field name, never page text.
         Refusal::FieldRefused { detail }
             if detail.len() > 200 || !detail.bytes().all(|b| b == b' ' || b.is_ascii_graphic()) =>
-        {
-            None
-        }
-        Refusal::Blocked { operation_id }
-            if operation_id.len() != 64
-                || !operation_id
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) =>
         {
             None
         }
@@ -153,18 +142,13 @@ mod tests {
         let socket = root.path().join("api.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         let uid = socket.metadata().unwrap().uid();
-        let id = "a".repeat(64);
-        let reply_id = id.clone();
         tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let (reader, mut writer) = stream.into_split();
             let mut input = String::new();
             BufReader::new(reader).read_line(&mut input).await.unwrap();
             writer
-                .write_all(
-                    format!("{{\"error_code\":\"blocked\",\"operation_id\":\"{reply_id}\"}}\n")
-                        .as_bytes(),
-                )
+                .write_all(b"{\"error_code\":\"form_errors\"}\n")
                 .await
                 .unwrap();
         });
@@ -174,38 +158,27 @@ mod tests {
                 card_id: None,
                 record_id: None,
                 fields: Default::default(),
-                username_ref: None,
                 words: Default::default(),
                 agent_description: "Fixture".into(),
                 take_over: false,
-                resolves: None,
-                bundle_records: vec![],
-                max_total_minor: None,
-                currency: None,
             })
             .await
             .unwrap_err();
-        assert!(error.contains(&id) && error.contains("resolves"));
+        assert!(error.contains("form errors"));
         assert!(
             checkout_refusal("{\"error_code\":\"form_errors\",\"value\":\"private\"}").is_none()
-        );
-        assert!(
-            checkout_refusal("{\"error_code\":\"blocked\",\"operation_id\":\"private\"}").is_none()
         );
         // Checkout serializes the same type the agent's text comes from.
         for refusal in [
             Refusal::FormErrors,
             Refusal::IdUsed,
             Refusal::PrivateViewBusy,
-            Refusal::NotResolvable,
             Refusal::OneAction,
             Refusal::FieldRefused {
                 detail: "12:3 is not in the latest snapshot".into(),
             },
             Refusal::InvalidRecordId,
             Refusal::RecordUnavailable,
-            Refusal::UsernameRefForLoginOnly,
-            Refusal::FieldsForDetailsOnly,
             Refusal::RecordFieldsNeedRecordId,
             Refusal::InvalidPageLabels,
             Refusal::ApprovalUnavailable,

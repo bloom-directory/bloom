@@ -348,23 +348,11 @@ struct CheckoutInput {
     #[serde(default)]
     fields: std::collections::BTreeMap<String, String>,
     #[serde(default)]
-    username_ref: Option<String>,
-    #[serde(default)]
-    total_label: Option<String>,
-    #[serde(default)]
     pay_label: Option<String>,
     #[serde(default)]
     agent_description: String,
     #[serde(default)]
     take_over: bool,
-    #[serde(default)]
-    resolves: Option<String>,
-    #[serde(default)]
-    bundle_records: Vec<String>,
-    #[serde(default)]
-    max_total_minor: Option<u64>,
-    #[serde(default)]
-    currency: Option<String>,
 }
 
 #[async_trait]
@@ -481,17 +469,11 @@ impl Handler for CheckoutHandler {
                         card_id: request.card_id,
                         record_id: request.record_id,
                         fields: request.fields,
-                        username_ref: request.username_ref,
                         words: bloom_checkout_api::PageWords {
-                            total_label: request.total_label,
                             pay_label: request.pay_label,
                         },
                         agent_description: request.agent_description,
                         take_over: request.take_over,
-                        resolves: request.resolves,
-                        bundle_records: request.bundle_records,
-                        max_total_minor: request.max_total_minor,
-                        currency: request.currency,
                     })
                     .await?;
                 let response: bloom_checkout_api::Status = serde_json::from_value(response)
@@ -655,14 +637,15 @@ mod tests {
             dir.path().join("requests"),
         );
         let path = VfsPath::parse(&format!("/requests/{id}/in.json")).unwrap();
-        let misspelt = br#"{"card_id":"home","agent_description":"Tea","total_lable":"x"}"#;
+        let misspelt = br#"{"card_id":"home","agent_description":"Tea","pay_lable":"x"}"#;
         assert!(handler.write(&path, misspelt).await.is_err());
-        let request = r#"{"card_id":"home","agent_description":"Tea","total_label":"合計","pay_label":"注文を確定する"}"#;
+        let request =
+            r#"{"card_id":"home","agent_description":"Tea","pay_label":"注文を確定する"}"#;
         handler.write(&path, request.as_bytes()).await.unwrap();
         let sent = received.await.unwrap();
         assert_eq!(
             sent["words"],
-            serde_json::json!({"total_label":"合計","pay_label":"注文を確定する"})
+            serde_json::json!({"pay_label":"注文を確定する"})
         );
     }
 

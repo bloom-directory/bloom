@@ -48,75 +48,8 @@ pub struct Browser {
     revoked: AtomicBool,
     unusable: AtomicBool,
     private_traveler_used: AtomicBool,
-    hidden_values_filled: AtomicBool,
-    /// Document numbers Bloom typed on the agent's page. Every reply to the
-    /// agent has them replaced, until Checkout stops.
-    hidden: std::sync::Mutex<Vec<zeroize::Zeroizing<String>>>,
     #[cfg(test)]
     fixture_payment_hosts: bool,
-}
-
-const HIDDEN: &str = "[hidden]";
-
-fn percent_byte(hi: char, lo: char) -> Option<u8> {
-    Some((hi.to_digit(16)? as u8) << 4 | lo.to_digit(16)? as u8)
-}
-
-/// Replaces `secret` (letters and digits only) in `text`, also where the page
-/// wrote it with other characters or percent-encoded separators between them
-/// (`12.345.678`, `12/345/678`, `12%2F345%2F678`).
-/// A value the page draws as an image or barcode is not text and stays.
-fn hide(text: &str, secret: &[char]) -> Option<String> {
-    let chars: Vec<char> = text.chars().collect();
-    let same = |a: char, b: char| a.to_lowercase().eq(b.to_lowercase());
-    let (mut out, mut at, mut found) = (String::new(), 0, false);
-    while at < chars.len() {
-        let (mut end, mut matched) = (at, 0);
-        while matched < secret.len() && end < chars.len() {
-            if same(chars[end], secret[matched]) {
-                matched += 1;
-                end += 1;
-            } else if chars[end] == '%'
-                && end + 2 < chars.len()
-                && let Some(byte) = percent_byte(chars[end + 1], chars[end + 2])
-            {
-                let decoded = byte as char;
-                if byte.is_ascii() && same(decoded, secret[matched]) {
-                    matched += 1;
-                    end += 3;
-                } else if matched > 0 && !byte.is_ascii_alphanumeric() {
-                    end += 3;
-                } else {
-                    break;
-                }
-            } else if matched == 0 || chars[end].is_alphanumeric() {
-                break;
-            } else {
-                end += 1;
-            }
-        }
-        if matched == secret.len() {
-            out.push_str(HIDDEN);
-            (at, found) = (end, true);
-        } else {
-            out.push(chars[at]);
-            at += 1;
-        }
-    }
-    found.then_some(out)
-}
-
-fn hide_in(value: &mut Value, secret: &[char]) {
-    match value {
-        Value::String(text) => {
-            if let Some(hidden) = hide(text, secret) {
-                *text = hidden;
-            }
-        }
-        Value::Array(items) => items.iter_mut().for_each(|v| hide_in(v, secret)),
-        Value::Object(fields) => fields.values_mut().for_each(|v| hide_in(v, secret)),
-        _ => {}
-    }
 }
 
 /// Private checkout access exists only after the public API has drained.
@@ -137,28 +70,6 @@ impl Browser {
 
     pub(crate) fn has_private_traveler_data(&self) -> bool {
         self.private_traveler_used.load(Ordering::SeqCst)
-    }
-
-    pub(crate) fn remember_hidden_values(&self) {
-        self.hidden_values_filled.store(true, Ordering::SeqCst);
-    }
-
-    pub(crate) fn has_hidden_values(&self) -> bool {
-        self.hidden_values_filled.load(Ordering::SeqCst)
-    }
-
-    /// Keeps `value` out of everything the agent reads from now on. Short
-    /// values are refused: hiding them would blank ordinary page text.
-    pub(crate) fn hide_from_agent(&self, value: &str) -> Result<()> {
-        let value: String = value.chars().filter(|c| c.is_alphanumeric()).collect();
-        if value.chars().count() < 6 {
-            bail!("Value too short to hide from the agent");
-        }
-        let mut hidden = self.hidden.lock().unwrap();
-        if !hidden.iter().any(|existing| existing.as_str() == value) {
-            hidden.push(value.into());
-        }
-        Ok(())
     }
 
     pub fn needs_restart(&self) -> bool {
@@ -242,32 +153,11 @@ impl Browser {
             revoked: AtomicBool::new(false),
             unusable: AtomicBool::new(false),
             private_traveler_used: AtomicBool::new(false),
-            hidden_values_filled: AtomicBool::new(false),
-            hidden: Default::default(),
         }))
     }
 
     pub async fn browse(&self, request: BrowseRequest) -> Result<Value> {
-        let mut reply = self.browse_page(request).await?;
-        self.hide_value(&mut reply);
-        Ok(reply)
-    }
-
-    /// Replaces every value hidden from the agent in `value`. False when
-    /// nothing is hidden.
-    pub(crate) fn hide_value(&self, value: &mut Value) -> bool {
-        let hidden = self.hidden.lock().unwrap();
-        for secret in hidden.iter() {
-            hide_in(value, &secret.chars().collect::<Vec<_>>());
-        }
-        !hidden.is_empty()
-    }
-
-    /// `text` with every value hidden from the agent replaced.
-    pub(crate) fn hide_text(&self, text: String) -> String {
-        let mut value = Value::String(text);
-        self.hide_value(&mut value);
-        value.as_str().unwrap_or_default().to_owned()
+        self.browse_page(request).await
     }
 
     async fn browse_page(&self, mut request: BrowseRequest) -> Result<Value> {
@@ -442,7 +332,6 @@ impl Browser {
                 if let Some(reason) = blocked_reason {
                     snapshot["blocked_reason"] = json!(reason);
                 }
-                self.hide_value(&mut snapshot);
                 if let Some(text) = snapshot["text"].as_str() {
                     let cut: String = text.chars().take(30000).collect();
                     snapshot["text"] = json!(cut);
@@ -524,24 +413,12 @@ impl Browser {
     }
 
     pub(crate) async fn order_details_for_session(&self, session: &str) -> (Option<String>, Value) {
-        if self.has_private_traveler_data() || self.has_hidden_values() {
+        if self.has_private_traveler_data() {
             return (None, json!([]));
         }
-        // The agent can open the approval link. A value Bloom hides from the
-        // agent is replaced in the fields, and a page that may show one is
-        // not pictured.
-        let mut fields = crate::discovery::order_fields_session(&self.cdp, session).await;
-        let preview = if self.hide_value(&mut fields) {
-            None
-        } else {
-            crate::discovery::order_preview_session(&self.cdp, session).await
-        };
+        let fields = crate::discovery::order_fields_session(&self.cdp, session).await;
+        let preview = crate::discovery::order_preview_session(&self.cdp, session).await;
         (preview, fields)
-    }
-
-    pub(crate) async fn shopping_order_details(&self) -> (Option<String>, Value) {
-        let session = self.tab.lock().await.session.clone();
-        self.order_details_for_session(&session).await
     }
 
     async fn origin(&self, tab: &Tab) -> Result<String> {
@@ -881,7 +758,7 @@ impl Browser {
     /// so the person stays signed in to the sites they used. Refused once saved
     /// traveler values were filled: a merchant may store and redisplay them.
     pub(crate) async fn return_control_signed_in(&self) -> Result<()> {
-        if self.has_private_traveler_data() || self.has_hidden_values() {
+        if self.has_private_traveler_data() {
             bail!("Private card or saved details were used here; this session cannot be kept");
         }
         self.reset_shopping(true).await.inspect_err(|_| {
@@ -955,10 +832,7 @@ impl Browser {
         let journey = tab.journey + 1;
         *tab = fresh;
         tab.journey = journey;
-        // The pages that held saved traveler or hidden values are gone.
         self.private_traveler_used.store(false, Ordering::SeqCst);
-        self.hidden_values_filled.store(false, Ordering::SeqCst);
-        self.hidden.lock().unwrap().clear();
         self.revoked.store(false, Ordering::SeqCst);
         Ok(())
     }
@@ -1174,34 +1048,6 @@ mod tests {
             let parsed: bloom_checkout_api::Snapshot = serde_json::from_value(snapshot).unwrap();
             assert!(parsed.truncated && !parsed.elements.is_empty());
         }
-    }
-
-    #[test]
-    fn a_typed_document_number_is_hidden_however_the_page_writes_it() {
-        let secret: Vec<char> = "12345678".chars().collect();
-        let mut reply = json!({"url":"https://shop.example/?dni=12345678","text":"DNI 12.345.678, CUIT 20-12345678-3",
-            "elements":[{"role":"input","label":"DNI o CUIT","value":"12345678"},{"role":"input","label":"Phone","value":"1234567"}]});
-        hide_in(&mut reply, &secret);
-        assert_eq!(reply["url"], "https://shop.example/?dni=[hidden]");
-        assert_eq!(reply["text"], "DNI [hidden], CUIT 20-[hidden]-3");
-        assert_eq!(reply["elements"][0]["value"], "[hidden]");
-        assert_eq!(reply["elements"][1]["value"], "1234567");
-        for written in [
-            "12/345/678",
-            "12_345_678",
-            "12 345-678",
-            "1,2:3(4)5\u{a0}678",
-        ] {
-            assert_eq!(
-                hide(written, &secret).as_deref(),
-                Some("[hidden]"),
-                "{written}"
-            );
-        }
-        // Hiding wins over a price with the same digits; other text stays.
-        assert_eq!(hide("Total $123.456,79", &secret), None);
-        assert_eq!(hide("Ref 1234-5679", &secret), None);
-        assert_eq!(hide("ab12c", &['A', 'B', '1', '2', 'C', '9']), None);
     }
 
     #[test]
@@ -2673,55 +2519,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn shopping_order_details_skips_preview_and_fields_after_hidden_values() {
-        let (url, server) =
-            crate::discovery::tests::fixture("<label>City <input value='Salta'></label>".into())
-                .await;
-        let root = tempfile::tempdir().unwrap().keep();
-        let browser = Browser::launch(
-            &crate::test_chromium(),
-            &root.join("profile"),
-            &["--no-sandbox".into(), "--ignore-certificate-errors".into()],
-        )
-        .await
-        .unwrap();
-        browser.browse(BrowseRequest::Open { url }).await.unwrap();
-        let (preview, fields) = browser.shopping_order_details().await;
-        assert!(preview.is_some());
-        assert!(fields.to_string().contains("Salta"), "{fields}");
-
-        browser.remember_hidden_values();
-        let (preview, fields) = browser.shopping_order_details().await;
-        assert!(preview.is_none());
-        assert_eq!(fields, json!([]));
-
-        browser.return_control().await.unwrap();
-        assert!(!browser.has_hidden_values());
-
-        // Even after hidden_values_filled is cleared, a non-empty hidden list
-        // must still hide values in fields and drop the screenshot.
-        browser.hide_from_agent("44556677").unwrap();
-        let (url2, server2) = crate::discovery::tests::fixture(
-            "<label>Tax ID <input value='44.556.677'></label>".into(),
-        )
-        .await;
-        browser
-            .browse(BrowseRequest::Open { url: url2 })
-            .await
-            .unwrap();
-        let (preview, fields) = browser.shopping_order_details().await;
-        assert!(
-            preview.is_none(),
-            "preview must be dropped when hidden list is non-empty"
-        );
-        assert!(fields.to_string().contains("[hidden]"), "{fields}");
-        assert!(!fields.to_string().contains("44556677"), "{fields}");
-        assert!(!fields.to_string().contains("44.556.677"), "{fields}");
-        server2.abort();
-        server.abort();
-    }
-
-    #[tokio::test]
     async fn coordinate_click_blocks_layout_shift_onto_pay_button() {
         let (url, server) = crate::discovery::tests::fixture(
             r#"<html><body>
@@ -2774,80 +2571,5 @@ mod tests {
         let after = browser.browse(BrowseRequest::Snapshot).await.unwrap();
         assert_ne!(after["title"], "CHARGED");
         server.abort();
-    }
-
-    #[tokio::test]
-    async fn a_hidden_item_longer_than_200_chars_is_not_exposed_in_snapshot() {
-        let root = tempfile::tempdir().unwrap();
-        let browser = Browser::launch(
-            &crate::test_chromium(),
-            &root.path().join("profile"),
-            &["--no-sandbox".into(), "--ignore-certificate-errors".into()],
-        )
-        .await
-        .unwrap();
-        let secret: String = (0..25).map(|i| format!("SEC{:02}ITEMX", i)).collect();
-        assert_eq!(secret.len(), 250);
-        browser.hide_from_agent(&secret).unwrap();
-        let padding = "a".repeat(29_950);
-        let html = format!(
-            "<!doctype html><input aria-label=\"Tax note\" value=\"{secret}\"><p>{padding} {secret}</p>"
-        );
-        let (url, server) = crate::discovery::tests::fixture(html).await;
-        browser.browse(BrowseRequest::Open { url }).await.unwrap();
-        let snapshot = browser.browse(BrowseRequest::Snapshot).await.unwrap();
-        let serialized = serde_json::to_string(&snapshot).unwrap();
-        for start in 0..=(secret.len() - 20) {
-            let piece = &secret[start..start + 20];
-            assert!(
-                !serialized.contains(piece),
-                "snapshot leaked 20-char piece of hidden item: {piece}"
-            );
-        }
-        assert_eq!(snapshot["elements"][0]["value"], "[hidden]");
-        server.abort();
-    }
-
-    #[test]
-    fn hide_masks_percent_encoded_separators() {
-        let secret: Vec<char> = "12345678".chars().collect();
-        assert_eq!(
-            hide("https://shop.test/pay?dni=12%2F345%2F678", &secret).as_deref(),
-            Some("https://shop.test/pay?dni=[hidden]")
-        );
-        assert_eq!(
-            hide("https://shop.test/pay?dni=12%2f345%2d678", &secret).as_deref(),
-            Some("https://shop.test/pay?dni=[hidden]")
-        );
-        assert_eq!(
-            hide("https://shop.test/pay?dni=12%20345%2E678", &secret).as_deref(),
-            Some("https://shop.test/pay?dni=[hidden]")
-        );
-        // %41 is ASCII 'A' (alphanumeric), not a separator.
-        assert_eq!(hide("https://shop.test/pay?id=12%41345678", &secret), None);
-    }
-
-    #[tokio::test]
-    async fn reset_shopping_clears_hidden_values_and_deduplicates() {
-        let root = tempfile::tempdir().unwrap();
-        let browser = Browser::launch(
-            &crate::test_chromium(),
-            &root.path().join("profile"),
-            &["--no-sandbox".into(), "--ignore-certificate-errors".into()],
-        )
-        .await
-        .unwrap();
-        browser.hide_from_agent("12-345-678").unwrap();
-        browser.hide_from_agent("12/345/678").unwrap();
-        assert_eq!(browser.hidden.lock().unwrap().len(), 1);
-        let mut value = json!({"url": "https://shop.test/?dni=12%2F345%2F678"});
-        assert!(browser.hide_value(&mut value));
-        assert_eq!(value["url"], "https://shop.test/?dni=[hidden]");
-
-        let _tab = browser.handoff().await.unwrap();
-        browser.return_control().await.unwrap();
-        assert!(browser.hidden.lock().unwrap().is_empty());
-        let mut after = json!({"text": "12345678"});
-        assert!(!browser.hide_value(&mut after));
     }
 }
