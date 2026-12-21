@@ -51,9 +51,36 @@
   const pictured = e => [...e.querySelectorAll('img[alt],[title]')].map(i => i.alt || i.title).filter(Boolean).join(' ');
   const namedBy = e => (e.getAttribute('aria-labelledby') || '').split(/\s+/).filter(Boolean)
     .map(id => { const node = e.getRootNode().getElementById(id); return node ? text(node) : ''; }).join(' ').trim();
+  // Small icon-only clickable controls (e.g. passenger +/- steppers, calendar
+  // next/prev arrows) often carry their meaning only in a CSS icon class, and
+  // may contain only an icon-font PUA glyph or inherit cursor:pointer.
+  const iconLabel = e => {
+    const raw = text(e);
+    const t = raw.replace(/[\uE000-\uF8FF\s]+/g, '');
+    if (field(e) || e.children.length > 1) return '';
+    if (t && !/^[+\-\u2212<>«»‹›×✕]$/.test(t)) return '';
+    const p = e.parentElement;
+    const pt = p ? text(p).replace(/[\uE000-\uF8FF\s]+/g, '') : '';
+    if (!t && p && pt && pt.length <= 30 && p.children.length <= 2 && getComputedStyle(p).cursor === 'pointer') return '';
+    const r = e.getBoundingClientRect();
+    if (r.width === 0 || r.height === 0 || r.width > 64 || r.height > 64) return '';
+    if (t) return t;
+    const cls = [e, ...e.querySelectorAll('i,span,svg')].map(n => typeof n.className === 'string' ? n.className : (n.getAttribute?.('class') || '')).join(' ');
+    const m = cls.match(/(?:^|[\s_-])(plus|add|increment|minus|sub|subtract|decrement|next|prev|previous|right|left|forward|back|more|less|up|down|mas|menos|arrow[-_](?:right|left|next|prev)|chevron[-_](?:right|left))(?=$|[\s_-])/i);
+    if (m) return m[1].toLowerCase();
+    const before = getComputedStyle(e, '::before').content;
+    const after = getComputedStyle(e, '::after').content;
+    const hasPseudo = (before && before !== 'none' && before !== 'normal' && before !== '""')
+      || (after && after !== 'none' && after !== 'normal' && after !== '""');
+    if (/^[\uE000-\uF8FF]+$/.test(raw) || (r.width <= 48 && r.height <= 48 && (hasPseudo || e.querySelector('svg')))) {
+      return cls.split(/\s+/).find(c => /icon|btn|button|qty|pax|step|arrow|next|prev|plus|minus|more|less|chevron/i.test(c))
+        || cls.split(/\s+/).find(Boolean) || 'icon';
+    }
+    return '';
+  };
   const label = e => (namedBy(e) || e.getAttribute('aria-label') || (e.labels?.[0] && text(e.labels[0]))
-    || (e.matches('input[type="button"],input[type="submit"],input[type="reset"]') ? e.value : '') || (field(e) ? '' : text(e)) || e.placeholder
-    || (field(e) ? caption(e) || e.name : pictured(e)) || '').replace(/\s+/g, ' ').trim();
+    || (e.matches('input[type="button"],input[type="submit"],input[type="reset"]') ? e.value : '') || (field(e) ? '' : text(e).replace(/[\uE000-\uF8FF]+/g, '').trim()) || e.placeholder
+    || (field(e) ? caption(e) || e.name : pictured(e)) || iconLabel(e) || '').replace(/\s+/g, ' ').trim();
   // Card and password values never leave the page.
   const secret = BLOOM_CARD_SECRET;
   // Actions use this same live classifier, including slotted labels and
@@ -68,7 +95,7 @@
   const descendants = root => [...root.querySelectorAll('*')].flatMap(e =>
     [e, ...(e.shadowRoot ? descendants(e.shadowRoot) : [])]);
   const candidates = descendants(document.body).filter(e =>
-    (control(e) || (pointer(e) && label(e))) &&
+    (control(e) || (pointer(e) && label(e)) || (getComputedStyle(e).cursor === 'pointer' && iconLabel(e))) &&
     visible(e) && !e.disabled && e.getAttribute('aria-disabled') !== 'true' && e.type !== 'hidden');
   // A styled container around other controls is layout, not a control.
   // Retained earlier steps (for example, a seat map) can sit above the current
@@ -118,7 +145,32 @@
     href: e.tagName === 'A' && /^https?:$/.test(e.protocol) ? e.origin + e.pathname : undefined,
     options: e.tagName === 'SELECT' ? [...e.options].map(o => ({value: o.value, label: o.text})) : undefined
   }));
+  // Detect well-known smooth checkout platforms and obvious WAF/CAPTCHA blocks
+  // so agents can proceed smoothly or hand off early without looping.
+  const srcs = [...document.querySelectorAll('script[src],link[href]')].map(n => n.src || n.href || '');
+  const host = location.hostname.toLowerCase();
+  const platform = (globalThis.Shopify || host.endsWith('.myshopify.com') || srcs.some(u => u.includes('cdn.shopify.com')))
+    ? 'shopify'
+    : (host === 'checkout.stripe.com' || srcs.some(u => u.includes('js.stripe.com') || u.includes('checkout.stripe.com')))
+      ? 'stripe'
+      : (srcs.some(u => u.includes('woocommerce')))
+        ? 'woocommerce'
+        : null;
+  const title = (document.title || '').trim();
+  const bodyHead = (document.body?.innerText || '').slice(0, 1200);
+  let cookie = '';
+  try {
+    cookie = document.cookie || '';
+  } catch {}
+  const blocked_reason = (/just a moment|attention required|verify you are human|checking your browser/i.test(title + ' ' + bodyHead)
+    || Boolean(document.querySelector('iframe[src*="challenges.cloudflare.com"],#cf-wrapper,#challenge-running')))
+    ? 'cloudflare_challenge'
+    : (/client challenge/i.test(title) || cookie.includes('_fs_ch_'))
+      ? 'fastly_challenge'
+      : (/access denied|403 forbidden|406 not acceptable|request blocked|pardon our interruption/i.test(title + ' ' + bodyHead.slice(0, 300)))
+        ? 'waf_blocked'
+        : null;
   // Child frames are observed separately; their contents are never merged here.
   return {url: location.href === 'about:blank' ? 'about:blank' : location.origin + location.pathname,
-    elements, large_page: document.body.innerText.length > 30000};
+    elements, large_page: document.body.innerText.length > 30000, platform, blocked_reason};
 })()

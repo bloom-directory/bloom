@@ -1,4 +1,4 @@
-(index, kind, value) => {
+(index, kind, value, guardPay) => {
   const e = globalThis.__bloomRefs?.[index];
   if (!e || !e.isConnected || e.disabled || e.getAttribute('aria-disabled') === 'true' || !e.getClientRects().length) throw Error('stale');
   // Order and payment verbs beyond the pay-control list. Labels are a
@@ -8,37 +8,73 @@
     const words = (label || '').replace(/\s+/g, ' ').trim().replace(/^[^\p{L}\p{N}]+/u, '');
     return BLOOM_PAY_WORDS.test(words) || ORDER_WORDS.test(words);
   };
+  const guardTarget = target => {
+    if (!target || target.disabled || target.getAttribute?.('aria-disabled') === 'true') throw Error('stale');
+    const namedBy = (target.getAttribute?.('aria-labelledby') || '').split(/\s+/).filter(Boolean)
+      .map(id => target.getRootNode().getElementById(id)?.textContent || '').join(' ');
+    const slotted = [...target.querySelectorAll('slot')].flatMap(s => s.assignedNodes({flatten: true}))
+      .map(n => n.nodeType === Node.TEXT_NODE ? n.textContent : n.innerText || '').join(' ');
+    // Also test every label source the snapshot shows the agent.
+    const shown = globalThis.__bloomLabels;
+    if (typeof shown !== 'function') throw Error('stale');
+    const labels = [target.innerText, target.value, target.getAttribute?.('aria-label'), target.getAttribute?.('alt'), target.title, namedBy, slotted, ...shown(target)];
+    if (labels.some(ordering)) throw Error('payment requires approval');
+  };
   const guardPayment = () => {
+    if (!guardPay) return;
     const targets = [e];
     // Clicking a label can activate its submit/button control, even when that
     // control is hidden and the label itself says only "Continue".
     if (e.tagName === 'LABEL' && e.control?.matches('button,input[type=submit],input[type=button],input[type=image]')) targets.push(e.control);
     for (const target of targets) {
-      if (target.disabled || target.getAttribute('aria-disabled') === 'true') throw Error('stale');
-      const namedBy = (target.getAttribute('aria-labelledby') || '').split(/\s+/).filter(Boolean)
-        .map(id => target.getRootNode().getElementById(id)?.textContent || '').join(' ');
-      const slotted = [...target.querySelectorAll('slot')].flatMap(s => s.assignedNodes({flatten: true}))
-        .map(n => n.nodeType === Node.TEXT_NODE ? n.textContent : n.innerText || '').join(' ');
-      // Also test every label source the snapshot shows the agent.
-      const shown = globalThis.__bloomLabels;
-      if (typeof shown !== 'function') throw Error('stale');
-      const labels = [target.innerText, target.value, target.getAttribute('aria-label'), target.getAttribute('alt'), target.title, namedBy, slotted, ...shown(target)];
-      if (labels.some(ordering)) throw Error('payment requires approval');
+      guardTarget(target);
     }
   };
+  const guardPoint = (x, y) => {
+    const hit = document.elementFromPoint(x, y);
+    if (!hit) throw Error('stale');
+    if (guardPay) {
+      const interactive = hit.closest?.('button,a,label,input,summary,[role=button],[role=link]');
+      guardTarget(hit);
+      if (interactive && interactive !== hit) {
+        guardTarget(interactive);
+        if (interactive.tagName === 'LABEL' && interactive.control?.matches('button,input[type=submit],input[type=button],input[type=image]')) {
+          guardTarget(interactive.control);
+        }
+      }
+    }
+    if (!(e.contains(hit) || hit.contains(e))) throw Error('stale');
+  };
+  if (kind === 'guard_click') {
+    guardPayment();
+    if (value) {
+      const pt = JSON.parse(value);
+      guardPoint(pt.x, pt.y);
+    }
+    return {state: 'ok'};
+  }
   if (kind === 'click') {
     guardPayment();
     // Styled labels can cancel clicks on the label itself. Activate their
     // associated checkbox/radio, as clicking the visible control would.
     const target = e.tagName === 'LABEL' && ['checkbox', 'radio'].includes(e.control?.type) ? e.control : e;
     if (target.disabled) throw Error('stale');
-    // Custom lists often open on mouse-down, which HTMLElement.click omits.
-    // Keep the whole interaction bound to this node, not screen coordinates.
+    target.scrollIntoView({block: 'center', inline: 'center'});
+    const rect = target.getBoundingClientRect();
+    const x = rect.x + rect.width / 2;
+    const y = rect.y + rect.height / 2;
+    // Prefer a real trusted browser mouse click at the element's visible point
+    // when in the top document, unobstructed, and not a label-bound checkbox/radio.
+    if (target === e && window === window.top && rect.width > 0 && rect.height > 0 && x >= 0 && y >= 0 && x < window.innerWidth && y < window.innerHeight) {
+      const hit = document.elementFromPoint(x, y);
+      if (hit && (target.contains(hit) || hit.contains(target) || e.contains(hit))) {
+        return {state: 'click_point', x, y};
+      }
+    }
+    // Fallback for subframes or occluded targets.
     if (target === e) {
-      target.scrollIntoView({block: 'nearest', inline: 'nearest'});
-      const rect = target.getBoundingClientRect();
       const mouse = {bubbles: true, composed: true, cancelable: true, view: window, button: 0,
-        clientX: rect.x + rect.width / 2, clientY: rect.y + rect.height / 2};
+        clientX: x, clientY: y};
       if (target.dispatchEvent(new MouseEvent('mousedown', {...mouse, buttons: 1}))) target.focus?.();
       if (!target.isConnected || target.disabled) throw Error('stale');
       guardPayment();
@@ -46,7 +82,17 @@
       if (!target.isConnected || target.disabled) throw Error('stale');
       guardPayment();
     }
-    target.click();
+    if (target.type === 'checkbox' || target.type === 'radio') {
+      const was = target.checked;
+      target.click();
+      if (target.checked === was) {
+        target.checked = target.type === 'radio' ? true : !was;
+        target.dispatchEvent(new Event('input', {bubbles: true}));
+        target.dispatchEvent(new Event('change', {bubbles: true}));
+      }
+    } else {
+      target.click();
+    }
   } else {
     const privateInput = globalThis.__bloomPrivateInput;
     if (typeof privateInput !== 'function') throw Error('stale');

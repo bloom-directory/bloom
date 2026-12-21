@@ -10,9 +10,10 @@
     }
     const label = [e.name,e.id,e.getAttribute('aria-label'),e.placeholder,e.labels?.[0]?.innerText,caption].filter(Boolean).join(' ')
       .normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase();
-    // Contact fields are never card fields, whatever their markup says
-    // (JetSMART marks its confirm-email box autocomplete=cc-csc).
-    if (/e-?mail|correo|telefono|phone/.test(label)) return null;
+    // Contact and identity-document fields are never card fields, whatever
+    // their markup says (JetSMART marks confirm-email autocomplete=cc-csc;
+    // Pago Nube labels its DNI box "Documento del titular").
+    if (/e-?mail|correo|telefono|phone|documento|document|\bdni\b|\bcuit\b|\bcuil\b|\bcpf\b|\bruc\b|\brut\b/.test(label)) return null;
     const autocomplete = e.autocomplete?.toLowerCase().split(' ').pop();
     const direct = {'cc-number':'number','cc-exp':'expiry','cc-exp-month':'month','cc-exp-year':'year','cc-csc':'cvc','cc-name':'name'};
     if (direct[autocomplete]) return direct[autocomplete];
@@ -27,7 +28,7 @@
     if (/expir.*month|month.*expir|vencimiento.*mes|mes.*vencimiento|^mes$/.test(label)) return 'month';
     if (/expir.*year|year.*expir|vencimiento.*ano|ano.*vencimiento|^ano$/.test(label)) return 'year';
     if (/expir|mm.?\/.?(yy|aa)|vencimiento|fecha de expiracion/.test(label)) return 'expiry';
-    if (/cardholder|name.?on.?card|titular|nombre (impreso|como figura|en la tarjeta)|\bten chu the\b/.test(label)) return 'name';
+    if (!(e instanceof HTMLSelectElement) && /cardholder|name.?on.?card|titular|nombre (impreso|como figura|en la tarjeta)|\bten chu the\b/.test(label)) return 'name';
     return null;
   };
   const shopify = location.origin === 'https://checkout.pci.shopifyinc.com'
