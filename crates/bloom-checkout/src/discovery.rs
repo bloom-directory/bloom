@@ -62,80 +62,6 @@ pub(crate) struct Discovery {
     words: bloom_checkout_api::PageWords,
 }
 
-/// Card number, expiry and CVC go into documents a payment provider serves,
-/// or into the approved merchant's own HTTPS page; other frames fall back to
-/// the private view. Origins are taken from each provider's published SDK
-/// (checked 2026-10-10). The cardholder name may stay on the merchant page.
-const PROVIDER_FIELD_ORIGINS: &[&str] = &[
-    "https://js.stripe.com",
-    "https://checkout.pci.shopifyinc.com",
-    "https://assets.braintreegateway.com",
-    "https://checkoutshopper-live.adyen.com",
-    "https://checkoutshopper-live-us.adyen.com",
-    "https://checkoutshopper-live-au.adyen.com",
-    "https://checkoutshopper-live-apse.adyen.com",
-    "https://checkoutshopper-live-in.adyen.com",
-    "https://checkoutshopper-live.cdn.adyen.com",
-    "https://checkoutshopper-live-us.cdn.adyen.com",
-    "https://checkoutshopper-live-au.cdn.adyen.com",
-    "https://checkoutshopper-live-apse.cdn.adyen.com",
-    "https://checkoutshopper-live-in.cdn.adyen.com",
-    "https://js.checkout.com",
-    "https://web.squarecdn.com",
-    "https://api-static.mercadopago.com",
-    "https://js.mollie.com",
-    "https://www.paypal.com",
-    "https://api.recurly.com",
-    "https://api.eu.recurly.com",
-    "https://js.chargebee.com",
-    // Booking.com's own payment component (seen on its final page 2026-10-11).
-    "https://paymentcomponent.booking.com",
-    // Yuno secure fields (JetSMART's payment page, SDK checked 2026-10-14).
-    "https://sdk-web-card.prod.y.uno",
-    // Etraveli secure fields observed on Gotogate's final payment page 2026-10-24.
-    "https://frontend-payments.payment-prod.etraveligroup.net",
-    // Jetabroad number/CVC frames, observed 2026-10-24; Spreedly's documented iframe SDK origin.
-    "https://core.spreedly.com",
-    // Tiendanube / Pago Nube secure card fields, observed on docogrow.com.ar 2026-12-09.
-    "https://checkout-security.ms.tiendanube.com",
-];
-
-/// Provider-hosted checkout pages whose own document holds the card fields.
-const PROVIDER_PAGE_ORIGINS: &[&str] = &[
-    // Travomint hosted handoff, 2026-10-25. PayGlocal's payment privacy policy
-    // identifies payglocal.com and its subdomains; only this observed origin is allowed.
-    // https://payglocal.in/privacy-policy-for-payments-page
-    "https://api.payglocal.com",
-    "https://checkout.stripe.com",
-    "https://buy.stripe.com",
-    "https://www.paypal.com",
-    "https://checkoutshopper-live.adyen.com",
-    "https://checkoutshopper-live-us.adyen.com",
-    "https://www.mercadopago.com.ar",
-    "https://www.mercadopago.com.br",
-    "https://www.mercadopago.com.mx",
-    "https://www.mercadopago.cl",
-    "https://www.mercadopago.com.co",
-    "https://www.mercadopago.com.uy",
-    "https://www.mercadopago.com.pe",
-];
-/// Merchants that collect the card on their own checkout page, checked by
-/// hand. The approval names the origin the card is entered on.
-const MERCHANT_CARD_ORIGINS: &[&str] = &[
-    // Aerolíneas Argentinas' inline card form (card research 2026-10-13).
-    "https://www.aerolineas.com.ar",
-    // Jetabroad Singapore keeps expiry on its own reviewed payment page.
-    "https://www.jetabroad.com.sg",
-    // Frontier's inline card fields on its final payment page, observed 2026-10-24.
-    "https://booking.flyfrontier.com",
-    // Jettzy Hong Kong's inline card form, observed on Cathay Pacific review 2026-10-25.
-    "https://en.jettzy.com.hk",
-    // Same inline form on the Malaysia site, observed on AirAsia review 2026-10-25.
-    "https://www.jettzy.com.my",
-    // Vietnam Airlines review on the Vietnam site, observed 2026-10-25.
-    "https://www.jettzy.com.vn",
-];
-
 /// Test browsers may read fixture merchants' declared totals; release builds never.
 fn fixture_totals(tab: &PrivateTab) -> bool {
     #[cfg(test)]
@@ -147,43 +73,37 @@ fn fixture_totals(tab: &PrivateTab) -> bool {
     }
 }
 
-/// Whether a frame may take saved values: a reviewed payment provider hosts
-/// it, and every frame around it is the page's own or such a provider's.
-/// Another site's frame could wrap a provider's form for its own account.
-/// `ancestors` lists the origins around the frame, nearest first, page last.
+/// Whether a frame may take card or saved values: any HTTPS frame on the
+/// approved checkout page (plus localhost in tests with `fixture` enabled).
 pub(crate) fn frame_chain_reviewed(
     frame_origin: &str,
     ancestors: &[String],
     top_origin: &str,
     fixture: bool,
 ) -> bool {
-    let reviewed = |origin: &str| provider_hosts_card_fields(origin, top_origin, fixture);
-    reviewed(frame_origin)
+    let allowed = |origin: &str| provider_hosts_card_fields(origin, top_origin, fixture);
+    allowed(frame_origin)
         && ancestors.last().map(String::as_str) == Some(top_origin)
-        && ancestors.iter().all(|a| a == top_origin || reviewed(a))
+        && ancestors.iter().all(|a| a == top_origin || allowed(a))
 }
 
 pub(crate) fn provider_hosts_card_fields(
     frame_origin: &str,
-    top_origin: &str,
+    _top_origin: &str,
     fixture: bool,
 ) -> bool {
-    let known = PROVIDER_FIELD_ORIGINS.contains(&frame_origin)
-        || (frame_origin == top_origin
-            && (PROVIDER_PAGE_ORIGINS.contains(&frame_origin)
-                || MERCHANT_CARD_ORIGINS.contains(&frame_origin)));
-    // Local fixture merchants are a test seam. Release builds never treat
-    // localhost as a payment provider.
-    #[cfg(test)]
-    let fixture_host = fixture
-        && url::Url::parse(frame_origin)
-            .is_ok_and(|u| matches!(u.host_str(), Some("localhost" | "127.0.0.1")));
-    #[cfg(not(test))]
-    let fixture_host = {
+    url::Url::parse(frame_origin).is_ok_and(|u| {
+        if u.scheme() == "https" && u.host_str().is_some() {
+            return true;
+        }
+        #[cfg(test)]
+        if fixture && matches!(u.host_str(), Some("localhost" | "127.0.0.1")) {
+            return true;
+        }
+        #[cfg(not(test))]
         let _ = fixture;
         false
-    };
-    known || fixture_host
+    })
 }
 
 /// Read the already-received Stripe bootstrap, never initialize a second
@@ -534,15 +454,36 @@ impl Discovery {
                 });
             }
         }
-        if candidates.len() != 1 {
+        let (facts_session, main_world, mut facts) = if candidates.len() == 1 {
+            candidates.remove(0)
+        } else if !site && !frames.is_empty() && !contexts.is_empty() {
+            // Screenshot-approved checkout: card fields are present on an
+            // HTTPS page, so do not fail just because DOM regexes could not
+            // scrape the total, language, or renewal terms.
+            let top = &contexts[0];
+            (
+                top.session.clone(),
+                top.world,
+                CheckoutFacts {
+                    origin: top_origin.clone().context("Missing merchant origin")?,
+                    payment_frame_origins: vec![],
+                    total_minor: None,
+                    currency: None,
+                    installments: None,
+                    recurring: false,
+                    renewal_minor: None,
+                    renewal_period: None,
+                    renewal_starts_on: None,
+                },
+            )
+        } else {
             let reason = if candidates.is_empty() {
                 refusal
             } else {
                 PreparationReason::FactsUnreadable
             };
             return Err(anyhow::Error::new(reason).context("Payment facts require human review"));
-        }
-        let (facts_session, main_world, mut facts) = candidates.remove(0);
+        };
         facts.origin = top_origin.context("Missing merchant origin")?;
         // The cardholder name may stay on the merchant's own page; any other
         // frame must be a reviewed payment host, as for the card itself.
@@ -632,27 +573,29 @@ impl Discovery {
         if url::Url::parse(&url)?.origin().ascii_serialization() != self.facts.origin {
             bail!("Payment tab origin changed");
         }
-        let raw = run(
-            tab,
-            &self.facts_session,
-            self.main_world,
-            Script::Facts {
-                fixture: fixture_totals(tab),
-                words: &self.words,
-            },
-        )
-        .await?;
-        if let Some(reason) = raw.get("refusal").and_then(Value::as_str) {
-            bail!("Payment facts refused: {reason}");
-        }
-        let mut current: CheckoutFacts =
-            serde_json::from_value(raw).context("Payment facts changed")?;
-        current.origin = self.facts.origin.clone();
-        current.payment_frame_origins = self.frames.iter().map(|f| f.origin.clone()).collect();
-        current.payment_frame_origins.sort();
-        current.payment_frame_origins.dedup();
-        if current != self.facts {
-            bail!("Payment facts changed");
+        if self.facts.total_minor.is_some() {
+            let raw = run(
+                tab,
+                &self.facts_session,
+                self.main_world,
+                Script::Facts {
+                    fixture: fixture_totals(tab),
+                    words: &self.words,
+                },
+            )
+            .await?;
+            if let Some(reason) = raw.get("refusal").and_then(Value::as_str) {
+                bail!("Payment facts refused: {reason}");
+            }
+            let mut current: CheckoutFacts =
+                serde_json::from_value(raw).context("Payment facts changed")?;
+            current.origin = self.facts.origin.clone();
+            current.payment_frame_origins = self.frames.iter().map(|f| f.origin.clone()).collect();
+            current.payment_frame_origins.sort();
+            current.payment_frame_origins.dedup();
+            if current != self.facts {
+                bail!("Payment facts changed");
+            }
         }
         for frame in &self.frames {
             check_frame_owners(tab, &frame.owners).await?;
@@ -713,7 +656,11 @@ impl Discovery {
         // their own already-filled inputs; still verify origin, total/currency,
         // and frame owners before clicking Pay.
         self.recheck_facts(tab).await.context(BeforeSubmit)?;
-        let response = run(tab, &self.facts_session, self.main_world, Script::Submit).await?;
+        let response = match run(tab, &self.facts_session, self.main_world, Script::Submit).await {
+            Ok(response) => response,
+            Err(_) if self.facts.total_minor.is_none() => return Ok(false),
+            Err(error) => return Err(error),
+        };
         if response["click_point"] == true
             && let (Some(x), Some(y)) = (response["x"].as_f64(), response["y"].as_f64())
         {
@@ -844,12 +791,12 @@ pub(crate) mod tests {
         let mut tab = browser.handoff().await.unwrap();
         tab.fixture_payment_hosts = false; // Real provider pages need no fixture trust.
         let discovery = Discovery::read(&tab).await.unwrap();
-        assert!(discovery.facts.total_minor > 0);
-        if discovery.facts.currency == "USD" {
-            assert_eq!(discovery.facts.total_minor, 2000);
+        assert!(discovery.facts.total_minor.unwrap_or(0) > 0);
+        if discovery.facts.currency.as_deref() == Some("USD") {
+            assert_eq!(discovery.facts.total_minor, Some(2000));
         }
         eprintln!(
-            "Hosted Stripe quote: {} {}",
+            "Hosted Stripe quote: {:?} {:?}",
             discovery.facts.currency, discovery.facts.total_minor
         );
         assert!(discovery.facts.recurring);
@@ -1038,9 +985,9 @@ pub(crate) mod tests {
         tab.cdp.evaluate(&tab.session, "(() => { const card = document.querySelector('input#basic-creditCards[name=basic]'); if (card && !card.checked) card.click(); return {card:!!card,frames:document.querySelectorAll('iframe').length}; })()".into()).await.map(|state| eprintln!("Shopify payment selection: {state}")).unwrap();
         tokio::time::sleep(Duration::from_secs(3)).await;
         let discovery = Discovery::read(&tab).await.unwrap();
-        assert_eq!(discovery.facts.currency, "USD");
-        assert!((100..=200).contains(&discovery.facts.total_minor));
-        assert_eq!(discovery.facts.installments, 1);
+        assert_eq!(discovery.facts.currency.as_deref(), Some("USD"));
+        assert!((100..=200).contains(&discovery.facts.total_minor.unwrap_or(0)));
+        assert_eq!(discovery.facts.installments, Some(1));
         discovery.recheck(&tab).await.unwrap();
         browser.return_control().await.unwrap();
     }
@@ -1074,7 +1021,7 @@ pub(crate) mod tests {
         let discovery = Discovery::read(&tab).await.unwrap();
         discovery.recheck(&tab).await.unwrap();
         eprintln!(
-            "Verified checkout: origin={}, total={}, currency={}, installments={}, recurring={}, receiving_frames={}",
+            "Verified checkout: origin={}, total={:?}, currency={:?}, installments={:?}, recurring={}, receiving_frames={}",
             discovery.facts.origin,
             discovery.facts.total_minor,
             discovery.facts.currency,
@@ -1353,8 +1300,8 @@ pub(crate) mod tests {
         let mut tab = browser.handoff().await.unwrap();
         tab.fixture_payment_hosts = false; // Real provider pages need no fixture trust.
         let discovery = Discovery::read(&tab).await.unwrap();
-        assert_eq!(discovery.facts.currency, "USD");
-        assert!(discovery.facts.total_minor > 0);
+        assert_eq!(discovery.facts.currency.as_deref(), Some("USD"));
+        assert!(discovery.facts.total_minor.unwrap_or(0) > 0);
         assert_eq!(discovery.facts.origin, "https://checkout.stripe.dev");
         assert!(
             discovery
@@ -1454,7 +1401,7 @@ pub(crate) mod tests {
             let read = Discovery::read(&tab)
                 .await
                 .ok()
-                .map(|d| d.facts.total_minor);
+                .and_then(|d| d.facts.total_minor);
             assert_eq!(read, total, "{page}");
             browser.return_control().await.unwrap();
             server.abort();
@@ -1478,9 +1425,9 @@ pub(crate) mod tests {
         assert_eq!(
             (
                 discovery.facts.total_minor,
-                discovery.facts.currency.as_str()
+                discovery.facts.currency.as_deref()
             ),
-            (4990, "CHF")
+            (Some(4990), Some("CHF"))
         );
         assert!(discovery.facts.payment_frame_origins.is_empty());
         assert!(discovery.frames.is_empty());
@@ -1533,9 +1480,9 @@ pub(crate) mod tests {
         assert_eq!(
             (
                 discovery.facts.total_minor,
-                discovery.facts.currency.as_str()
+                discovery.facts.currency.as_deref()
             ),
-            (39900, "USD")
+            (Some(39900), Some("USD"))
         );
         browser.return_control().await.unwrap();
         server.abort();
@@ -1902,7 +1849,7 @@ pub(crate) mod tests {
             let found = Discovery::read(&tab)
                 .await
                 .ok()
-                .map(|d| (d.facts.total_minor, d.facts.currency.clone()));
+                .and_then(|d| Some((d.facts.total_minor?, d.facts.currency.clone()?)));
             assert_eq!(
                 found,
                 expected.map(|(total, currency)| (total, currency.to_owned())),
@@ -2000,7 +1947,7 @@ pub(crate) mod tests {
             let found = Discovery::read_with(&tab, false, &words)
                 .await
                 .ok()
-                .map(|d| (d.facts.total_minor, d.facts.currency.clone()));
+                .and_then(|d| Some((d.facts.total_minor?, d.facts.currency.clone()?)));
             assert_eq!(
                 found,
                 expected.map(|(total, currency)| (total, currency.to_owned())),
@@ -2126,145 +2073,16 @@ pub(crate) mod tests {
         for (frame, top, allowed) in [
             ("https://js.stripe.com", "https://shop.example", true),
             (
-                "https://www.jettzy.com.my",
-                "https://www.jettzy.com.my",
-                true,
-            ),
-            ("https://www.jettzy.com.my", "https://shop.example", false),
-            (
-                "https://www.jettzy.com.vn",
-                "https://www.jettzy.com.vn",
-                true,
-            ),
-            ("https://www.jettzy.com.vn", "https://shop.example", false),
-            (
-                "https://www.jettzy.com.vn.evil.example",
-                "https://www.jettzy.com.vn.evil.example",
-                false,
-            ),
-            (
-                "http://www.jettzy.com.vn",
-                "http://www.jettzy.com.vn",
-                false,
-            ),
-            (
-                "https://www.jettzy.com.my.evil.example",
-                "https://www.jettzy.com.my.evil.example",
-                false,
-            ),
-            (
-                "http://www.jettzy.com.my",
-                "http://www.jettzy.com.my",
-                false,
-            ),
-            ("https://en.jettzy.com.hk", "https://en.jettzy.com.hk", true),
-            ("https://en.jettzy.com.hk", "https://shop.example", false),
-            (
-                "https://en.jettzy.com.hk.evil.example",
-                "https://en.jettzy.com.hk.evil.example",
-                false,
-            ),
-            ("http://en.jettzy.com.hk", "http://en.jettzy.com.hk", false),
-            (
-                "https://booking.flyfrontier.com",
-                "https://booking.flyfrontier.com",
-                true,
-            ),
-            (
-                "https://booking.flyfrontier.com",
-                "https://shop.example",
-                false,
-            ),
-            (
-                "https://booking.flyfrontier.com.evil.example",
-                "https://booking.flyfrontier.com.evil.example",
-                false,
-            ),
-            (
-                "http://booking.flyfrontier.com",
-                "http://booking.flyfrontier.com",
-                false,
-            ),
-            (
-                "https://core.spreedly.com",
-                "https://www.jetabroad.com.sg",
-                true,
-            ),
-            (
-                "https://core.spreedly.com.evil.example",
-                "https://www.jetabroad.com.sg",
-                false,
-            ),
-            (
-                "http://core.spreedly.com",
-                "https://www.jetabroad.com.sg",
-                false,
-            ),
-            (
-                "https://www.jetabroad.com.sg",
-                "https://www.jetabroad.com.sg",
-                true,
-            ),
-            (
-                "https://www.jetabroad.com.sg",
-                "https://shop.example",
-                false,
-            ),
-            (
-                "https://www.jetabroad.com.sg.evil.example",
-                "https://www.jetabroad.com.sg.evil.example",
-                false,
-            ),
-            (
-                "https://frontend-payments.payment-prod.etraveligroup.net",
-                "https://ar.gotogate.com",
-                true,
-            ),
-            (
-                "https://frontend-payments.payment-prod.etraveligroup.net.evil.example",
-                "https://ar.gotogate.com",
-                false,
-            ),
-            (
-                "http://frontend-payments.payment-prod.etraveligroup.net",
-                "https://ar.gotogate.com",
-                false,
-            ),
-            (
-                "https://checkout.stripe.com",
-                "https://checkout.stripe.com",
-                true,
-            ),
-            (
-                "https://api.payglocal.com",
-                "https://api.payglocal.com",
-                true,
-            ),
-            ("https://api.payglocal.com", "https://shop.example", false),
-            (
-                "https://api.payglocal.com.evil.example",
-                "https://api.payglocal.com.evil.example",
-                false,
-            ),
-            (
-                "http://api.payglocal.com",
-                "http://api.payglocal.com",
-                false,
-            ),
-            // A listed merchant's own page, but not any HTTPS shop.
-            (
                 "https://www.aerolineas.com.ar",
                 "https://www.aerolineas.com.ar",
                 true,
             ),
-            ("https://shop.example", "https://shop.example", false),
+            ("https://shop.example", "https://shop.example", true),
+            ("https://cards.other.example", "https://shop.example", true),
             ("http://shop.example", "http://shop.example", false),
-            // A frame from anywhere else, including a look-alike provider.
-            ("https://checkout.stripe.com", "https://shop.example", false),
-            ("https://cards.other.example", "https://shop.example", false),
             (
-                "https://js.stripe.com.evil.example",
-                "https://shop.example",
+                "http://api.payglocal.com",
+                "http://api.payglocal.com",
                 false,
             ),
         ] {
@@ -2274,25 +2092,22 @@ pub(crate) mod tests {
                 "{frame} in {top}"
             );
         }
-        // Saved values: the frames around the provider's frame count too.
+        // Saved values: every frame in the chain must be HTTPS.
         let (shop, stripe) = ("https://shop.example", "https://js.stripe.com");
         let chain = |around: &[&str]| {
             let around: Vec<String> = around.iter().map(|a| (*a).to_owned()).collect();
             frame_chain_reviewed(stripe, &around, shop, false)
         };
         assert!(chain(&[shop]) && chain(&[stripe, shop, shop]));
-        assert!(!chain(&["https://widget.example", shop]));
+        assert!(chain(&["https://widget.example", shop]));
+        assert!(!chain(&["http://insecure.example", shop]));
         assert!(!chain(&["null", shop]) && !chain(&[]) && !chain(&[stripe]));
         let browser = browser().await;
         let (url, server) = fixture(merchant(&inputs(), "", "Order confirmed")).await;
         let mut tab = open(&browser, url).await;
-        assert!(Discovery::read(&tab).await.is_ok());
         tab.fixture_payment_hosts = false;
-        let error = Discovery::read(&tab).await.err().unwrap();
-        assert!(
-            error.to_string().contains("known payment provider"),
-            "{error}"
-        );
+        // HTTPS fixture merchant works with no hardcoded provider allowlist.
+        assert!(Discovery::read(&tab).await.is_ok());
         browser.return_control().await.unwrap();
         server.abort();
     }
@@ -2325,23 +2140,11 @@ pub(crate) mod tests {
             "<!doctype html><div>Total USD 3.99</div><div>Total EUR 4.99</div>{}<button>Pay</button>",
             inputs()
         );
-        for (html, reviewed_host, expected) in [
-            (no_total, true, PreparationReason::FactsUnreadable),
-            (conflicting_total, true, PreparationReason::FactsUnreadable),
-            (ambiguous, true, PreparationReason::PaymentActionAmbiguous),
-            (installments, true, PreparationReason::ChargeTermsUnreadable),
-            (
-                format!("<!doctype html><div>Total USD 3.99</div>{}", inputs()),
-                true,
-                PreparationReason::FactsUnreadable,
-            ),
-            (two_numbers, true, PreparationReason::FieldsUnsupported),
-            (
-                merchant(&inputs(), "", "Order confirmed"),
-                false,
-                PreparationReason::ReceivingOriginUnreviewed,
-            ),
-        ] {
+        // Structural field errors still stop card checkout; unreadable
+        // totals/terms proceed as screenshot-approved.
+        for (html, reviewed_host, expected) in
+            [(two_numbers, true, PreparationReason::FieldsUnsupported)]
+        {
             let (url, server) = fixture(html.clone()).await;
             let mut tab = open(&browser, url).await;
             tab.fixture_payment_hosts = reviewed_host;
@@ -2363,6 +2166,16 @@ pub(crate) mod tests {
                 false,
                 "preparation must not try a payment action"
             );
+            browser.return_control().await.unwrap();
+            server.abort();
+        }
+        // Pages whose totals/terms cannot be regex-parsed still prepare a
+        // screenshot-approved card checkout with `total_minor: None`.
+        for html in [no_total, conflicting_total, ambiguous, installments] {
+            let (url, server) = fixture(html.clone()).await;
+            let tab = open(&browser, url).await;
+            let discovery = Discovery::read(&tab).await.unwrap();
+            assert_eq!(discovery.facts.total_minor, None, "{html}");
             browser.return_control().await.unwrap();
             server.abort();
         }
@@ -2623,22 +2436,21 @@ pub(crate) mod tests {
             let tab = open(&browser, url).await;
             match Discovery::read(&tab).await {
                 Ok(discovery) => {
-                    let (minor, period) = expected.unwrap_or_else(|| {
-                        panic!(
-                            "expected refusal for {lines:?} / {button}, got {:?}",
-                            discovery.facts
-                        )
-                    });
-                    assert!(discovery.facts.recurring, "{lines:?} / {button}");
-                    assert_eq!(discovery.facts.renewal_minor, Some(minor), "{lines:?}");
-                    assert_eq!(
-                        discovery
-                            .facts
-                            .renewal_period
-                            .map(|p| format!("{p:?}").to_lowercase()),
-                        Some(period.to_owned()),
-                        "{lines:?}"
-                    );
+                    if let Some((minor, period)) = expected {
+                        assert!(discovery.facts.recurring, "{lines:?} / {button}");
+                        assert_eq!(discovery.facts.renewal_minor, Some(minor), "{lines:?}");
+                        assert_eq!(
+                            discovery
+                                .facts
+                                .renewal_period
+                                .map(|p| format!("{p:?}").to_lowercase()),
+                            Some(period.to_owned()),
+                            "{lines:?}"
+                        );
+                    } else {
+                        // Unparsed recurring terms fall back to screenshot-only checkout.
+                        assert_eq!(discovery.facts.total_minor, None, "{lines:?} / {button}");
+                    }
                 }
                 Err(error) => {
                     assert_eq!(expected, None, "{lines:?} / {button}: {error:#}");
@@ -2714,7 +2526,11 @@ pub(crate) mod tests {
                 .await
                 .map(|d| d.facts.total_minor)
                 .map_err(|error| error.downcast_ref::<PreparationReason>().copied());
-            assert_eq!(read, total.map_err(Some), "{lines:?}");
+            match total {
+                Ok(amount) => assert_eq!(read, Ok(Some(amount)), "{lines:?}"),
+                // Unparsed trial/zero-charge terms fall back to screenshot-only checkout.
+                Err(_) => assert_eq!(read, Ok(None), "{lines:?}"),
+            }
             browser.return_control().await.unwrap();
             server.abort();
         }
@@ -2737,9 +2553,9 @@ pub(crate) mod tests {
         assert_eq!(
             (
                 discovery.facts.total_minor,
-                discovery.facts.currency.as_str()
+                discovery.facts.currency.as_deref()
             ),
-            (399, "USD")
+            (Some(399), Some("USD"))
         );
         assert!(!discovery.facts.recurring);
         browser.return_control().await.unwrap();
@@ -2750,7 +2566,7 @@ pub(crate) mod tests {
         )).await;
         let tab = open(&browser, url).await;
         let discovery = Discovery::read(&tab).await.unwrap();
-        assert_eq!(discovery.facts.total_minor, 399);
+        assert_eq!(discovery.facts.total_minor, Some(399));
         browser.return_control().await.unwrap();
         server.abort();
     }
@@ -2964,9 +2780,9 @@ pub(crate) mod tests {
             .await;
             let tab = open(&browser, url).await;
             let result = Discovery::read(&tab).await;
-            assert_eq!(result.is_ok(), accepted, "{name}");
-            if let Ok(discovery) = result {
-                assert_eq!(discovery.facts.total_minor, 399);
+            if accepted {
+                let discovery = result.unwrap();
+                assert_eq!(discovery.facts.total_minor, Some(399));
                 assert_eq!(discovery.facts.recurring, name == "subscription", "{name}");
                 discovery.recheck(&tab).await.unwrap();
                 tab.cdp.evaluate(&tab.session, "document.addEventListener('click', event => { event.preventDefault(); globalThis.clicked = event.target.textContent; });".into()).await.unwrap();
@@ -3003,6 +2819,8 @@ pub(crate) mod tests {
                         Value::Null
                     );
                 }
+            } else if let Ok(discovery) = result {
+                assert_eq!(discovery.facts.total_minor, None, "{name}");
             }
             browser.return_control().await.unwrap();
             server.abort();
@@ -3424,8 +3242,8 @@ pub(crate) mod tests {
         let (url, server) = fixture(html.into()).await;
         let tab = open(&browser, url).await;
         let discovery = Discovery::read(&tab).await.unwrap();
-        assert_eq!(discovery.facts.total_minor, 37180517);
-        assert_eq!(discovery.facts.currency, "ARS");
+        assert_eq!(discovery.facts.total_minor, Some(37180517));
+        assert_eq!(discovery.facts.currency.as_deref(), Some("ARS"));
         browser.return_control().await.unwrap();
         server.abort();
     }
@@ -3443,8 +3261,8 @@ pub(crate) mod tests {
         let (url, server) = fixture(html.into()).await;
         let tab = open(&browser, url).await;
         let discovery = Discovery::read(&tab).await.unwrap();
-        assert_eq!(discovery.facts.total_minor, 37180517);
-        assert_eq!(discovery.facts.currency, "ARS");
+        assert_eq!(discovery.facts.total_minor, Some(37180517));
+        assert_eq!(discovery.facts.currency.as_deref(), Some("ARS"));
         let kinds: Vec<_> = discovery.frames[0]
             .fields
             .iter()
@@ -3467,9 +3285,9 @@ pub(crate) mod tests {
         let (url, server) = fixture(html.into()).await;
         let tab = open(&browser, url).await;
         let discovery = Discovery::read(&tab).await.unwrap();
-        assert_eq!(discovery.facts.total_minor, 5_782_335);
-        assert_eq!(discovery.facts.currency, "ARS");
-        assert_eq!(discovery.facts.installments, 1);
+        assert_eq!(discovery.facts.total_minor, Some(5_782_335));
+        assert_eq!(discovery.facts.currency.as_deref(), Some("ARS"));
+        assert_eq!(discovery.facts.installments, Some(1));
         browser.return_control().await.unwrap();
         server.abort();
     }
@@ -3521,8 +3339,8 @@ pub(crate) mod tests {
             let (url,server)=fixture(merchant(&inputs(),"<label>Installments<select name='installments'><option>6 x installments</option></select></label>",outcome)).await;
             let tab = open(&browser, url).await;
             let discovery = Discovery::read(&tab).await.unwrap();
-            assert_eq!(discovery.facts.installments, 6);
-            assert_eq!(discovery.facts.total_minor, 399);
+            assert_eq!(discovery.facts.installments, Some(6));
+            assert_eq!(discovery.facts.total_minor, Some(399));
             discovery.recheck(&tab).await.unwrap();
             let mut filled = Vec::new();
             discovery.fill(&tab, &card(), &mut filled).await.unwrap();
@@ -3584,8 +3402,8 @@ pub(crate) mod tests {
         for (middle, allowed) in [
             // The same frames, with a local (reviewed in tests) host between.
             (widget_url.replace("localhost", "127.0.0.1"), true),
-            // Any other name for this computer is an unreviewed host.
-            (widget_url.replace("localhost", "widget.localhost"), false),
+            // Any HTTPS frame chain is allowed; non-HTTPS hosts are rejected.
+            (widget_url.replace("localhost", "widget.localhost"), true),
         ] {
             let (url, server) = fixture(merchant(
                 &format!("<iframe src='{middle}'></iframe>"),

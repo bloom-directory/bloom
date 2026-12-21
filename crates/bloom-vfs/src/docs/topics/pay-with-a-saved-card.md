@@ -107,12 +107,10 @@ stay strictly private, and for codes and unlisted logins.
    subscription, say what it costs after any trial and how often.
 3. Write `checkout/requests/<id>/in.json` with `card_id` and
    `agent_description`, read `status.json`, send the ceremony URL and wait.
-   On a page that is not in English, add `total_label` and `pay_label`:
-   the page's own words before the final total and on the button that
-   places the order, copied exactly.
-   The person sees the shop, total, currency, installments, renewal terms and
-   card read from the page, approves with their passkey and enters the CVC.
-   Bloom fills and submits once. Shopping is paused meanwhile.
+   The person sees the shop URL, a screenshot of the checkout page, and any
+   parsed total/card details, then approves with one passkey tap (no CVC
+   re-entry needed). Bloom fills the card over HTTPS and submits once.
+   Shopping is paused meanwhile.
 4. To pay with the shop's own saved payment method, omit `card_id`. When
    Bloom can read the total and one pay button, it clicks it once after
    approval; otherwise the person logs in and pays in the private view.
@@ -129,11 +127,10 @@ stay strictly private, and for codes and unlisted logins.
    drops the kept card (if over cap or wrong currency) and falls through to the
    ordinary payment approval ceremony.
 
-Bloom fills cards only into known payment providers (Stripe, Shopify, Adyen,
-Braintree, Yuno and others) or a listed merchant's own page. Anything else,
-a bank challenge or an unclear total goes to the person's private view; no
-card is released to a manual fallback. `agent_description` is shown as your
-words, not as verified facts.
+Bloom fills cards into card fields on any HTTPS checkout page the person
+approves. Bank challenges (3DS) or unrecognized pay buttons let the person
+finish in the private view. `agent_description` is shown as your words, not
+as verified facts.
 
 An early Buy button before passenger details is still a payment button. Use a
 take-over for that step; never bypass the guard.
@@ -142,19 +139,11 @@ take-over for that step; never bypass the guard.
 
 For a code, captcha, bot check or unsaved login, write a request with
 `"take_over": true` and an `agent_description` telling the person what to do.
-Send the ceremony URL. They work in Bloom's browser and click Done.
-Any interaction may charge a shop-saved method, so the result remains
-`uncertain` unless merchant evidence establishes an outcome; that does not
-block later payments at the shop. An untouched
-view can return as `returned`. Shopping restarts on a blank page, without the
-page they left. A sign-in closes the view by itself once its password and
-code fields are done. It stays signed in only if the person ticks "Keep me
-signed in"; you then see signed-in pages. Ask for the whole signup or login
-in one take-over.
-If a shop needs a login to browse, say so in `agent_description`. Reopen the
-shop and recheck the basket.
-The first cardless take-over enrolls a passkey without requiring a saved card
-or details. Complete merchant interactions in that approved private session.
+Take-overs require no passkey: Bloom opens the browser view directly
+(`state: human_control`, `view_url` / `ceremony_url`) and keeps cookies and
+logins by default when the person clicks Done (unless they uncheck "Keep me
+signed in" or fill private traveler details). Ask for the whole signup or
+login in one take-over.
 
 ## Results and recovery
 

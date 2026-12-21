@@ -150,17 +150,18 @@ impl CheckoutService {
                 }
                 let discovery = Discovery::read(&tab).await?;
                 let origin = discovery.facts.origin.clone();
-                if let Some(operation_id) = self.store.unresolved(&origin)? {
-                    return Err(Refusal::Blocked { operation_id }.into());
-                }
-                // This acknowledgment concerns only this live navigation
-                // session. It cannot clear an older uncertain payment.
+                let recent_attempt_warning = self.store.unresolved(&origin)?.map(|prior_id| {
+                    format!(
+                        "Warning: a recent payment attempt ({}) on this site has an unconfirmed outcome. Check your bank and orders before approving again.",
+                        &prior_id[..8.min(prior_id.len())]
+                    )
+                });
                 let (order_preview, order_fields) = self.approval_order_details(&tab).await;
                 let request = json!({"method":"prepare","operation_id":operation,"card_id":card_id,
                     "facts":discovery.facts,"recipient_key":recipient.public,
                     "agent_description":"Requested in your private browser. You checked the merchant order or your bank and confirmed this order has not been paid.",
                     "challenge_url":challenge,"order_preview":order_preview,
-                    "order_fields":order_fields});
+                    "order_fields":order_fields,"recent_attempt_warning":recent_attempt_warning});
                 (Release::Card(discovery, recipient), request, origin, true)
             }
         };
@@ -188,7 +189,7 @@ impl CheckoutService {
         self.store.record_order(
             &operation,
             Some(&origin),
-            facts.map(|f| (f.total_minor, f.currency.as_str())),
+            facts.and_then(|f| Some((f.total_minor?, f.currency.as_deref()?))),
             facts.and_then(renewal_terms),
         )?;
         let response = self.intake(request).await;

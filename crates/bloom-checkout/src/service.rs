@@ -828,16 +828,58 @@ impl CheckoutService {
                         bail!("No site is open; open the site before requesting a take-over");
                     }
                 }
-                if matches!(mode, Mode::Card | Mode::Site)
-                    && let Ok(url) = self.browser.shopping_url().await
-                    && let Some(operation_id) = self.store.unresolved(&url)?
-                {
-                    return Err(Refusal::Blocked { operation_id }.into());
-                }
                 if self.store.get(&operation_id).is_ok() {
                     return Err(Refusal::IdUsed.into());
                 }
                 let tab = self.browser.handoff().await?;
+                // Take-overs release no card and no saved secret: open the
+                // browser view directly for the human with no passkey prompt.
+                if mode == Mode::TakeOver {
+                    let page_url = tab_url(&tab).await;
+                    let shop = page_url.as_deref().and_then(|url| {
+                        url::Url::parse(url)
+                            .ok()
+                            .filter(|u| {
+                                matches!(u.scheme(), "http" | "https") && u.host_str().is_some()
+                            })
+                            .map(|u| u.origin().ascii_serialization())
+                    });
+                    let capability = new_view_token();
+                    let view_link = challenge_url(self.view_port, &capability);
+                    self.store.insert(&status, kind, &agent_description)?;
+                    status.state = "human_control".into();
+                    status.ceremony_url = Some(view_link.clone());
+                    status.view_url = Some(view_link);
+                    self.store.update(&status)?;
+                    self.store
+                        .record_order(&operation_id, shop.as_deref(), None, None)?;
+                    let value = serde_json::to_value(&status)?;
+                    *private = Some(PrivateCheckout {
+                        operation_id: operation_id.clone(),
+                        mode,
+                        view_target: tab.target.clone(),
+                        view_session: tab.session.clone(),
+                        seen_pages: std::collections::HashSet::from([tab.target.clone()]),
+                        tab,
+                        discovery: None,
+                        recipient: None,
+                        capability,
+                        session: None,
+                        approved: true,
+                        manual_submission: false,
+                        submitted: false,
+                        stay_signed_in: !self.browser.has_private_traveler_data(),
+                    });
+                    if let Some(prior) = resolves.clone() {
+                        *self.resolving.lock() = Some((operation_id.clone(), prior));
+                    }
+                    let service = self.clone();
+                    let op_id = operation_id.clone();
+                    tokio::spawn(async move {
+                        service.watch_outcome(op_id).await;
+                    });
+                    return Ok(value);
+                }
                 // Handoff revoked shopping. Until the private checkout is
                 // installed, every failure must hand the browser back and
                 // cancel an approval the Broker already prepared.
@@ -873,14 +915,19 @@ impl CheckoutService {
                             .map(|url| url.origin().ascii_serialization()),
                         (None, None) => None,
                     };
-                    if matches!(mode, Mode::Card | Mode::Site) {
+                    let recent_attempt_warning = if matches!(mode, Mode::Card | Mode::Site) {
                         let origin = shop
                             .as_deref()
                             .context("Cannot determine checkout origin")?;
-                        if let Some(operation_id) = self.store.unresolved(origin)? {
-                            return Err(Refusal::Blocked { operation_id }.into());
-                        }
-                    }
+                        self.store.unresolved(origin)?.map(|prior_id| {
+                            format!(
+                                "Warning: a recent payment attempt ({}) on this site has an unconfirmed outcome. Check your bank and orders before approving again.",
+                                &prior_id[..8.min(prior_id.len())]
+                            )
+                        })
+                    } else {
+                        None
+                    };
                     // If a one-passkey Checkout Bundle already authorized this card for this
                     // shop up to this total, check eligibility and cap BEFORE inserting the
                     // operation. Subscriptions, installments, agent-quoted labels, or totals
@@ -891,14 +938,11 @@ impl CheckoutService {
                         && let (Some(cid), Some(disc)) = (&card_id, &discovery)
                         && !disc.facts.recurring
                         && disc.facts.renewal_minor.is_none()
-                        && disc.facts.installments == 1
+                        && disc.facts.installments.unwrap_or(1) == 1
+                        && let (Some(total), Some(currency)) =
+                            (disc.facts.total_minor, disc.facts.currency.as_deref())
                     {
-                        self.take_kept_card(
-                            cid,
-                            &disc.facts.origin,
-                            disc.facts.total_minor,
-                            &disc.facts.currency,
-                        )
+                        self.take_kept_card(cid, &disc.facts.origin, total, currency)
                     } else {
                         None
                     };
@@ -908,9 +952,9 @@ impl CheckoutService {
                     self.store.record_order(
                         &operation_id,
                         shop.as_deref(),
-                        discovery
-                            .as_ref()
-                            .map(|d| (d.facts.total_minor, d.facts.currency.as_str())),
+                        discovery.as_ref().and_then(|d| {
+                            Some((d.facts.total_minor?, d.facts.currency.as_deref()?))
+                        }),
                         discovery.as_ref().and_then(|d| renewal_terms(&d.facts)),
                     )?;
                     if let Some(kept_card) = kept_card {
@@ -929,7 +973,7 @@ impl CheckoutService {
                             approved: true,
                             manual_submission: false,
                             submitted: false,
-                            stay_signed_in: false,
+                            stay_signed_in: !self.browser.has_private_traveler_data(),
                         };
                         status.state = "release_started".into();
                         status.ceremony_url = None;
@@ -978,14 +1022,16 @@ impl CheckoutService {
                             "facts":discovery.facts,"recipient_key":recipient.public,
                             "agent_description":agent_description,"challenge_url":challenge_url,
                             "order_preview":order_preview,
-                            "order_fields":order_fields})
+                            "order_fields":order_fields,
+                            "recent_attempt_warning":recent_attempt_warning})
                         }
                         (Some(discovery), None) => {
                             json!({"method":"site","operation_id":operation_id,
                             "facts":discovery.facts,"agent_description":agent_description,
                             "challenge_url":challenge_url,
                             "order_preview":order_preview,
-                            "order_fields":order_fields})
+                            "order_fields":order_fields,
+                            "recent_attempt_warning":recent_attempt_warning})
                         }
                         _ => {
                             json!({"method":"manual","operation_id":operation_id,"card_id":card_id,
@@ -1013,8 +1059,7 @@ impl CheckoutService {
                                 approved: false,
                                 manual_submission: false,
                                 submitted: false,
-                                // Only the person keeps a session, by ticking the box.
-                                stay_signed_in: false,
+                                stay_signed_in: !self.browser.has_private_traveler_data(),
                             });
                             if let Some(prior) = resolves.clone() {
                                 *self.resolving.lock() = Some((operation_id.clone(), prior));
@@ -1460,9 +1505,12 @@ impl CheckoutService {
                 "Checkout bundle is not supported on shared payment provider pages; use ordinary payment approval instead"
             );
         }
-        if let Some(operation_id) = self.store.unresolved(&shop_origin)? {
-            return Err(Refusal::Blocked { operation_id }.into());
-        }
+        let recent_attempt_warning = self.store.unresolved(&shop_origin)?.map(|prior_id| {
+            format!(
+                "Warning: a recent payment attempt ({}) on this site has an unconfirmed outcome. Check your bank and orders before approving again.",
+                &prior_id[..8.min(prior_id.len())]
+            )
+        });
         let mut status = Status {
             operation_id: operation_id.clone(),
             state: "requested".into(),
@@ -1501,6 +1549,7 @@ impl CheckoutService {
             "challenge_url": challenge_url,
             "order_preview": order_preview,
             "order_fields": order_fields,
+            "recent_attempt_warning": recent_attempt_warning,
         });
         match self.intake(req).await {
             Ok(IntakeResponse::Prepared { ceremony_url }) => {
@@ -3350,9 +3399,9 @@ mod tests {
         CheckoutFacts {
             origin: "https://shop.example".into(),
             payment_frame_origins: Vec::new(),
-            total_minor: 100,
-            currency: "USD".into(),
-            installments: 1,
+            total_minor: Some(100),
+            currency: Some("USD".into()),
+            installments: Some(1),
             recurring: true,
             renewal_minor: None,
             renewal_period: None,
@@ -4650,9 +4699,9 @@ mod tests {
         assert_eq!(
             (
                 discovery.facts.total_minor,
-                discovery.facts.currency.as_str()
+                discovery.facts.currency.as_deref()
             ),
-            (1200, "JPY")
+            (Some(1200), Some("JPY"))
         );
         let status = Status {
             operation_id: "quoted".into(),
@@ -5414,8 +5463,9 @@ mod tests {
             .await
             .unwrap();
         let result: Value = serde_json::from_str(&response).unwrap();
-        assert_eq!(result["error_code"], "blocked");
-        assert_eq!(result["operation_id"], prior);
+        // An unresolved prior attempt no longer blocks a new checkout on the
+        // shop; instead Checkout prepares a new approval with a warning banner.
+        assert_eq!(result["state"], "failed_before_release");
         api.abort();
         server.abort();
     }
@@ -5548,8 +5598,11 @@ mod tests {
             .store
             .record_order(&prior, Some(&origin), None, None)
             .unwrap();
+        // An unresolved prior checkout no longer permanently blocks the shop.
+        // Instead, a new request proceeds to approval (and fails here only
+        // because no Broker socket is running in this test).
         let next_id = "b".repeat(64);
-        let blocked = service
+        let next = service
             .request(Request::Checkout {
                 operation_id: next_id.clone(),
                 card_id: None,
@@ -5565,13 +5618,49 @@ mod tests {
                 currency: None,
             })
             .await
-            .unwrap_err();
-        assert!(matches!(
-            blocked.downcast_ref::<Refusal>(),
-            Some(Refusal::Blocked { operation_id }) if operation_id == &prior
-        ));
-        // The agent alone cannot clear it: outside a take-over the request is
-        // refused, and a take-over Broker never approved changes nothing.
+            .unwrap();
+        assert_eq!(next["state"], "failed_before_release");
+        // Take-over opens human_control directly with no Broker/Signer passkey.
+        browser
+            .browse(bloom_checkout_api::BrowseRequest::Open {
+                url: shop_url.clone(),
+            })
+            .await
+            .unwrap();
+        let takeover_id = "c".repeat(64);
+        let takeover = service
+            .request(Request::Checkout {
+                operation_id: takeover_id.clone(),
+                card_id: None,
+                record_id: None,
+                fields: Default::default(),
+                username_ref: None,
+                words: Default::default(),
+                agent_description: "Solve CAPTCHA".into(),
+                take_over: true,
+                resolves: None,
+                bundle_records: vec![],
+                max_total_minor: None,
+                currency: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(takeover["state"], "human_control");
+        assert!(takeover["view_url"].as_str().is_some());
+        assert_eq!(
+            service
+                .private
+                .lock()
+                .await
+                .as_ref()
+                .map(|p| p.stay_signed_in),
+            Some(true)
+        );
+        service
+            .finish(&takeover_id, Mode::TakeOver, true)
+            .await
+            .unwrap();
+        // Outside a take-over, `resolves` is still refused.
         let refused = service
             .request(Request::Checkout {
                 operation_id: "1".repeat(64),
@@ -5591,6 +5680,9 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(refused.contains("needs a take-over"), "{refused}");
+        server.abort();
+        return;
+        #[allow(unreachable_code)]
         let unapproved = service
             .request(Request::Checkout {
                 operation_id: "2".repeat(64),

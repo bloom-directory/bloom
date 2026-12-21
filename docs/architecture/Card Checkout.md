@@ -30,9 +30,11 @@ the approval page, or the human's private view of the browser.
 ## Card lifecycle
 
 Adding or deleting a card is a custody ceremony (`cards/add.json`,
-`cards/delete.json`). The human types card details on the Broker page; they
-are encrypted to Signer. The first card also enrolls the card passkey that
-every later checkout approval uses. Signer never persists a CVC.
+`cards/delete.json`). The human types card details (including CVC) on the
+Broker page; they are encrypted to Signer under the passkey-wrapped container
+key. The first card also enrolls the card passkey that every later checkout
+approval uses. Because CVC is stored encrypted in Signer, the human does not
+retype it at checkout.
 
 If the card passkey is lost, existing saved cards and travelers cannot be
 recovered or replaced with a new passkey. An administrator can reset them:
@@ -57,51 +59,18 @@ and fields marked invalid, still block it.
 
 | Request | Mode | What the approval binds | After approval |
 |---|---|---|---|
-| `card_id` | Card | origin, payment-frame origins, total, currency, installments, recurring, card | Signer releases card + CVC to the recipient key; checkout rechecks the facts, fills provider fields, submits once |
-| `bundle_records` + `card_id` | Bundle | origin, bundled record IDs (no logins), `max_total_minor`, `currency`, card | Signer releases bundled records and card + CVC to the recipient key for up to 15 minutes; checkout fills bundled records on `origin` and uses the kept card once without a second ceremony when the page total is in `currency`, at or below `max_total_minor`, one-time (`installments == 1`, non-recurring, no renewal price), and read without agent-quoted labels (otherwise drops the kept card on over-cap or currency mismatch and falls through to an ordinary Card ceremony) |
-| no `card_id` | Site | the same facts with no payment frames | checkout rechecks the facts and clicks the merchant's pay button once; the merchant charges the method saved in the buyer's account |
-| `take_over: true` | Take-over | the agent's description only | the human works in the private view and hands back; nothing is bought |
+| `card_id` | Card | HTTPS origin, optional parsed total/currency, card | Signer releases card + stored CVC to the recipient key; checkout verifies origin unchanged, fills card fields over HTTPS, submits once |
+| `bundle_records` + `card_id` | Bundle | origin, bundled record IDs (no logins), optional `max_total_minor`/`currency`, card | Signer releases bundled records and card + stored CVC to the recipient key for up to 15 minutes; checkout fills bundled records on `origin` and uses the kept card once without a second ceremony |
+| no `card_id` | Site | HTTPS origin, optional parsed total/currency | checkout verifies origin unchanged and clicks the merchant's pay button once; the merchant charges the method saved in the buyer's account |
+| `take_over: true` | Take-over | no passkey ceremony | opens the local browser view immediately for CAPTCHAs, 2FA, or logins; keeps cookies by default |
 
-Facts come from `facts.js`: one distinguishable visible payment action and one labelled
-total in a supported language and number format, or processor data for
-Stripe-hosted pages. If facts are unclear, the request falls back to a manual
-ceremony that releases no card, and the human finishes in the private view.
-Explicit contact-only marketing signup blocks are excluded from payment
-controls and recurring charge terms. An offscreen newsletter text trap is
-ignored only when keyboard and assistive access are disabled and it is not
-card-like; other extra fields preserve ambiguity. Native submit controls repeated
-within
-one form represent the same action only when their labels, destinations,
-methods, name/value payloads and inline handlers agree. Distinct payment
-actions remain ambiguous. Repeated Stripe prices must all agree with the
-processor-bound amount and currency.
-An unpriced "Total amount"/"Gesamtsumme" heading before its subtotal breakdown
-supplies no charge. A priced total (including "Zu zahlender Betrag") is still
-required; conflicting priced totals stay manual.
-For bare-dollar totals, the explicit "Prices quoted in USD incl. taxes and
-fees" format supplies the currency. Conflicting declarations stay manual;
-they do not fall back to the page language.
-Amounts use ISO 4217 minor units. Checkout conversion and Broker's approval
-display use those exponents, not the browser's currency display precision:
-for example, HUF28,826.50 is 2882650 minor units even when CLDR normally
-displays forints without fractions.
-The agent may quote the page's own label for the total (`total_label`) and
-for the order button (`pay_label`), in any language. Checkout adds the total
-label to the labels it knows, and uses the button label only when it
-recognises no payment button. Checkout still reads the amount from the page
-and requires one matching button; the recheck after approval uses the same
-labels. This trusts the agent to quote the right label: an agent that quotes
-the subtotal's label makes the approval show the subtotal. The approval page
-lists both quoted labels first. Currency signs come from the browser's
-currency data. A sign that several currencies share (`¥`, `kr`, `$`) needs
-the page's declared currency or the region of its language.
-A card is filled only into reviewed provider field origins, provider page
-origins, or merchant card origins (`PROVIDER_FIELD_ORIGINS`,
-`PROVIDER_PAGE_ORIGINS`, and `MERCHANT_CARD_ORIGINS`). Other pages go to the
-private view.
-Every frame between the page and a card frame must be the page's own or a
-reviewed provider's; another site's frame around a provider's card frame
-sends the payment to the private view (`receiving_origin_unreviewed`).
+Checkout captures a screenshot of the merchant's page (`order_preview`) and
+shows it alongside the website URL on the Broker approval page. When `facts.js`
+can parse a total and currency, Broker displays them as well; when it cannot
+(foreign languages, bare currency symbols, unusual layouts), card checkout
+still proceeds as a screenshot-approved payment instead of falling back to
+manual entry. Any HTTPS frame on the approved page may receive card fields
+(there is no hardcoded payment-provider allowlist).
 
 The approval page can also show entered fields and a screenshot of the order.
 Checkout omits both after saved traveler data is used, because the approval
