@@ -25,9 +25,10 @@ use crate::types::{
 /// How often sent transfers are polled. A Solana transfer is confirmed within
 /// a second or two of landing and final about 13 s later; polling every two
 /// seconds keeps `confirmation.json` and the receipt close behind the cluster.
-/// Each tick makes one `getSignatureStatuses` call per chain, batched over its
-/// unreconciled entries, and at most one `getBlockHeight` per chain, failed or
-/// not; with nothing unreconciled it makes none.
+/// Each tick asks `getSignatureStatuses` about a chain's unreconciled entries
+/// in batches of up to [`STATUS_BATCH`], and makes at most one
+/// `getBlockHeight` per chain, failed or not; with nothing unreconciled it
+/// makes none.
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Signatures per `getSignatureStatuses` call; the RPC accepts up to 256.

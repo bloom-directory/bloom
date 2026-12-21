@@ -812,8 +812,10 @@ impl SolanaOutbox {
         let (new_dir, had_challenge, synced) =
             self.transition_dropping_challenge(&entry, SolanaOutboxState::Failed)?;
         if let Err(error) = synced {
-            // A crash could put the entry back in `pending/`, but its
-            // ceremony is withdrawn below, so nothing approves it there.
+            // The move is done, so the cancel goes on: failing now would
+            // keep the caller from withdrawing a dropped challenge's
+            // ceremony. Only a crash before the directories reach disk
+            // could put the entry back in `pending/`, uncancelled.
             tracing::warn!(%error, path = %new_dir.display(), "solana_outbox.cancel.sync_failed");
         }
         // The move to `failed/` is the cancel: nothing sends from there.
