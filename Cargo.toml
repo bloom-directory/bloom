@@ -60,7 +60,7 @@ libc = "0.2"
 rustix = { version = "1", features = ["fs", "process"] }
 blake3 = "1"
 sha3 = "0.10"
-sha2 = "0.10"
+sha2 = "0.11"
 hmac = "0.12"
 base64 = "0.22"
 bs58 = "0.5"
