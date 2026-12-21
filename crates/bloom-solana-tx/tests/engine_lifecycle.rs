@@ -618,7 +618,8 @@ async fn a_restage_given_the_same_blockhash_keeps_the_entry() {
         .await
         .unwrap_err();
     assert!(
-        refused.to_string().contains("no newer blockhash"),
+        matches!(&refused, bloom_solana_tx::engine::EngineError::NotYet(why)
+            if why.contains("no newer blockhash")),
         "{refused}"
     );
     assert!(
@@ -1711,7 +1712,11 @@ async fn expired_transfer_restages_with_fresh_facts_and_no_reused_authority() {
         .restage_expired("wallet", &original.id, &broker.child_pubkey(), 1_250)
         .await
         .unwrap_err();
-    assert!(too_early.to_string().contains("remains valid"));
+    assert!(
+        matches!(&too_early, bloom_solana_tx::engine::EngineError::NotYet(why)
+            if why.contains("remains valid")),
+        "{too_early}"
+    );
 
     assert_eq!(
         outbox

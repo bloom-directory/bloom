@@ -3709,12 +3709,19 @@ fn format_utc_rfc3339_ms(ms: u64) -> String {
     )
 }
 
-/// A staging or restage error: Bloom's own refusal of the request is the
-/// caller's to fix (invalid input), anything else may pass (backend).
+/// A staging or restage error: Bloom's refusal of the request as written is
+/// the caller's to fix (invalid input); a refusal time clears, and any
+/// failure of the cluster, Broker or storage, may pass on a retry (backend).
 fn solana_stage_err(error: bloom_solana_tx::engine::EngineError) -> HandlerError {
+    solana_stage_err_in("", error)
+}
+
+/// [`solana_stage_err`], its message after `context`.
+fn solana_stage_err_in(context: &str, error: bloom_solana_tx::engine::EngineError) -> HandlerError {
+    let why = format!("{context}{error}");
     match error {
-        bloom_solana_tx::engine::EngineError::Invalid(why) => HandlerError::invalid(why),
-        other => HandlerError::backend(other.to_string()),
+        bloom_solana_tx::engine::EngineError::Invalid(_) => HandlerError::invalid(why),
+        _ => HandlerError::backend(why),
     }
 }
 
@@ -5341,7 +5348,7 @@ impl WalletsHandler {
                         .await
                     && !engine.blockhash_passed(&expired).await.unwrap_or(false)
                 {
-                    return Err(HandlerError::invalid(format!(
+                    return Err(HandlerError::backend(format!(
                         "pending/{id}: its approval can still send it until {}: Bloom sends \
                          it if the owner approves. Restage it once the cluster passes block \
                          height {}, if it was not sent",
@@ -5824,10 +5831,11 @@ impl WalletsHandler {
                         .restage_expired(wallet, id, &child.pubkey, now)
                         .await
                         .map_err(|error| {
-                            HandlerError::backend(format!(
+                            solana_stage_err_in(
                                 "the staged blockhash expired before the owner was asked, and \
-                                 staging the transfer again failed: {error}"
-                            ))
+                                 staging the transfer again failed: ",
+                                error,
+                            )
                         })?;
                     tracing::info!(
                         wallet,
@@ -10096,14 +10104,14 @@ value = "0""#,
         .await
     }
 
-    /// `block_height` is what `getBlockHeight` answers; the blockhash served
-    /// up to height 100 is valid to height 100, and a newer one after that.
-    /// No signature is ever reported, so once a test moves the height past
-    /// 100 the reconciler finds a sent transfer unresolved.
     /// At this height the stub, like a lagging endpoint, has no fee quote;
     /// the newer blockhash it offers past 100 is still valid here.
     const UNQUOTED_FEE_HEIGHT: u64 = 300;
 
+    /// `block_height` is what `getBlockHeight` answers; the blockhash served
+    /// up to height 100 is valid to height 100, and a newer one after that.
+    /// No signature is ever reported, so once a test moves the height past
+    /// 100 the reconciler finds a sent transfer unresolved.
     async fn spawn_solana_node_with_failures(
         simulation_fails: bool,
         transient_genesis_failures: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -10907,15 +10915,22 @@ value = "0""#,
             Err(HandlerError::ApprovalPending(_))
         ));
 
-        let waiting = handler.write(&restage, b"y").await.unwrap_err().to_string();
-        assert!(waiting.contains("can still send it until"), "{waiting}");
+        // Both refusals clear with time, not a different request: backend.
+        let waiting = handler.write(&restage, b"y").await.unwrap_err();
+        assert!(
+            matches!(&waiting, HandlerError::Backend(why) if why.contains("can still send it until")),
+            "{waiting:?}"
+        );
 
         broker
             .declined
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        let declined = handler.write(&restage, b"y").await.unwrap_err().to_string();
-        assert!(!declined.contains("can still send it"), "{declined}");
-        assert!(declined.contains("remains valid"), "{declined}");
+        let declined = handler.write(&restage, b"y").await.unwrap_err();
+        assert!(
+            matches!(&declined, HandlerError::Backend(why)
+                if why.contains("remains valid") && !why.contains("can still send it")),
+            "{declined:?}"
+        );
     }
 
     /// Past the entry's last valid block no approval can send it, so an
@@ -11276,6 +11291,64 @@ value = "0""#,
             }
         });
         format!("http://{addr}/")
+    }
+
+    /// A confirm that would restage an expired entry inline on a chain that
+    /// now identifies as another cluster refuses as invalid, as an explicit
+    /// restage does: no retry of the same entry can succeed.
+    #[tokio::test]
+    async fn an_inline_restage_on_a_repinned_chain_is_refused_as_invalid() {
+        let height = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1));
+        let node = spawn_solana_node_with_height(height.clone()).await;
+        let broker = std::sync::Arc::new(SolanaApprovingBroker::new());
+        let (projection, _, _) =
+            bip39_projection_with_solana_account0(Address::repeat_byte(0x11), &broker.pubkey());
+        let (handler, outbox, _tmp) =
+            solana_handler_with_projection(projection, node, broker.clone());
+        let outbox_path = "/alice/0/chains/solana-devnet/outbox";
+        handler
+            .write(
+                &VfsPath::parse(&format!("{outbox_path}/new.tx")).unwrap(),
+                serde_json::to_vec(&serde_json::json!({
+                    "destination": bs58::encode([0xbbu8; 32]).into_string(),
+                    "lamports": 1_000_000, "test_network": true
+                }))
+                .unwrap()
+                .as_slice(),
+            )
+            .await
+            .unwrap();
+        let pending = bloom_solana_tx::outbox::SolanaOutboxState::Pending;
+        let id = outbox
+            .list("alice", "solana-devnet", pending)
+            .unwrap()
+            .remove(0);
+        let entry = outbox.read("alice", "solana-devnet", &id).unwrap();
+        let mut record: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(entry.dir.join("intent.json")).unwrap()).unwrap();
+        record["genesis_hash"] = "earlier-genesis".into();
+        std::fs::write(
+            entry.dir.join("intent.json"),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+
+        height.store(200, std::sync::atomic::Ordering::SeqCst);
+        let error = handler
+            .write(
+                &VfsPath::parse(&format!("{outbox_path}/pending/{id}/confirm")).unwrap(),
+                b"y",
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, HandlerError::Invalid(why) if why.contains("was staged on earlier-genesis")),
+            "{error:?}"
+        );
+        assert_eq!(
+            outbox.list("alice", "solana-devnet", pending).unwrap(),
+            vec![id]
+        );
     }
 
     /// A confirm of an entry whose blockhash expired before any ceremony was
