@@ -539,6 +539,10 @@ pub struct WalletsHandler {
     /// client, while staging needs the whole signing seam. A chain present
     /// here but absent from `solana` is readable but cannot stage.
     solana_reads: Option<bloom_solana::SolanaChainRegistry>,
+    /// Bitcoin transfer engines keyed by chain name.
+    bitcoin: Option<
+        Arc<std::collections::BTreeMap<String, Arc<bloom_bitcoin_tx::BitcoinTransferEngine>>>,
+    >,
     /// Late-bound: the Petal runtime is built after this handler because its
     /// host needs this handler, so there is exactly one of each and the
     /// session seam is attached once both exist.
@@ -585,6 +589,7 @@ impl WalletsHandler {
             passkey_enrollment_lock: Arc::new(tokio::sync::Mutex::new(())),
             solana: None,
             solana_reads: None,
+            bitcoin: None,
             account_petals: Arc::new(parking_lot::RwLock::new(None)),
             default_policy_packages: None,
             batch_confirm: Arc::new(parking_lot::RwLock::new(None)),
@@ -671,6 +676,31 @@ impl WalletsHandler {
         self.solana
             .as_ref()
             .and_then(|engines| engines.get(chain).cloned())
+    }
+
+    pub fn with_bitcoin(
+        mut self,
+        engines: std::collections::BTreeMap<String, Arc<bloom_bitcoin_tx::BitcoinTransferEngine>>,
+    ) -> Self {
+        self.bitcoin = Some(Arc::new(engines));
+        self
+    }
+
+    fn bitcoin_engine(&self, chain: &str) -> Option<Arc<bloom_bitcoin_tx::BitcoinTransferEngine>> {
+        self.bitcoin
+            .as_ref()
+            .and_then(|engines| engines.get(chain).cloned())
+    }
+
+    fn is_bitcoin_chain(&self, chain: &str) -> bool {
+        self.bitcoin_engine(chain).is_some()
+    }
+
+    fn bitcoin_chain_names(&self) -> Vec<String> {
+        self.bitcoin
+            .as_ref()
+            .map(|engines| engines.keys().cloned().collect())
+            .unwrap_or_default()
     }
 
     pub fn with_projection_reader(mut self, projections: Arc<dyn WalletProjectionReader>) -> Self {
@@ -3842,6 +3872,9 @@ fn projected_family_address(
         bloom_broker_api::DerivationProfile::Bip44SolanaSlip10Ed25519V1 => {
             ("solana", bloom_broker_api::AddressEncoding::Base58)
         }
+        bloom_broker_api::DerivationProfile::Bip84BitcoinSecp256k1V1 => {
+            ("bitcoin", bloom_broker_api::AddressEncoding::Bech32)
+        }
     };
     // The derivation profile defines the account family. `chain_family` is
     // Broker-owned routing metadata and may name a custom compatible family,
@@ -3862,7 +3895,8 @@ fn projected_family_address(
             )));
         }
         let agrees = match account.derivation_profile {
-            bloom_broker_api::DerivationProfile::Bip44EvmSecp256k1V1 => {
+            bloom_broker_api::DerivationProfile::Bip44EvmSecp256k1V1
+            | bloom_broker_api::DerivationProfile::Bip84BitcoinSecp256k1V1 => {
                 projection.address.eq_ignore_ascii_case(&first.address)
             }
             bloom_broker_api::DerivationProfile::Bip44SolanaSlip10Ed25519V1 => {
@@ -3888,6 +3922,23 @@ fn projected_family_address(
             })?;
             if bytes.len() != 32 {
                 return Err(integrity("projected Solana address is not 32 bytes"));
+            }
+        }
+        bloom_broker_api::DerivationProfile::Bip84BitcoinSecp256k1V1 => {
+            let spki = account.canonical_public_key.decode();
+            let compressed =
+                bloom_bitcoin_tx::secp256k1_compressed_from_spki(&spki).map_err(|error| {
+                    integrity(&format!("invalid Bitcoin canonical public key: {error}"))
+                })?;
+            let derived =
+                bloom_bitcoin_tx::derive_p2wpkh_address(&compressed).map_err(|error| {
+                    integrity(&format!("failed to derive Bitcoin P2WPKH address: {error}"))
+                })?;
+            if first.address != derived {
+                return Err(integrity(&format!(
+                    "projected Bitcoin address '{}' does not match canonical P2WPKH address '{derived}'",
+                    first.address
+                )));
             }
         }
     }
@@ -7121,6 +7172,29 @@ mod tests {
                     bloom_broker_api::AddressEncoding::Base58,
                 )
             }
+            Profile::Bip84BitcoinSecp256k1V1 => {
+                // Canonical BIP-84 test vector compressed pubkey for
+                // bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu wrapped in
+                // SubjectPublicKeyInfo DER for secp256k1.
+                let mut spki = vec![
+                    0x30, 0x36, 0x30, 0x10, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01,
+                    0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x0a, 0x03, 0x22, 0x00,
+                ];
+                spki.extend_from_slice(
+                    &hex::decode(
+                        "0330d54fd0dd420a6e5f8d3624f5f3482cae350f79d5f0753bf5beef9c2d91af3c",
+                    )
+                    .unwrap(),
+                );
+                (
+                    KeySpec::Secp256k1,
+                    bloom_broker_api::PublicKeyEncoding::Secp256k1SpkiDer,
+                    spki,
+                    "bitcoin",
+                    "bip122:000000000019d6689c085ae165831e93",
+                    bloom_broker_api::AddressEncoding::Bech32,
+                )
+            }
         };
         let fingerprint = Digest32::from_bytes(sha2::Sha256::digest(&spki).into());
         bloom_broker_api::DerivedAccountPublic {
@@ -7235,8 +7309,14 @@ mod tests {
                             0x32,
                             &bs58::encode([0x32; 32]).into_string(),
                         );
+                        let bitcoin = derived_account(
+                            bloom_broker_api::DerivationProfile::Bip84BitcoinSecp256k1V1,
+                            "m/84'/0'/2'/0/0",
+                            0x33,
+                            "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu",
+                        );
                         let mut key_refs = Vec::new();
-                        for account in [evm, solana] {
+                        for account in [evm, solana, bitcoin] {
                             let mut key = account.key_ref.clone();
                             key.derivation =
                                 Some(bloom_broker_api::DerivationRef::Bip39Multicurve {
@@ -7458,9 +7538,9 @@ mod tests {
 
         // The prepared request carried the multi-family list and terms.
         let prepared = shared_service.prepared.lock().unwrap().clone().unwrap();
-        assert_eq!(prepared.derivation_requests.len(), 2);
+        assert_eq!(prepared.derivation_requests.len(), 3);
         let terms = prepared.account_terms.unwrap();
-        assert_eq!(terms.derivations.len(), 2);
+        assert_eq!(terms.derivations.len(), 3);
 
         // A retry with the same request id returns the same account without
         // allocating again.
@@ -18250,6 +18330,156 @@ value = "0""#,
             assert_eq!(
                 names(&handler, "/alice/passkeys/enrollments").await.len(),
                 1
+            );
+        }
+
+        #[test]
+        fn projected_bitcoin_address_must_match_canonical_p2wpkh_of_spki() {
+            let matching = derived_account(
+                bloom_broker_api::DerivationProfile::Bip84BitcoinSecp256k1V1,
+                "m/84'/0'/0'/0/0",
+                0x33,
+                "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu",
+            );
+            assert_eq!(
+                projected_family_address(&matching).unwrap(),
+                Some("bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu")
+            );
+
+            // Different valid P2WPKH bc1q address must fail integrity check.
+            let wrong_p2wpkh = derived_account(
+                bloom_broker_api::DerivationProfile::Bip84BitcoinSecp256k1V1,
+                "m/84'/0'/0'/0/0",
+                0x33,
+                "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+            );
+            let err = projected_family_address(&wrong_p2wpkh).unwrap_err();
+            assert!(
+                err.to_string().contains("does not match canonical P2WPKH"),
+                "unexpected error: {err}"
+            );
+
+            // P2WSH bc1q address must fail integrity check.
+            let p2wsh = derived_account(
+                bloom_broker_api::DerivationProfile::Bip84BitcoinSecp256k1V1,
+                "m/84'/0'/0'/0/0",
+                0x33,
+                "bc1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3qccfmv3",
+            );
+            assert!(projected_family_address(&p2wsh).is_err());
+        }
+
+        #[tokio::test]
+        async fn bitcoin_outbox_lookup_and_read_expose_broadcast_attempted_json() {
+            let f = make_handler_with_chain(true);
+            let tmp = tempfile::tempdir().unwrap();
+            let outbox =
+                bloom_bitcoin_tx::BitcoinOutbox::new(tmp.path().join(".bitcoin-outbox")).unwrap();
+            let client = Arc::new(
+                bloom_bitcoin::BitcoinClient::new(bloom_proto::BitcoinSpec {
+                    name: "bitcoin".into(),
+                    endpoints: vec![bloom_proto::EndpointSpec {
+                        url: "http://127.0.0.1:1".into(),
+                        weight: 100,
+                        cu_per_sec: None,
+                        max_rps: None,
+                        http_only: true,
+                    }],
+                    expected_genesis_hex: Some(bloom_proto::BITCOIN_MAINNET_GENESIS_HASH.into()),
+                })
+                .unwrap(),
+            );
+            let engine = Arc::new(bloom_bitcoin_tx::BitcoinTransferEngine::with_backend(
+                client,
+                outbox.clone(),
+                None,
+            ));
+
+            let evm0 = derived_account(
+                bloom_broker_api::DerivationProfile::Bip44EvmSecp256k1V1,
+                "m/44'/60'/0'/0/0",
+                0x10,
+                &bloom_proto::checksum_address(&f.wallet_addr),
+            );
+            let evm1 = derived_account(
+                bloom_broker_api::DerivationProfile::Bip44EvmSecp256k1V1,
+                "m/44'/60'/0'/0/1",
+                0x11,
+                &bloom_proto::checksum_address(&Address::repeat_byte(0x22)),
+            );
+            let btc0 = derived_account(
+                bloom_broker_api::DerivationProfile::Bip84BitcoinSecp256k1V1,
+                "m/84'/0'/0'/0/0",
+                0x33,
+                "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu",
+            );
+            let staged = bloom_bitcoin_tx::StagedBitcoinTransfer {
+                id: "btc-0001-abcd".into(),
+                wallet: f.wallet_name.clone(),
+                chain: "bitcoin".into(),
+                account_key_ref: btc0.key_ref.clone(),
+                sender_compressed_pubkey_hex: "02".repeat(33),
+                sender_address: "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu".into(),
+                to: "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu".into(),
+                amount_sats: 10_000,
+                change_sats: 0,
+                change_vout: None,
+                fee_sats: 500,
+                fee_rate_sat_vb: 5,
+                estimated_vbytes: 110,
+                inputs: vec![],
+                unsigned_tx_hex: "02000000000000000000".into(),
+                prev_txs_hex: vec![],
+                preimage_sha256s_hex: vec![],
+                genesis_hash: bloom_proto::BITCOIN_MAINNET_GENESIS_HASH.into(),
+                status: bloom_bitcoin_tx::BitcoinTxStatus::Sent,
+                txid: Some("aa".repeat(32)),
+                signed_tx_hex: Some("02000000000000000000".into()),
+                broadcast_at_ms: Some(1_700_000_000_000),
+                ancestor_depth: 1,
+                parent_txids: vec![],
+                replaces_unresolved_id: None,
+                remaining_utxos: 0,
+                created_at_ms: 1_700_000_000_000,
+                approval_id: None,
+                approval_ceremony_url: None,
+                approval_expires_at_ms: None,
+                approval_issued_at_ms: None,
+                approval_attempt: 0,
+                error: Some("min relay fee not met".into()),
+            };
+            outbox
+                .save(bloom_bitcoin_tx::BitcoinOutboxState::Sent, &staged, None)
+                .unwrap();
+
+            let mut engines = std::collections::BTreeMap::new();
+            engines.insert("bitcoin".into(), engine);
+            let mut handler = f.handler.clone().with_bitcoin(engines);
+            handler.wallet_projections =
+                Some(bip39_projection(f.wallet_addr, vec![evm0, evm1, btc0]));
+
+            // M3: broadcast_attempted.json is both lookup-able and readable.
+            let path = vfs(format!(
+                "/{}/0/chains/bitcoin/outbox/sent/btc-0001-abcd/broadcast_attempted.json",
+                f.wallet_name
+            ));
+            let entry = handler
+                .lookup(&path)
+                .await
+                .expect("broadcast_attempted.json must be lookup-able");
+            assert_eq!(entry.name, "broadcast_attempted.json");
+            let raw = handler
+                .read(&path)
+                .await
+                .expect("broadcast_attempted.json must be readable");
+            assert!(String::from_utf8_lossy(&raw).contains("min relay fee not met"));
+
+            // M4: account 1 has no Bitcoin key; error must hint bitcoin_only.
+            let missing_btc = vfs(format!("/{}/1/chains/bitcoin/address", f.wallet_name));
+            let err = handler.read(&missing_btc).await.unwrap_err().to_string();
+            assert!(
+                err.contains("bitcoin_only") && err.contains("wallets/<wallet>/new"),
+                "missing bitcoin_only hint in error: {err}"
             );
         }
     }
