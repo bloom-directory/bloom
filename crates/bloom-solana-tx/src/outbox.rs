@@ -297,19 +297,22 @@ impl SolanaOutbox {
         entry: &SolanaOutboxEntry,
         new_state: SolanaOutboxState,
     ) -> Result<PathBuf, OutboxError> {
-        self.transition_dropping_challenge(entry, new_state)
-            .map(|(target, _)| target)
+        let (target, _, synced) = self.transition_dropping_challenge(entry, new_state)?;
+        synced?;
+        Ok(target)
     }
 
     /// [`Self::transition`], also saying whether the entry carried an
-    /// approval challenge when it moved (one leaving `pending` drops it).
+    /// approval challenge when it moved (one leaving `pending` drops it),
+    /// and whether the move was synced to disk, which a caller that must
+    /// act on the dropped challenge cannot let hide it.
     fn transition_dropping_challenge(
         &self,
         entry: &SolanaOutboxEntry,
         new_state: SolanaOutboxState,
-    ) -> Result<(PathBuf, bool), OutboxError> {
+    ) -> Result<(PathBuf, bool, Result<(), OutboxError>), OutboxError> {
         if entry.state == new_state {
-            return Ok((entry.dir.clone(), false));
+            return Ok((entry.dir.clone(), false, Ok(())));
         }
         let target_parent = self.state_dir(&entry.staged.wallet, &entry.staged.chain, new_state)?;
         fs::create_dir_all(&target_parent)?;
@@ -350,12 +353,14 @@ impl SolanaOutbox {
             );
         }
         // Persist the move in both directories, or a crash can resurrect
-        // the source entry beside (or instead of) the target.
-        sync_dir(&target_parent)?;
-        if let Some(source_parent) = entry.dir.parent() {
-            sync_dir(source_parent)?;
-        }
-        Ok((target, dropped_challenge))
+        // the source entry beside (or instead of) the target. The move has
+        // happened either way, so a failure is returned beside what it
+        // dropped rather than in place of it.
+        let synced = sync_dir(&target_parent).and_then(|()| match entry.dir.parent() {
+            Some(source_parent) => sync_dir(source_parent),
+            None => Ok(()),
+        });
+        Ok((target, dropped_challenge, synced))
     }
 
     /// Overwrite `intent.json` for an already-located entry in place (same
@@ -804,8 +809,13 @@ impl SolanaOutbox {
             staged: staged.clone(),
             dir: entry.dir.clone(),
         };
-        let (new_dir, had_challenge) =
+        let (new_dir, had_challenge, synced) =
             self.transition_dropping_challenge(&entry, SolanaOutboxState::Failed)?;
+        if let Err(error) = synced {
+            // A crash could put the entry back in `pending/`, but its
+            // ceremony is withdrawn below, so nothing approves it there.
+            tracing::warn!(%error, path = %new_dir.display(), "solana_outbox.cancel.sync_failed");
+        }
         // The move to `failed/` is the cancel: nothing sends from there.
         // What follows only records it, so a failure here must not hide the
         // challenge the move took, or its ceremony would never be withdrawn

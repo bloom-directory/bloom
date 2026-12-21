@@ -3714,6 +3714,20 @@ fn format_utc_rfc3339_ms(ms: u64) -> String {
 /// expired, or the cluster is not the one the entry was staged on) is a
 /// refusal by rule, so whoever retries, Bloom's own approval watch among
 /// them, tells it from a transient failure by its type and not its wording.
+/// Withdraw the ceremony Broker prepared for `entry` under `approval_id`,
+/// whose challenge could not be written, unless the entry, still pending,
+/// already advertises that same approval from an earlier confirm: the owner
+/// can still approve it there.
+async fn withdraw_unless_advertised(
+    engine: &bloom_solana_tx::engine::SolanaTransferEngine,
+    entry: &bloom_solana_tx::outbox::SolanaOutboxEntry,
+    approval_id: &str,
+) {
+    if !engine.outbox().advertises_approval(entry, approval_id) {
+        engine.withdraw_ceremony(&entry.staged).await;
+    }
+}
+
 /// A staging or restage error: Bloom's own refusal of the request is the
 /// caller's to fix (invalid input), anything else may pass (backend).
 fn solana_stage_err(error: bloom_solana_tx::engine::EngineError) -> HandlerError {
@@ -6021,12 +6035,7 @@ impl WalletsHandler {
                 // challenge still advertises this same ceremony, as a repeat
                 // confirm gets back, which the owner can still approve.
                 if let Err(error) = engine.outbox().write_approval_challenge(entry, &challenge) {
-                    if !engine
-                        .outbox()
-                        .advertises_approval(entry, approval_id.as_str())
-                    {
-                        engine.withdraw_ceremony(&entry.staged).await;
-                    }
+                    withdraw_unless_advertised(engine, entry, approval_id.as_str()).await;
                     return Err(solana_outbox_err(error));
                 }
                 self.spawn_solana_approval_completer(
@@ -11784,6 +11793,55 @@ value = "0""#,
         let prepared = broker.prepared_operations.lock().clone();
         assert_eq!(prepared.len(), 1, "{prepared:?}");
         assert_eq!(*broker.cancelled_ceremonies.lock(), prepared);
+    }
+
+    /// A ceremony whose challenge write failed is withdrawn, unless the
+    /// pending entry already advertises that same approval: a repeat confirm
+    /// gets the same ceremony back from Broker, and its link still works.
+    #[tokio::test]
+    async fn an_unrecorded_ceremony_is_kept_only_while_its_entry_advertises_it() {
+        let node = spawn_solana_node().await;
+        let broker = std::sync::Arc::new(SolanaApprovingBroker::new());
+        let (projection, _, _) =
+            bip39_projection_with_solana_account0(Address::repeat_byte(0x11), &broker.pubkey());
+        let (handler, outbox, _tmp) =
+            solana_handler_with_projection(projection, node, broker.clone());
+        handler
+            .write(
+                &VfsPath::parse("/alice/0/chains/solana-devnet/outbox/new.tx").unwrap(),
+                serde_json::to_vec(&serde_json::json!({
+                    "destination": bs58::encode([0xbbu8; 32]).into_string(),
+                    "lamports": 1_000_000, "test_network": true
+                }))
+                .unwrap()
+                .as_slice(),
+            )
+            .await
+            .unwrap();
+        let pending = bloom_solana_tx::outbox::SolanaOutboxState::Pending;
+        let id = outbox
+            .list("alice", "solana-devnet", pending)
+            .unwrap()
+            .remove(0);
+        let entry = outbox
+            .read_in_state("alice", "solana-devnet", &id, pending)
+            .unwrap();
+        let engine = handler.solana_engine("solana-devnet").unwrap();
+        outbox
+            .write_approval_challenge(&entry, br#"{"approval_id":"ap-live"}"#)
+            .unwrap();
+
+        // The same approval is still advertised: kept.
+        withdraw_unless_advertised(&engine, &entry, "ap-live").await;
+        assert!(broker.cancelled_ceremonies.lock().is_empty());
+        // Another approval is not: withdrawn.
+        withdraw_unless_advertised(&engine, &entry, "ap-other").await;
+        assert_eq!(broker.cancelled_ceremonies.lock().len(), 1);
+        // A cancel moved the entry: nothing advertises it any more.
+        engine.cancel("alice", &id).await.unwrap();
+        broker.cancelled_ceremonies.lock().clear();
+        withdraw_unless_advertised(&engine, &entry, "ap-live").await;
+        assert_eq!(broker.cancelled_ceremonies.lock().len(), 1);
     }
 
     /// A Solana handler over a stub node, approving Broker and the account-0
