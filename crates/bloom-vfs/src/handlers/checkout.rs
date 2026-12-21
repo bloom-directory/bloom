@@ -445,7 +445,7 @@ impl Handler for CheckoutHandler {
                     if !waiting || std::time::Instant::now() >= until {
                         return safe_json(status);
                     }
-                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 }
             }
             _ => Err(HandlerError::not_found(path.to_string_path())),

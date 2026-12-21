@@ -274,7 +274,7 @@ async function refresh() {
     status.textContent = reconnectFailures >= 10
       ? 'Connection lost. If Bloom restarted, close this tab and check Bloom for the recorded outcome; do not repeat a payment.'
       : 'Connection lost. Reconnecting; do not repeat a payment.';
-  } finally { if (!closed) setTimeout(refresh, reconnectFailures >= 10 ? 5000 : 300); }
+  } finally { if (!closed) setTimeout(refresh, reconnectFailures >= 10 ? 5000 : 100); }
 }
 async function openView() {
   try {
@@ -288,7 +288,7 @@ async function openView() {
       history.replaceState(null,'','/view');
     }
     if (!session) throw Error('Approval access unavailable');
-    await savedOptions().catch(() => {});
+    void savedOptions().catch(() => {});
     await refresh();
   } catch (_) {
     closeView('Private access is unavailable. Reopen the approval link in the browser you used to approve. Do not request another payment.');

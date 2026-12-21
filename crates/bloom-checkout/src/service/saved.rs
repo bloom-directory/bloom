@@ -273,7 +273,7 @@ impl CheckoutService {
         let deadline = tokio::time::Instant::now() + APPROVAL_RESULT_WAIT;
         let mut delivered = (None, None);
         loop {
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            tokio::time::sleep(Duration::from_millis(75)).await;
             if let Ok(IntakeResponse::Result {
                 status,
                 receipt,

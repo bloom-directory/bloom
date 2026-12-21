@@ -446,8 +446,10 @@ impl Browser {
         if self.has_private_traveler_data() {
             return (None, json!([]));
         }
-        let fields = crate::discovery::order_fields_session(&self.cdp, session).await;
-        let preview = crate::discovery::order_preview_session(&self.cdp, session).await;
+        let (fields, preview) = tokio::join!(
+            crate::discovery::order_fields_session(&self.cdp, session),
+            crate::discovery::order_preview_session(&self.cdp, session),
+        );
         (preview, fields)
     }
 
