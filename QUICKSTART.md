@@ -173,6 +173,19 @@ Petal payload signing travels through Machine to Broker and Signer. A Petal
 that needs a delegated identity receives a public Petal-scoped `KeyRef`; its
 private sub-key remains inside Signer.
 
+## 7. Rehearse a Solana transfer on devnet
+
+`solana-devnet` ships configured and pinned. Fund the wallet's Solana account
+from the devnet faucet, allow the destination in the wallet policy, and write
+one body to `send.tx`; Bloom signs and sends the moment the owner approves.
+Devnet's blockhash lasts about 36 s, against about a minute on mainnet, and
+the approval page closes with it: have the owner's phone unlocked and ready
+before writing `send.tx`, or the transfer expires before they approve. An
+expired transfer sends nothing and can be staged again.
+[docs/guides/solana-devnet-rehearsal.md](docs/guides/solana-devnet-rehearsal.md)
+walks through it, including expiry, restage and cancel, and records the
+approval timing the window decision needs.
+
 ## Local verification
 
 Use local tests and a Tart VM for macOS packaging or service isolation:

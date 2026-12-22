@@ -1308,6 +1308,11 @@ fn machine_command_event_fields(
             Some(id.clone()),
             MachineCommandEventClass::DurableMutation,
         ),
+        MachineCommand::WalletOutboxRestage { id, .. } => (
+            "wallet_outbox_restage",
+            Some(id.clone()),
+            MachineCommandEventClass::DurableMutation,
+        ),
         MachineCommand::Ceremony {
             action,
             operation_id,
@@ -1870,6 +1875,98 @@ async fn execute_machine_command(
             emit_machine_mutation("wallet_outbox_cancel", Some(&id), "committed");
             format!("cancel submitted for {id}\n")
         }
+        MachineCommand::WalletOutboxRestage {
+            wallet,
+            account,
+            chain,
+            id,
+            text,
+        } => {
+            // The expiry sweep moves a stale entry to `failed/`, so the sink
+            // is tried where a pending entry lives first, then where a swept
+            // one does.
+            let restage = |state: &'static str| {
+                execute_wallet_outbox_control(
+                    &daemon.vfs,
+                    &wallet,
+                    account,
+                    &chain,
+                    &id,
+                    state,
+                    "restage",
+                    text.as_bytes(),
+                )
+            };
+            let mut restaged = restage("pending").await;
+            if let Err(error) = &restaged
+                && matches!(
+                    error.downcast_ref::<bloom_vfs::HandlerError>(),
+                    Some(bloom_vfs::HandlerError::NotFound(_))
+                )
+            {
+                restaged = restage("failed").await;
+            }
+            if let Err(error) = &restaged
+                && matches!(
+                    error.downcast_ref::<bloom_vfs::HandlerError>(),
+                    Some(bloom_vfs::HandlerError::PermissionDenied)
+                )
+            {
+                return Err(machine_error(
+                    MachineErrorKind::InvalidParams,
+                    "restage is a Solana outbox control: it stages an expired transfer again \
+                     with a fresh blockhash; an EVM entry is repaired with `bloom wallet replace`",
+                )
+                .into());
+            }
+            restaged?;
+            emit_machine_mutation("wallet_outbox_restage", Some(&id), "committed");
+            // The expired entry now sits in `failed/` and names its replacement.
+            let advice = bloom_vfs::VfsPath::parse(&format!(
+                "/wallets/{wallet}/{account}/chains/{chain}/outbox/failed/{id}/restage_advice.json"
+            ))?;
+            let replacement = bloom_vfs::Handler::read(&daemon.vfs, &advice)
+                .await
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                .and_then(|advice| advice["replacement_id"].as_str().map(str::to_owned));
+            match replacement {
+                Some(replacement) => {
+                    let account_flag = if account == 0 {
+                        String::new()
+                    } else {
+                        format!(" --account {account}")
+                    };
+                    let state_of = |state: &str| {
+                        bloom_vfs::VfsPath::parse(&format!(
+                            "/wallets/{wallet}/{account}/chains/{chain}/outbox/{state}/{replacement}"
+                        ))
+                    };
+                    if let Ok(p) = state_of("pending")
+                        && bloom_vfs::Handler::lookup(&daemon.vfs, &p).await.is_ok()
+                    {
+                        format!(
+                            "restaged {id} as {replacement}\nNext: bloom wallet confirm {wallet} {chain} {replacement}{account_flag}\n"
+                        )
+                    } else if let Ok(p) = state_of("sent")
+                        && bloom_vfs::Handler::lookup(&daemon.vfs, &p).await.is_ok()
+                    {
+                        format!(
+                            "already restaged {id} as {replacement} (now in sent/{replacement})\n"
+                        )
+                    } else if let Ok(p) = state_of("failed")
+                        && bloom_vfs::Handler::lookup(&daemon.vfs, &p).await.is_ok()
+                    {
+                        format!(
+                            "already restaged {id} as {replacement} (now in failed/{replacement})\n"
+                        )
+                    } else {
+                        format!("restaged {id} as {replacement}\n")
+                    }
+                }
+                None => format!("restaged {id}\n"),
+            }
+        }
         MachineCommand::WalletOutboxReplace {
             wallet,
             account,
@@ -1955,6 +2052,22 @@ async fn execute_wallet_outbox_action(
     action: &str,
     body: &[u8],
 ) -> Result<()> {
+    execute_wallet_outbox_control(vfs, wallet, account, chain, id, "pending", action, body).await
+}
+
+/// Write `body` to the `action` control of outbox entry `id` in `state`
+/// (`pending`, or `failed` for a swept Solana entry being restaged).
+#[allow(clippy::too_many_arguments)]
+async fn execute_wallet_outbox_control(
+    vfs: &bloom_vfs::Vfs,
+    wallet: &str,
+    account: u32,
+    chain: &str,
+    id: &str,
+    state: &str,
+    action: &str,
+    body: &[u8],
+) -> Result<()> {
     if account >= (1_u32 << 31) {
         return Err(machine_error(
             MachineErrorKind::InvalidParams,
@@ -1978,7 +2091,7 @@ async fn execute_wallet_outbox_action(
         }
     }
     let path = bloom_vfs::VfsPath::parse(&format!(
-        "/wallets/{wallet}/{account}/chains/{chain}/outbox/pending/{id}/{action}"
+        "/wallets/{wallet}/{account}/chains/{chain}/outbox/{state}/{id}/{action}"
     ))?;
     bloom_vfs::Handler::write(vfs, &path, body).await?;
     Ok(())
@@ -3089,6 +3202,19 @@ enum WalletCmd {
         #[arg(long, default_value = "y")]
         text: String,
     },
+    /// Stage an expired Solana transfer again with a fresh blockhash (same
+    /// account, destination and amount); the replacement needs a new approval.
+    Restage {
+        wallet: String,
+        chain: String,
+        id: String,
+        /// Account used when staging.
+        #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u32).range(0..=2_147_483_647))]
+        account: u32,
+        /// Confirmation text. Must be non-empty.
+        #[arg(long, default_value = "y")]
+        text: String,
+    },
     /// Repair the fees of a pending EIP-1559 tx the node refused, keeping its
     /// nonce and call.
     Replace {
@@ -3565,8 +3691,17 @@ enum ConfirmProjection {
         petal_next: Option<String>,
     },
     Broadcast {
+        /// The EVM transaction hash, or a Solana transaction's signature,
+        /// which is what identifies it on chain and in an explorer.
         tx_hash: String,
+        /// A Solana entry: its receipt is written at finality, which takes
+        /// longer than an EVM block, and reports `failed` rather than
+        /// `reverted`.
+        solana: bool,
     },
+    /// A Solana entry whose blockhash expired before the owner was asked was
+    /// staged again; `replacement` is the entry to confirm now.
+    Restaged { replacement: String },
 }
 
 fn unix_now_ms() -> u128 {
@@ -3616,6 +3751,40 @@ async fn confirm_projection(
         {
             return Some(ConfirmProjection::Broadcast {
                 tx_hash: tx_hash.to_string(),
+                solana: false,
+            });
+        }
+    }
+    // A Solana entry's public `intent.json` carries no signature; the
+    // broadcast marker beside it does.
+    let attempt_path = format!(
+        "/wallets/{wallet}/{account}/chains/{chain}/outbox/sent/{id}/broadcast_attempted.json"
+    );
+    if let Ok(bytes) = ipc_read(endpoint, &attempt_path).await {
+        let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+        if let Some(signature) = value.get("signature").and_then(serde_json::Value::as_str)
+            && !signature.trim().is_empty()
+        {
+            return Some(ConfirmProjection::Broadcast {
+                tx_hash: signature.to_string(),
+                solana: true,
+            });
+        }
+    }
+    // A Solana entry that expired before the owner was asked was staged again
+    // by the confirm itself; the expired entry names its replacement.
+    let advice_path = format!(
+        "/wallets/{wallet}/{account}/chains/{chain}/outbox/failed/{id}/restage_advice.json"
+    );
+    if let Ok(bytes) = ipc_read(endpoint, &advice_path).await {
+        let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+        if let Some(replacement) = value
+            .get("replacement_id")
+            .and_then(serde_json::Value::as_str)
+            && !replacement.trim().is_empty()
+        {
+            return Some(ConfirmProjection::Restaged {
+                replacement: replacement.to_string(),
             });
         }
     }
@@ -3718,29 +3887,73 @@ fn live_ceremony(challenge: &serde_json::Value) -> Option<(String, u128)> {
         .then(|| (url.to_string(), expires_at_ms))
 }
 
-/// Print the mined result, waiting a few seconds for it, so the caller need
-/// not read `sent/<id>/receipt.json` separately. On a chain that has not mined
-/// the transaction by then, say where the receipt will appear. A reverted
-/// transaction is an error, so confirm does not exit 0 for it.
+/// How long `confirm` waits for an EVM receipt: a block or two.
+const EVM_RECEIPT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long `confirm` waits for a Solana receipt. Bloom records one only at
+/// finality (about 13 s after the transfer lands) and its reconciler polls
+/// every few seconds on top, so five seconds would almost always print "not
+/// finalized yet" for a transfer that is about to settle.
+const SOLANA_RECEIPT_WAIT: std::time::Duration = std::time::Duration::from_secs(35);
+
+/// Print the mined result, waiting for it, so the caller need not read
+/// `sent/<id>/receipt.json` separately. On a chain that has not mined the
+/// transaction by then, say where the receipt will appear. A reverted EVM
+/// transaction or a failed Solana one is an error, so confirm does not exit 0
+/// for it.
 async fn print_receipt(
     endpoint: &ResolvedEndpoint,
     wallet: &str,
     account: u32,
     chain: &str,
     id: &str,
+    solana: bool,
 ) -> Result<()> {
     let path = format!("/wallets/{wallet}/{account}/chains/{chain}/outbox/sent/{id}/receipt.json");
+    // A transfer on a Solana test cluster is said to be one before its
+    // result, which would otherwise read like a payment.
+    if solana
+        && let Ok(intent) = ipc_read(
+            endpoint,
+            &format!("/wallets/{wallet}/{account}/chains/{chain}/outbox/sent/{id}/intent.json"),
+        )
+        .await
+        && let Some(notice) = serde_json::from_slice::<serde_json::Value>(&intent)
+            .ok()
+            .and_then(|intent| {
+                bloom_solana_tx::types::test_sol_notice(chain, intent["genesis_hash"].as_str()?)
+            })
+    {
+        println!("{notice}");
+    }
     // The Machine's read already waits for a receipt that is due, so bound
     // the two waits together by the clock, not by a count of reads; a read
     // still running at the deadline is abandoned.
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let wait = if solana {
+        SOLANA_RECEIPT_WAIT
+    } else {
+        EVM_RECEIPT_WAIT
+    };
+    let deadline = tokio::time::Instant::now() + wait;
     loop {
         if let Ok(Ok(bytes)) = tokio::time::timeout_at(deadline, ipc_read(endpoint, &path)).await {
             println!("Receipt: {}", String::from_utf8_lossy(&bytes).trim_end());
-            let reverted = serde_json::from_slice::<serde_json::Value>(&bytes)
-                .is_ok_and(|receipt| receipt["outcome"] == "reverted");
-            anyhow::ensure!(!reverted, "the transaction was mined but reverted");
-            return Ok(());
+            let receipt = serde_json::from_slice::<serde_json::Value>(&bytes).ok();
+            let outcome = receipt
+                .as_ref()
+                .and_then(|receipt| receipt["outcome"].as_str())
+                .unwrap_or_default()
+                .to_owned();
+            match outcome.as_str() {
+                "reverted" => anyhow::bail!("the transaction was mined but reverted"),
+                "failed" => {
+                    let err = receipt
+                        .as_ref()
+                        .map(|receipt| receipt["err"].to_string())
+                        .unwrap_or_default();
+                    anyhow::bail!("the transaction landed but failed: {err}");
+                }
+                _ => return Ok(()),
+            }
         }
         if tokio::time::Instant::now() >= deadline {
             break;
@@ -3750,8 +3963,37 @@ async fn print_receipt(
         )
         .await;
     }
-    println!("Receipt: not mined yet; read {}", &path[1..]);
+    let state = if solana { "finalized" } else { "mined" };
+    println!("Receipt: not {state} yet; read {}", &path[1..]);
     Ok(())
+}
+
+/// Whether a confirm was refused because the entry's blockhash expired.
+fn blockhash_expired(error: &std::io::Error) -> bool {
+    error
+        .to_string()
+        .contains(bloom_solana_tx::engine::BLOCKHASH_EXPIRED)
+}
+
+/// The state Bloom projects for a pending entry's approval, if it has one.
+async fn pending_approval_challenge(
+    endpoint: &ResolvedEndpoint,
+    outbox: &str,
+    id: &str,
+) -> Option<serde_json::Value> {
+    let bytes = ipc_read(
+        endpoint,
+        &format!("/{outbox}/pending/{id}/approval_challenge.json"),
+    )
+    .await
+    .ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// Whether a confirm was answered with an approval the owner has not given
+/// yet, as opposed to a refusal: both arrive as permission denied.
+fn awaits_owner(error: &std::io::Error) -> bool {
+    error.to_string().contains("owner approval pending")
 }
 
 fn confirm_context_note(projection: &ConfirmProjection) -> Option<String> {
@@ -3759,8 +4001,11 @@ fn confirm_context_note(projection: &ConfirmProjection) -> Option<String> {
         ConfirmProjection::Ceremony { url, .. } => Some(format!(
             "an unexpired approval ceremony exists at {url}; it belongs to this entry"
         )),
-        ConfirmProjection::Broadcast { tx_hash } => Some(format!(
+        ConfirmProjection::Broadcast { tx_hash, .. } => Some(format!(
             "this entry was already broadcast as {tx_hash}; the failed request may be a repeat"
+        )),
+        ConfirmProjection::Restaged { replacement } => Some(format!(
+            "this entry expired unsigned and was staged again as {replacement}"
         )),
     }
 }
@@ -4690,6 +4935,25 @@ async fn run(cli: Cli) -> Result<()> {
             )
             .await
         }
+        Cmd::Wallet(WalletCmd::Restage {
+            wallet,
+            account,
+            chain,
+            id,
+            text,
+        }) => {
+            call_machine_command(
+                &client_endpoint,
+                MachineCommand::WalletOutboxRestage {
+                    wallet,
+                    account,
+                    chain,
+                    id,
+                    text,
+                },
+            )
+            .await
+        }
         Cmd::Wallet(WalletCmd::Replace {
             wallet,
             account,
@@ -5562,29 +5826,191 @@ async fn wallet_confirm(
     // with the entry's projection offered as context only.
     let projection = confirm_projection(client_endpoint, &wallet, account, &chain, &id).await;
     match (outcome, &projection) {
+        // A refusal because the blockhash expired is no wait, even while
+        // the page's estimated close is still ahead: its link is dead.
         (
-            Err((code, _)),
+            Err((code, ref error)),
             Some(ConfirmProjection::Ceremony {
                 url,
                 expires_at_ms,
                 petal_next,
             }),
-        ) if code == IPC_ERR_PERMISSION_DENIED => {
+        ) if code == IPC_ERR_PERMISSION_DENIED && !blockhash_expired(error) => {
             print_approval_pending(url, *expires_at_ms, petal_next.as_deref(), &retry);
             // Nothing is signed or broadcast yet, so exit 0 would tell
             // a script the transaction went out.
             EXIT_CODE_OVERRIDE.store(EXIT_APPROVAL_PENDING, std::sync::atomic::Ordering::SeqCst);
             Ok(())
         }
-        (Err((code, _)), Some(ConfirmProjection::Broadcast { tx_hash }))
+        (Err((code, _)), Some(ConfirmProjection::Broadcast { tx_hash, solana }))
             if code == IPC_ERR_NOT_FOUND && !is_cancel =>
         {
             println!("Already broadcast: {tx_hash}");
             println!("Entry: wallets/{wallet}/{account}/chains/{chain}/outbox/sent/{id}");
-            print_receipt(client_endpoint, &wallet, account, &chain, &id).await
+            print_receipt(client_endpoint, &wallet, account, &chain, &id, *solana).await
+        }
+        // The blockhash expired before the owner was asked, so the confirm
+        // staged the same transfer again and asked for the replacement; this
+        // entry is finished, the replacement is what waits for approval.
+        // Only expected outcomes (approval pending, a repeat confirm against
+        // the already-retired entry, or Ok) are translated here; real errors
+        // from confirming the replacement fall through to error reporting.
+        (outcome, Some(ConfirmProjection::Restaged { replacement }))
+            if !is_cancel
+                && matches!(
+                    outcome,
+                    Ok(_) | Err((IPC_ERR_PERMISSION_DENIED | IPC_ERR_NOT_FOUND, _))
+                ) =>
+        {
+            let replacement_projection =
+                confirm_projection(client_endpoint, &wallet, account, &chain, replacement).await;
+            // A refusal of the replacement (Broker policy, say) arrives with
+            // the same code as an approval wait. Only a live ceremony makes it
+            // a wait; anything else is the refusal, and it fails the command.
+            // What the confirm answered, when it failed: a repeat confirm of
+            // the retired entry, or a failure confirming the replacement.
+            let answered = match &outcome {
+                Err((_, error)) => format!(" The confirm answered: {error}."),
+                Ok(_) => String::new(),
+            };
+            let outbox = format!("wallets/{wallet}/{account}/chains/{chain}/outbox");
+            let replacement_challenge =
+                pending_approval_challenge(client_endpoint, &outbox, replacement).await;
+            let replacement_state = replacement_challenge
+                .as_ref()
+                .and_then(|challenge| challenge["state"].as_str());
+            // Broker withdraws the link once the owner opens the page, while
+            // the approval still awaits them: that is a wait without a link.
+            let page_open = replacement_state == Some("awaiting_ceremony");
+            if let Err((IPC_ERR_PERMISSION_DENIED, error)) = outcome
+                && (blockhash_expired(&error)
+                    || !(matches!(
+                        replacement_projection,
+                        Some(ConfirmProjection::Ceremony { .. })
+                    ) || page_open && awaits_owner(&error)))
+            {
+                if let Some(note) = projection.as_ref().and_then(confirm_context_note) {
+                    eprintln!("Note: {note}");
+                }
+                return Err(anyhow::Error::new(error).context(format!(
+                    "ipc wallet confirm via {}",
+                    client_endpoint.display
+                )));
+            }
+            println!(
+                "Restaged as {replacement}: the blockhash of {id} expired before it was sent, so the same transfer was staged again with a fresh one."
+            );
+            // The same body as this confirm: a bare `y` would refuse a
+            // warning the owner was asked to override.
+            let replacement_retry = format!(
+                "bloom wallet confirm {wallet} {chain} {replacement}{}{text_flag}",
+                account_flag(account)
+            );
+            // Say where the replacement stands. Confirming it usually opened
+            // its ceremony, and the owner can approve only from that link; a
+            // later confirm of this retired entry may find it already sent,
+            // or failed, which is no longer a wait.
+            match replacement_projection {
+                Some(ConfirmProjection::Ceremony {
+                    url,
+                    expires_at_ms,
+                    petal_next,
+                }) => print_approval_pending(
+                    &url,
+                    expires_at_ms,
+                    petal_next.as_deref(),
+                    &replacement_retry,
+                ),
+                Some(ConfirmProjection::Broadcast { tx_hash, solana }) => {
+                    println!("Already broadcast: {tx_hash}");
+                    println!("Entry: {outbox}/sent/{replacement}");
+                    return print_receipt(
+                        client_endpoint,
+                        &wallet,
+                        account,
+                        &chain,
+                        replacement,
+                        solana,
+                    )
+                    .await;
+                }
+                // The owner has the replacement's page open: Broker has
+                // withdrawn its link, and their approval is still to come.
+                _ if page_open => {
+                    println!(
+                        "{replacement}, which replaced {id}, waits for the owner, who has its approval page open; run `{replacement_retry}` to wait for their approval."
+                    );
+                }
+                // The owner approved the replacement: nothing waits on them.
+                // Bloom sends it only while its watch runs (the challenge says
+                // so), and its result is not known yet. With no watch an
+                // active approval sends nothing until the replacement is
+                // confirmed, so that is a step to take, not a result to wait
+                // for. A used-up approval may already have sent it.
+                _ if matches!(replacement_state, Some("active" | "exhausted")) => {
+                    let watched = replacement_challenge
+                        .as_ref()
+                        .is_some_and(|challenge| challenge["sends_on_approval"] == true);
+                    match (replacement_state, watched) {
+                        (Some("active"), true) => println!(
+                            "{replacement}, which replaced {id}, was approved, and Bloom is sending it; run `{replacement_retry}` to wait for its result."
+                        ),
+                        (Some("active"), false) => anyhow::bail!(
+                            "{replacement}, which replaced {id}, was approved, but nothing is sending it; run `{replacement_retry}` to send it."
+                        ),
+                        _ => println!(
+                            "{replacement}, which replaced {id}, was approved; run `{replacement_retry}` for its result."
+                        ),
+                    }
+                    EXIT_CODE_OVERRIDE
+                        .store(EXIT_RESULT_UNKNOWN, std::sync::atomic::Ordering::SeqCst);
+                    return Ok(());
+                }
+                // Sent since its state was read above.
+                _ if ipc_read(
+                    client_endpoint,
+                    &format!("/{outbox}/sent/{replacement}/intent.json"),
+                )
+                .await
+                .is_ok() =>
+                {
+                    println!("{replacement}, which replaced {id}, was sent.");
+                    println!("Entry: {outbox}/sent/{replacement}");
+                    return print_receipt(
+                        client_endpoint,
+                        &wallet,
+                        account,
+                        &chain,
+                        replacement,
+                        true,
+                    )
+                    .await;
+                }
+                _ if ipc_read(
+                    client_endpoint,
+                    &format!("/{outbox}/failed/{replacement}/intent.json"),
+                )
+                .await
+                .is_ok() =>
+                {
+                    anyhow::bail!(
+                        "{replacement}, which replaced {id}, did not go out; read {outbox}/failed/{replacement}/"
+                    );
+                }
+                // No approval is open for the replacement (it was staged by
+                // `restage`, or its ceremony expired): nothing waits on the
+                // owner, so exit 3 would send a script to wait for nobody.
+                _ => anyhow::bail!(
+                    "{replacement}, which replaced {id}, has no approval open; run `{replacement_retry}` to ask the owner.{answered}"
+                ),
+            }
+            EXIT_CODE_OVERRIDE.store(EXIT_APPROVAL_PENDING, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
         }
         (Err((_, error)), Some(context)) => {
-            if let Some(note) = confirm_context_note(context) {
+            if let Some(note) = confirm_context_note(context)
+                && !blockhash_expired(&error)
+            {
                 eprintln!("Note: {note}");
             }
             Err(anyhow::Error::new(error).context(format!(
@@ -5608,16 +6034,18 @@ async fn wallet_confirm(
             EXIT_CODE_OVERRIDE.store(EXIT_APPROVAL_PENDING, std::sync::atomic::Ordering::SeqCst);
             Ok(())
         }
-        (Ok(_), Some(ConfirmProjection::Broadcast { tx_hash })) => {
+        (Ok(_), Some(ConfirmProjection::Broadcast { tx_hash, solana })) => {
             anyhow::ensure!(
                 !is_cancel,
                 "entry already broadcast; use wallet cancel for an on-chain replacement"
             );
             println!("Broadcast: {tx_hash}");
             println!("Entry: wallets/{wallet}/{account}/chains/{chain}/outbox/sent/{id}");
-            print_receipt(client_endpoint, &wallet, account, &chain, &id).await
+            print_receipt(client_endpoint, &wallet, account, &chain, &id, *solana).await
         }
-        (Ok(_), None) => {
+        // A restaged entry's cancel lands here only if the retired entry
+        // could still be discarded; its replacement is not touched.
+        (Ok(_), None | Some(ConfirmProjection::Restaged { .. })) => {
             if is_cancel {
                 println!("Discarded entry {id}.");
             } else {
@@ -6196,6 +6624,21 @@ mod tests {
         ));
         assert_eq!(invalid_path.kind, Kind::InvalidParams);
         assert_eq!(invalid_path.code, "INVALID_ARGUMENT");
+
+        // A refusal only time clears (a Solana restage that has to wait) is
+        // a conflict to retry later, not an internal failure.
+        let wait = machine_error_from_anyhow(anyhow::Error::new(bloom_vfs::HandlerError::Io(
+            std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "remains valid through block 9",
+            ),
+        )));
+        assert_eq!(wait.kind, Kind::Conflict);
+        assert!(
+            wait.message.contains("remains valid through block 9"),
+            "{}",
+            wait.message
+        );
     }
 
     #[test]

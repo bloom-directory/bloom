@@ -116,12 +116,23 @@ For an expired pending entry, writing non-empty content to `restage` creates a
 new immutable stage with the same destination and lamports but a fresh
 blockhash and fee quote. The old entry becomes `failed/expired` and links to
 the replacement through `restage_advice.json`; approval and signature state
-are not reused. A blockhash too close to expiry for `sign` to ask the owner
-counts as expired. Restage refuses while the entry's approval can still send
-it: its page awaits the owner, or the owner approved (or Bloom recorded the
-signature) and Bloom's watch is sending, and the cluster has not passed the
-entry's last valid block. It also refuses, staging no replacement, when the RPC
-answers with the entry's own blockhash.
+are not reused. `bloom wallet restage` is the same write from the CLI. A
+blockhash too close to expiry for `sign` to ask the owner counts as expired.
+Restage refuses while the entry's approval can still send it: its page awaits
+the owner, or the owner approved (or Bloom recorded the signature) and Bloom's
+watch is sending, and the cluster has not passed the entry's last valid block.
+It also refuses, staging no replacement, when the RPC answers with the entry's
+own blockhash.
+
+Two paths handle an expired entry without being asked. The expiry sweep does
+not restage: it writes `restage.md` beside an unsigned entry it retires,
+naming the sink and the command, because nobody is watching an entry the
+sweep finds. A `confirm`
+of an entry whose blockhash expired before any ceremony was prepared (no
+approval challenge, no recorded signature, no broadcast marker) restages it
+and asks the owner for the replacement in the same write; the response names
+the replacement's challenge. Once a ceremony, signature or broadcast marker
+exists, an expired entry is left for the operator exactly as before.
 
 A `sent` transfer gets a receipt only from a finalized observation, from the
 failover endpoint or from any configured endpoint asked directly. If no
@@ -142,9 +153,10 @@ longer land, and the operator stages a new transfer; the old entry stays in
 
 ## Out of scope / deferred
 
-- Auto-restage or auto-approve (a new message requires a new signature and
-  violate the "construction code cannot change destination/amount without
-  invalidating the signature" invariant).
+- Auto-approve, and restaging an entry once its owner has been asked: a new
+  message needs a new signature, so it needs a new approval. The one
+  automatic restage is the `confirm` of an entry that expired before any
+  ceremony, described above, and it asks the owner for the replacement.
 - Durable nonce accounts / offline signing (the v1 message is legacy,
   single-signer, System Program transfer).
 - Estimating compute units for the transfer beyond the verifier-pinned shape.

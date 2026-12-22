@@ -183,14 +183,25 @@ config where a chain name is configured in both.
 
 ## Mainnet posture
 
-Newly generated configuration includes `solana-mainnet`, using the public
-`https://api.mainnet.solana.com` RPC endpoint and the pinned mainnet genesis
-hash. Broadcasting is available on every configured chain. The obsolete
+Newly generated configuration includes `solana-mainnet` and `solana-devnet`,
+using the public `https://api.mainnet.solana.com` and
+`https://api.devnet.solana.com` RPC endpoints and the pinned mainnet-beta and
+devnet genesis hashes, so a transfer can be rehearsed on devnet with valueless
+test SOL. Broadcasting is available on every configured chain. The obsolete
 `allow_broadcast` configuration field is ignored and is not emitted into new
 configs. Existing network entries retain their endpoints and genesis pins;
-missing Arc and Solana mainnet entries receive the default configuration.
-Devnet and local validators remain explicitly configured networks.
+missing Arc, `solana-mainnet` and `solana-devnet` entries receive the default
+configuration, unless the name is already taken by another network. Local
+validators and other custom clusters remain explicitly configured networks.
 Unpinned networks can be used for reads, but cannot submit transactions.
+
+Mainnet and test clusters never share an intent. A transfer staged on any
+cluster whose proven genesis is not mainnet-beta's must carry
+`"test_network": true`, and one staged on mainnet-beta must not; Machine
+refuses a mismatch before anything is staged or the Broker is asked. So an
+agent cannot send test SOL as a payment, or real SOL as a rehearsal, without
+saying which it meant. A transfer staged on a test cluster then says it moves
+valueless test SOL in its plan, staging reply and result.
 
 The public endpoint is rate-limited; operators can replace it with their own
 RPC endpoint under `[solana_chains.solana-mainnet]`. See Solana's

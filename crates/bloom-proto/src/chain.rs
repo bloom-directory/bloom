@@ -233,6 +233,12 @@ pub struct SolanaSpec {
 /// runtime identity checks.
 pub const SOLANA_MAINNET_BETA_GENESIS_HASH: &str = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d";
 
+/// Solana devnet's genesis hash, as `getGenesisHash` on
+/// `https://api.devnet.solana.com` reports it (checked 2026-11-27). Pinned by
+/// default so a transfer can be rehearsed with free SOL on the same path it
+/// takes on mainnet.
+pub const SOLANA_DEVNET_GENESIS_HASH: &str = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG";
+
 #[cfg(test)]
 mod tests {
     use super::*;

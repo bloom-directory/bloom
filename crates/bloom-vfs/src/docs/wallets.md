@@ -45,7 +45,15 @@ Chain health is per chain: `status/chains/<chain>/status.json` renders even
 when calls fail (failed fields are `null`, `errors` says why).
 `broadcast.eligible` means an attempt is permitted (genesis verified on every
 endpoint), not that it will land. Solana submission requires a valid pinned
-genesis; the default `solana-mainnet` configuration includes it.
+genesis; the default `solana-mainnet` and `solana-devnet` configurations
+include it, so a transfer can be rehearsed on devnet with free SOL.
+
+Devnet SOL is test SOL with no value: `solana-devnet` is for rehearsal, and a
+payment goes on `solana-mainnet`. Use devnet only when the user names it, and
+never report a devnet transfer as a payment. A transfer body on any cluster
+but mainnet-beta must carry `"test_network":true`, which mainnet-beta refuses;
+Bloom tells them apart by the cluster's genesis, not the chain's name. `holdings.json` marks a balance on
+any Solana cluster other than mainnet-beta `test_network: true`.
 
 ## Creating a wallet
 
@@ -151,8 +159,8 @@ still revokes them.
 
 `bloom vfs write` to `send.tx` exits 0 once staged and prints the plan, approval
 link and confirm path. `bloom wallet confirm`, `bloom wallet cancel`, and a
-Petal `bloom vfs write` exit 3 when owner approval is pending and print its
-link; confirm exits 4 when confirmation has no recorded result yet; `--text cancel` discards an unsigned
+Petal `bloom vfs write` exit 3 when owner approval is pending, and print its
+link while one is open (Broker withdraws it once the owner opens the page); confirm exits 4 when confirmation has no recorded result yet; `--text cancel` discards an unsigned
 entry. Discard is refused while another operation is active, and an expired
 entry that may be signed stays pending.
 

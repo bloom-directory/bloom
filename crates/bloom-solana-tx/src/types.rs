@@ -121,3 +121,32 @@ impl SolanaReceipt {
         self.outcome == "success"
     }
 }
+
+/// Said wherever a transfer is staged or reported on a cluster other than
+/// mainnet-beta, so neither the agent nor the owner takes it for a payment.
+/// `genesis_hash` is the one the transfer was staged on, which the cluster
+/// itself proved, so a chain's name cannot hide which cluster it is.
+pub fn test_sol_notice(chain: &str, genesis_hash: &str) -> Option<String> {
+    (genesis_hash != bloom_proto::SOLANA_MAINNET_BETA_GENESIS_HASH).then(|| {
+        format!("{chain} moves test SOL with no value: this is a rehearsal, not a payment.")
+    })
+}
+
+#[cfg(test)]
+mod notice_tests {
+    use super::test_sol_notice;
+
+    #[test]
+    fn only_mainnet_beta_goes_unmarked() {
+        assert_eq!(
+            test_sol_notice(
+                "solana-mainnet",
+                bloom_proto::SOLANA_MAINNET_BETA_GENESIS_HASH
+            ),
+            None
+        );
+        let devnet = test_sol_notice("solana", bloom_proto::chain::SOLANA_DEVNET_GENESIS_HASH)
+            .expect("devnet is marked whatever the chain is called");
+        assert!(devnet.contains("not a payment"), "{devnet}");
+    }
+}

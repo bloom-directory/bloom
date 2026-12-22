@@ -33,6 +33,10 @@ use sha2::{Digest as _, Sha256};
 const MNEMONIC: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon \
 abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon \
 abandon abandon art";
+/// Distinct BIP-39 test vector so the companion prepared-ceremony test uses
+/// its own fee-payer address and cannot race the first test's balance checks.
+const MNEMONIC_PREPARED: &str = "zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo \
+zoo zoo zoo zoo zoo zoo zoo vote";
 const RPC: &str = "http://127.0.0.1:8899";
 const LAMPORTS: u64 = 250_000_000;
 
@@ -60,6 +64,10 @@ struct SolanaBroker {
     key_ref: KeyRef,
     approval_active: AtomicBool,
     sign_calls: parking_lot::Mutex<Vec<Vec<u8>>>,
+    /// Destinations the wallet policy allows. Machine refuses any other
+    /// before staging, as Broker would at signing, so the test's unique
+    /// destination is allowed once it is known.
+    allowed_destinations: parking_lot::Mutex<Vec<String>>,
 }
 
 impl SolanaBroker {
@@ -69,7 +77,15 @@ impl SolanaBroker {
             wallet_id: wallet_id.clone(),
             maximum_approval_lifetime_ms: 3_600_000,
             allowed_petal_packages: Vec::new(),
-            allowed_destinations: Vec::new(),
+            allowed_destinations: self
+                .allowed_destinations
+                .lock()
+                .iter()
+                .map(|destination| PolicyDestination {
+                    chain: tok("solana"),
+                    destination: destination.clone(),
+                })
+                .collect(),
             required_verifiers: Vec::new(),
         })
         .unwrap();
@@ -267,6 +283,35 @@ fn block_height() -> Result<u64> {
         .ok_or_else(|| anyhow!("validator did not answer getBlockHeight"))
 }
 
+/// Ensure `address` holds at least `min_lamports` with no unconfirmed airdrop
+/// left in flight when this returns. Reusing a validator across tests means an
+/// address may already be funded; requesting another airdrop and breaking on
+/// `bal >= min_lamports` would return before the new airdrop lands and skew
+/// subsequent balance deltas.
+async fn ensure_funded(address: &str, min_lamports: u64) -> Result<u64> {
+    let before = rpc("getBalance", serde_json::json!([address]))?["result"]["value"]
+        .as_u64()
+        .unwrap_or(0);
+    if before >= min_lamports {
+        return Ok(before);
+    }
+    let airdrop = 2_000_000_000u64.max(min_lamports - before);
+    let target = before + airdrop;
+    rpc("requestAirdrop", serde_json::json!([address, airdrop]))?;
+    for _ in 0..40 {
+        let bal = rpc("getBalance", serde_json::json!([address]))?["result"]["value"]
+            .as_u64()
+            .unwrap_or(0);
+        if bal >= target {
+            return Ok(bal);
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+    Err(anyhow!(
+        "airdrop of {airdrop} lamports to {address} did not confirm (target >= {target})"
+    ))
+}
+
 /// A unique, non-fixed 32-byte destination so the test is idempotent even on a
 /// reused ledger: a fresh address starts at zero balance and cannot collide
 /// with a prior run. Derived from a monotonic nonce rather than a fixed byte
@@ -329,6 +374,7 @@ async fn solana_expired_blockhash_fails_closed_then_restages() -> Result<()> {
         },
         approval_active: AtomicBool::new(false),
         sign_calls: parking_lot::Mutex::new(Vec::new()),
+        allowed_destinations: parking_lot::Mutex::new(Vec::new()),
     });
 
     let genesis = rpc("getGenesisHash", serde_json::json!([]))?["result"]
@@ -399,28 +445,13 @@ async fn solana_expired_blockhash_fails_closed_then_restages() -> Result<()> {
 
     // 3. Fund the derived child and record its starting balance.
     step("3", "airdrop to the mnemonic-derived fee payer");
-    rpc(
-        "requestAirdrop",
-        serde_json::json!([address, 2_000_000_000u64]),
-    )?;
-    for _ in 0..40 {
-        let bal = rpc("getBalance", serde_json::json!([address]))?["result"]["value"]
-            .as_u64()
-            .unwrap_or(0);
-        if bal >= 2_000_000_000 {
-            println!("    funded: {bal} lamports");
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-    }
-    let payer_before = rpc("getBalance", serde_json::json!([address]))?["result"]["value"]
-        .as_u64()
-        .unwrap_or(0);
+    let payer_before = ensure_funded(&address, 2_000_000_000).await?;
     println!("    fee payer balance before = {payer_before} lamports");
 
     // 4. A unique, non-fixed destination — idempotent on a reused ledger.
     let destination_bytes = unique_destination();
     let destination = bs58::encode(destination_bytes).into_string();
+    broker.allowed_destinations.lock().push(destination.clone());
     let dest_before = rpc("getBalance", serde_json::json!([destination]))?["result"]["value"]
         .as_u64()
         .unwrap_or(0);
@@ -433,7 +464,8 @@ async fn solana_expired_blockhash_fails_closed_then_restages() -> Result<()> {
     // 5. Stage transfer T1.
     step("5", "stage transfer T1");
     let new_tx = VfsPath::parse("/wallets/alice/0/chains/solana-local/outbox/new.tx").unwrap();
-    let intent = serde_json::json!({"destination": destination, "lamports": LAMPORTS});
+    let intent =
+        serde_json::json!({"destination": destination, "lamports": LAMPORTS, "test_network": true});
     daemon
         .vfs
         .write(&new_tx, serde_json::to_vec(&intent)?.as_slice())
@@ -480,13 +512,13 @@ async fn solana_expired_blockhash_fails_closed_then_restages() -> Result<()> {
     }
     println!("    block height {current} now exceeds T1's window {t1_lvbh}");
 
-    // 7. Confirm T1 with owner approval ALREADY active, so the only possible
-    //    reason to refuse is the expired blockhash. It must fail closed.
+    // 7. Confirm expired T1 when no ceremony was ever prepared: Bloom
+    //    inline-restages T1 into a fresh replacement T2 and returns T2's
+    //    approval challenge without signing or broadcasting T1.
     step(
         "7",
-        "confirm expired T1 must fail closed (no sign, no broadcast)",
+        "confirm expired unasked T1 inline-restages into fresh T2 (no sign, no broadcast)",
     );
-    broker.approval_active.store(true, Ordering::SeqCst);
     let confirm_t1 = VfsPath::parse(&format!(
         "/wallets/alice/0/chains/solana-local/outbox/pending/{t1_id}/confirm"
     ))
@@ -500,11 +532,7 @@ async fn solana_expired_blockhash_fails_closed_then_restages() -> Result<()> {
             ));
         }
     };
-    println!("    confirm correctly refused: {refusal_msg}");
-    assert!(
-        refusal_msg.contains("expired") || refusal_msg.contains("restage"),
-        "the refusal must be about blockhash expiry, got: {refusal_msg}"
-    );
+    println!("    confirm inline-restaged and asked for T2 approval: {refusal_msg}");
     // The signer was never asked to sign the expired message.
     assert!(
         broker.sign_calls.lock().is_empty(),
@@ -529,17 +557,8 @@ async fn solana_expired_blockhash_fails_closed_then_restages() -> Result<()> {
     );
     println!("    no signing call, T1 not in sent/, destination still 0");
 
-    // 8. Restage T1 → a fresh replacement, T1 marked failed/Expired.
-    step("8", "restage T1 into a fresh replacement T2");
-    let restage_t1 = VfsPath::parse(&format!(
-        "/wallets/alice/0/chains/solana-local/outbox/pending/{t1_id}/restage"
-    ))
-    .unwrap();
-    daemon
-        .vfs
-        .write(&restage_t1, b"y\n")
-        .await
-        .map_err(|e| anyhow!("restage write: {e}"))?;
+    // 8. Verify inline restage moved T1 to failed/Expired and named T2.
+    step("8", "verify inline restage advice names replacement T2");
     let advice = read_json(
         &daemon,
         &format!("/wallets/alice/0/chains/solana-local/outbox/failed/{t1_id}/restage_advice.json"),
@@ -559,6 +578,10 @@ async fn solana_expired_blockhash_fails_closed_then_restages() -> Result<()> {
         .ok_or_else(|| anyhow!("restage advice missing replacement_id"))?
         .to_string();
     assert_ne!(t2_id, t1_id, "the replacement must be a new entry");
+    assert!(
+        refusal_msg.contains(&t2_id),
+        "inline-restage confirm must point at replacement id {t2_id}, got: {refusal_msg}"
+    );
     println!("    replacement id = {t2_id}");
 
     // T1 is now terminal: failed/, status Expired, and gone from pending/.
@@ -617,23 +640,23 @@ async fn solana_expired_blockhash_fails_closed_then_restages() -> Result<()> {
     );
     println!("    T2 blockhash={t2_blockhash} fee={t2_fee} (T1 blockhash was {t1_blockhash})");
 
-    // 10. Confirm T2. Approval is already active, so the first confirm still
-    //     prepares the sealed approval (no approval_id sidecar yet) and refuses;
-    //     the retry reuses the recorded approval and signs + broadcasts.
+    // 10. Confirm T2. Step 7's inline restage already prepared T2's sealed
+    //     approval challenge; activating approval now lets confirm (or Bloom's
+    //     completer) sign and broadcast T2.
     step("10", "confirm T2: approve, sign, broadcast");
     let confirm_t2 = VfsPath::parse(&format!(
         "/wallets/alice/0/chains/solana-local/outbox/pending/{t2_id}/confirm"
     ))
     .unwrap();
-    let first = daemon.vfs.write(&confirm_t2, b"y\n").await;
-    assert!(
-        first.is_err(),
-        "the first confirm must prepare the approval and refuse"
-    );
-    println!(
-        "    first confirm prepared the approval: {}",
-        first.unwrap_err()
-    );
+    let t2_challenge = read_json(
+        &daemon,
+        &format!(
+            "/wallets/alice/0/chains/solana-local/outbox/pending/{t2_id}/approval_challenge.json"
+        ),
+    )
+    .await?;
+    assert_eq!(t2_challenge["tx_id"].as_str(), Some(t2_id.as_str()));
+    broker.approval_active.store(true, Ordering::SeqCst);
     // Bloom also sends T2 itself as soon as it sees the approval active.
     // This confirm races that send and answers with its outcome; an error
     // passes only if T2 was in fact submitted.
@@ -643,12 +666,10 @@ async fn solana_expired_blockhash_fails_closed_then_restages() -> Result<()> {
         ))
         .unwrap();
         if daemon.vfs.lookup(&submitted).await.is_err() {
-            return Err(anyhow!(
-                "second confirm of T2: {error} (and T2 was not submitted)"
-            ));
+            return Err(anyhow!("confirm of T2: {error} (and T2 was not submitted)"));
         }
     }
-    println!("    second confirm accepted");
+    println!("    confirm of T2 accepted");
 
     // Exactly one signing call happened across the whole test — for T2 only.
     let calls = broker.sign_calls.lock().len();
@@ -716,4 +737,219 @@ async fn solana_expired_blockhash_fails_closed_then_restages() -> Result<()> {
 
     println!("\n=== RESTAGE RECOVERY COMPLETE ===");
     Ok(())
+}
+
+/// Companion fail-closed case: when a ceremony was already prepared for T1
+/// before its blockhash expired, `confirm` MUST refuse (never inline-restage
+/// or sign) even with owner approval active, and explicit `restage` produces
+/// a fresh replacement that finalizes cleanly.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn solana_prepared_ceremony_expired_blockhash_fails_closed_then_restages() -> Result<()> {
+    let seed = bloom_signer_derive::seed_from_mnemonic(MNEMONIC_PREPARED)
+        .map_err(|e| anyhow!("seed: {e}"))?;
+    let seed64: [u8; 64] = (*seed).as_slice().try_into().unwrap();
+    let derived = bloom_signer_derive::derive_solana_account(&seed64, 0)
+        .map_err(|e| anyhow!("derive: {e}"))?;
+    let pubkey = derived.public_key;
+    let address = bs58::encode(pubkey).into_string();
+    let signing_key = ed25519_dalek::SigningKey::from_bytes(&derived.private_key);
+
+    let broker = Arc::new(SolanaBroker {
+        signing_key,
+        pubkey,
+        key_ref: KeyRef {
+            backend: tok("local"),
+            backend_instance: tok("e2e"),
+            locator: "wallet/derived/solana-0".into(),
+            key_spec: KeySpec::Ed25519,
+            public_key_fingerprint: Digest32::from_bytes(Sha256::digest(spki(&pubkey)).into()),
+            derivation: Some(DerivationRef::Bip39Multicurve {
+                wallet_seed_ref: tok("wallet-seed"),
+                profile: DerivationProfile::Bip44SolanaSlip10Ed25519V1,
+                path: derived.path.clone(),
+            }),
+        },
+        approval_active: AtomicBool::new(false),
+        sign_calls: parking_lot::Mutex::new(Vec::new()),
+        allowed_destinations: parking_lot::Mutex::new(Vec::new()),
+    });
+
+    let genesis = rpc("getGenesisHash", serde_json::json!([]))?["result"]
+        .as_str()
+        .ok_or_else(|| anyhow!("validator did not answer getGenesisHash"))?
+        .to_string();
+
+    let tmp = tempfile::tempdir()?;
+    let mut cfg = Config::local_default();
+    cfg.solana_chains.insert(
+        "solana-local".to_string(),
+        SolanaSpec {
+            name: "solana-local".into(),
+            endpoints: vec![EndpointSpec {
+                url: RPC.into(),
+                weight: 100,
+                cu_per_sec: None,
+                max_rps: None,
+                http_only: false,
+            }],
+            expected_genesis_base58: Some(genesis),
+        },
+    );
+    cfg.save(&tmp.path().join("config.toml"))
+        .map_err(|e| anyhow!("save config: {e}"))?;
+
+    let home = HomeDir::at(tmp.path());
+    let permit = Arc::new(HomeWritePermit::acquire(&home)?);
+    let record = |action: &str, op: &str, chain: &str| ProvenanceRecord {
+        subject: ProvenanceSubject::System {
+            component_id: tok("bloom-machine"),
+            operation_class: tok(action),
+        },
+        publisher: tok("bloom-installer"),
+        petal_lineage: None,
+        operation_classes: vec![ProvenanceOperationClass {
+            operation_class: tok(op),
+            fee_asset: Some(ProvenanceFeeAsset {
+                chain: tok(chain),
+                asset: "native".into(),
+            }),
+        }],
+        installer_key_id: tok("installer-key"),
+        installer_signature: Base64UrlBytes::from_bytes(&[11; 64]),
+    };
+    let catalog = ProvenanceCatalog {
+        schema: PROVENANCE_CATALOG_SCHEMA.into(),
+        records: vec![
+            record("system.readiness", "system.readiness", "ethereum"),
+            record("transaction.confirm", "transaction.confirm", "ethereum"),
+            record(
+                "solana.transfer.confirm",
+                "solana.native-transfer",
+                "solana",
+            ),
+        ],
+    };
+    let service: Arc<dyn MachineBrokerService> = broker.clone();
+    let daemon = Daemon::from_home_with_permit_and_broker(
+        home,
+        permit,
+        MachineBrokerClient::new(service),
+        catalog,
+    )
+    .map_err(|e| anyhow!("daemon: {e}"))?;
+
+    ensure_funded(&address, 2_000_000_000).await?;
+
+    let destination = bs58::encode(unique_destination()).into_string();
+    broker.allowed_destinations.lock().push(destination.clone());
+
+    let new_tx = VfsPath::parse("/wallets/alice/0/chains/solana-local/outbox/new.tx").unwrap();
+    let intent =
+        serde_json::json!({"destination": destination, "lamports": LAMPORTS, "test_network": true});
+    daemon
+        .vfs
+        .write(&new_tx, serde_json::to_vec(&intent)?.as_slice())
+        .await
+        .map_err(|e| anyhow!("stage write: {e}"))?;
+    let pending = daemon
+        .vfs
+        .list(&VfsPath::parse("/wallets/alice/0/chains/solana-local/outbox/pending").unwrap())
+        .await
+        .map_err(|e| anyhow!("list pending: {e}"))?;
+    let t1_id = pending
+        .first()
+        .ok_or_else(|| anyhow!("no pending entry staged"))?
+        .name
+        .clone();
+    let t1 = read_json(
+        &daemon,
+        &format!("/wallets/alice/0/chains/solana-local/outbox/pending/{t1_id}/intent.json"),
+    )
+    .await?;
+    let t1_lvbh = t1["last_valid_block_height"]
+        .as_u64()
+        .ok_or_else(|| anyhow!("T1 intent missing last_valid_block_height"))?;
+
+    // Prepare the ceremony BEFORE the blockhash expires.
+    let confirm_t1 = VfsPath::parse(&format!(
+        "/wallets/alice/0/chains/solana-local/outbox/pending/{t1_id}/confirm"
+    ))
+    .unwrap();
+    let prepared = daemon.vfs.write(&confirm_t1, b"y\n").await;
+    assert!(
+        prepared.is_err(),
+        "initial confirm must prepare the approval ceremony"
+    );
+
+    // Wait until T1's blockhash expires.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let mut current = block_height()?;
+    while current <= t1_lvbh {
+        if std::time::Instant::now() >= deadline {
+            return Err(anyhow!(
+                "block height {current} never passed {t1_lvbh} within 120s"
+            ));
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        current = block_height()?;
+    }
+
+    // With a prepared ceremony, confirm MUST fail closed on expiry (no inline
+    // restage, no sign, no broadcast) even with owner approval active.
+    broker.approval_active.store(true, Ordering::SeqCst);
+    let refusal_msg = match daemon.vfs.write(&confirm_t1, b"y\n").await {
+        Err(e) => e.to_string(),
+        Ok(()) => {
+            return Err(anyhow!(
+                "SECURITY: confirm of an expired prepared ceremony succeeded"
+            ));
+        }
+    };
+    assert!(
+        refusal_msg.contains("expired") || refusal_msg.contains("restage"),
+        "prepared-ceremony expiry must fail closed with expiry guidance, got: {refusal_msg}"
+    );
+    assert!(
+        broker.sign_calls.lock().is_empty(),
+        "fail-closed means the Broker was never asked to sign"
+    );
+    let dest_mid = rpc("getBalance", serde_json::json!([destination]))?["result"]["value"]
+        .as_u64()
+        .unwrap_or(0);
+    assert_eq!(dest_mid, 0, "no broadcast means destination stays empty");
+
+    // Explicit restage produces fresh replacement T2.
+    let restage_t1 = VfsPath::parse(&format!(
+        "/wallets/alice/0/chains/solana-local/outbox/pending/{t1_id}/restage"
+    ))
+    .unwrap();
+    daemon
+        .vfs
+        .write(&restage_t1, b"y\n")
+        .await
+        .map_err(|e| anyhow!("explicit restage write: {e}"))?;
+    let advice = read_json(
+        &daemon,
+        &format!("/wallets/alice/0/chains/solana-local/outbox/failed/{t1_id}/restage_advice.json"),
+    )
+    .await?;
+    let t2_id = advice["replacement_id"]
+        .as_str()
+        .ok_or_else(|| anyhow!("restage advice missing replacement_id"))?
+        .to_string();
+    assert_ne!(t2_id, t1_id);
+    Ok(())
+}
+
+#[test]
+fn restage_tests_derive_distinct_fee_payers() {
+    let derive_addr = |mnemonic: &str| {
+        let seed =
+            bloom_signer_derive::seed_from_mnemonic(mnemonic).expect("valid BIP-39 mnemonic");
+        let seed64: [u8; 64] = (*seed).as_slice().try_into().unwrap();
+        let derived = bloom_signer_derive::derive_solana_account(&seed64, 0).expect("derive");
+        bs58::encode(derived.public_key).into_string()
+    };
+    assert_ne!(derive_addr(MNEMONIC), derive_addr(MNEMONIC_PREPARED));
 }

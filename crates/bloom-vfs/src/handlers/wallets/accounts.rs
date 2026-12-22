@@ -852,13 +852,30 @@ impl WalletsHandler {
             match tokio::time::timeout_at(deadline, self.solana_balance(chain, &account.address))
                 .await
             {
-                Ok(Ok(lamports)) => read.found.push(amount_fields(
-                    chain,
-                    "native",
-                    SOL_SYMBOL,
-                    SOL_DECIMALS,
-                    U256::from(lamports),
-                )),
+                Ok(Ok(lamports)) => {
+                    let mut row = amount_fields(
+                        chain,
+                        "native",
+                        SOL_SYMBOL,
+                        SOL_DECIMALS,
+                        U256::from(lamports),
+                    );
+                    // SOL on any cluster but mainnet-beta has no value. Go by
+                    // the pinned genesis where there is one, since a custom
+                    // cluster can be called anything; an unpinned chain has
+                    // only its name to go by.
+                    let pinned = self
+                        .solana_client(chain)
+                        .and_then(|client| client.configured_genesis().map(str::to_owned));
+                    let test_network = match pinned {
+                        Some(genesis) => genesis != bloom_proto::SOLANA_MAINNET_BETA_GENESIS_HASH,
+                        None => crate::handlers::views::is_test_network(chain),
+                    };
+                    if test_network {
+                        row["test_network"] = serde_json::Value::Bool(true);
+                    }
+                    read.found.push(row);
+                }
                 Ok(Err(error)) => {
                     read.unread.push(SOL_SYMBOL.into());
                     read.error = Some(error.to_string());

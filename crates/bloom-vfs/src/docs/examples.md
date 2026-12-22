@@ -243,6 +243,7 @@ cat "$BLOOM/status/chains/$CHAIN/status.json"
 
 # 2. Stage from this numbered account using its full fingerprint below.
 # Solana new.tx accepts strict JSON. Pin the selected account explicitly.
+# Off solana-mainnet (devnet, a local validator), also add "test_network": true.
 #    The scratch file is written in the working directory outside the mount.
 cat > solana-transfer.json <<'JSON'
 {
