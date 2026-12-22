@@ -3740,24 +3740,7 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         let marker = b"\xffbinary-start\n";
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while !stdout.windows(marker.len()).any(|window| window == marker) {
-                let event = output_rx.recv().await.expect("streaming output event");
-                match event.stream {
-                    bloom_daemon::ipc::IpcOutputStream::Stdout => {
-                        stdout.extend_from_slice(&event.bytes)
-                    }
-                    bloom_daemon::ipc::IpcOutputStream::Stderr => {
-                        stderr.extend_from_slice(&event.bytes)
-                    }
-                    bloom_daemon::ipc::IpcOutputStream::Data => {
-                        panic!("source build emitted an IPC data stream")
-                    }
-                }
-            }
-        })
-        .await
-        .unwrap();
+        read_source_build_until_output(&mut output_rx, &mut stdout, &mut stderr, marker).await;
         assert!(
             !call.is_finished(),
             "the first build bytes must arrive while the build is still running"
@@ -3793,6 +3776,44 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    /// Reads a streamed source install until its build prints `marker`,
+    /// keeping every byte it reads. The build must print it within five
+    /// seconds of starting. The time limit counts from the install's
+    /// "Building source package..." line, not from the request: the git
+    /// fetch and checkout before it can take a loaded runner far longer.
+    async fn read_source_build_until_output(
+        output: &mut tokio::sync::mpsc::UnboundedReceiver<bloom_daemon::ipc::IpcOutputEvent>,
+        stdout: &mut Vec<u8>,
+        stderr: &mut Vec<u8>,
+        marker: &[u8],
+    ) {
+        for (wanted, within) in [(&b"Building source package...\n"[..], 120), (marker, 5)] {
+            tokio::time::timeout(std::time::Duration::from_secs(within), async {
+                while !stdout.windows(wanted.len()).any(|window| window == wanted) {
+                    let event = output.recv().await.expect("streaming output event");
+                    match event.stream {
+                        bloom_daemon::ipc::IpcOutputStream::Stdout => {
+                            stdout.extend_from_slice(&event.bytes)
+                        }
+                        bloom_daemon::ipc::IpcOutputStream::Stderr => {
+                            stderr.extend_from_slice(&event.bytes)
+                        }
+                        bloom_daemon::ipc::IpcOutputStream::Data => {
+                            panic!("source build emitted an IPC data stream")
+                        }
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "no {:?} on the stream within {within}s",
+                    String::from_utf8_lossy(wanted)
+                )
+            });
+        }
     }
 
     #[tokio::test]
@@ -3877,21 +3898,13 @@ mod tests {
                 )
                 .await
         });
-        let marker = b"blocking-build-start";
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            loop {
-                let event = output_rx.recv().await.expect("build output event");
-                if event
-                    .bytes
-                    .windows(marker.len())
-                    .any(|window| window == marker)
-                {
-                    break;
-                }
-            }
-        })
-        .await
-        .unwrap();
+        read_source_build_until_output(
+            &mut output_rx,
+            &mut Vec::new(),
+            &mut Vec::new(),
+            b"blocking-build-start",
+        )
+        .await;
         call.abort();
         let _ = call.await;
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
