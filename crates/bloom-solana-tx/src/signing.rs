@@ -311,7 +311,7 @@ impl SolanaTransferSigner {
         let operation_id =
             deterministic_operation_id(SOLANA_APPROVAL_OPERATION_DOMAIN, message_bytes);
         if let Err(error) = self.broker.cancel_ceremony(operation_id).await {
-            tracing::debug!(%error, "solana_outbox.cancel.ceremony_cancel_failed");
+            tracing::warn!(%error, "solana_outbox.cancel.ceremony_cancel_failed");
         }
     }
 }
