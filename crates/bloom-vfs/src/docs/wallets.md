@@ -50,9 +50,9 @@ include it, so a transfer can be rehearsed on devnet with free SOL.
 
 Devnet SOL is test SOL with no value: `solana-devnet` is for rehearsal, and a
 payment goes on `solana-mainnet`. Use devnet only when the user names it, and
-never report a devnet transfer as a payment. A transfer body on any chain but
-`solana-mainnet` must carry `"test_network":true`, which `solana-mainnet`
-refuses. `holdings.json` marks a balance on
+never report a devnet transfer as a payment. A transfer body on any cluster
+but mainnet-beta must carry `"test_network":true`, which mainnet-beta refuses;
+Bloom tells them apart by the cluster's genesis, not the chain's name. `holdings.json` marks a balance on
 any Solana cluster other than mainnet-beta `test_network: true`.
 
 ## Creating a wallet
