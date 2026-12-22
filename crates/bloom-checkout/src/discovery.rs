@@ -99,19 +99,18 @@ pub(crate) fn provider_hosts_card_fields(
 /// any card field is filled. None when it cannot fit in 1 MiB.
 pub(crate) async fn order_preview_session(cdp: &crate::cdp::Cdp, session: &str) -> Option<String> {
     use base64::Engine;
-    let metrics = cdp
-        .call(Some(session), "Page.getLayoutMetrics", json!({}))
-        .await
-        .ok()?;
-    let width = metrics["cssContentSize"]["width"].as_f64()?.min(1280.0);
-    let height = metrics["cssContentSize"]["height"].as_f64()?;
-    let filled = cdp
-        .call(
+    let (metrics, filled) = tokio::join!(
+        cdp.call(Some(session), "Page.getLayoutMetrics", json!({})),
+        cdp.call(
             Some(session),
             "Runtime.evaluate",
             json!({"expression":include_str!("filled-region.js"),"returnByValue":true}),
-        )
-        .await
+        ),
+    );
+    let metrics = metrics.ok()?;
+    let width = metrics["cssContentSize"]["width"].as_f64()?.min(1280.0);
+    let height = metrics["cssContentSize"]["height"].as_f64()?;
+    let filled = filled
         .ok()
         .map(|r| r["result"]["value"].clone())
         .filter(|r| r["height"].as_f64().is_some_and(|h| h > 0.0));
@@ -286,7 +285,7 @@ impl Discovery {
                 Ok(discovery) => return Ok(discovery),
                 Err(error) => last_error = Some(error),
             }
-            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
         }
         Err(last_error.unwrap())
     }

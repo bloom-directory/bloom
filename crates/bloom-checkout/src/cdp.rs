@@ -31,6 +31,41 @@ impl std::fmt::Display for OversizedReply {
 
 impl std::error::Error for OversizedReply {}
 
+/// Polls all futures concurrently on the current task, preserving order.
+pub(crate) async fn join_all<F: std::future::Future>(
+    futs: impl IntoIterator<Item = F>,
+) -> Vec<F::Output> {
+    let mut pending: Vec<_> = futs
+        .into_iter()
+        .map(|f| (Some(Box::pin(f)), None))
+        .collect();
+    std::future::poll_fn(|cx| {
+        let mut all_done = true;
+        for (fut, out) in &mut pending {
+            if let Some(f) = fut {
+                match f.as_mut().poll(cx) {
+                    std::task::Poll::Ready(val) => {
+                        *out = Some(val);
+                        *fut = None;
+                    }
+                    std::task::Poll::Pending => all_done = false,
+                }
+            }
+        }
+        if all_done {
+            std::task::Poll::Ready(
+                std::mem::take(&mut pending)
+                    .into_iter()
+                    .map(|(_, o)| o.unwrap())
+                    .collect(),
+            )
+        } else {
+            std::task::Poll::Pending
+        }
+    })
+    .await
+}
+
 pub(crate) struct FrameContext {
     pub session: String,
     pub world: i64,
@@ -104,10 +139,12 @@ impl Cdp {
         root_session: &str,
         world_name: &str,
     ) -> Result<Vec<FrameContext>> {
-        let tree = self
-            .call(Some(root_session), "Page.getFrameTree", json!({}))
-            .await?;
-        let targets = self.call(None, "Target.getTargets", json!({})).await?;
+        let (tree, targets) = tokio::join!(
+            self.call(Some(root_session), "Page.getFrameTree", json!({})),
+            self.call(None, "Target.getTargets", json!({})),
+        );
+        let tree = tree?;
+        let targets = targets?;
         let infos = targets["targetInfos"]
             .as_array()
             .context("Missing browser targets")?;
@@ -118,59 +155,61 @@ impl Cdp {
         tree_frames(&tree["frameTree"], root_session, None, &mut frames);
         let mut attached = std::collections::HashSet::new();
         loop {
-            let before = attached.len();
-            for target in infos {
-                let Some(id) = target["targetId"].as_str() else {
-                    continue;
-                };
-                let Some(parent) = target["parentId"].as_str() else {
-                    continue;
-                };
-                if target["type"] != "iframe"
-                    || attached.contains(id)
-                    || !frames.iter().any(|(known, _, _, _)| known == parent)
-                    || infos.iter().any(|t| {
-                        t["type"] == "iframe"
-                            && t["targetId"] == parent
-                            && !attached.contains(parent)
-                    })
-                {
-                    continue;
-                }
+            let batch: Vec<(&str, &str)> = infos
+                .iter()
+                .filter_map(|target| {
+                    let id = target["targetId"].as_str()?;
+                    let parent = target["parentId"].as_str()?;
+                    if target["type"] != "iframe"
+                        || attached.contains(id)
+                        || !frames.iter().any(|(known, _, _, _)| known == parent)
+                        || infos.iter().any(|t| {
+                            t["type"] == "iframe"
+                                && t["targetId"] == parent
+                                && !attached.contains(parent)
+                        })
+                    {
+                        return None;
+                    }
+                    Some((id, parent))
+                })
+                .collect();
+            if batch.is_empty() {
+                break;
+            }
+            let oopif_futs = batch.into_iter().map(|(id, parent)| async move {
                 let cached = self.iframe_sessions.lock().get(id).cloned();
                 let session = if let Some(session) = cached {
                     session
                 } else {
-                    let attachment = self
-                        .call(
+                    let Ok(Ok(attachment)) = tokio::time::timeout(
+                        Duration::from_millis(300),
+                        self.call(
                             None,
                             "Target.attachToTarget",
                             json!({"targetId":id,"flatten":true}),
-                        )
-                        .await?;
-                    let session = attachment["sessionId"]
-                        .as_str()
-                        .context("Missing iframe session")?
-                        .to_owned();
+                        ),
+                    )
+                    .await
+                    else {
+                        return (id, parent, None, None);
+                    };
+                    let Some(session) = attachment["sessionId"].as_str().map(str::to_owned) else {
+                        return (id, parent, None, None);
+                    };
                     self.iframe_sessions
                         .lock()
                         .insert(id.to_owned(), session.clone());
                     session
                 };
-                if let Some(frame) = frames.iter_mut().find(|(known, _, _, _)| known == id) {
-                    frame.2 = session.clone();
-                }
                 let tree = tokio::time::timeout(
-                    Duration::from_secs(2),
+                    Duration::from_millis(300),
                     self.call(Some(&session), "Page.getFrameTree", json!({})),
                 )
                 .await;
-                let tree = match tree {
-                    Ok(Ok(tree)) => tree,
-                    Ok(Err(error)) => {
-                        // A navigation can detach the cached OOPIF session while
-                        // retaining its target. Fail this observation closed and
-                        // attach anew on the caller's next observation.
+                match tree {
+                    Ok(Ok(tree)) => (id, parent, Some(session), Some(tree)),
+                    Ok(Err(_)) => {
                         self.iframe_sessions.lock().remove(id);
                         let _ = self
                             .call(
@@ -179,69 +218,84 @@ impl Cdp {
                                 json!({"sessionId":session}),
                             )
                             .await;
-                        return Err(error);
+                        (id, parent, None, None)
                     }
-                    Err(_) => {
-                        // Skip unresponsive third-party/tracking OOPIFs instead of
-                        // stalling the entire page snapshot for 30s.
-                        attached.insert(id.to_owned());
-                        continue;
+                    Err(_) => (id, parent, Some(session), None),
+                }
+            });
+            for (id, parent, session, tree) in join_all(oopif_futs).await {
+                if let Some(session) = session {
+                    if let Some(frame) = frames.iter_mut().find(|(known, _, _, _)| known == id) {
+                        frame.2 = session.clone();
                     }
-                };
-                tree_frames(&tree["frameTree"], &session, Some(parent), &mut frames);
+                    if let Some(tree) = tree {
+                        tree_frames(&tree["frameTree"], &session, Some(parent), &mut frames);
+                    }
+                }
                 attached.insert(id.to_owned());
             }
-            if attached.len() == before {
-                break;
-            }
         }
-        let mut contexts = Vec::new();
-        for (frame_id, url, session, parent_id) in frames {
+        let futs = frames.into_iter().filter_map(|(frame_id, url, session, parent_id)| {
             let is_root = parent_id.is_none();
-            let isolated_call = self.call(
-                Some(&session),
-                "Page.createIsolatedWorld",
-                json!({
-                    "frameId":frame_id,"worldName":world_name,"grantUniveralAccess":false
-                }),
-            );
-            let isolated = if is_root {
-                isolated_call.await?
-            } else {
-                match tokio::time::timeout(Duration::from_secs(2), isolated_call).await {
-                    Ok(Ok(v)) => v,
-                    _ => continue,
-                }
-            };
-            let world = isolated["executionContextId"]
-                .as_i64()
-                .context("Missing frame context")?;
-            // Frame-tree URLs may be empty while an OOPIF is already loaded.
-            // Read identity from this exact isolated document, never guess its URL.
-            let identity_call = self.call(
-                Some(&session),
-                "Runtime.evaluate",
-                json!({"contextId":world,"expression":"location.href","returnByValue":true}),
-            );
-            let identity = if is_root {
-                identity_call.await?
-            } else {
-                match tokio::time::timeout(Duration::from_secs(2), identity_call).await {
-                    Ok(Ok(v)) => v,
-                    _ => continue,
-                }
-            };
-            let url = identity["result"]["value"]
-                .as_str()
-                .unwrap_or(&url)
-                .to_owned();
-            contexts.push(FrameContext {
-                session,
-                world,
-                frame_id,
-                url,
-                parent_id,
-            });
+            if !is_root
+                && (url == "about:blank"
+                    || url.starts_with("javascript:")
+                    || url.starts_with("data:"))
+            {
+                return None;
+            }
+            Some(async move {
+                let isolated_call = self.call(
+                    Some(&session),
+                    "Page.createIsolatedWorld",
+                    json!({
+                        "frameId": frame_id,
+                        "worldName": world_name,
+                        "grantUniveralAccess": false
+                    }),
+                );
+                let isolated = if is_root {
+                    isolated_call.await?
+                } else {
+                    match tokio::time::timeout(Duration::from_millis(300), isolated_call).await {
+                        Ok(Ok(v)) => v,
+                        _ => return Ok(None),
+                    }
+                };
+                let world = isolated["executionContextId"]
+                    .as_i64()
+                    .context("Missing frame context")?;
+                let identity_call = self.call(
+                    Some(&session),
+                    "Runtime.evaluate",
+                    json!({"contextId": world, "expression": "location.href", "returnByValue": true}),
+                );
+                let identity = if is_root {
+                    identity_call.await?
+                } else {
+                    match tokio::time::timeout(Duration::from_millis(300), identity_call).await {
+                        Ok(Ok(v)) => v,
+                        _ => return Ok(None),
+                    }
+                };
+                let url = identity["result"]["value"]
+                    .as_str()
+                    .unwrap_or(&url)
+                    .to_owned();
+                Ok::<Option<FrameContext>, anyhow::Error>(Some(FrameContext {
+                    session,
+                    world,
+                    frame_id,
+                    url,
+                    parent_id,
+                }))
+            })
+        });
+        let mut contexts = Vec::new();
+        for res in join_all(futs).await {
+            if let Some(ctx) = res? {
+                contexts.push(ctx);
+            }
         }
         Ok(contexts)
     }

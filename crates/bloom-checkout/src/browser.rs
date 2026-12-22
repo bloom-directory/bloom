@@ -173,6 +173,7 @@ impl Browser {
         }
         match request {
             BrowseRequest::Open { url } => {
+                let prev_loader = self.current_loader_id(&tab).await;
                 // Chromium aborts a navigation when the computer's network
                 // changes (Wi-Fi, VPN, a container starting): try again.
                 let mut reply = json!({});
@@ -187,18 +188,24 @@ impl Browser {
                     eprintln!("checkout open: the network changed, trying again");
                     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
                 }
-                // Let the new document load, for three seconds at most, so
-                // the next snapshot shows it. A slower page loads on in stages.
-                // Tests share a loaded machine and read the page at once.
-                let limit = if cfg!(test) { 30 } else { 3 };
-                let _ = tokio::time::timeout(std::time::Duration::from_secs(limit), async {
-                    let loaded = json!({"expression":"document.readyState === 'complete'","returnByValue":true});
+                // Let the new document become interactive with content (or
+                // complete), for two seconds at most, without waiting on
+                // slow third-party pixels/ads. Checking against `prev_loader`
+                // handles server and client redirects whose loaderId differs
+                // from the initial navigate reply.
+                let limit = if cfg!(test) { 30_000 } else { 1_500 };
+                let _ = tokio::time::timeout(std::time::Duration::from_millis(limit), async {
+                    let loaded = json!({
+                        "expression": "document.readyState === 'complete' || (document.readyState === 'interactive' && Boolean(document.body?.querySelector('a[href],button,input,select,textarea,h1,main,form')))",
+                        "returnByValue": true
+                    });
                     loop {
-                        let current = self
-                            .cdp
-                            .call(Some(&tab.session), "Page.getFrameTree", json!({}))
-                            .await;
-                        if current.is_ok_and(|tree| tree["frameTree"]["frame"]["loaderId"] == reply["loaderId"])
+                        let cur = self.current_loader_id(&tab).await;
+                        let navigated = match (&prev_loader, &cur) {
+                            (Some(prev), Some(now)) => now != prev,
+                            _ => cur.as_deref() == reply["loaderId"].as_str(),
+                        };
+                        if navigated
                             && self
                                 .cdp
                                 .call(Some(&tab.session), "Runtime.evaluate", loaded.clone())
@@ -207,19 +214,18 @@ impl Browser {
                         {
                             break;
                         }
-                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
                     }
                 })
                 .await;
                 tab.refs.clear();
                 tab.generation += 1;
-                Ok(self
-                    .capture_snapshot(&mut tab)
+                self.wait_for_settled_snapshot(&mut tab, None, false, "opened")
                     .await
-                    .unwrap_or_else(|_| json!({"state":"opened"})))
             }
             BrowseRequest::Snapshot => self.capture_snapshot(&mut tab).await,
             BrowseRequest::Back => {
+                let prev_loader = self.current_loader_id(&tab).await;
                 let history = self
                     .cdp
                     .call(Some(&tab.session), "Page.getNavigationHistory", json!({}))
@@ -233,46 +239,181 @@ impl Browser {
                             json!({"entryId":history["entries"][index as usize-1]["id"]}),
                         )
                         .await?;
-                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 }
                 tab.refs.clear();
                 tab.generation += 1;
-                Ok(self
-                    .capture_snapshot(&mut tab)
+                self.wait_for_settled_snapshot(&mut tab, prev_loader.as_deref(), true, "navigated")
                     .await
-                    .unwrap_or_else(|_| json!({"state":"navigated"})))
             }
             BrowseRequest::Click { element_ref } => {
-                self.act(&mut tab, &element_ref, "click", "").await
+                self.act(&mut tab, &element_ref, "click", "", false).await
             }
-            BrowseRequest::Type { element_ref, text } => {
-                self.act(&mut tab, &element_ref, "type", &text).await
+            BrowseRequest::Type {
+                element_ref,
+                text,
+                submit,
+            } => {
+                self.act(&mut tab, &element_ref, "type", &text, submit)
+                    .await
             }
             BrowseRequest::Select { element_ref, value } => {
-                self.act(&mut tab, &element_ref, "select", &value).await
+                self.act(&mut tab, &element_ref, "select", &value, false)
+                    .await
+            }
+            BrowseRequest::Press { key } => {
+                let prev_loader = self.current_loader_id(&tab).await;
+                self.dispatch_key(&tab, &key).await?;
+                tab.generation += 1;
+                self.wait_for_settled_snapshot(&mut tab, prev_loader.as_deref(), false, "acted")
+                    .await
+            }
+            BrowseRequest::Scroll { direction } => {
+                let js = match direction.as_str() {
+                    "down" => "window.scrollBy(0, Math.round(window.innerHeight * 0.8))",
+                    "up" => "window.scrollBy(0, -Math.round(window.innerHeight * 0.8))",
+                    "top" => "window.scrollTo(0, 0)",
+                    "bottom" => {
+                        "window.scrollTo(0, document.body ? document.body.scrollHeight : 0)"
+                    }
+                    _ => bail!("Scroll direction must be down, up, top, or bottom"),
+                };
+                self.cdp
+                    .call(
+                        Some(&tab.session),
+                        "Runtime.evaluate",
+                        json!({"expression": js, "returnByValue": true}),
+                    )
+                    .await?;
+                tab.generation += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                self.wait_for_settled_snapshot(&mut tab, None, false, "scrolled")
+                    .await
             }
         }
     }
 
-    /// Form errors the shopping page shows, read before payment is requested.
-    /// Copies the page's contact email and phone into its re-entry fields,
-    /// then reports what the page still asks of the human.
-    pub(crate) async fn page_attention(&self) -> Result<Value> {
-        let tab = self.tab.lock().await;
-        let evaluate = |expression: &str| {
-            self.cdp.call(
-                Some(&tab.session),
-                "Runtime.evaluate",
-                json!({"expression":expression,"returnByValue":true}),
-            )
+    async fn current_loader_id(&self, tab: &Tab) -> Option<String> {
+        self.cdp
+            .call(Some(&tab.session), "Page.getFrameTree", json!({}))
+            .await
+            .ok()
+            .and_then(|tree| {
+                tree["frameTree"]["frame"]["loaderId"]
+                    .as_str()
+                    .map(str::to_string)
+            })
+    }
+
+    async fn dispatch_key(&self, tab: &Tab, key: &str) -> Result<()> {
+        let (code, key_code, text) = match key {
+            "Enter" => ("Enter", 13, "\r"),
+            "Escape" => ("Escape", 27, ""),
+            "Tab" => ("Tab", 9, ""),
+            "ArrowDown" => ("ArrowDown", 40, ""),
+            "ArrowUp" => ("ArrowUp", 38, ""),
+            "Backspace" => ("Backspace", 8, ""),
+            "PageDown" => ("PageDown", 34, ""),
+            "PageUp" => ("PageUp", 33, ""),
+            _ => bail!(
+                "Unsupported key; use Enter, Escape, Tab, ArrowDown, ArrowUp, Backspace, PageDown, or PageUp"
+            ),
         };
-        evaluate(include_str!("confirm-contact.js")).await?;
-        let result = evaluate(concat!(
-            include_str!("form-attention.js"),
-            ";globalThis.__bloomAttention()"
-        ))
-        .await?;
-        Ok(result["result"]["value"].clone())
+        if key == "Enter" && self.signed_in.load(Ordering::SeqCst) {
+            let guard_js = format!(
+                "(() => {{ const el = document.activeElement; \
+                const submitBtn = el?.form?.querySelector('button:not([type=button]):not([type=reset]),input[type=submit]'); \
+                const words = [el, submitBtn].filter(Boolean).map(n => (n.innerText || n.value || n.getAttribute?.('aria-label') || '').replace(/\\s+/g,' ').trim()); \
+                const pay = {}; \
+                return words.some(w => pay.test(w)); }})()",
+                crate::scripts::prepare("BLOOM_PAY_WORDS")
+            );
+            if self
+                .cdp
+                .call(
+                    Some(&tab.session),
+                    "Runtime.evaluate",
+                    json!({"expression": guard_js, "returnByValue": true}),
+                )
+                .await
+                .is_ok_and(|r| r["result"]["value"] == true)
+            {
+                bail!("payment requires approval");
+            }
+        }
+        for kind in ["keyDown", "keyUp"] {
+            self.cdp
+                .call(
+                    Some(&tab.session),
+                    "Input.dispatchKeyEvent",
+                    json!({
+                        "type": kind,
+                        "key": key,
+                        "code": code,
+                        "windowsVirtualKeyCode": key_code,
+                        "text": if kind == "keyDown" { text } else { "" },
+                    }),
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn wait_for_settled_snapshot(
+        &self,
+        tab: &mut Tab,
+        prev_loader_id: Option<&str>,
+        expect_nav: bool,
+        fallback_state: &str,
+    ) -> Result<Value> {
+        if let Some(prev) = prev_loader_id {
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            let limit = if cfg!(test) { 30 } else { 2 };
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(limit), async {
+                let loaded = json!({
+                    "expression": "document.readyState === 'complete' || (document.readyState === 'interactive' && Boolean(document.body?.querySelector('a[href],button,input,select,textarea,h1,main,form')))",
+                    "returnByValue": true
+                });
+                loop {
+                    let cur = self.current_loader_id(tab).await;
+                    let ready = self
+                        .cdp
+                        .call(Some(&tab.session), "Runtime.evaluate", loaded.clone())
+                        .await
+                        .is_ok_and(|r| r["result"]["value"] == true);
+                    if ready && cur.as_deref() != Some(prev) {
+                        break;
+                    }
+                    if !expect_nav && ready && cur.as_deref() == Some(prev) {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+            })
+            .await;
+        }
+        let mut last = None;
+        let attempts = if cfg!(test) { 4 } else { 15 };
+        for attempt in 0..attempts {
+            if let Ok(snap) = self.capture_snapshot(tab).await {
+                let has_els = snap["elements"]
+                    .as_array()
+                    .is_some_and(|els| !els.is_empty());
+                let text_len = snap["text"].as_str().map_or(0, |t| t.trim().len());
+                let has_block = snap.get("blocked_reason").is_some();
+                if has_els
+                    || has_block
+                    || (cfg!(test) && text_len > 0)
+                    || (attempt >= 8 && text_len >= 120)
+                {
+                    return Ok(snap);
+                }
+                last = Some(snap);
+            }
+            if attempt + 1 < attempts {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        }
+        Ok(last.unwrap_or_else(|| json!({"state": fallback_state})))
     }
 
     pub(crate) async fn shopping_scope(&self) -> Result<(String, String)> {
@@ -284,8 +425,10 @@ impl Browser {
         if self.has_private_traveler_data() {
             return (None, json!([]));
         }
-        let fields = crate::discovery::order_fields_session(&self.cdp, session).await;
-        let preview = crate::discovery::order_preview_session(&self.cdp, session).await;
+        let (fields, preview) = tokio::join!(
+            crate::discovery::order_fields_session(&self.cdp, session),
+            crate::discovery::order_preview_session(&self.cdp, session),
+        );
         (preview, fields)
     }
 
@@ -309,73 +452,144 @@ impl Browser {
         let mut url = String::new();
         let mut checkout_platform: Option<String> = None;
         let mut blocked_reason: Option<String> = None;
-        for (position, frame) in contexts.into_iter().enumerate() {
-            let parsed = url::Url::parse(&frame.url)?;
-            if !matches!(parsed.scheme(), "http" | "https") && frame.url != "about:blank" {
-                if position == 0 {
-                    if parsed.scheme() == "chrome-error" {
-                        bail!("The site returned a browser error or blocked automated access");
+        let snapshot_expr = crate::scripts::prepare(include_str!("snapshot.js"));
+        let frame_futs = contexts.into_iter().enumerate().map(|(position, frame)| {
+            let expr = snapshot_expr.clone();
+            async move {
+                let parsed = url::Url::parse(&frame.url)?;
+                if !matches!(parsed.scheme(), "http" | "https") && frame.url != "about:blank" {
+                    if position == 0 {
+                        if parsed.scheme() == "chrome-error" {
+                            bail!("The site returned a browser error or blocked automated access");
+                        }
+                        bail!("Only ordinary shopping documents can be observed");
                     }
-                    bail!("Only ordinary shopping documents can be observed");
+                    return Ok(None);
                 }
+                let (result, root_ax) = if position == 0 {
+                    let ax_timeout = if cfg!(test) {
+                        std::time::Duration::from_secs(10)
+                    } else {
+                        std::time::Duration::from_millis(300)
+                    };
+                    let (r, ax) = tokio::join!(
+                        self.cdp.call(
+                            Some(&frame.session),
+                            "Runtime.evaluate",
+                            json!({
+                                "contextId": frame.world,
+                                "returnByValue": true,
+                                "expression": expr
+                            }),
+                        ),
+                        tokio::time::timeout(
+                            ax_timeout,
+                            self.cdp.call(
+                                Some(&frame.session),
+                                "Accessibility.getFullAXTree",
+                                json!({"frameId": frame.frame_id}),
+                            ),
+                        ),
+                    );
+                    (r, Some(ax))
+                } else {
+                    let r = self
+                        .cdp
+                        .call(
+                            Some(&frame.session),
+                            "Runtime.evaluate",
+                            json!({
+                                "contextId": frame.world,
+                                "returnByValue": true,
+                                "expression": expr
+                            }),
+                        )
+                        .await;
+                    (r, None)
+                };
+                let result = result?;
+                if result.get("exceptionDetails").is_some() {
+                    bail!("Shopping document changed; request a new snapshot");
+                }
+                let snapshot = result["result"]["value"].clone();
+                let large_page = snapshot["large_page"] == true;
+                let skip_child_ax = position > 0
+                    && snapshot["elements"]
+                        .as_array()
+                        .is_none_or(|els| els.is_empty())
+                    && snapshot["blocked_reason"].is_null();
+                let outline = if large_page || skip_child_ax {
+                    None
+                } else if let Some(ax_outcome) = root_ax {
+                    match ax_outcome {
+                        Ok(Ok(tree)) => Some(accessibility_text(&tree)?),
+                        Ok(Err(error)) if error.is::<OversizedReply>() => {
+                            eprintln!("checkout accessibility outline exceeded the reply limit");
+                            None
+                        }
+                        Ok(Err(error)) => return Err(error),
+                        Err(_) => None,
+                    }
+                } else {
+                    match self
+                        .cdp
+                        .call(
+                            Some(&frame.session),
+                            "Accessibility.getFullAXTree",
+                            json!({"frameId": frame.frame_id}),
+                        )
+                        .await
+                    {
+                        Ok(tree) => Some(accessibility_text(&tree)?),
+                        Err(error) if error.is::<OversizedReply>() => {
+                            eprintln!("checkout accessibility outline exceeded the reply limit");
+                            None
+                        }
+                        Err(error) => return Err(error),
+                    }
+                };
+                Ok::<
+                    Option<(
+                        usize,
+                        crate::cdp::FrameContext,
+                        url::Url,
+                        Value,
+                        Option<String>,
+                    )>,
+                    anyhow::Error,
+                >(Some((position, frame, parsed, snapshot, outline)))
+            }
+        });
+        for frame_result in crate::cdp::join_all(frame_futs).await {
+            let Some((position, frame, parsed, snapshot, outline)) = frame_result? else {
                 continue;
-            }
-            let result = self
-                .cdp
-                .call(
-                    Some(&frame.session),
-                    "Runtime.evaluate",
-                    json!({
-                        "contextId": frame.world,
-                        "returnByValue": true,
-                        "expression": crate::scripts::prepare(include_str!("snapshot.js"))
-                    }),
-                )
-                .await?;
-            if result.get("exceptionDetails").is_some() {
-                bail!("Shopping document changed; request a new snapshot");
-            }
-            let snapshot = &result["result"]["value"];
+            };
             if position == 0 {
                 url = snapshot["url"].as_str().unwrap_or("").into();
                 checkout_platform = snapshot["platform"].as_str().map(str::to_string);
                 blocked_reason = snapshot["blocked_reason"].as_str().map(str::to_string);
-            } else if checkout_platform.is_none()
-                && let Some(host) = parsed.host_str()
-            {
-                if host.ends_with(".stripe.com") || host == "js.stripe.com" {
-                    checkout_platform = Some("stripe".into());
-                } else if host.ends_with(".shopifycs.com") || host.ends_with(".shopifyinc.com") {
-                    checkout_platform = Some("shopify".into());
+            } else {
+                if blocked_reason.is_none() {
+                    blocked_reason = snapshot["blocked_reason"].as_str().map(str::to_string);
+                }
+                if checkout_platform.is_none()
+                    && let Some(host) = parsed.host_str()
+                {
+                    if host.ends_with(".stripe.com") || host == "js.stripe.com" {
+                        checkout_platform = Some("stripe".into());
+                    } else if host.ends_with(".shopifycs.com") || host.ends_with(".shopifyinc.com")
+                    {
+                        checkout_platform = Some("shopify".into());
+                    }
                 }
             }
             let projected = snapshot["elements"]
                 .as_array()
                 .context("Missing shopping elements")?;
             let limit = if position == 0 { 300 } else { 20 };
-            let outline = if snapshot["large_page"] == true {
-                None
-            } else {
-                match self
-                    .cdp
-                    .call(
-                        Some(&frame.session),
-                        "Accessibility.getFullAXTree",
-                        json!({"frameId": frame.frame_id}),
-                    )
-                    .await
-                {
-                    Ok(tree) => Some(accessibility_text(&tree)?),
-                    Err(error) if error.is::<OversizedReply>() => {
-                        eprintln!("checkout accessibility outline exceeded the reply limit");
-                        None
-                    }
-                    Err(error) => return Err(error),
-                }
-            };
             if let Some(outline) = outline {
                 text.push_str(&outline);
-            } else {
+            } else if snapshot["large_page"] == true {
                 text.push_str("Large page: text is limited to the listed controls.\n");
                 for element in projected.iter().take(limit) {
                     if let Some(label) = element["label"].as_str() {
@@ -429,7 +643,19 @@ impl Browser {
         Ok(snapshot)
     }
 
-    async fn act(&self, tab: &mut Tab, reference: &str, kind: &str, value: &str) -> Result<Value> {
+    async fn act(
+        &self,
+        tab: &mut Tab,
+        reference: &str,
+        kind: &str,
+        value: &str,
+        submit: bool,
+    ) -> Result<Value> {
+        let prev_loader = if kind == "click" || submit {
+            self.current_loader_id(tab).await
+        } else {
+            None
+        };
         let (generation, index) = reference
             .split_once(':')
             .context("Invalid element reference")?;
@@ -555,18 +781,20 @@ impl Browser {
                 )
                 .await?;
         }
+        let expect_nav = response["result"]["value"]["navigating"] == true;
         // Every action invalidates refs, including same-document replacement.
         tab.generation += 1;
+        if submit {
+            self.dispatch_key(tab, "Enter").await?;
+        }
         if kind == "click" {
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             if let Err(error) = self.follow_popup(tab).await {
                 eprintln!("checkout did not follow a popup after a click: {error:#}");
             }
         }
-        Ok(self
-            .capture_snapshot(tab)
+        self.wait_for_settled_snapshot(tab, prev_loader.as_deref(), expect_nav, "acted")
             .await
-            .unwrap_or_else(|_| json!({"state":"acted"})))
     }
 
     async fn follow_popup(&self, tab: &mut Tab) -> Result<()> {
@@ -824,6 +1052,26 @@ async fn attach_tab(cdp: &Cdp, context: String, target: String, generation: u64)
     cdp.call(Some(&session), "Page.enable", json!({})).await?;
     cdp.call(Some(&session), "Network.enable", json!({}))
         .await?;
+    let _ = cdp
+        .call(
+            Some(&session),
+            "Network.setBlockedURLs",
+            json!({
+                "urls": [
+                    "*.mp4", "*.webm", "*.mov", "*.woff", "*.woff2", "*.ttf",
+                    "*doubleclick.net*", "*googlesyndication.com*",
+                    "*google-analytics.com*", "*googletagmanager.com*",
+                    "*connect.facebook.net*", "*analytics.tiktok.com*",
+                    "*hotjar.com*", "*clarity.ms*", "*cdn.segment.com*",
+                    "*browser-intake-datadoghq.com*", "*fullstory.com*",
+                    "*amazon-adsystem.com*", "*klaviyo.com*", "*gorgias.chat*",
+                    "*intercom.io*", "*zendesk.com*", "*criteo.com*",
+                    "*taboola.com*", "*outbrain.com*", "*bat.bing.com*",
+                    "*ct.pinterest.com*", "*sc-static.net*"
+                ]
+            }),
+        )
+        .await;
     cdp.call(
         Some(&session),
         "Emulation.setDeviceMetricsOverride",
@@ -955,11 +1203,14 @@ fn accessibility_text(tree: &Value) -> Result<String> {
         .filter_map(|n| {
             let role = n["role"]["value"].as_str()?;
             let name = n["name"]["value"].as_str()?;
-            let repeats_parent = matches!(role, "StaticText" | "InlineTextBox")
-                && parent_name.get(n["nodeId"].as_str()?) == Some(&name);
+            let repeats_parent =
+                role == "StaticText" && parent_name.get(n["nodeId"].as_str()?) == Some(&name);
             if name.is_empty()
                 || repeats_parent
-                || matches!(role, "textbox" | "Iframe" | "IframePresentational")
+                || matches!(
+                    role,
+                    "InlineTextBox" | "textbox" | "Iframe" | "IframePresentational"
+                )
             {
                 None
             } else {
@@ -1005,8 +1256,9 @@ mod tests {
             node("2", "StaticText", "Sign in", &["3"]),
             node("3", "InlineTextBox", "Sign in", &[]),
             node("4", "heading", "Top flights", &["5"]),
-            node("5", "StaticText", "From 305 US dollars", &["6"]),
-            node("6", "InlineTextBox", "From 305 US dollars", &[]),
+            node("5", "StaticText", "From 305 US dollars", &["6", "7"]),
+            node("6", "InlineTextBox", "From 305 ", &[]),
+            node("7", "InlineTextBox", "US dollars", &[]),
         ]});
         assert_eq!(
             accessibility_text(&tree).unwrap(),
@@ -1346,6 +1598,7 @@ mod tests {
                 .browse(BrowseRequest::Type {
                     element_ref: origin,
                     text: "Cordoba".into(),
+                    submit: false,
                 })
                 .await
                 .unwrap();
@@ -1354,6 +1607,7 @@ mod tests {
                 .browse(BrowseRequest::Type {
                     element_ref: reference,
                     text: "Cordoba".into(),
+                    submit: false,
                 })
                 .await
                 .unwrap();
@@ -1451,6 +1705,7 @@ mod tests {
                 BrowseRequest::Type {
                     element_ref,
                     text: "4242424242424242".into(),
+                    submit: false,
                 }
             };
             assert!(
@@ -1540,6 +1795,7 @@ mod tests {
             .browse(BrowseRequest::Type {
                 element_ref: reference(&before, "Select itinerary"),
                 text: "Cordoba".into(),
+                submit: false,
             })
             .await
             .unwrap_err();
@@ -1571,6 +1827,7 @@ mod tests {
             .browse(BrowseRequest::Type {
                 element_ref: reference(&before, "Origin"),
                 text: "Cordoba".into(),
+                submit: false,
             })
             .await
             .unwrap();
@@ -1581,6 +1838,7 @@ mod tests {
                 .browse(BrowseRequest::Type {
                     element_ref: reference(&after, "Private card"),
                     text: "4242424242424242".into(),
+                    submit: false,
                 })
                 .await
                 .is_err()
@@ -2083,6 +2341,7 @@ mod tests {
                 .browse(BrowseRequest::Type {
                     element_ref: card["ref"].as_str().unwrap().into(),
                     text: "4242424242424242".into(),
+                    submit: false,
                 })
                 .await
                 .is_err()
@@ -2111,6 +2370,7 @@ mod tests {
                 Some(text) => BrowseRequest::Type {
                     element_ref,
                     text: text.into(),
+                    submit: false,
                 },
                 None => BrowseRequest::Click { element_ref },
             };
@@ -2486,9 +2746,108 @@ mod tests {
             .unwrap();
         let waf = browser.browse(BrowseRequest::Snapshot).await.unwrap();
         assert_eq!(waf["blocked_reason"], "waf_blocked");
+
+        let (iframe_inner, s4) = crate::discovery::tests::fixture(
+            "<html><head><title>Human verification</title></head><body><p>Press &amp; Hold</p></body></html>".into(),
+        )
+        .await;
+        let (iframe_outer, s5) = crate::discovery::tests::fixture(format!(
+            "<html><head><title>Target</title></head><body><iframe src='{iframe_inner}'></iframe></body></html>"
+        ))
+        .await;
+        let bot = browser
+            .browse(BrowseRequest::Open { url: iframe_outer })
+            .await
+            .unwrap();
+        assert_eq!(bot["blocked_reason"], "bot_challenge");
+
         s1.abort();
         s2.abort();
         s3.abort();
+        s4.abort();
+        s5.abort();
+    }
+
+    #[tokio::test]
+    async fn type_submit_press_and_scroll_work_inline() {
+        let (url, server) = crate::discovery::tests::fixture(
+            r#"<html><body style="height:3000px">
+            <form onsubmit="event.preventDefault(); document.getElementById('out').textContent = 'submitted:' + document.getElementById('q').value;">
+              <input id="q" aria-label="Search" type="text">
+            </form>
+            <div id="out"></div>
+            <script>
+              document.addEventListener('keydown', e => {
+                if (e.key === 'Escape') document.getElementById('out').textContent = 'escaped';
+              });
+            </script>
+            </body></html>"#
+                .into(),
+        )
+        .await;
+        let root = tempfile::tempdir().unwrap().keep();
+        let browser = Browser::launch(
+            &crate::test_chromium(),
+            &root.join("profile"),
+            &["--no-sandbox".into(), "--ignore-certificate-errors".into()],
+        )
+        .await
+        .unwrap();
+
+        let opened = browser.browse(BrowseRequest::Open { url }).await.unwrap();
+        let search_ref = opened["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["label"] == "Search")
+            .unwrap()["ref"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let submitted = browser
+            .browse(BrowseRequest::Type {
+                element_ref: search_ref,
+                text: "shoes".into(),
+                submit: true,
+            })
+            .await
+            .unwrap();
+        assert!(
+            submitted["text"]
+                .as_str()
+                .unwrap()
+                .contains("submitted:shoes"),
+            "expected submit result in snapshot: {submitted}"
+        );
+
+        let escaped = browser
+            .browse(BrowseRequest::Press {
+                key: "Escape".into(),
+            })
+            .await
+            .unwrap();
+        assert!(
+            escaped["text"].as_str().unwrap().contains("escaped"),
+            "expected Escape result in snapshot: {escaped}"
+        );
+
+        let scrolled = browser
+            .browse(BrowseRequest::Scroll {
+                direction: "down".into(),
+            })
+            .await
+            .unwrap();
+        assert!(scrolled.get("url").is_some());
+        assert!(
+            browser
+                .browse(BrowseRequest::Scroll {
+                    direction: "sideways".into(),
+                })
+                .await
+                .is_err()
+        );
+        server.abort();
     }
 
     #[tokio::test]

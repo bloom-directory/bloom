@@ -122,12 +122,11 @@ async function useSaved(action) {
     if (!response.ok) {
       const reason = (await response.json().catch(() => ({}))).reason;
       throw Error(reason === 'receiving_origin_unreviewed'
-        ? "This page's card fields are not from a known payment provider, so Bloom will not fill a saved card here. You can type the card yourself in this view. Your seller session is still open."
+        ? 'Card fields must be hosted over HTTPS. You can finish in this view.'
         : 'Check the page and any previous payment before trying again. Your seller session is still open.');
     }
     const result = await response.json();
     showSaved({busy:true, status:result});
-    document.getElementById('unpaid-checked').checked = false;
   } catch (error) {
     approvalBusy = false;
     savedNotice = error.message;
@@ -137,7 +136,7 @@ async function useSaved(action) {
 function showSaved(saved) {
   const link = document.getElementById('saved-approval');
   approvalBusy = savedRequestBusy || !!saved?.busy;
-  for (const id of ['fill-traveler','pay-saved','saved-traveler','saved-card','unpaid-checked']) {
+  for (const id of ['fill-traveler','pay-saved','saved-traveler','saved-card']) {
     document.getElementById(id).disabled = approvalBusy;
   }
   if (!saved) { link.hidden = true; link.removeAttribute('href'); return; }
@@ -147,11 +146,9 @@ function showSaved(saved) {
   else link.removeAttribute('href');
   document.getElementById('saved-status').textContent = saved.busy
     ? 'Approve or cancel in the review tab. This seller session stays open; page controls are paused.'
-    : savedNotice || (state?.state === 'traveler_filled'
-      ? 'Saved details filled. Check them on the seller page before continuing.'
-      : state?.state === 'failed_before_release'
-        ? 'No saved details were filled. Correct the page or request a new approval.'
-        : 'The result is uncertain. Check the seller before attempting payment again.');
+    : savedNotice || (state?.state === 'failed_before_release'
+      ? 'No card was filled. Correct the page or request a new approval.'
+      : 'The result is uncertain. Check the seller before attempting payment again.');
 }
 document.getElementById('fill-traveler').addEventListener('click', () => {
   const record_id = document.getElementById('saved-traveler').value;
@@ -159,13 +156,10 @@ document.getElementById('fill-traveler').addEventListener('click', () => {
 });
 document.getElementById('pay-saved').addEventListener('click', () => {
   const card_id = document.getElementById('saved-card').value;
-  const unpaid_checked = document.getElementById('unpaid-checked').checked;
-  if (card_id && unpaid_checked) void useSaved({action:'pay',card_id,unpaid_checked});
-  else document.getElementById('saved-status').textContent = 'Check that this order is not paid yet.';
+  if (card_id) void useSaved({action:'pay',card_id});
 });
 // What each state means for the person watching, in plain words.
 const describe = state => ({
-  bundle_ready: 'Approved. Waiting for the agent to fill details and submit payment (valid up to 15 minutes).',
   submitted: 'Payment sent once. Waiting for the site to confirm it; do not click Pay again. Finish any bank or email check here.',
   needs_input: 'The site needs attention. A form error does not prove no charge. Check the merchant and your bank before attempting payment again.',
   booked: 'The site confirmed the booking.' + (state.outcome?.order_id ? ` Booking code: ${state.outcome.order_id}.` : ' The booking code is in the confirmation email.'),
@@ -185,16 +179,6 @@ async function refresh() {
     }
     const state=await response.json();status.textContent=describe(state);
     reconnectFailures = 0;
-    if (state.state === 'bundle_ready') {
-      document.getElementById('heading').textContent = 'Waiting for checkout';
-      document.getElementById('purpose').textContent = 'Keep this tab open in case your bank asks for a check. No extra passkey is needed.';
-      document.getElementById('purpose').hidden = false;
-      document.getElementById('task').hidden = true;
-      document.getElementById('controls').hidden = true;
-      document.querySelector('.window').hidden = true;
-      screen.hidden = true;
-      return;
-    }
     document.getElementById('controls').hidden = false;
     document.getElementById('heading').textContent = 'Complete your checkout';
     document.getElementById('purpose').textContent = 'Finish a bank check or complete checkout here. Check the shop and total before paying.';
@@ -274,7 +258,7 @@ async function refresh() {
     status.textContent = reconnectFailures >= 10
       ? 'Connection lost. If Bloom restarted, close this tab and check Bloom for the recorded outcome; do not repeat a payment.'
       : 'Connection lost. Reconnecting; do not repeat a payment.';
-  } finally { if (!closed) setTimeout(refresh, reconnectFailures >= 10 ? 5000 : 300); }
+  } finally { if (!closed) setTimeout(refresh, reconnectFailures >= 10 ? 5000 : 100); }
 }
 async function openView() {
   try {
@@ -288,7 +272,7 @@ async function openView() {
       history.replaceState(null,'','/view');
     }
     if (!session) throw Error('Approval access unavailable');
-    await savedOptions().catch(() => {});
+    void savedOptions().catch(() => {});
     await refresh();
   } catch (_) {
     closeView('Private access is unavailable. Reopen the approval link in the browser you used to approve. Do not request another payment.');

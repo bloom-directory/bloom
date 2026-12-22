@@ -63,12 +63,17 @@
     const rect = target.getBoundingClientRect();
     const x = rect.x + rect.width / 2;
     const y = rect.y + rect.height / 2;
+    const anchor = target.closest?.('a[href]');
+    const navigating = Boolean(
+      anchor && /^https?:$/i.test(anchor.protocol) &&
+      (anchor.origin !== location.origin || anchor.pathname !== location.pathname || anchor.search !== location.search)
+    );
     // Prefer a real trusted browser mouse click at the element's visible point
     // when in the top document, unobstructed, and not a label-bound checkbox/radio.
     if (target === e && window === window.top && rect.width > 0 && rect.height > 0 && x >= 0 && y >= 0 && x < window.innerWidth && y < window.innerHeight) {
       const hit = document.elementFromPoint(x, y);
       if (hit && (target.contains(hit) || hit.contains(target) || e.contains(hit))) {
-        return {state: 'click_point', x, y};
+        return {state: 'click_point', x, y, navigating};
       }
     }
     // Fallback for subframes or occluded targets.
@@ -93,6 +98,7 @@
     } else {
       target.click();
     }
+    return {state: 'acted', navigating};
   } else {
     const privateInput = globalThis.__bloomPrivateInput;
     if (typeof privateInput !== 'function') throw Error('stale');

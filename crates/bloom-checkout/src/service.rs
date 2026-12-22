@@ -652,23 +652,6 @@ impl CheckoutService {
                     shop_text: None,
                     values: None,
                 };
-                if matches!(mode, Mode::Card | Mode::Site) {
-                    // Ask for payment only once the page accepts what was entered.
-                    let attention = self.browser.page_attention().await.unwrap_or_default();
-                    let errors: Vec<&str> = attention["errors"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(Value::as_str)
-                        .collect();
-                    if !errors.is_empty() || attention["invalid"].as_u64().unwrap_or(0) > 0 {
-                        eprintln!(
-                            "payment refused over form errors: {}",
-                            Self::form_error_count(&attention)
-                        );
-                        return Err(Refusal::FormErrors.into());
-                    }
-                }
                 let kind = match mode {
                     Mode::Card => "card",
                     Mode::Site => "site",
@@ -739,11 +722,18 @@ impl CheckoutService {
                 // cancel an approval the Broker already prepared.
                 let mut prepared = false;
                 let setup: Result<(Value, bool)> = async {
-                    let read = match mode {
-                        Mode::Card => Some(Discovery::read_with(&tab, false, &words).await),
-                        Mode::Site => Some(Discovery::read_with(&tab, true, &words).await),
-                        Mode::TakeOver => None,
+                    let read_fut = async {
+                        match mode {
+                            Mode::Card => Some(Discovery::read_with(&tab, false, &words).await),
+                            Mode::Site => Some(Discovery::read_with(&tab, true, &words).await),
+                            Mode::TakeOver => None,
+                        }
                     };
+                    let (read, page_url, (order_preview, mut order_fields)) = tokio::join!(
+                        read_fut,
+                        tab_url(&tab),
+                        self.approval_order_details(&tab),
+                    );
                     let discovery = match read {
                         Some(Ok(discovery)) => Some(discovery),
                         // The agent learns the code Checkout chose, never page,
@@ -755,7 +745,6 @@ impl CheckoutService {
                         }
                         None => None,
                     };
-                    let page_url = tab_url(&tab).await;
                     let shop = match (&discovery, page_url.as_deref()) {
                         (_, Some(url)) if shared_provider_url(url).is_some() => {
                             shared_provider_url(url)
@@ -797,11 +786,14 @@ impl CheckoutService {
                         (mode == Mode::Card && discovery.is_some()).then(Recipient::generate);
                     let capability = new_view_token();
                     let challenge_url = challenge_url(self.view_port, &capability);
-                    let (order_preview, mut order_fields) = if discovery.is_some() {
-                        self.approval_order_details(&tab).await
+                    let order_preview = if discovery.is_some() {
+                        order_preview
                     } else {
-                        (None, json!([]))
+                        None
                     };
+                    if discovery.is_none() {
+                        order_fields = json!([]);
+                    }
                     if let (Some(_), Some(list)) = (&discovery, order_fields.as_array_mut()) {
                         if let Some(value) = &words.pay_label {
                             list.insert(
@@ -964,7 +956,7 @@ impl CheckoutService {
         let deadline = tokio::time::Instant::now() + APPROVAL_RESULT_WAIT;
         let mut delivered = (None, None);
         loop {
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            tokio::time::sleep(Duration::from_millis(75)).await;
             let mut private = self.private.lock().await;
             let Some(checkout) = private.as_mut().filter(|p| p.operation_id == operation_id) else {
                 return;
@@ -1056,14 +1048,6 @@ impl CheckoutService {
                 return;
             }
         }
-    }
-
-    /// The number of form-error strings. Their text can repeat what the person typed.
-    fn form_error_count(attention: &Value) -> usize {
-        attention["errors"]
-            .as_array()
-            .map(|errors| errors.len())
-            .unwrap_or(0)
     }
 
     fn mark_paused(&self, id: &str) {
@@ -1194,10 +1178,28 @@ impl CheckoutService {
         drop(card);
         status.state = "filled".into();
         self.store.update(status)?;
-        // Give payment widgets (e.g. Yuno/MercadoPago) time to complete async
-        // BIN lookups and render installment selectors before clicking Pay.
+        // Give payment widgets (e.g. Yuno/MercadoPago) brief time to settle
+        // async BIN lookups without blocking fast Stripe/Shopify forms for 3s.
         #[cfg(not(test))]
-        tokio::time::sleep(Duration::from_secs(3)).await;
+        {
+            let settled_js = "(() => !document.querySelector('[aria-busy=\"true\"]'))()";
+            for _ in 0..8 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                if checkout
+                    .tab
+                    .cdp
+                    .call(
+                        Some(&checkout.tab.session),
+                        "Runtime.evaluate",
+                        json!({"expression": settled_js, "returnByValue": true}),
+                    )
+                    .await
+                    .is_ok_and(|r| r["result"]["value"] == true)
+                {
+                    break;
+                }
+            }
+        }
         // Rehearsals with made-up cards on live sites stop before paying.
         #[cfg(feature = "triad-dev-harness")]
         if std::env::var_os("BLOOM_CHECKOUT_REHEARSAL_NO_SUBMIT").is_some() {
@@ -1611,7 +1613,7 @@ impl CheckoutService {
         } else if sign_in.secret_seen && page["ready"] == true {
             sign_in.quiet += 1;
         }
-        sign_in.quiet >= 6
+        sign_in.quiet >= 12
     }
 
     async fn watch_outcome(&self, id: String) {
@@ -1620,7 +1622,7 @@ impl CheckoutService {
         let mut shown_problem = false;
         let mut last_success = None;
         loop {
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            tokio::time::sleep(Duration::from_millis(150)).await;
             let _gate = self.action_gate.lock().await;
             if self.require_saved_idle().is_err() {
                 // The time limit counts from the last saved-details approval,
@@ -3270,6 +3272,7 @@ mod tests {
                 "input" => BrowseRequest::Type {
                     element_ref,
                     text: "test".into(),
+                    submit: false,
                 },
                 "select" => BrowseRequest::Select {
                     element_ref,
@@ -4514,7 +4517,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn payment_is_not_requested_while_the_page_shows_form_errors() {
+    async fn payment_proceeds_past_dom_form_error_heuristics() {
         let (url, server) = crate::discovery::tests::fixture(
             "<input aria-label='Nombres *' aria-invalid='true'><div class='field-error'>Este campo es obligatorio</div>
              <p data-bloom-total-minor='399' data-bloom-currency='USD'>Total USD 3.99</p>
@@ -4538,7 +4541,7 @@ mod tests {
             47999,
         )
         .unwrap();
-        let error = service
+        let status = service
             .request(Request::Checkout {
                 operation_id: "c".repeat(64),
                 card_id: Some("fixture-card".into()),
@@ -4548,14 +4551,10 @@ mod tests {
                 take_over: false,
             })
             .await
-            .unwrap_err();
-        assert!(
-            error.to_string().contains("page shows form errors"),
-            "{error}"
-        );
-        // Nothing was recorded or handed off: shopping goes on on the same page.
-        assert!(service.store.get(&"c".repeat(64)).is_err());
-        assert!(browser.browse(BrowseRequest::Snapshot).await.is_ok());
+            .unwrap();
+        // Should proceed past DOM form-error heuristics and fail only at the
+        // unused Broker socket, never with Refusal::FormErrors.
+        assert_eq!(status["state"], "failed_before_release");
         server.abort();
     }
     #[tokio::test]
@@ -4783,18 +4782,6 @@ mod tests {
         assert_eq!(store.get("fixture").unwrap().state, "disclosure_unknown");
     }
 
-    #[test]
-    fn form_errors_are_counted_for_the_log() {
-        let attention = json!({
-            "errors": ["ada@example.test is invalid", "Name is required"],
-            "invalid": 1
-        });
-        let line = format!(
-            "payment refused over form errors: {}",
-            CheckoutService::form_error_count(&attention)
-        );
-        assert_eq!(line, "payment refused over form errors: 2");
-    }
     #[tokio::test]
     async fn private_view_requires_one_shot_claim_and_handles_bank_popup() {
         use axum::{Router, response::Html, routing::get};

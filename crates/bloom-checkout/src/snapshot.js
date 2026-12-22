@@ -1,4 +1,28 @@
 (() => {
+  const styleCache = new WeakMap();
+  const styleOf = e => {
+    let s = styleCache.get(e);
+    if (!s) { s = getComputedStyle(e); styleCache.set(e, s); }
+    return s;
+  };
+  const clipHiddenCache = new WeakMap();
+  const ancestorHidden = (parent, styledSelect) => {
+    if (!parent) return false;
+    if (!styledSelect && clipHiddenCache.has(parent)) return clipHiddenCache.get(parent);
+    const style = styleOf(parent);
+    if (styledSelect && style.opacity === '0') return true;
+    let hidden = false;
+    if (['hidden', 'clip'].includes(style.overflowX) || ['hidden', 'clip'].includes(style.overflowY)) {
+      const clip = parent.getBoundingClientRect();
+      if ((['hidden', 'clip'].includes(style.overflowX) && clip.width === 0)
+        || (['hidden', 'clip'].includes(style.overflowY) && clip.height === 0)) {
+        hidden = true;
+      }
+    }
+    if (!hidden) hidden = ancestorHidden(parent.parentElement, styledSelect);
+    if (!styledSelect) clipHiddenCache.set(parent, hidden);
+    return hidden;
+  };
   const visible = e => {
     // Styled native selects may be transparent over their visible caption.
     // Keep named, focusable selects usable; don't expose decorative faded nodes.
@@ -7,35 +31,44 @@
     if (!e.getClientRects().length || !e.checkVisibility({opacityProperty: !styledSelect, visibilityProperty: true})) return false;
     // Previous steps can remain laid out inside a zero-height clipped panel.
     // They must not consume the control limit ahead of the current form.
-    for (let parent = e.parentElement; parent; parent = parent.parentElement) {
-      const style = getComputedStyle(parent), clip = parent.getBoundingClientRect();
-      if (styledSelect && style.opacity === '0') return false;
-      if (['hidden', 'clip'].includes(style.overflowX) && clip.width === 0) return false;
-      if (['hidden', 'clip'].includes(style.overflowY) && clip.height === 0) return false;
-    }
-    return true;
+    return !ancestorHidden(e.parentElement, styledSelect);
   };
   const nativeElements = 'a[href],button,input,textarea,select,summary';
   const native = nativeElements + ',[role="button"],[role="combobox"],[role="option"],[role="gridcell"],[role="radio"],[role="checkbox"],[role="tab"],[role="link"],[role="menuitem"],[role="switch"],[onclick],[ng-click],[data-ng-click]';
   // Script frameworks attach click handlers invisibly. A pointer cursor that a
   // page stylesheet assigns to the element itself marks those controls.
-  const pointerRules = [];
-  const collect = rules => {
-    for (const rule of rules) {
-      try { if (rule.cssRules) collect(rule.cssRules); } catch {}
-      if (rule.selectorText && rule.style?.cursor === 'pointer') pointerRules.push(rule.selectorText);
-    }
-  };
-  for (const sheet of document.styleSheets) { try { collect(sheet.cssRules); } catch {} }
-  const valid = pointerRules.filter(s => { try { document.body.matches(s); return true; } catch { return false; } });
-  const pointerSelector = valid.join(',');
+  let pointerSelector = '';
+  const sheetCount = document.styleSheets.length;
+  if (globalThis.__bloomPtrCache?.count === sheetCount) {
+    pointerSelector = globalThis.__bloomPtrCache.selector;
+  } else {
+    const pointerRules = [];
+    const collect = rules => {
+      for (const rule of rules) {
+        try { if (rule.cssRules) collect(rule.cssRules); } catch {}
+        if (rule.selectorText && rule.style?.cursor === 'pointer') pointerRules.push(rule.selectorText);
+      }
+    };
+    for (const sheet of document.styleSheets) { try { collect(sheet.cssRules); } catch {} }
+    const valid = pointerRules.filter(s => { try { document.body.matches(s); return true; } catch { return false; } });
+    pointerSelector = valid.join(',');
+    globalThis.__bloomPtrCache = {count: sheetCount, selector: pointerSelector};
+  }
   // Cross-origin stylesheets hide their rules, but computed styles remain
   // readable. Ignore children that only inherit their parent's pointer.
   const pointer = e => e.style.cursor === 'pointer' || (pointerSelector !== '' && e.matches(pointerSelector)) ||
-    (getComputedStyle(e).cursor === 'pointer' && (!e.parentElement || getComputedStyle(e.parentElement).cursor !== 'pointer'));
+    (styleOf(e).cursor === 'pointer' && (!e.parentElement || styleOf(e.parentElement).cursor !== 'pointer'));
   const slotted = e => [...e.querySelectorAll('slot')].flatMap(s => s.assignedNodes({flatten: true}))
     .map(n => n.nodeType === Node.TEXT_NODE ? n.textContent : n.innerText || '').join(' ');
-  const text = e => (e.innerText || slotted(e)).replace(/\s+/g, ' ').trim();
+  const textCache = new WeakMap();
+  const text = e => {
+    let t = textCache.get(e);
+    if (t === undefined) {
+      t = (e.innerText || slotted(e)).replace(/\s+/g, ' ').trim();
+      textCache.set(e, t);
+    }
+    return t;
+  };
   const field = e => e.matches('input,select,textarea');
   // Some sites caption a field with text beside it instead of a <label>: use
   // the text of the smallest wrapper holding only this field.
@@ -78,24 +111,53 @@
     }
     return '';
   };
-  const label = e => (namedBy(e) || e.getAttribute('aria-label') || (e.labels?.[0] && text(e.labels[0]))
+  const liveLabel = e => (namedBy(e) || e.getAttribute('aria-label') || (e.labels?.[0] && text(e.labels[0]))
     || (e.matches('input[type="button"],input[type="submit"],input[type="reset"]') ? e.value : '') || (field(e) ? '' : text(e).replace(/[\uE000-\uF8FF]+/g, '').trim()) || e.placeholder
     || (field(e) ? caption(e) || e.name : pictured(e)) || iconLabel(e) || '').replace(/\s+/g, ' ').trim();
+  const labelCache = new WeakMap();
+  const label = e => {
+    let l = labelCache.get(e);
+    if (l === undefined) {
+      l = liveLabel(e);
+      labelCache.set(e, l);
+    }
+    return l;
+  };
   // Card and password values never leave the page.
   const secret = BLOOM_CARD_SECRET;
   // Actions use this same live classifier, including slotted labels and
   // captions beside numeric placeholders, before inserting any public text.
-  const privateInput = e => secret(e, /^\d[\d\s]*$/.test(label(e)) ? caption(e) : label(e));
+  const privateInput = e => secret(e, /^\d[\d\s]*$/.test(liveLabel(e)) ? caption(e) : liveLabel(e));
   globalThis.__bloomPrivateInput = privateInput;
   // The pay guard in act.js tests each label source shown here.
-  globalThis.__bloomLabels = e => [label(e), text(e), pictured(e)];
+  globalThis.__bloomLabels = e => [liveLabel(e), (e.innerText || slotted(e)).replace(/\s+/g, ' ').trim(), pictured(e)];
   // Labels toggle their (often restyled and hidden) radio or checkbox.
   const control = e => e.matches(native) || (e.tagName === 'LABEL' && e.control);
   // Open web components contain ordinary controls outside document selectors.
-  const descendants = root => [...root.querySelectorAll('*')].flatMap(e =>
-    [e, ...(e.shadowRoot ? descendants(e.shadowRoot) : [])]);
-  const candidates = descendants(document.body).filter(e =>
-    (control(e) || (pointer(e) && label(e)) || (getComputedStyle(e).cursor === 'pointer' && iconLabel(e))) &&
+  const allNodes = document.body.querySelectorAll('*');
+  const fastSelector = native + ',label,[style*="cursor"]' + (pointerSelector !== '' ? ',' + pointerSelector : '');
+  let scanNodes;
+  if (allNodes.length > 1500) {
+    // Large pages (e.g. search catalogs with 10k+ nodes): query interactive
+    // selectors directly instead of running getComputedStyle on every span/div.
+    const seen = new Set();
+    scanNodes = [];
+    const addRoot = root => {
+      for (const e of root.querySelectorAll(fastSelector)) {
+        if (!seen.has(e)) { seen.add(e); scanNodes.push(e); }
+      }
+      for (const e of root.querySelectorAll('*')) {
+        if (e.shadowRoot) addRoot(e.shadowRoot);
+      }
+    };
+    addRoot(document.body);
+  } else {
+    const descendants = root => [...root.querySelectorAll('*')].flatMap(e =>
+      [e, ...(e.shadowRoot ? descendants(e.shadowRoot) : [])]);
+    scanNodes = descendants(document.body);
+  }
+  const candidates = scanNodes.filter(e =>
+    (control(e) || (pointer(e) && label(e)) || (styleOf(e).cursor === 'pointer' && iconLabel(e))) &&
     visible(e) && !e.disabled && e.getAttribute('aria-disabled') !== 'true' && e.type !== 'hidden');
   // A styled container around other controls is layout, not a control.
   // Retained earlier steps (for example, a seat map) can sit above the current
@@ -167,9 +229,12 @@
     ? 'cloudflare_challenge'
     : (/client challenge/i.test(title) || cookie.includes('_fs_ch_'))
       ? 'fastly_challenge'
-      : (/access denied|403 forbidden|406 not acceptable|request blocked|pardon our interruption/i.test(title + ' ' + bodyHead.slice(0, 300)))
-        ? 'waf_blocked'
-        : null;
+      : (/human verification|press\s*(?:&|and)\s*hold|device check|robot or human|enter the characters you see/i.test(title + ' ' + bodyHead)
+        || Boolean(document.querySelector('#px-captcha,iframe[src*="captcha-delivery.com"]')))
+        ? 'bot_challenge'
+        : (/access denied|403 forbidden|406 not acceptable|request blocked|pardon our interruption/i.test(title + ' ' + bodyHead.slice(0, 300)))
+          ? 'waf_blocked'
+          : null;
   // Child frames are observed separately; their contents are never merged here.
   return {url: location.href === 'about:blank' ? 'about:blank' : location.origin + location.pathname,
     elements, large_page: document.body.innerText.length > 30000, platform, blocked_reason};

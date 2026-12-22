@@ -17,13 +17,9 @@
     });
   }
   const first = pay[0];
-  const identity = e => JSON.stringify([
-    (e.innerText || e.value || '').replace(/\s+/g, ' ').trim(),
-    e.formAction, e.formMethod, e.name, e.value, e.getAttribute('onclick')
-  ]);
-  const repeatedSubmit = first?.form && first.type === 'submit'
-    && pay.every(e => e.form === first.form && e.type === 'submit' && identity(e) === identity(first));
-  if (pay.length === 1 || repeatedSubmit) {
+  const labelOf = e => (e.innerText || e.value || e.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim().toLowerCase();
+  const sameLabel = first && pay.every(e => labelOf(e) === labelOf(first));
+  if (pay.length === 1 || (pay.length > 1 && (sameLabel || Boolean(payLabel)))) {
     globalThis.__bloomPayButton = first;
     return {origin: location.origin, pay_found: true};
   }

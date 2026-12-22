@@ -4,11 +4,29 @@ use serde::{Deserialize, Serialize};
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum BrowseRequest {
-    Open { url: String },
+    Open {
+        url: String,
+    },
     Snapshot,
-    Click { element_ref: String },
-    Type { element_ref: String, text: String },
-    Select { element_ref: String, value: String },
+    Click {
+        element_ref: String,
+    },
+    Type {
+        element_ref: String,
+        text: String,
+        #[serde(default)]
+        submit: bool,
+    },
+    Select {
+        element_ref: String,
+        value: String,
+    },
+    Press {
+        key: String,
+    },
+    Scroll {
+        direction: String,
+    },
     Back,
 }
 
