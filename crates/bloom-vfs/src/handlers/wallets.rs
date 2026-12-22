@@ -3740,15 +3740,22 @@ fn solana_stage_err_in(context: &str, error: bloom_solana_tx::engine::EngineErro
     let why = format!("{context}{error}");
     use bloom_solana_tx::engine::EngineError;
     match error {
-        EngineError::Invalid(_)
-        | EngineError::GenesisChanged { .. }
+        EngineError::Invalid(_) => HandlerError::invalid(why),
+        EngineError::GenesisChanged { .. }
         | EngineError::Chain(bloom_solana::SolanaRpcError::GenesisMismatch { .. }) => {
-            HandlerError::invalid(why)
+            HandlerError::invalid(format!("{why}. {SOLANA_WRONG_CLUSTER}"))
         }
         EngineError::NotYet(_) => solana_not_yet(why),
         _ => HandlerError::backend(why),
     }
 }
+
+/// What a refusal of a chain answering as another cluster tells the caller:
+/// the request is not at fault, and only the operator can clear it.
+const SOLANA_WRONG_CLUSTER: &str = "Nothing was staged. An RPC endpoint of this chain answers as \
+     another cluster than the genesis the chain is pinned to, so no change to the transfer and \
+     no retry passes. Ask the operator to correct the chain's `endpoints` or its \
+     `expected_genesis_base58` in Bloom's config";
 
 /// A Solana refusal that only time clears: the same request later may pass.
 /// The CLI reports it as a conflict, not an internal failure.
@@ -12328,7 +12335,9 @@ value = "0""#,
         });
         assert!(
             matches!(solana_stage_err(mismatch), HandlerError::Invalid(message)
-                if message.contains("observed testnet-genesis")),
+                if message.contains("observed testnet-genesis")
+                    && message.contains("Nothing was staged")
+                    && message.contains("Ask the operator")),
         );
         let changed = EngineError::GenesisChanged {
             observed: "testnet-genesis".into(),
@@ -12343,6 +12352,46 @@ value = "0""#,
             solana_stage_err(unreachable),
             HandlerError::Backend(_)
         ));
+    }
+
+    /// A `new.tx` on a chain whose endpoint answers as another cluster than
+    /// its pin is refused as the operator's to fix, with nothing staged and
+    /// Broker never asked.
+    #[tokio::test]
+    async fn a_new_tx_on_a_chain_answering_as_another_cluster_says_who_fixes_it() {
+        let node = spawn_solana_node().await;
+        let broker = std::sync::Arc::new(SolanaApprovingBroker::new());
+        let (projection, _, _) =
+            bip39_projection_with_solana_account0(Address::repeat_byte(0x11), &broker.pubkey());
+        let (handler, outbox, _tmp) =
+            solana_handler_on_cluster(projection, node, broker.clone(), "pinned-genesis");
+        let error = handler
+            .write(
+                &VfsPath::parse("/alice/0/chains/solana-devnet/outbox/new.tx").unwrap(),
+                serde_json::to_vec(&serde_json::json!({
+                    "destination": bs58::encode([0xbbu8; 32]).into_string(),
+                    "lamports": 1_000_000, "test_network": true
+                }))
+                .unwrap()
+                .as_slice(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, HandlerError::Invalid(message)
+                if message.contains("expected pinned-genesis, observed test-genesis")
+                    && message.contains("Nothing was staged")
+                    && message.contains("Ask the operator")),
+            "{error:?}"
+        );
+        let pending = bloom_solana_tx::outbox::SolanaOutboxState::Pending;
+        assert!(
+            outbox
+                .list("alice", "solana-devnet", pending)
+                .unwrap_or_default()
+                .is_empty()
+        );
+        assert_eq!(broker.signs.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     /// A restage on a chain re-pinned to another cluster is told the cluster

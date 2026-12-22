@@ -4,7 +4,9 @@
 human the ceremony link, then confirm again in the same turn: it waits for
 their approval and sends. Repeat if it times out, until the link expires. The
 link is in the error text; a mount returns only the error code, and the link
-is in the entry's `plan.md`. For more, read `approval_challenge.json` and
+is in the entry's `plan.md`. A Solana entry whose blockhash expired before the
+owner was asked was staged again and moved to `failed/<id>/`: its
+`restage_advice.json` names the replacement, whose `plan.md` has the link. For more, read `approval_challenge.json` and
 follow its `next`; for `expired`, `cancelled` or `refused`, tell the human.
 
 **Input/output error**: read the entry's `policy_check.json` (in
