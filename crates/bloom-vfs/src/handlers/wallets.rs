@@ -3709,6 +3709,20 @@ fn format_utc_rfc3339_ms(ms: u64) -> String {
     )
 }
 
+/// Withdraw the ceremony Broker prepared for `entry` under `approval_id`,
+/// whose challenge could not be written, unless the entry, still pending,
+/// already advertises that same approval from an earlier confirm: the owner
+/// can still approve it there.
+async fn withdraw_unless_advertised(
+    engine: &bloom_solana_tx::engine::SolanaTransferEngine,
+    entry: &bloom_solana_tx::outbox::SolanaOutboxEntry,
+    approval_id: &str,
+) {
+    if !engine.outbox().advertises_approval(entry, approval_id) {
+        engine.withdraw_ceremony(&entry.staged).await;
+    }
+}
+
 /// A staging or restage error: Bloom's refusal of the request as written is
 /// the caller's to fix (invalid input), and so is a chain whose endpoint
 /// answers as another cluster, which no retry passes until its
@@ -3869,6 +3883,7 @@ const PUBLIC_SOLANA_OUTBOX_ARTIFACTS: &[&str] = &[
     "restage_advice.json",
     "restage.md",
     bloom_solana_tx::types::UNRESOLVED_FILE,
+    bloom_solana_tx::types::CONFIRMATION_FILE,
     CONFIRM_ERROR_FILE,
 ];
 
@@ -4226,6 +4241,22 @@ impl Handler for WalletsHandler {
     fn is_async_write_command(&self, path: &VfsPath) -> bool {
         let segs = path.segments();
         matches!(segs, [_, leaf] if leaf == "policy.json")
+    }
+
+    /// A Solana cancel moves the pending entry and signs nothing; an EVM
+    /// cancel signs a same-nonce replacement. The family comes from the
+    /// configured chain registries, as dispatch does, so an EVM chain an
+    /// operator named `solana-*` is not mistaken for Solana.
+    fn is_local_outbox_cancel(&self, path: &VfsPath) -> bool {
+        matches!(
+            path.segments(),
+            [_wallet, _account, chains, chain, outbox, pending, _id, cancel]
+                if chains == "chains"
+                    && outbox == "outbox"
+                    && pending == "pending"
+                    && cancel == "cancel"
+                    && self.is_solana_chain(chain)
+        )
     }
 
     /// Command sinks whose read only explains what to write:
@@ -5325,7 +5356,20 @@ impl WalletsHandler {
             // a successful cancel can never race an on-chain submission.
             [state, id, fname] if state == "pending" && fname == "cancel" => {
                 self.write_permit()?;
+                // Looked up first: an entry that already left `pending/` has
+                // no `cancel` to open, so a mount creates one with an empty
+                // write, and that write must say where the entry went.
                 self.solana_pending_entry(engine, wallet, chain, id, &pinned)?;
+                // A mount creates the sink with an empty write before the
+                // body arrives; only the body may discard the entry.
+                let cancel_text = std::str::from_utf8(data)
+                    .map_err(|_| HandlerError::invalid("non-utf8 cancel content"))?
+                    .trim();
+                if cancel_text.is_empty() {
+                    return Err(HandlerError::invalid(
+                        "cancel requires non-empty content (e.g. 'y')",
+                    ));
+                }
                 engine
                     .cancel(wallet, id)
                     .await
@@ -6017,10 +6061,17 @@ impl WalletsHandler {
                     "sends_on_approval": true,
                 }))
                 .map_err(|error| HandlerError::backend(error.to_string()))?;
-                engine
-                    .outbox()
-                    .write_approval_challenge(entry, &challenge)
-                    .map_err(solana_outbox_err)?;
+                // A cancel that lands between Broker's prepare and this write
+                // finds no challenge, so it cannot withdraw the ceremony; nor
+                // can anyone after a write that fails for another reason.
+                // Withdraw it here, or the owner keeps a live link for a
+                // transfer nothing will send; unless an earlier confirm's
+                // challenge still advertises this same ceremony, as a repeat
+                // confirm gets back, which the owner can still approve.
+                if let Err(error) = engine.outbox().write_approval_challenge(entry, &challenge) {
+                    withdraw_unless_advertised(engine, entry, approval_id.as_str()).await;
+                    return Err(solana_outbox_err(error));
+                }
                 self.spawn_solana_approval_completer(
                     engine,
                     wallet,
@@ -10499,6 +10550,10 @@ value = "0""#,
         /// Preparing a ceremony fails, as it does while Broker is briefly
         /// unavailable.
         prepare_fails: std::sync::atomic::AtomicBool,
+        /// The operation id of every ceremony prepared, and of every one
+        /// Bloom asked Broker to cancel.
+        prepared_operations: parking_lot::Mutex<Vec<String>>,
+        cancelled_ceremonies: parking_lot::Mutex<Vec<String>>,
         /// The next sign's answer is lost: Broker signs and keeps the
         /// result, and the caller gets an error instead.
         lose_next_answer: std::sync::atomic::AtomicBool,
@@ -10526,6 +10581,8 @@ value = "0""#,
                 status_failures: std::sync::atomic::AtomicUsize::new(0),
                 bad_signature: std::sync::atomic::AtomicBool::new(false),
                 prepare_fails: std::sync::atomic::AtomicBool::new(false),
+                prepared_operations: parking_lot::Mutex::new(Vec::new()),
+                cancelled_ceremonies: parking_lot::Mutex::new(Vec::new()),
                 lose_next_answer: std::sync::atomic::AtomicBool::new(false),
                 retained: std::sync::Mutex::new(None),
                 hold_operation_status: std::sync::atomic::AtomicBool::new(false),
@@ -10581,18 +10638,32 @@ value = "0""#,
                             "try again shortly",
                         ))
                     }
+                    Req::CeremonyCancel(bloom_broker_api::IdRequest { id }) => {
+                        self.cancelled_ceremonies
+                            .lock()
+                            .push(id.as_str().to_owned());
+                        // Bloom's cancel is best-effort and ignores the answer.
+                        Err(bloom_broker_api::ProtocolError::new(
+                            bloom_broker_api::ProtocolErrorCode::ServiceUnavailable,
+                            "not modelled",
+                        ))
+                    }
                     Req::SealedApprovalPrepare(bloom_broker_api::ApprovalPrepareRequest {
                         terms,
+                        operation_id,
                         ..
-                    }) => Ok(Resp::SealedApprovalPrepare(
+                    }) => Ok(Resp::SealedApprovalPrepare({
+                        self.prepared_operations
+                            .lock()
+                            .push(operation_id.as_str().to_owned());
                         bloom_broker_api::SealedApprovalPrepareResponse {
                             approval_id: terms.approval_id()?,
                             state: bloom_broker_api::ApprovalPrepareState::AwaitingCeremony,
                             ceremony_url: url,
                             ceremony_expires_at_ms: terms.expires_at_ms,
                             review_manifest_digest: bloom_broker_api::Digest32::from_bytes([9; 32]),
-                        },
-                    )),
+                        }
+                    })),
                     Req::SealedApprovalStatus(_) if take_one(&self.status_failures) => {
                         Err(bloom_broker_api::ProtocolError::new(
                             bloom_broker_api::ProtocolErrorCode::ServiceUnavailable,
@@ -11625,6 +11696,294 @@ value = "0""#,
             .unwrap();
         assert!(entry.dir.join(CONFIRM_ERROR_FILE).exists());
         assert_eq!(broker.signs.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// Cancel from a mount or IPC: the `cancel` sink discards an unsigned
+    /// entry locally on a body, and never on the empty write a mount makes
+    /// when it creates the file.
+    #[tokio::test]
+    async fn solana_cancel_sink_needs_a_body_and_discards_locally() {
+        let node = spawn_solana_node().await;
+        let broker = std::sync::Arc::new(SolanaApprovingBroker::new());
+        let (projection, _, _) =
+            bip39_projection_with_solana_account0(Address::repeat_byte(0x11), &broker.pubkey());
+        let (handler, outbox, _tmp) =
+            solana_handler_with_projection(projection, node, broker.clone());
+        let outbox_path = "/alice/0/chains/solana-devnet/outbox";
+        handler
+            .write(
+                &VfsPath::parse(&format!("{outbox_path}/new.tx")).unwrap(),
+                serde_json::to_vec(&serde_json::json!({
+                    "destination": bs58::encode([0xbbu8; 32]).into_string(),
+                    "lamports": 1_000_000, "test_network": true
+                }))
+                .unwrap()
+                .as_slice(),
+            )
+            .await
+            .unwrap();
+        let pending = bloom_solana_tx::outbox::SolanaOutboxState::Pending;
+        let id = outbox
+            .list("alice", "solana-devnet", pending)
+            .unwrap()
+            .remove(0);
+        let cancel = VfsPath::parse(&format!("{outbox_path}/pending/{id}/cancel")).unwrap();
+
+        let error = handler.write(&cancel, b"").await.unwrap_err();
+        assert!(
+            matches!(&error, HandlerError::Invalid(message) if message.contains("non-empty")),
+            "{error:?}"
+        );
+        assert_eq!(
+            outbox.list("alice", "solana-devnet", pending).unwrap(),
+            vec![id.clone()]
+        );
+
+        handler.write(&cancel, b"y\n").await.unwrap();
+        let cancelled = outbox
+            .read_in_state(
+                "alice",
+                "solana-devnet",
+                &id,
+                bloom_solana_tx::outbox::SolanaOutboxState::Failed,
+            )
+            .unwrap();
+        assert_eq!(
+            cancelled.staged.status,
+            bloom_solana_tx::SolanaTxStatus::Cancelled
+        );
+        assert_eq!(broker.signs.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // Once the entry has left `pending/`, its `cancel` is not listed, so
+        // a mount creates it with an empty write: that write says where the
+        // entry went, not that the body was empty.
+        let error = handler.write(&cancel, b"").await.unwrap_err();
+        assert!(
+            matches!(&error, HandlerError::NotFound(message)
+                if message.contains("no longer pending") && message.contains(&format!("failed/{id}/"))),
+            "{error:?}"
+        );
+    }
+
+    /// A cancel written after Bloom sent the entry, as a mount writes it (an
+    /// empty create, then the body), is told the entry is in `sent/`, and
+    /// cancels nothing.
+    #[tokio::test]
+    async fn a_cancel_after_the_send_says_where_the_entry_went() {
+        let node = spawn_solana_node().await;
+        let broker = std::sync::Arc::new(SolanaApprovingBroker::new());
+        let (projection, _, _) =
+            bip39_projection_with_solana_account0(Address::repeat_byte(0x11), &broker.pubkey());
+        let (handler, outbox, _tmp) =
+            solana_handler_with_projection(projection, node, broker.clone());
+        let outbox_path = "/alice/0/chains/solana-devnet/outbox";
+        handler
+            .write(
+                &VfsPath::parse(&format!("{outbox_path}/new.tx")).unwrap(),
+                serde_json::to_vec(&serde_json::json!({
+                    "destination": bs58::encode([0xbbu8; 32]).into_string(),
+                    "lamports": 1_000_000, "test_network": true
+                }))
+                .unwrap()
+                .as_slice(),
+            )
+            .await
+            .unwrap();
+        let id = outbox
+            .list(
+                "alice",
+                "solana-devnet",
+                bloom_solana_tx::outbox::SolanaOutboxState::Pending,
+            )
+            .unwrap()
+            .remove(0);
+        // Bloom sent it.
+        let entry = outbox.read("alice", "solana-devnet", &id).unwrap();
+        let signature = bs58::encode([7u8; 64]).into_string();
+        outbox
+            .write_broadcast_attempt(&entry, &signature, b"raw", 1)
+            .unwrap();
+        outbox
+            .transition(&entry, bloom_solana_tx::outbox::SolanaOutboxState::Sent)
+            .unwrap();
+
+        let cancel = VfsPath::parse(&format!("{outbox_path}/pending/{id}/cancel")).unwrap();
+        for body in [&b""[..], b"y"] {
+            let error = handler.write(&cancel, body).await.unwrap_err();
+            assert!(
+                matches!(&error, HandlerError::NotFound(message)
+                    if message.contains("no longer pending") && message.contains(&format!("sent/{id}/"))),
+                "{body:?}: {error:?}"
+            );
+        }
+        assert_eq!(
+            outbox
+                .list(
+                    "alice",
+                    "solana-devnet",
+                    bloom_solana_tx::outbox::SolanaOutboxState::Sent
+                )
+                .unwrap(),
+            vec![id]
+        );
+    }
+
+    /// Cancelling an entry whose owner was asked also withdraws that request
+    /// from Broker, by the operation id the ceremony was prepared under, so
+    /// the owner is not left holding a live approval for a discarded
+    /// transfer. Nothing is signed.
+    #[tokio::test]
+    async fn a_solana_cancel_withdraws_its_ceremony() {
+        let node = spawn_solana_node().await;
+        let broker = std::sync::Arc::new(SolanaApprovingBroker::new());
+        let (projection, _, _) =
+            bip39_projection_with_solana_account0(Address::repeat_byte(0x11), &broker.pubkey());
+        let (handler, outbox, _tmp) =
+            solana_handler_with_projection(projection, node, broker.clone());
+        let outbox_path = "/alice/0/chains/solana-devnet/outbox";
+        handler
+            .write(
+                &VfsPath::parse(&format!("{outbox_path}/new.tx")).unwrap(),
+                serde_json::to_vec(&serde_json::json!({
+                    "destination": bs58::encode([0xbbu8; 32]).into_string(),
+                    "lamports": 1_000_000, "test_network": true
+                }))
+                .unwrap()
+                .as_slice(),
+            )
+            .await
+            .unwrap();
+        let pending = bloom_solana_tx::outbox::SolanaOutboxState::Pending;
+        let id = outbox
+            .list("alice", "solana-devnet", pending)
+            .unwrap()
+            .remove(0);
+        let error = handler
+            .write(
+                &VfsPath::parse(&format!("{outbox_path}/pending/{id}/confirm")).unwrap(),
+                b"y",
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, HandlerError::ApprovalPending(_)),
+            "{error:?}"
+        );
+        let prepared = broker.prepared_operations.lock().clone();
+        assert_eq!(prepared.len(), 1, "{prepared:?}");
+
+        handler
+            .write(
+                &VfsPath::parse(&format!("{outbox_path}/pending/{id}/cancel")).unwrap(),
+                b"y",
+            )
+            .await
+            .unwrap();
+        assert_eq!(*broker.cancelled_ceremonies.lock(), prepared);
+        assert_eq!(broker.signs.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// A ceremony whose challenge cannot be recorded is withdrawn: nothing
+    /// could find it to cancel it later, and nothing would send on it. A
+    /// cancel landing between Broker's prepare and the challenge write is
+    /// one such case; an entry directory that refuses the write is another.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_solana_ceremony_whose_challenge_is_not_recorded_is_withdrawn() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let node = spawn_solana_node().await;
+        let broker = std::sync::Arc::new(SolanaApprovingBroker::new());
+        let (projection, _, _) =
+            bip39_projection_with_solana_account0(Address::repeat_byte(0x11), &broker.pubkey());
+        let (handler, outbox, _tmp) =
+            solana_handler_with_projection(projection, node, broker.clone());
+        let outbox_path = "/alice/0/chains/solana-devnet/outbox";
+        handler
+            .write(
+                &VfsPath::parse(&format!("{outbox_path}/new.tx")).unwrap(),
+                serde_json::to_vec(&serde_json::json!({
+                    "destination": bs58::encode([0xbbu8; 32]).into_string(),
+                    "lamports": 1_000_000, "test_network": true
+                }))
+                .unwrap()
+                .as_slice(),
+            )
+            .await
+            .unwrap();
+        let pending = bloom_solana_tx::outbox::SolanaOutboxState::Pending;
+        let id = outbox
+            .list("alice", "solana-devnet", pending)
+            .unwrap()
+            .remove(0);
+        let dir = outbox
+            .read_in_state("alice", "solana-devnet", &id, pending)
+            .unwrap()
+            .dir;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let error = handler
+            .write(
+                &VfsPath::parse(&format!("{outbox_path}/pending/{id}/confirm")).unwrap(),
+                b"y",
+            )
+            .await
+            .unwrap_err();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            !matches!(error, HandlerError::ApprovalPending(_)),
+            "{error:?}"
+        );
+        let prepared = broker.prepared_operations.lock().clone();
+        assert_eq!(prepared.len(), 1, "{prepared:?}");
+        assert_eq!(*broker.cancelled_ceremonies.lock(), prepared);
+    }
+
+    /// A ceremony whose challenge write failed is withdrawn, unless the
+    /// pending entry already advertises that same approval: a repeat confirm
+    /// gets the same ceremony back from Broker, and its link still works.
+    #[tokio::test]
+    async fn an_unrecorded_ceremony_is_kept_only_while_its_entry_advertises_it() {
+        let node = spawn_solana_node().await;
+        let broker = std::sync::Arc::new(SolanaApprovingBroker::new());
+        let (projection, _, _) =
+            bip39_projection_with_solana_account0(Address::repeat_byte(0x11), &broker.pubkey());
+        let (handler, outbox, _tmp) =
+            solana_handler_with_projection(projection, node, broker.clone());
+        handler
+            .write(
+                &VfsPath::parse("/alice/0/chains/solana-devnet/outbox/new.tx").unwrap(),
+                serde_json::to_vec(&serde_json::json!({
+                    "destination": bs58::encode([0xbbu8; 32]).into_string(),
+                    "lamports": 1_000_000, "test_network": true
+                }))
+                .unwrap()
+                .as_slice(),
+            )
+            .await
+            .unwrap();
+        let pending = bloom_solana_tx::outbox::SolanaOutboxState::Pending;
+        let id = outbox
+            .list("alice", "solana-devnet", pending)
+            .unwrap()
+            .remove(0);
+        let entry = outbox
+            .read_in_state("alice", "solana-devnet", &id, pending)
+            .unwrap();
+        let engine = handler.solana_engine("solana-devnet").unwrap();
+        outbox
+            .write_approval_challenge(&entry, br#"{"approval_id":"ap-live"}"#)
+            .unwrap();
+
+        // The same approval is still advertised: kept.
+        withdraw_unless_advertised(&engine, &entry, "ap-live").await;
+        assert!(broker.cancelled_ceremonies.lock().is_empty());
+        // Another approval is not: withdrawn.
+        withdraw_unless_advertised(&engine, &entry, "ap-other").await;
+        assert_eq!(broker.cancelled_ceremonies.lock().len(), 1);
+        // A cancel moved the entry: nothing advertises it any more.
+        engine.cancel("alice", &id).await.unwrap();
+        broker.cancelled_ceremonies.lock().clear();
+        withdraw_unless_advertised(&engine, &entry, "ap-live").await;
+        assert_eq!(broker.cancelled_ceremonies.lock().len(), 1);
     }
 
     /// A Solana handler over a stub node, approving Broker and the account-0
@@ -17943,6 +18302,43 @@ value = "0""#,
             );
         }
         registry
+    }
+
+    /// The write lanes forward a cancel unguarded only when it signs nothing.
+    /// That is decided by the configured chain registry, so a Solana cluster
+    /// with any name qualifies and an unconfigured `solana-*` name (an
+    /// operator's EVM chain, say) does not.
+    #[test]
+    fn only_a_configured_solana_chains_cancel_is_local() {
+        let f = make_handler();
+        let registry = bloom_solana::SolanaChainRegistry::new();
+        registry.add(
+            bloom_solana::SolanaClient::build(&bloom_solana::SolanaSpec {
+                name: "my-cluster".into(),
+                endpoints: vec![bloom_solana::EndpointSpec {
+                    url: "http://127.0.0.1:9".into(),
+                    weight: 100,
+                    cu_per_sec: None,
+                    max_rps: None,
+                    http_only: true,
+                }],
+                expected_genesis_base58: Some("test-genesis".into()),
+            })
+            .unwrap(),
+        );
+        let handler = f.handler.clone().with_solana_reads(registry);
+        let local = |path: &str| handler.is_local_outbox_cancel(&VfsPath::parse(path).unwrap());
+        assert!(local("/w/0/chains/my-cluster/outbox/pending/sol-1/cancel"));
+        for path in [
+            "/w/0/chains/solana-lookalike/outbox/pending/tx-1/cancel",
+            "/w/0/chains/bitcoin/outbox/pending/btc-1/cancel",
+            "/w/0/chains/base/outbox/pending/tx-1/cancel",
+            "/w/0/chains/my-cluster/outbox/pending/sol-1/confirm",
+            "/w/0/chains/my-cluster/outbox/pending/sol-1/replace",
+            "/w/0/chains/my-cluster/outbox/failed/sol-1/cancel",
+        ] {
+            assert!(!local(path), "{path}");
+        }
     }
 
     /// A reads-only Solana handler over a BIP-39 wallet whose account `n`

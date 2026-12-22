@@ -9,12 +9,13 @@ Write one JSON body to `send.tx` to send SOL:
 `solana-devnet` moves test SOL with no value: use it only when the user names
 devnet. A payment goes on `solana-mainnet`. On any cluster but mainnet-beta
 (by its genesis, not the chain's name) the body must add `"test_network":true`,
-and on mainnet-beta it must not; a mismatch stages nothing. Such a transfer says so in its plan and its result; never
-report one as a payment.
+and on mainnet-beta it must not; a mismatch stages nothing. Such a transfer
+says so in its plan and its result; never report one as a payment.
 
 The write asks the owner and gives their approval link. Then write `y` to
 the `confirm` it names: it sends once they have approved. Writing `cancel`
-there discards the entry. The approval page closes when the message it
+there, or `y` to `pending/<id>/cancel`, discards the entry and asks Broker
+to close its approval page. The approval page closes when the message it
 approves expires, after about a minute of blocks (about 36 s on devnet), so
 the owner should approve promptly; a `confirm` written after Bloom has sent
 the entry, at `pending/<id>/` or `latest/`, answers with that send and sends
@@ -42,7 +43,13 @@ swept to `failed/` first says so in `restage.md`, and `y` to its `restage`
 stages it again without asking the owner: `restage_advice.json` beside it
 then names the replacement, whose `confirm` asks them.
 
-The confirm answers with the result, `sent/<id>/receipt.json`; one whose
-`outcome` is `failed` landed but did not transfer, and is final. A refusal is
-in `failed/<id>/`.
+The confirm answers with the result, `sent/<id>/receipt.json`, written at
+finality (about 13 s after the transfer lands); one whose `outcome` is
+`failed` landed but did not transfer, and is final. `confirmation.json`
+beside it shows the latest view an RPC reported, sooner; it can lag a fork the
+cluster dropped until the blockhash expires, and is removed if no RPC reports
+the transfer then; `unresolved.md` then says what
+to check, and goes if an RPC reports the transfer later. `broadcast_attempted.json`
+and `receipt.json` carry the signature, with an explorer link on mainnet-beta
+and devnet. A refusal is in `failed/<id>/`.
 `docs/examples/solana-account-aware-reads-and-transfer.md` has the details.

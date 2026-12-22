@@ -86,6 +86,8 @@ pub struct SolanaSentEntry {
     pub lamports: u64,
     pub blockhash: String,
     pub last_valid_block_height: u64,
+    /// The genesis the transfer was staged on, which the cluster proved.
+    pub genesis_hash: String,
     /// `intent.json` mtime — the stable "sent at" proxy (the directory mtime
     /// is unreliable because scanners write sibling artefacts into it).
     pub sent_at: std::time::SystemTime,
@@ -97,6 +99,27 @@ pub struct SolanaSentEntry {
 pub const RECEIPT_FILE: &str = "receipt.json";
 /// Operator notice on a `sent` transfer that no RPC reports after expiry.
 pub const UNRESOLVED_FILE: &str = "unresolved.md";
+/// The latest non-final observation of a sent transfer, rewritten as the
+/// cluster's view changes. An observation, not an outcome: `processed` and
+/// `confirmed` can still be forked away, which is why the receipt waits for
+/// finality. It exists so a reader sees the transfer landing within seconds
+/// instead of staring at a bare `sent` for the half minute finality takes.
+pub const CONFIRMATION_FILE: &str = "confirmation.json";
+
+/// Where to look a signature up, for the clusters Bloom pins by default. A
+/// local validator or an unknown cluster has no explorer.
+pub fn explorer_url(genesis_hash: &str, signature: &str) -> Option<String> {
+    let cluster = if genesis_hash == bloom_proto::chain::SOLANA_MAINNET_BETA_GENESIS_HASH {
+        ""
+    } else if genesis_hash == bloom_proto::chain::SOLANA_DEVNET_GENESIS_HASH {
+        "?cluster=devnet"
+    } else {
+        return None;
+    };
+    Some(format!(
+        "https://explorer.solana.com/tx/{signature}{cluster}"
+    ))
+}
 
 /// The persistent record of a sent transfer's on-chain outcome.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,7 +137,28 @@ pub struct SolanaReceipt {
     /// The node's confirmation status (`processed`/`confirmed`/`finalized`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirmation_status: Option<String>,
+    /// Where to look the signature up, when the cluster has a public explorer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explorer_url: Option<String>,
 }
+
+/// The `confirmation.json` sibling: what the cluster last said about a sent
+/// transfer, until and including its finality.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SolanaConfirmation {
+    pub schema: String,
+    pub signature: String,
+    pub slot: u64,
+    /// `processed` or `confirmed` while the transfer is not final; at
+    /// finality `finalized`, written just before the receipt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmation_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub err: Option<serde_json::Value>,
+    pub observed_at_ms: u64,
+}
+
+pub const CONFIRMATION_SCHEMA: &str = "bloom.solana-confirmation/1";
 
 impl SolanaReceipt {
     pub fn is_success(&self) -> bool {
@@ -148,5 +192,23 @@ mod notice_tests {
         let devnet = test_sol_notice("solana", bloom_proto::chain::SOLANA_DEVNET_GENESIS_HASH)
             .expect("devnet is marked whatever the chain is called");
         assert!(devnet.contains("not a payment"), "{devnet}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::explorer_url;
+
+    #[test]
+    fn explorer_links_only_the_clusters_bloom_pins() {
+        assert_eq!(
+            explorer_url(bloom_proto::chain::SOLANA_MAINNET_BETA_GENESIS_HASH, "5Sig").as_deref(),
+            Some("https://explorer.solana.com/tx/5Sig")
+        );
+        assert_eq!(
+            explorer_url(bloom_proto::chain::SOLANA_DEVNET_GENESIS_HASH, "5Sig").as_deref(),
+            Some("https://explorer.solana.com/tx/5Sig?cluster=devnet")
+        );
+        assert_eq!(explorer_url("test-genesis", "5Sig"), None);
     }
 }

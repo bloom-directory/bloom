@@ -3698,6 +3698,8 @@ enum ConfirmProjection {
         /// longer than an EVM block, and reports `failed` rather than
         /// `reverted`.
         solana: bool,
+        /// Where to look the transaction up, when Bloom knows the explorer.
+        explorer: Option<String>,
     },
     /// A Solana entry whose blockhash expired before the owner was asked was
     /// staged again; `replacement` is the entry to confirm now.
@@ -3752,6 +3754,7 @@ async fn confirm_projection(
             return Some(ConfirmProjection::Broadcast {
                 tx_hash: tx_hash.to_string(),
                 solana: false,
+                explorer: None,
             });
         }
     }
@@ -3768,6 +3771,10 @@ async fn confirm_projection(
             return Some(ConfirmProjection::Broadcast {
                 tx_hash: signature.to_string(),
                 solana: true,
+                explorer: value
+                    .get("explorer_url")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string),
             });
         }
     }
@@ -5842,10 +5849,18 @@ async fn wallet_confirm(
             EXIT_CODE_OVERRIDE.store(EXIT_APPROVAL_PENDING, std::sync::atomic::Ordering::SeqCst);
             Ok(())
         }
-        (Err((code, _)), Some(ConfirmProjection::Broadcast { tx_hash, solana }))
-            if code == IPC_ERR_NOT_FOUND && !is_cancel =>
-        {
+        (
+            Err((code, _)),
+            Some(ConfirmProjection::Broadcast {
+                tx_hash,
+                solana,
+                explorer,
+            }),
+        ) if code == IPC_ERR_NOT_FOUND && !is_cancel => {
             println!("Already broadcast: {tx_hash}");
+            if let Some(explorer) = explorer {
+                println!("Explorer: {explorer}");
+            }
             println!("Entry: wallets/{wallet}/{account}/chains/{chain}/outbox/sent/{id}");
             print_receipt(client_endpoint, &wallet, account, &chain, &id, *solana).await
         }
@@ -5921,8 +5936,15 @@ async fn wallet_confirm(
                     petal_next.as_deref(),
                     &replacement_retry,
                 ),
-                Some(ConfirmProjection::Broadcast { tx_hash, solana }) => {
+                Some(ConfirmProjection::Broadcast {
+                    tx_hash,
+                    solana,
+                    explorer,
+                }) => {
                     println!("Already broadcast: {tx_hash}");
+                    if let Some(explorer) = explorer {
+                        println!("Explorer: {explorer}");
+                    }
                     println!("Entry: {outbox}/sent/{replacement}");
                     return print_receipt(
                         client_endpoint,
@@ -6034,12 +6056,22 @@ async fn wallet_confirm(
             EXIT_CODE_OVERRIDE.store(EXIT_APPROVAL_PENDING, std::sync::atomic::Ordering::SeqCst);
             Ok(())
         }
-        (Ok(_), Some(ConfirmProjection::Broadcast { tx_hash, solana })) => {
+        (
+            Ok(_),
+            Some(ConfirmProjection::Broadcast {
+                tx_hash,
+                solana,
+                explorer,
+            }),
+        ) => {
             anyhow::ensure!(
                 !is_cancel,
                 "entry already broadcast; use wallet cancel for an on-chain replacement"
             );
             println!("Broadcast: {tx_hash}");
+            if let Some(explorer) = explorer {
+                println!("Explorer: {explorer}");
+            }
             println!("Entry: wallets/{wallet}/{account}/chains/{chain}/outbox/sent/{id}");
             print_receipt(client_endpoint, &wallet, account, &chain, &id, *solana).await
         }
