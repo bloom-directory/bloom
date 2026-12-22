@@ -36,7 +36,8 @@ it again until `receipt.json` or `unresolved.md` appears beside it.
 staged last, and `plan.md` in it is what will be signed. A destination the
 wallet policy does not allow is refused at staging, with the policy change
 that fixes it. An entry whose message expires before the owner is asked is
-staged again by the next `confirm`, which answers with the replacement; one
+staged again by the next `confirm`, which answers with the replacement (on a
+mount, `failed/<id>/restage_advice.json` names it); one
 swept to `failed/` first says so in `restage.md`, and `y` to its `restage`
 stages it again without asking the owner: `restage_advice.json` beside it
 then names the replacement, whose `confirm` asks them.
