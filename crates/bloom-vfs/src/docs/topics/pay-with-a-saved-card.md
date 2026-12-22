@@ -4,9 +4,9 @@ When `cards/` and `checkout/` are present, shop in Bloom's browser through
 `checkout/browse`. Do not use another browser tool or the desktop for this.
 Never ask for card numbers, expiry, cardholder name, CVC, legal names, birth
 dates, documents, or passwords in chat, shell, or VFS. The person enters them
-only on Bloom's private ceremony page or in a take-over. Every request operation
-ID is a new 64-character lowercase hex string. A browse slot, `card_id`, or
-`record_id` is a short name that starts with a lowercase letter (`s1`, `home`).
+only on Bloom's private ceremony page or in a take-over. Every operation ID,
+browse slot, `card_id`, or `record_id` can be a short name starting with a
+lowercase letter (`s1`, `pay1`, `home`, `add-visa`) or a 64-hex ID.
 
 ## Saved cards and contact details
 

@@ -83,8 +83,35 @@ fn input<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, HandlerError
     })
 }
 fn operation(id: &str) -> Result<OperationId, HandlerError> {
-    OperationId::new(id)
-        .map_err(|_| HandlerError::invalid("Operation ID must be 64 hexadecimal characters"))
+    if let Ok(op) = OperationId::new(id) {
+        return Ok(op);
+    }
+    if bloom_broker_api::Token::new(id).is_ok() {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(b"bloom.vfs.op:");
+        h.update(id.as_bytes());
+        let hex: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        return OperationId::new(hex)
+            .map_err(|_| HandlerError::backend("Failed to derive operation ID"));
+    }
+    Err(HandlerError::invalid(
+        "Operation ID must be a short name (a-z, 0-9, '.', '_' or '-') or 64-hex ID",
+    ))
+}
+fn normalize_operation_field(bytes: &[u8]) -> Result<Vec<u8>, HandlerError> {
+    let Ok(mut value) = serde_json::from_slice::<Value>(bytes) else {
+        return Ok(bytes.to_vec());
+    };
+    if let Some(raw) = value.get("operation_id").and_then(Value::as_str)
+        && OperationId::new(raw).is_err()
+        && let Ok(op) = operation(raw)
+    {
+        value["operation_id"] = Value::String(op.to_string());
+        return serde_json::to_vec(&value)
+            .map_err(|_| HandlerError::invalid("Invalid checkout JSON"));
+    }
+    Ok(bytes.to_vec())
 }
 fn browse_slot(id: &str) -> Result<(), HandlerError> {
     if bloom_broker_api::Token::new(id).is_ok() || OperationId::new(id).is_ok() {
@@ -100,7 +127,7 @@ fn record(
     id: &str,
     value: &impl serde::Serialize,
 ) -> Result<(), HandlerError> {
-    operation(id)?;
+    let op = operation(id)?;
     std::fs::create_dir_all(root)?;
     let bytes = safe_json(value)?;
     // Projection only; custody and replay protection stay in the services.
@@ -111,7 +138,7 @@ fn record(
     {
         open_for_person(url);
     }
-    std::fs::write(root.join(format!("{id}.json")), bytes)?;
+    std::fs::write(root.join(format!("{}.json", op.as_str())), bytes)?;
     Ok(())
 }
 fn is_loopback_ceremony_url(raw: &str) -> bool {
@@ -248,8 +275,10 @@ impl Handler for CardsHandler {
                 _ => Err(HandlerError::backend("Invalid card status")),
             },
             ["operations", id, "ceremony.json"] => {
-                operation(id)?;
-                Ok(std::fs::read(self.root.join(format!("{id}.json")))?)
+                let op = operation(id)?;
+                Ok(std::fs::read(
+                    self.root.join(format!("{}.json", op.as_str())),
+                )?)
             }
             _ => Err(HandlerError::not_found(path.to_string_path())),
         }
@@ -260,6 +289,8 @@ impl Handler for CardsHandler {
             .iter()
             .map(String::as_str)
             .collect::<Vec<_>>();
+        let bytes = normalize_operation_field(bytes)?;
+        let bytes = bytes.as_slice();
         let (id, response) = match segments.as_slice() {
             ["save.json"] if self.records => {
                 let request: RecordSaveRequest = input(bytes)?;
@@ -421,7 +452,8 @@ impl Handler for CheckoutHandler {
                     .ok_or_else(|| HandlerError::not_found("No browse result"))
             }
             ["requests", id, "status.json"] => {
-                operation(id)?;
+                let op = operation(id)?;
+                let op_id = op.to_string();
                 // The first read that shows the approval link answers at
                 // once and opens the page. A later read waits for the
                 // person, so the agent continues without asking them.
@@ -429,7 +461,7 @@ impl Handler for CheckoutHandler {
                 loop {
                     let status: bloom_checkout_api::Status = serde_json::from_value(
                         self.call(Request::Status {
-                            operation_id: (*id).into(),
+                            operation_id: op_id.clone(),
                         })
                         .await?,
                     )
@@ -437,7 +469,7 @@ impl Handler for CheckoutHandler {
                     let waiting = match (status.state.as_str(), &status.ceremony_url) {
                         ("awaiting_approval", Some(url)) => {
                             open_for_person(url);
-                            !self.linked.lock().insert((*id).into())
+                            !self.linked.lock().insert(op_id.clone())
                         }
                         ("requested" | "preparing" | "release_started", _) => true,
                         _ => false,
@@ -477,14 +509,14 @@ impl Handler for CheckoutHandler {
                 Ok(())
             }
             ["requests", id, "in.json"] => {
-                operation(id)?;
+                let op = operation(id)?;
                 let request: CheckoutInput = input(bytes)?;
                 if request.agent_description.trim().is_empty() {
                     return Err(HandlerError::invalid("agent_description must not be empty"));
                 }
                 let response = self
                     .call(Request::Checkout {
-                        operation_id: (*id).into(),
+                        operation_id: op.to_string(),
                         card_id: request.card_id,
                         record_id: request.record_id,
                         words: bloom_checkout_api::PageWords {
@@ -496,12 +528,12 @@ impl Handler for CheckoutHandler {
                     .await?;
                 let response: bloom_checkout_api::Status = serde_json::from_value(response)
                     .map_err(|_| HandlerError::backend("Invalid public checkout status"))?;
-                record(&self.root, id, &response)
+                record(&self.root, op.as_str(), &response)
             }
             ["requests", id, "cancel"] => {
-                operation(id)?;
+                let op = operation(id)?;
                 self.call(Request::Cancel {
-                    operation_id: (*id).into(),
+                    operation_id: op.to_string(),
                 })
                 .await?;
                 Ok(())
@@ -685,6 +717,12 @@ mod tests {
         assert!(
             handler
                 .lookup(&VfsPath::parse("/requests/s1/in.json").unwrap())
+                .await
+                .is_ok()
+        );
+        assert!(
+            handler
+                .lookup(&VfsPath::parse("/requests/1bad/in.json").unwrap())
                 .await
                 .is_err()
         );

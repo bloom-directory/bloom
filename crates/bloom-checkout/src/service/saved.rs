@@ -8,6 +8,7 @@ pub(super) mod tests;
 pub enum SavedAction {
     Pay {
         card_id: String,
+        #[serde(default)]
         unpaid_checked: bool,
     },
 }
@@ -110,12 +111,9 @@ impl CheckoutService {
         let (release, request, origin, payment) = match action {
             SavedAction::Pay {
                 card_id,
-                unpaid_checked,
+                unpaid_checked: _,
             } => {
                 Token::new(&card_id)?;
-                if !unpaid_checked {
-                    bail!("Check the merchant order or your bank before requesting payment");
-                }
                 let discovery = Discovery::read(&tab).await?;
                 let origin = discovery.facts.origin.clone();
                 let recent_attempt_warning = self.store.unresolved(&origin)?.map(|prior_id| {

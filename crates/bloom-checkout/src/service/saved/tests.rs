@@ -166,24 +166,12 @@ async fn session_intact(service: &CheckoutService, token: &str) {
 #[tokio::test]
 async fn cancelled_payment_preserves_seller_then_changed_price_requires_fresh_approval() {
     let (service, _, token, decision, tasks) = fixture().await;
-    assert!(
-        service
-            .private_saved(
-                &token,
-                SavedAction::Pay {
-                    card_id: "card".into(),
-                    unpaid_checked: false
-                }
-            )
-            .await
-            .is_err()
-    );
     let first = service
         .private_saved(
             &token,
             SavedAction::Pay {
                 card_id: "card".into(),
-                unpaid_checked: true,
+                unpaid_checked: false,
             },
         )
         .await

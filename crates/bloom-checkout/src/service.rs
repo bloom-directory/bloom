@@ -652,23 +652,6 @@ impl CheckoutService {
                     shop_text: None,
                     values: None,
                 };
-                if matches!(mode, Mode::Card | Mode::Site) {
-                    // Ask for payment only once the page accepts what was entered.
-                    let attention = self.browser.page_attention().await.unwrap_or_default();
-                    let errors: Vec<&str> = attention["errors"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(Value::as_str)
-                        .collect();
-                    if !errors.is_empty() || attention["invalid"].as_u64().unwrap_or(0) > 0 {
-                        eprintln!(
-                            "payment refused over form errors: {}",
-                            Self::form_error_count(&attention)
-                        );
-                        return Err(Refusal::FormErrors.into());
-                    }
-                }
                 let kind = match mode {
                     Mode::Card => "card",
                     Mode::Site => "site",
@@ -1065,14 +1048,6 @@ impl CheckoutService {
                 return;
             }
         }
-    }
-
-    /// The number of form-error strings. Their text can repeat what the person typed.
-    fn form_error_count(attention: &Value) -> usize {
-        attention["errors"]
-            .as_array()
-            .map(|errors| errors.len())
-            .unwrap_or(0)
     }
 
     fn mark_paused(&self, id: &str) {
@@ -4542,7 +4517,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn payment_is_not_requested_while_the_page_shows_form_errors() {
+    async fn payment_proceeds_past_dom_form_error_heuristics() {
         let (url, server) = crate::discovery::tests::fixture(
             "<input aria-label='Nombres *' aria-invalid='true'><div class='field-error'>Este campo es obligatorio</div>
              <p data-bloom-total-minor='399' data-bloom-currency='USD'>Total USD 3.99</p>
@@ -4566,7 +4541,7 @@ mod tests {
             47999,
         )
         .unwrap();
-        let error = service
+        let status = service
             .request(Request::Checkout {
                 operation_id: "c".repeat(64),
                 card_id: Some("fixture-card".into()),
@@ -4576,14 +4551,10 @@ mod tests {
                 take_over: false,
             })
             .await
-            .unwrap_err();
-        assert!(
-            error.to_string().contains("page shows form errors"),
-            "{error}"
-        );
-        // Nothing was recorded or handed off: shopping goes on on the same page.
-        assert!(service.store.get(&"c".repeat(64)).is_err());
-        assert!(browser.browse(BrowseRequest::Snapshot).await.is_ok());
+            .unwrap();
+        // Should proceed past DOM form-error heuristics and fail only at the
+        // unused Broker socket, never with Refusal::FormErrors.
+        assert_eq!(status["state"], "failed_before_release");
         server.abort();
     }
     #[tokio::test]
@@ -4811,18 +4782,6 @@ mod tests {
         assert_eq!(store.get("fixture").unwrap().state, "disclosure_unknown");
     }
 
-    #[test]
-    fn form_errors_are_counted_for_the_log() {
-        let attention = json!({
-            "errors": ["ada@example.test is invalid", "Name is required"],
-            "invalid": 1
-        });
-        let line = format!(
-            "payment refused over form errors: {}",
-            CheckoutService::form_error_count(&attention)
-        );
-        assert_eq!(line, "payment refused over form errors: 2");
-    }
     #[tokio::test]
     async fn private_view_requires_one_shot_claim_and_handles_bank_popup() {
         use axum::{Router, response::Html, routing::get};

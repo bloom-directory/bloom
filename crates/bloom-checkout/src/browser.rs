@@ -416,27 +416,6 @@ impl Browser {
         Ok(last.unwrap_or_else(|| json!({"state": fallback_state})))
     }
 
-    /// Form errors the shopping page shows, read before payment is requested.
-    /// Copies the page's contact email and phone into its re-entry fields,
-    /// then reports what the page still asks of the human.
-    pub(crate) async fn page_attention(&self) -> Result<Value> {
-        let tab = self.tab.lock().await;
-        let evaluate = |expression: &str| {
-            self.cdp.call(
-                Some(&tab.session),
-                "Runtime.evaluate",
-                json!({"expression":expression,"returnByValue":true}),
-            )
-        };
-        evaluate(include_str!("confirm-contact.js")).await?;
-        let result = evaluate(concat!(
-            include_str!("form-attention.js"),
-            ";globalThis.__bloomAttention()"
-        ))
-        .await?;
-        Ok(result["result"]["value"].clone())
-    }
-
     pub(crate) async fn shopping_scope(&self) -> Result<(String, String)> {
         let tab = self.tab.lock().await;
         Ok((journey_context(&tab), self.origin(&tab).await?))
