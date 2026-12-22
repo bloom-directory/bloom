@@ -9885,11 +9885,6 @@ mod tests {
             .expect("shutdown timed out");
     }
 
-    /// A minimal loopback JSON-RPC stub answering just enough Solana RPC
-    /// methods to exercise a real daemon boot: `getGenesisHash` and
-    /// `getSignatureStatuses` (so the spawned reconciler can mine whatever
-    /// signature it asks about — this stub answers "finalized" for any of
-    /// them, since the caller controls which signature is actually staged).
     /// The IPC lane hands a Solana `cancel` to the running daemon's own
     /// wallet handler, which discards the pending entry, while an EVM
     /// `cancel`, which signs a replacement, stays guarded on the same lane.
@@ -10007,6 +10002,11 @@ weight = 100
             .expect("shutdown timed out");
     }
 
+    /// A minimal loopback JSON-RPC stub answering just enough Solana RPC
+    /// methods to exercise a real daemon boot: `getGenesisHash` and
+    /// `getSignatureStatuses` (so the spawned reconciler can mine whatever
+    /// signature it asks about — this stub answers "finalized" for any of
+    /// them, since the caller controls which signature is actually staged).
     async fn spawn_solana_node_stub(genesis_hash: String) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
