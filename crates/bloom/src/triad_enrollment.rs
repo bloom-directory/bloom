@@ -3497,8 +3497,8 @@ mod tests {
         // Includes records for the replaced Polymarket v0.1.6 and v0.1.8 (five
         // routes each), v0.2.0 and v0.2.1 (six each), Hyperliquid v0.1.7 and
         // v0.1.9 (sixteen each), Enso v0.1.6 (one), NEAR Intents v0.1.4 and
-        // v0.1.5 (one each) and Safe v0.1.0 (one).
-        assert_eq!(petal_hashes.len(), 109);
+        // v0.1.5 (one each), Safe v0.1.0 (one) and Safe v0.1.1 (two).
+        assert_eq!(petal_hashes.len(), 111);
         for name in crate::github_source::DEFAULT_PETALS {
             let expected = crate::github_source::preinstalled_petal(name)
                 .unwrap()
