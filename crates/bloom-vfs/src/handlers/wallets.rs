@@ -3710,9 +3710,11 @@ fn format_utc_rfc3339_ms(ms: u64) -> String {
 }
 
 /// A staging or restage error: Bloom's refusal of the request as written is
-/// the caller's to fix (invalid input); a refusal time clears says to wait
-/// (would block); any failure of the cluster, Broker or storage may pass on
-/// a retry (backend). One refusal stays invalid though time clears it: a
+/// the caller's to fix (invalid input), and so is a chain whose endpoint
+/// answers as another cluster, which no retry passes until its
+/// configuration changes; a refusal time clears says to wait (would block);
+/// any other failure of the cluster, Broker or storage may pass on a retry
+/// (backend). One refusal stays invalid though time clears it: a
 /// transfer identical to one already dispatched, which waiting out the
 /// blockhash would let Bloom pay a second time, so it is never retried as is.
 fn solana_stage_err(error: bloom_solana_tx::engine::EngineError) -> HandlerError {
@@ -3722,9 +3724,14 @@ fn solana_stage_err(error: bloom_solana_tx::engine::EngineError) -> HandlerError
 /// [`solana_stage_err`], its message after `context`.
 fn solana_stage_err_in(context: &str, error: bloom_solana_tx::engine::EngineError) -> HandlerError {
     let why = format!("{context}{error}");
+    use bloom_solana_tx::engine::EngineError;
     match error {
-        bloom_solana_tx::engine::EngineError::Invalid(_) => HandlerError::invalid(why),
-        bloom_solana_tx::engine::EngineError::NotYet(_) => solana_not_yet(why),
+        EngineError::Invalid(_)
+        | EngineError::GenesisChanged { .. }
+        | EngineError::Chain(bloom_solana::SolanaRpcError::GenesisMismatch { .. }) => {
+            HandlerError::invalid(why)
+        }
+        EngineError::NotYet(_) => solana_not_yet(why),
         _ => HandlerError::backend(why),
     }
 }
@@ -11947,6 +11954,36 @@ value = "0""#,
                 .is_empty()
         );
         assert_eq!(broker.signs.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// A chain whose endpoint answers as another cluster stays refused until
+    /// its configuration changes, so staging and restage report it as the
+    /// caller's to fix, never as a failure a retry may pass.
+    #[test]
+    fn a_chain_answering_as_another_cluster_is_not_retryable_to_stage() {
+        use bloom_solana_tx::engine::EngineError;
+        let mismatch = EngineError::Chain(bloom_solana::SolanaRpcError::GenesisMismatch {
+            chain: "solana-devnet".into(),
+            expected: "devnet-genesis".into(),
+            observed: "testnet-genesis".into(),
+        });
+        assert!(
+            matches!(solana_stage_err(mismatch), HandlerError::Invalid(message)
+                if message.contains("observed testnet-genesis")),
+        );
+        let changed = EngineError::GenesisChanged {
+            observed: "testnet-genesis".into(),
+            staged: "devnet-genesis".into(),
+        };
+        assert!(matches!(
+            solana_stage_err(changed),
+            HandlerError::Invalid(_)
+        ));
+        let unreachable = EngineError::Chain(bloom_solana::SolanaRpcError::Decode("x".into()));
+        assert!(matches!(
+            solana_stage_err(unreachable),
+            HandlerError::Backend(_)
+        ));
     }
 
     /// A restage on a chain re-pinned to another cluster is told the cluster
