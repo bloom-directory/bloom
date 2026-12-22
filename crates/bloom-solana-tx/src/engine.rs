@@ -180,8 +180,9 @@ impl EngineError {
     /// Whether no retry of the same entry can succeed: its blockhash
     /// expired, the cluster is not the one it was staged on, the entry
     /// fails Bloom's own checks, or Broker refused in a way its retry
-    /// contract says stands. RPC and outbox errors, and a Broker refusal
-    /// it says to retry, may be transient.
+    /// contract says stands. A refusal only time clears ([`Self::NotYet`]),
+    /// RPC and outbox errors, and a Broker refusal it says to retry, may be
+    /// transient.
     pub fn is_permanent(&self) -> bool {
         match self {
             Self::BlockhashExpired { .. }
@@ -576,11 +577,16 @@ impl SolanaTransferEngine {
             }
             Err(error) => return Err(error.into()),
         };
-        // Staging refuses the old blockhash before writing anything; a
-        // replacement already on disk is held to the same rule, since
-        // retiring the entry for its own message would leave nothing to send.
+        // Staging refuses the old blockhash before writing anything, so
+        // only an earlier Bloom left a replacement with it on disk. Retiring
+        // the entry for its own message would leave nothing to send, and the
+        // replacement stays reserved, so no wait clears it.
         if replacement.blockhash == entry.staged.blockhash {
-            return Err(EngineError::NotYet(NO_NEWER_BLOCKHASH.into()));
+            return Err(EngineError::Invalid(format!(
+                "{id} is reserved to be replaced by {}, which carries its own expired \
+                 blockhash, so it cannot be restaged. Stage the transfer again as a new one",
+                replacement.id
+            )));
         }
 
         let mut expired = entry;

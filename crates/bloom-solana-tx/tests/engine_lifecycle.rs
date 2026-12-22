@@ -694,6 +694,39 @@ async fn a_failed_entry_restaged_on_its_own_blockhash_writes_no_replacement() {
                 .is_empty()
         );
     }
+
+    // A replacement an earlier Bloom already wrote with the old blockhash
+    // stays reserved, so no wait clears it: the refusal is permanent and
+    // says so, rather than "restage again in a few seconds".
+    let stuck_id = format!("{}-stuck", staged.id);
+    let pending_dir = entry
+        .dir
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("pending");
+    let stuck_dir = pending_dir.join(&stuck_id);
+    std::fs::create_dir_all(&stuck_dir).unwrap();
+    let mut intent: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(entry.dir.join("intent.json")).unwrap()).unwrap();
+    intent["id"] = stuck_id.clone().into();
+    intent["status"] = "pending".into();
+    std::fs::write(
+        stuck_dir.join("intent.json"),
+        serde_json::to_vec(&intent).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(entry.dir.join(".restage_replacement"), &stuck_id).unwrap();
+    let refused = engine
+        .restage_expired("wallet", &staged.id, &fee_payer, 2_000)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&refused, bloom_solana_tx::engine::EngineError::Invalid(why)
+            if why.contains(&stuck_id) && !why.contains("few seconds")),
+        "{refused:?}"
+    );
 }
 
 /// `sign` and `restage` judge one blockhash at one slot rate, even when the

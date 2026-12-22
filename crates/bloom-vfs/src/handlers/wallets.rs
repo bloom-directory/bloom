@@ -3724,8 +3724,11 @@ async fn withdraw_unless_advertised(
 }
 
 /// A staging or restage error: Bloom's refusal of the request as written is
-/// the caller's to fix (invalid input); a refusal time clears, and any
-/// failure of the cluster, Broker or storage, may pass on a retry (backend).
+/// the caller's to fix (invalid input); a refusal time clears says to wait
+/// (would block); any failure of the cluster, Broker or storage may pass on
+/// a retry (backend). One refusal stays invalid though time clears it: a
+/// transfer identical to one already dispatched, which waiting out the
+/// blockhash would let Bloom pay a second time, so it is never retried as is.
 fn solana_stage_err(error: bloom_solana_tx::engine::EngineError) -> HandlerError {
     solana_stage_err_in("", error)
 }
@@ -3735,8 +3738,15 @@ fn solana_stage_err_in(context: &str, error: bloom_solana_tx::engine::EngineErro
     let why = format!("{context}{error}");
     match error {
         bloom_solana_tx::engine::EngineError::Invalid(_) => HandlerError::invalid(why),
+        bloom_solana_tx::engine::EngineError::NotYet(_) => solana_not_yet(why),
         _ => HandlerError::backend(why),
     }
+}
+
+/// A Solana refusal that only time clears: the same request later may pass.
+/// The CLI reports it as a conflict, not an internal failure.
+fn solana_not_yet(why: String) -> HandlerError {
+    HandlerError::Io(std::io::Error::new(std::io::ErrorKind::WouldBlock, why))
 }
 
 /// An engine error from signing or broadcasting a Solana entry, as a
@@ -5392,7 +5402,7 @@ impl WalletsHandler {
                         .await
                     && !engine.blockhash_passed(&expired).await.unwrap_or(false)
                 {
-                    return Err(HandlerError::backend(format!(
+                    return Err(solana_not_yet(format!(
                         "pending/{id}: its approval can still send it until {}: Bloom sends \
                          it if the owner approves. Restage it once the cluster passes block \
                          height {}, if it was not sent",
@@ -10986,20 +10996,21 @@ value = "0""#,
             Err(HandlerError::ApprovalPending(_))
         ));
 
-        // Both refusals clear with time, not a different request: backend.
+        // Both refusals clear with time, not a different request: wait.
+        let waits = |error: &HandlerError, says: &str| {
+            matches!(error, HandlerError::Io(io)
+                if io.kind() == std::io::ErrorKind::WouldBlock && io.to_string().contains(says))
+        };
         let waiting = handler.write(&restage, b"y").await.unwrap_err();
-        assert!(
-            matches!(&waiting, HandlerError::Backend(why) if why.contains("can still send it until")),
-            "{waiting:?}"
-        );
+        assert!(waits(&waiting, "can still send it until"), "{waiting:?}");
 
         broker
             .declined
             .store(true, std::sync::atomic::Ordering::SeqCst);
         let declined = handler.write(&restage, b"y").await.unwrap_err();
         assert!(
-            matches!(&declined, HandlerError::Backend(why)
-                if why.contains("remains valid") && !why.contains("can still send it")),
+            waits(&declined, "remains valid")
+                && !declined.to_string().contains("can still send it"),
             "{declined:?}"
         );
     }

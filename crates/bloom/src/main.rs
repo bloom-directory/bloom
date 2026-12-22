@@ -6656,6 +6656,21 @@ mod tests {
         ));
         assert_eq!(invalid_path.kind, Kind::InvalidParams);
         assert_eq!(invalid_path.code, "INVALID_ARGUMENT");
+
+        // A refusal only time clears (a Solana restage that has to wait) is
+        // a conflict to retry later, not an internal failure.
+        let wait = machine_error_from_anyhow(anyhow::Error::new(bloom_vfs::HandlerError::Io(
+            std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "remains valid through block 9",
+            ),
+        )));
+        assert_eq!(wait.kind, Kind::Conflict);
+        assert!(
+            wait.message.contains("remains valid through block 9"),
+            "{}",
+            wait.message
+        );
     }
 
     #[test]
