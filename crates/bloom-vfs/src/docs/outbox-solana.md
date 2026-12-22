@@ -7,10 +7,10 @@ Write one JSON body to `send.tx` to send SOL:
 ```
 
 `solana-devnet` moves test SOL with no value: use it only when the user names
-devnet. A payment goes on `solana-mainnet`. On any chain but `solana-mainnet`
-the body must add `"test_network":true`, and on `solana-mainnet` it must not;
-a mismatch stages nothing. Such a transfer says so in its plan and its result;
-never report one as a payment.
+devnet. A payment goes on `solana-mainnet`. On any cluster but mainnet-beta
+(by its genesis, not the chain's name) the body must add `"test_network":true`,
+and on mainnet-beta it must not; a mismatch stages nothing. Such a transfer
+says so in its plan and its result; never report one as a payment.
 
 The write asks the owner and gives their approval link. Then write `y` to
 the `confirm` it names: it sends once they have approved. Writing `cancel`

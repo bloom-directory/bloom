@@ -3741,8 +3741,10 @@ fn solana_stage_err_in(context: &str, error: bloom_solana_tx::engine::EngineErro
     use bloom_solana_tx::engine::EngineError;
     match error {
         EngineError::Invalid(_) => HandlerError::invalid(why),
-        EngineError::GenesisChanged { .. }
-        | EngineError::Chain(bloom_solana::SolanaRpcError::GenesisMismatch { .. }) => {
+        // The cluster no longer matches the one the entry was staged on;
+        // the chain's pin may be right, so this is not the operator's to fix.
+        EngineError::GenesisChanged { .. } => HandlerError::invalid(why),
+        EngineError::Chain(bloom_solana::SolanaRpcError::GenesisMismatch { .. }) => {
             HandlerError::invalid(format!("{why}. {SOLANA_WRONG_CLUSTER}"))
         }
         EngineError::NotYet(_) => solana_not_yet(why),
@@ -3752,7 +3754,7 @@ fn solana_stage_err_in(context: &str, error: bloom_solana_tx::engine::EngineErro
 
 /// What a refusal of a chain answering as another cluster tells the caller:
 /// the request is not at fault, and only the operator can clear it.
-const SOLANA_WRONG_CLUSTER: &str = "Nothing was staged. An RPC endpoint of this chain answers as \
+const SOLANA_WRONG_CLUSTER: &str = "Nothing new was staged. An RPC endpoint of this chain answers as \
      another cluster than the genesis the chain is pinned to, so no change to the transfer and \
      no retry passes. Ask the operator to correct the chain's `endpoints` or its \
      `expected_genesis_base58` in Bloom's config";
@@ -5203,7 +5205,7 @@ impl WalletsHandler {
                 let mut intent: bloom_solana_tx::SolanaTransferIntent =
                     serde_json::from_slice(data).map_err(|e| {
                         HandlerError::invalid(format!(
-                            "invalid Solana intent: {e} (expected JSON like {{\"destination\":\"<base58>\",\"lamports\":250000000}}, plus \"test_network\":true on any chain but solana-mainnet)"
+                            "invalid Solana intent: {e} (expected JSON like {{\"destination\":\"<base58>\",\"lamports\":250000000}}, plus \"test_network\":true on any cluster but mainnet-beta, and never on it)"
                         ))
                     })?;
                 if let Some(named) = intent.account_fingerprint.as_deref()
@@ -12336,7 +12338,7 @@ value = "0""#,
         assert!(
             matches!(solana_stage_err(mismatch), HandlerError::Invalid(message)
                 if message.contains("observed testnet-genesis")
-                    && message.contains("Nothing was staged")
+                    && message.contains("Nothing new was staged")
                     && message.contains("Ask the operator")),
         );
         let changed = EngineError::GenesisChanged {
@@ -12345,7 +12347,7 @@ value = "0""#,
         };
         assert!(matches!(
             solana_stage_err(changed),
-            HandlerError::Invalid(_)
+            HandlerError::Invalid(message) if !message.contains("Ask the operator")
         ));
         let unreachable = EngineError::Chain(bloom_solana::SolanaRpcError::Decode("x".into()));
         assert!(matches!(
@@ -12380,7 +12382,7 @@ value = "0""#,
         assert!(
             matches!(&error, HandlerError::Invalid(message)
                 if message.contains("expected pinned-genesis, observed test-genesis")
-                    && message.contains("Nothing was staged")
+                    && message.contains("Nothing new was staged")
                     && message.contains("Ask the operator")),
             "{error:?}"
         );

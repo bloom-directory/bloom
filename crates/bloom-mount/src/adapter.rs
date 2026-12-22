@@ -1067,7 +1067,7 @@ impl BloomFs {
         match bloom_vfs::owner_wait::write(&self.vfs, path, bytes, wait, &|| false, false).await {
             Ok(_) => Ok(()),
             Err(WriteError::Handler(error)) => Err(map_err(error)),
-            // The link is in the entry's `plan.md`; a mount returns a code.
+            // The link is in the entry's `approval_challenge.json`; a mount returns a code.
             Err(WriteError::Approval(_)) => Err(FsError::AccessDenied),
         }
     }
