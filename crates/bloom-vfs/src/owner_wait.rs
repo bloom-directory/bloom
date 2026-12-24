@@ -855,6 +855,7 @@ async fn petal_write_refused(
 /// - `.../drafts/<id>/{post,submit}` -> `.../receipts/<id>/receipt.json`
 /// - `.../onboard/<w>/<i>/{begin,continue}` -> `.../account/<w>/<i>/buying_power.json`
 /// - `.../trade/<w>/<i>/new` -> `.../trade/<w>/<i>/drafts/latest/plan.md`
+/// - `.../exchange/<w>/<i>/<action>.json` -> `.../exchange/<w>/<i>/last_response.json`
 async fn petal_submit_receipt(vfs: &Vfs, path: &VfsPath) -> Option<(bool, String)> {
     let segs = path.segments();
     let n = segs.len();
@@ -876,6 +877,13 @@ async fn petal_submit_receipt(vfs: &Vfs, path: &VfsPath) -> Option<(bool, String
         } else if n >= 5 && segs[n - 4] == "trade" && segs[n - 1] == "new" {
             let prefix = segs[..n - 1].join("/");
             (true, format!("/{prefix}/drafts/latest/plan.md"))
+        } else if n >= 5
+            && segs[n - 4] == "exchange"
+            && segs[n - 1] != "last_response.json"
+            && segs[n - 1].ends_with(".json")
+        {
+            let prefix = segs[..n - 1].join("/");
+            (false, format!("/{prefix}/last_response.json"))
         } else {
             return None;
         };

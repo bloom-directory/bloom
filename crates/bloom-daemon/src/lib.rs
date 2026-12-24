@@ -5354,23 +5354,40 @@ impl Daemon {
 
         // /next.md — brutally-scoped next-action aggregator for agents.
         // Answers: what wallets need attention, what confirms are pending,
-        // what risk data is stale.
+        // what risk data is stale, and which venue Petals are installed.
         let next_wallet_projections = wallet_projections.clone();
         let next_wallet_tree = wallets_handler.clone();
+        let next_petals = petals.clone();
         vfs_builder = vfs_builder.with_root_dynamic_async("next.md", move || {
             let projections = next_wallet_projections.clone();
             let wallet_tree = next_wallet_tree.clone();
             let petal_signing = petal_signing_requests.clone();
+            let petals = next_petals.clone();
             async move {
                 let packages = wallet_tree.clone();
                 let installed = move |petal: &str| packages.installed_petal_package(petal);
-                render_next_actions(
+                let mut md = render_next_actions(
                     projections.as_ref(),
                     wallet_tree.as_ref(),
                     Some(petal_signing.as_ref()),
                     &installed,
                 )
-                .await
+                .await;
+                if let Ok(mut discovered) = petals.installed_petal_discovery()
+                    && !discovered.is_empty()
+                {
+                    discovered.sort_by(|a, b| a.name.cmp(&b.name));
+                    let names: Vec<String> = discovered
+                        .iter()
+                        .map(|p| format!("`{}`", p.name))
+                        .collect();
+                    let section = format!(
+                        "\n## Petals\n\nInstalled: {} (read `petals/<name>/README.md` before calling a venue).\n",
+                        names.join(", ")
+                    );
+                    md.extend_from_slice(section.as_bytes());
+                }
+                md
             }
         });
 

@@ -2,7 +2,7 @@
 
 You propose; the owner approves on a Broker page; Bloom signs and sends.
 Use `bloom vfs cat|ls <path>` and `bloom vfs write <path> '<body>'` for Bloom VFS paths only (this is `/AGENTS.md`); use normal shell tools for local files.
-`next.md` (below, under Next Actions) lists wallets, balances, and outbox paths; act directly without listing `/`, `wallets/`, or `outbox/` unless `next.md` tells you to. Read `docs/` only after an error or when noted below.
+`next.md` (below, under Next Actions) lists wallets, balances, outbox paths, and installed Petals; act directly without listing `/`, `wallets/`, `petals/`, or `outbox/` unless `next.md` tells you to. Read `docs/` only after an error or when noted below.
 
 Write a body to `send.tx` under `wallets/<wallet>/<n>/chains/<chain>/outbox/` (EVM forms below, no header/comment lines; Solana takes `{"destination":"<address>","lamports":10000000}`):
 

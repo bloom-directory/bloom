@@ -308,7 +308,7 @@ const HYPERLIQUID_V0_1_7_AUTHORITY_ROUTES: &[PetalAuthorityRoute] = &[
         operation_classes: &["hyperliquid.withdraw"],
     },
 ];
-const HYPERLIQUID_AUTHORITY_ROUTES: &[PetalAuthorityRoute] = &[
+const HYPERLIQUID_V0_1_10_AUTHORITY_ROUTES: &[PetalAuthorityRoute] = &[
     PetalAuthorityRoute {
         route_id: "r000008",
         operation_classes: &["hyperliquid.agent_action"],
@@ -371,6 +371,86 @@ const HYPERLIQUID_AUTHORITY_ROUTES: &[PetalAuthorityRoute] = &[
     },
     PetalAuthorityRoute {
         route_id: "r000045",
+        operation_classes: &["hyperliquid.withdraw"],
+    },
+];
+// v0.1.12 added `approve_builder_fee.json` and `builder_order.json`, shifting
+// later exchange routes by two, and exposed `set_abstraction.json`.
+const HYPERLIQUID_AUTHORITY_ROUTES: &[PetalAuthorityRoute] = &[
+    PetalAuthorityRoute {
+        route_id: "r000008",
+        operation_classes: &["hyperliquid.agent_action"],
+    },
+    PetalAuthorityRoute {
+        route_id: "r000009",
+        operation_classes: &["hyperliquid.agent_action"],
+    },
+    PetalAuthorityRoute {
+        route_id: "r000010",
+        operation_classes: &["hyperliquid.agent_action"],
+    },
+    PetalAuthorityRoute {
+        route_id: "r000013",
+        operation_classes: &["hyperliquid.agent_action"],
+    },
+    PetalAuthorityRoute {
+        route_id: "r000019",
+        operation_classes: &["hyperliquid.agent_action"],
+    },
+    PetalAuthorityRoute {
+        route_id: "r000022",
+        operation_classes: &["hyperliquid.agent_action"],
+    },
+    PetalAuthorityRoute {
+        route_id: "r000024",
+        operation_classes: &["hyperliquid.agent_action", "hyperliquid.approve_agent"],
+    },
+    PetalAuthorityRoute {
+        route_id: "r000035",
+        operation_classes: &["hyperliquid.approve_builder_fee"],
+    },
+    PetalAuthorityRoute {
+        route_id: "r000036",
+        operation_classes: &["hyperliquid.builder_order"],
+    },
+    PetalAuthorityRoute {
+        route_id: "r000037",
+        operation_classes: &["hyperliquid.cancel"],
+    },
+    PetalAuthorityRoute {
+        route_id: "r000038",
+        operation_classes: &["hyperliquid.cancel_by_cloid"],
+    },
+    PetalAuthorityRoute {
+        route_id: "r000040",
+        operation_classes: &["hyperliquid.order"],
+    },
+    PetalAuthorityRoute {
+        route_id: "r000042",
+        operation_classes: &["hyperliquid.schedule_cancel"],
+    },
+    PetalAuthorityRoute {
+        route_id: "r000043",
+        operation_classes: &["hyperliquid.usd_send"],
+    },
+    PetalAuthorityRoute {
+        route_id: "r000044",
+        operation_classes: &["hyperliquid.set_abstraction"],
+    },
+    PetalAuthorityRoute {
+        route_id: "r000045",
+        operation_classes: &["hyperliquid.update_leverage"],
+    },
+    PetalAuthorityRoute {
+        route_id: "r000046",
+        operation_classes: &["hyperliquid.usd_class_transfer"],
+    },
+    PetalAuthorityRoute {
+        route_id: "r000047",
+        operation_classes: &["hyperliquid.usd_send"],
+    },
+    PetalAuthorityRoute {
+        route_id: "r000048",
         operation_classes: &["hyperliquid.withdraw"],
     },
 ];
@@ -446,6 +526,19 @@ pub(crate) fn release_lineage_predecessors(name: &str) -> &'static [ReleaseLinea
             ],
             authority_routes: POLYMARKET_V0_2_0_AUTHORITY_ROUTES,
         },
+        // v0.2.2, pinned by Bloom v0.5.2.
+        ReleaseLineagePredecessor {
+            hash: "63ce21a8e91d06f9d35cc09164d39702f83b0d15860fd6e6ed8f661ce90f5b19",
+            release_sequence: 6,
+            predecessor_package_hashes: &[
+                "5df5a1377dc4d70c71e47ffe6827e691e1f5868543b752dc8d19a500284e5fa6",
+                "0f365cd7f613129f73ce66fb07256c8a42c4e70abbb77721804dbd6df85b96b5",
+                "6eb2065e8558f3761399fcb0516731a600fdb0b49974c8ed0808abd38fde7db4",
+                "17a50dda0894b7b7e5757033806f8ec31523575438419ea1330b731a2c6c5d14",
+                "036cce365ff7cfe5c3e35754fc4c15097576c6251eb2277b890cdae673b234fd",
+            ],
+            authority_routes: POLYMARKET_AUTHORITY_ROUTES,
+        },
     ];
     const HYPERLIQUID: &[ReleaseLineagePredecessor] = &[
         baseline(
@@ -468,6 +561,42 @@ pub(crate) fn release_lineage_predecessors(name: &str) -> &'static [ReleaseLinea
             predecessor_package_hashes: &[
                 "b29c7afb88ec9d2df774b18dad2699ec169100eeeedbcefca02ea0cc3712a188",
                 "07fdcc9841c88de8fe1d0b4526bc01deac004c1c7dec202e2c8d7443300f22af",
+            ],
+            authority_routes: HYPERLIQUID_V0_1_10_AUTHORITY_ROUTES,
+        },
+        // v0.1.10, pinned by Bloom v0.5.2.
+        ReleaseLineagePredecessor {
+            hash: "05fa377aa2b2df95a87a21ba58733e95b145d3f10c6a297ebcf969dfc5f8e08b",
+            release_sequence: 4,
+            predecessor_package_hashes: &[
+                "b29c7afb88ec9d2df774b18dad2699ec169100eeeedbcefca02ea0cc3712a188",
+                "07fdcc9841c88de8fe1d0b4526bc01deac004c1c7dec202e2c8d7443300f22af",
+                "d811c181c7ec469026335c9265d7019a520d8d9d882b302064278cf1138d2db2",
+            ],
+            authority_routes: HYPERLIQUID_V0_1_10_AUTHORITY_ROUTES,
+        },
+        // v0.1.11.
+        ReleaseLineagePredecessor {
+            hash: "abf0e71e8d0daea67b61b754184888a8e93becd35ed4a62e00fd3518320cbd09",
+            release_sequence: 5,
+            predecessor_package_hashes: &[
+                "b29c7afb88ec9d2df774b18dad2699ec169100eeeedbcefca02ea0cc3712a188",
+                "07fdcc9841c88de8fe1d0b4526bc01deac004c1c7dec202e2c8d7443300f22af",
+                "d811c181c7ec469026335c9265d7019a520d8d9d882b302064278cf1138d2db2",
+                "05fa377aa2b2df95a87a21ba58733e95b145d3f10c6a297ebcf969dfc5f8e08b",
+            ],
+            authority_routes: HYPERLIQUID_V0_1_10_AUTHORITY_ROUTES,
+        },
+        // v0.1.12.
+        ReleaseLineagePredecessor {
+            hash: "16c99e7d7973d94e7de918cbcb3e382d928e044aef43673df6df50848560cf8a",
+            release_sequence: 6,
+            predecessor_package_hashes: &[
+                "b29c7afb88ec9d2df774b18dad2699ec169100eeeedbcefca02ea0cc3712a188",
+                "07fdcc9841c88de8fe1d0b4526bc01deac004c1c7dec202e2c8d7443300f22af",
+                "d811c181c7ec469026335c9265d7019a520d8d9d882b302064278cf1138d2db2",
+                "05fa377aa2b2df95a87a21ba58733e95b145d3f10c6a297ebcf969dfc5f8e08b",
+                "abf0e71e8d0daea67b61b754184888a8e93becd35ed4a62e00fd3518320cbd09",
             ],
             authority_routes: HYPERLIQUID_AUTHORITY_ROUTES,
         },
@@ -542,22 +671,23 @@ pub(crate) fn release_lineage_predecessors(name: &str) -> &'static [ReleaseLinea
 const PREINSTALLED_POLYMARKET: PreinstalledPetal = PreinstalledPetal {
     name: "polymarket",
     repository: "https://github.com/bloom-directory/bloom-petal-polymarket",
-    commit: "b0352659abd53abbf186382803de63d1f8412a98",
-    release_tag: "v0.2.2",
-    archive: "polymarket-v0.2.2.petal.tar.gz",
-    expected_hash: Some("63ce21a8e91d06f9d35cc09164d39702f83b0d15860fd6e6ed8f661ce90f5b19"),
-    archive_sha256: "8247223b56da2f2128fc7fc5de1baf71f316e27313e99e636b1511fd1a45ec30",
+    commit: "2344a030575bec406fecac81145424d9b34d4671",
+    release_tag: "v0.2.3",
+    archive: "polymarket-v0.2.3.petal.tar.gz",
+    expected_hash: Some("3e7ab28e1516d2cde95678231c3440f66df4bcffb53a2bb2ad6f514ad402cf56"),
+    archive_sha256: "426c5fe5e29b6aa0e23ea2f7b1ca4bbb4a1c02f2f0b1932605ebad009b82f17f",
     tooling_commit: "4fefa736df67fa1ee51aeaa0c749d2f11414257d",
     petal_abi: "bloom.petal-host/payload-signing-v1",
     default_eligible: true,
     lineage_id: Some("pln1_6etojfshqyk6bzm257kzv7noj3perfz4siioiuhj74xosznyzhka"),
-    release_sequence: 6,
+    release_sequence: 7,
     predecessor_package_hashes: &[
         "5df5a1377dc4d70c71e47ffe6827e691e1f5868543b752dc8d19a500284e5fa6",
         "0f365cd7f613129f73ce66fb07256c8a42c4e70abbb77721804dbd6df85b96b5",
         "6eb2065e8558f3761399fcb0516731a600fdb0b49974c8ed0808abd38fde7db4",
         "17a50dda0894b7b7e5757033806f8ec31523575438419ea1330b731a2c6c5d14",
         "036cce365ff7cfe5c3e35754fc4c15097576c6251eb2277b890cdae673b234fd",
+        "63ce21a8e91d06f9d35cc09164d39702f83b0d15860fd6e6ed8f661ce90f5b19",
     ],
     authority_routes: POLYMARKET_AUTHORITY_ROUTES,
 };
@@ -565,20 +695,23 @@ const PREINSTALLED_POLYMARKET: PreinstalledPetal = PreinstalledPetal {
 const PREINSTALLED_HYPERLIQUID: PreinstalledPetal = PreinstalledPetal {
     name: "hyperliquid",
     repository: "https://github.com/bloom-directory/bloom-petal-hyperliquid",
-    commit: "bb338a299331b60249e37717f8c7b8d1a794f66a",
-    release_tag: "v0.1.10",
-    archive: "hyperliquid-v0.1.10.petal.tar.gz",
-    expected_hash: Some("05fa377aa2b2df95a87a21ba58733e95b145d3f10c6a297ebcf969dfc5f8e08b"),
-    archive_sha256: "fd4b26768edeba9129633676ce1244e2a4a46c6761f9ab5db106d6d92959a00a",
+    commit: "1952ef7d3028276e40de1fe2a12b650cfebf9cdb",
+    release_tag: "v0.1.13",
+    archive: "hyperliquid-v0.1.13.petal.tar.gz",
+    expected_hash: Some("0c7c20dac25a3b88bd3445c1274042c952d7d2d126e42c7caa2d9ed3cd555bd4"),
+    archive_sha256: "25ba54d0896401abb261677c568aca7e0349b5fcde1950a21b3168882f9aa734",
     tooling_commit: "2beed2ff344ce2b0c112e07096027e1ae0404007",
     petal_abi: "bloom.petal-host/payload-signing-v1",
     default_eligible: true,
     lineage_id: Some("pln1_gyksmg4h5sqeu4pic5cg5xuwhhh3pokli3vc62btxjvi3lkwaykq"),
-    release_sequence: 4,
+    release_sequence: 7,
     predecessor_package_hashes: &[
         "b29c7afb88ec9d2df774b18dad2699ec169100eeeedbcefca02ea0cc3712a188",
         "07fdcc9841c88de8fe1d0b4526bc01deac004c1c7dec202e2c8d7443300f22af",
         "d811c181c7ec469026335c9265d7019a520d8d9d882b302064278cf1138d2db2",
+        "05fa377aa2b2df95a87a21ba58733e95b145d3f10c6a297ebcf969dfc5f8e08b",
+        "abf0e71e8d0daea67b61b754184888a8e93becd35ed4a62e00fd3518320cbd09",
+        "16c99e7d7973d94e7de918cbcb3e382d928e044aef43673df6df50848560cf8a",
     ],
     authority_routes: HYPERLIQUID_AUTHORITY_ROUTES,
 };
