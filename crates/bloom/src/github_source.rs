@@ -514,10 +514,20 @@ pub(crate) fn release_lineage_predecessors(name: &str) -> &'static [ReleaseLinea
         "5f26e7bbf7f507cfcf4c13645cf9f4f0c903d769c201e3e9d1f5c914b14fa2a3",
         &[],
     )];
-    const SAFE: &[ReleaseLineagePredecessor] = &[baseline(
-        "578ad00feced6178caf565e6cc6c8b66ec7a9886b2bf457864cc81fc881666f3",
-        SAFE_V0_1_0_AUTHORITY_ROUTES,
-    )];
+    const SAFE: &[ReleaseLineagePredecessor] = &[
+        baseline(
+            "578ad00feced6178caf565e6cc6c8b66ec7a9886b2bf457864cc81fc881666f3",
+            SAFE_V0_1_0_AUTHORITY_ROUTES,
+        ),
+        ReleaseLineagePredecessor {
+            hash: "19a27836a9ab80d72238626acd9649a17684dcb058ddf34fb8a574dfd47c377d",
+            release_sequence: 2,
+            predecessor_package_hashes: &[
+                "578ad00feced6178caf565e6cc6c8b66ec7a9886b2bf457864cc81fc881666f3",
+            ],
+            authority_routes: SAFE_AUTHORITY_ROUTES,
+        },
+    ];
     const PENDLE: &[ReleaseLineagePredecessor] = &[baseline(
         "17848b8267d369f28156f1b6820eed5185bbf226346630312a4417b241ab8a8d",
         &[],
@@ -624,18 +634,19 @@ const PREINSTALLED_FEEDBACK: PreinstalledPetal = PreinstalledPetal {
 const PREINSTALLED_SAFE: PreinstalledPetal = PreinstalledPetal {
     name: "safe",
     repository: "https://github.com/bloom-directory/bloom-petal-safe",
-    commit: "3e374c423da333367118d053b14af1e2e94eb754",
-    release_tag: "v0.1.1",
-    archive: "safe-v0.1.1.petal.tar.gz",
-    expected_hash: Some("19a27836a9ab80d72238626acd9649a17684dcb058ddf34fb8a574dfd47c377d"),
-    archive_sha256: "e53b2bb35904b654a0c89c0d7d481fc10fd7d5caec723418f1ce8028f45a2240",
-    tooling_commit: "2beed2ff344ce2b0c112e07096027e1ae0404007",
+    commit: "cf460923054545c9676d332edee018d2c7ae023f",
+    release_tag: "v0.1.3",
+    archive: "safe-v0.1.3.petal.tar.gz",
+    expected_hash: Some("2e9b1b0c4c924fa5d6558b9693f6d49a919c62ae2a2a8d6b0fd4d0f66bea5623"),
+    archive_sha256: "8eac36c0c5465d8fb2a96eaf3518b743c5ed40b0b1fcfc3af4ca198dc621a5b5",
+    tooling_commit: "f06f82cb1bd64e9e7764b2c76dc6fb6499ca30ae",
     petal_abi: "bloom.petal-host/payload-signing-v1",
     default_eligible: true,
     lineage_id: None,
-    release_sequence: 2,
+    release_sequence: 3,
     predecessor_package_hashes: &[
         "578ad00feced6178caf565e6cc6c8b66ec7a9886b2bf457864cc81fc881666f3",
+        "19a27836a9ab80d72238626acd9649a17684dcb058ddf34fb8a574dfd47c377d",
     ],
     authority_routes: SAFE_AUTHORITY_ROUTES,
 };
