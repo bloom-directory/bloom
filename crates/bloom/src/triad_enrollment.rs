@@ -3495,10 +3495,11 @@ mod tests {
             })
             .collect::<Vec<_>>();
         // Includes records for the replaced Polymarket v0.1.6 and v0.1.8 (five
-        // routes each), v0.2.0 and v0.2.1 (six each), Hyperliquid v0.1.7 and
-        // v0.1.9 (sixteen each), Enso v0.1.6 (one), NEAR Intents v0.1.4 and
-        // v0.1.5 (one each), Safe v0.1.0 (one) and Safe v0.1.1 (two).
-        assert_eq!(petal_hashes.len(), 111);
+        // routes each), v0.2.0, v0.2.1, and v0.2.2 (six each), Hyperliquid
+        // v0.1.7, v0.1.9, and v0.1.10 (sixteen each), Enso v0.1.6 (one),
+        // NEAR Intents v0.1.4, v0.1.5, and v0.1.6 (one each), Pendle v0.1.0
+        // (one), Safe v0.1.0 (one) and Safe v0.1.1 (two).
+        assert_eq!(petal_hashes.len(), 135);
         for name in crate::github_source::DEFAULT_PETALS {
             let expected = crate::github_source::preinstalled_petal(name)
                 .unwrap()

@@ -101,6 +101,9 @@ pub fn client_disables_browser_open() -> bool {
 /// when `xdg-open` exits. On non-systemd Linux desktops, returns `false` and
 /// leaves the printed link for the user.
 pub fn open_in_default_browser(url: &str) -> bool {
+    if env_disables_browser_open(std::env::var("BLOOM_NO_BROWSER").ok().as_deref(), false) {
+        return false;
+    }
     if !is_loopback_ceremony_url(url) {
         return false;
     }

@@ -17,7 +17,7 @@ use url::Url;
 const TRUSTED_GITHUB_OWNER: &str = "bloom-directory";
 // Retain a bounded diagnostic tail for reconciliation after streamed output.
 const SOURCE_BUILD_STREAM_LIMIT: usize = 256 * 1024;
-const NEAR_INTENTS_RELEASE_COMMIT: &str = "5807812e6e71dbf12f24690bbdae23da0e76dfc4";
+const NEAR_INTENTS_RELEASE_COMMIT: &str = "0bbf4025156b79a49885277eb911fe46fedd69df";
 const ENSO_RELEASE_COMMIT: &str = "7b4039f7943011d6af7adfc5c8ac151ddcf88392";
 
 /// Canonical defaults for every Bloom home, independent of persisted config.
@@ -446,6 +446,19 @@ pub(crate) fn release_lineage_predecessors(name: &str) -> &'static [ReleaseLinea
             ],
             authority_routes: POLYMARKET_V0_2_0_AUTHORITY_ROUTES,
         },
+        // v0.2.2, pinned by Bloom v0.5.2.
+        ReleaseLineagePredecessor {
+            hash: "63ce21a8e91d06f9d35cc09164d39702f83b0d15860fd6e6ed8f661ce90f5b19",
+            release_sequence: 6,
+            predecessor_package_hashes: &[
+                "5df5a1377dc4d70c71e47ffe6827e691e1f5868543b752dc8d19a500284e5fa6",
+                "0f365cd7f613129f73ce66fb07256c8a42c4e70abbb77721804dbd6df85b96b5",
+                "6eb2065e8558f3761399fcb0516731a600fdb0b49974c8ed0808abd38fde7db4",
+                "17a50dda0894b7b7e5757033806f8ec31523575438419ea1330b731a2c6c5d14",
+                "036cce365ff7cfe5c3e35754fc4c15097576c6251eb2277b890cdae673b234fd",
+            ],
+            authority_routes: POLYMARKET_AUTHORITY_ROUTES,
+        },
     ];
     const HYPERLIQUID: &[ReleaseLineagePredecessor] = &[
         baseline(
@@ -468,6 +481,17 @@ pub(crate) fn release_lineage_predecessors(name: &str) -> &'static [ReleaseLinea
             predecessor_package_hashes: &[
                 "b29c7afb88ec9d2df774b18dad2699ec169100eeeedbcefca02ea0cc3712a188",
                 "07fdcc9841c88de8fe1d0b4526bc01deac004c1c7dec202e2c8d7443300f22af",
+            ],
+            authority_routes: HYPERLIQUID_AUTHORITY_ROUTES,
+        },
+        // v0.1.10, pinned by Bloom v0.5.0 through v0.5.2.
+        ReleaseLineagePredecessor {
+            hash: "05fa377aa2b2df95a87a21ba58733e95b145d3f10c6a297ebcf969dfc5f8e08b",
+            release_sequence: 4,
+            predecessor_package_hashes: &[
+                "b29c7afb88ec9d2df774b18dad2699ec169100eeeedbcefca02ea0cc3712a188",
+                "07fdcc9841c88de8fe1d0b4526bc01deac004c1c7dec202e2c8d7443300f22af",
+                "d811c181c7ec469026335c9265d7019a520d8d9d882b302064278cf1138d2db2",
             ],
             authority_routes: HYPERLIQUID_AUTHORITY_ROUTES,
         },
@@ -506,6 +530,17 @@ pub(crate) fn release_lineage_predecessors(name: &str) -> &'static [ReleaseLinea
             predecessor_package_hashes: &[
                 "ac2ccab59f36ee863843f92aaf0c975c00dbf32b246df5ccbb79757093785921",
                 "a498727c1e9ba6f4385ca7514c2ef59236b6234b234b6e1920cb21358ea3b057",
+            ],
+            authority_routes: &[],
+        },
+        // v0.1.6, pinned by Bloom v0.5.0 through v0.5.2.
+        ReleaseLineagePredecessor {
+            hash: "2d3bb36060784dc6452fccfde3ada2ed0d413814cc8380422f4142114e48a065",
+            release_sequence: 4,
+            predecessor_package_hashes: &[
+                "ac2ccab59f36ee863843f92aaf0c975c00dbf32b246df5ccbb79757093785921",
+                "a498727c1e9ba6f4385ca7514c2ef59236b6234b234b6e1920cb21358ea3b057",
+                "80f26b1b6c4eda85f2870e2baac9f6366f1f35e861ebb855bf234550e591ad21",
             ],
             authority_routes: &[],
         },
@@ -552,22 +587,23 @@ pub(crate) fn release_lineage_predecessors(name: &str) -> &'static [ReleaseLinea
 const PREINSTALLED_POLYMARKET: PreinstalledPetal = PreinstalledPetal {
     name: "polymarket",
     repository: "https://github.com/bloom-directory/bloom-petal-polymarket",
-    commit: "b0352659abd53abbf186382803de63d1f8412a98",
-    release_tag: "v0.2.2",
-    archive: "polymarket-v0.2.2.petal.tar.gz",
-    expected_hash: Some("63ce21a8e91d06f9d35cc09164d39702f83b0d15860fd6e6ed8f661ce90f5b19"),
-    archive_sha256: "8247223b56da2f2128fc7fc5de1baf71f316e27313e99e636b1511fd1a45ec30",
+    commit: "2344a030575bec406fecac81145424d9b34d4671",
+    release_tag: "v0.2.3",
+    archive: "polymarket-v0.2.3.petal.tar.gz",
+    expected_hash: Some("3e7ab28e1516d2cde95678231c3440f66df4bcffb53a2bb2ad6f514ad402cf56"),
+    archive_sha256: "426c5fe5e29b6aa0e23ea2f7b1ca4bbb4a1c02f2f0b1932605ebad009b82f17f",
     tooling_commit: "4fefa736df67fa1ee51aeaa0c749d2f11414257d",
     petal_abi: "bloom.petal-host/payload-signing-v1",
     default_eligible: true,
     lineage_id: Some("pln1_6etojfshqyk6bzm257kzv7noj3perfz4siioiuhj74xosznyzhka"),
-    release_sequence: 6,
+    release_sequence: 7,
     predecessor_package_hashes: &[
         "5df5a1377dc4d70c71e47ffe6827e691e1f5868543b752dc8d19a500284e5fa6",
         "0f365cd7f613129f73ce66fb07256c8a42c4e70abbb77721804dbd6df85b96b5",
         "6eb2065e8558f3761399fcb0516731a600fdb0b49974c8ed0808abd38fde7db4",
         "17a50dda0894b7b7e5757033806f8ec31523575438419ea1330b731a2c6c5d14",
         "036cce365ff7cfe5c3e35754fc4c15097576c6251eb2277b890cdae673b234fd",
+        "63ce21a8e91d06f9d35cc09164d39702f83b0d15860fd6e6ed8f661ce90f5b19",
     ],
     authority_routes: POLYMARKET_AUTHORITY_ROUTES,
 };
@@ -575,20 +611,21 @@ const PREINSTALLED_POLYMARKET: PreinstalledPetal = PreinstalledPetal {
 const PREINSTALLED_HYPERLIQUID: PreinstalledPetal = PreinstalledPetal {
     name: "hyperliquid",
     repository: "https://github.com/bloom-directory/bloom-petal-hyperliquid",
-    commit: "bb338a299331b60249e37717f8c7b8d1a794f66a",
-    release_tag: "v0.1.10",
-    archive: "hyperliquid-v0.1.10.petal.tar.gz",
-    expected_hash: Some("05fa377aa2b2df95a87a21ba58733e95b145d3f10c6a297ebcf969dfc5f8e08b"),
-    archive_sha256: "fd4b26768edeba9129633676ce1244e2a4a46c6761f9ab5db106d6d92959a00a",
+    commit: "c52c4f226c69a3990f5f9f9bca1dd1283ccd06e4",
+    release_tag: "v0.1.11",
+    archive: "hyperliquid-v0.1.11.petal.tar.gz",
+    expected_hash: Some("abf0e71e8d0daea67b61b754184888a8e93becd35ed4a62e00fd3518320cbd09"),
+    archive_sha256: "4fd301d640955997a89809c75d51f80c66287f67a0934a28acba060219dbd448",
     tooling_commit: "2beed2ff344ce2b0c112e07096027e1ae0404007",
     petal_abi: "bloom.petal-host/payload-signing-v1",
     default_eligible: true,
     lineage_id: Some("pln1_gyksmg4h5sqeu4pic5cg5xuwhhh3pokli3vc62btxjvi3lkwaykq"),
-    release_sequence: 4,
+    release_sequence: 5,
     predecessor_package_hashes: &[
         "b29c7afb88ec9d2df774b18dad2699ec169100eeeedbcefca02ea0cc3712a188",
         "07fdcc9841c88de8fe1d0b4526bc01deac004c1c7dec202e2c8d7443300f22af",
         "d811c181c7ec469026335c9265d7019a520d8d9d882b302064278cf1138d2db2",
+        "05fa377aa2b2df95a87a21ba58733e95b145d3f10c6a297ebcf969dfc5f8e08b",
     ],
     authority_routes: HYPERLIQUID_AUTHORITY_ROUTES,
 };
@@ -597,19 +634,20 @@ const PREINSTALLED_NEAR_INTENTS: PreinstalledPetal = PreinstalledPetal {
     name: "near-intents",
     repository: "https://github.com/bloom-directory/bloom-petal-near",
     commit: NEAR_INTENTS_RELEASE_COMMIT,
-    release_tag: "v0.1.6",
-    archive: "near-intents-v0.1.6.petal.tar.gz",
-    expected_hash: Some("2d3bb36060784dc6452fccfde3ada2ed0d413814cc8380422f4142114e48a065"),
-    archive_sha256: "809daa030ccc7770c9a9918f91100595659623dbb2b60aebb352257727c30f58",
+    release_tag: "v0.1.7",
+    archive: "near-intents-v0.1.7.petal.tar.gz",
+    expected_hash: Some("6ae8bea610d32c997df2a1211affa4ce076e1aa21184f6d0c5ca153e7af14400"),
+    archive_sha256: "2ea583f1ec3ac7f506737df37148273989d14b14bd13c088454f8b43452bf552",
     tooling_commit: "2beed2ff344ce2b0c112e07096027e1ae0404007",
     petal_abi: "bloom.petal-host/triad-compatible-nonauthority-v1",
     default_eligible: true,
     lineage_id: None,
-    release_sequence: 4,
+    release_sequence: 5,
     predecessor_package_hashes: &[
         "ac2ccab59f36ee863843f92aaf0c975c00dbf32b246df5ccbb79757093785921",
         "a498727c1e9ba6f4385ca7514c2ef59236b6234b234b6e1920cb21358ea3b057",
         "80f26b1b6c4eda85f2870e2baac9f6366f1f35e861ebb855bf234550e591ad21",
+        "2d3bb36060784dc6452fccfde3ada2ed0d413814cc8380422f4142114e48a065",
     ],
     authority_routes: &[],
 };
@@ -654,17 +692,19 @@ const PREINSTALLED_SAFE: PreinstalledPetal = PreinstalledPetal {
 const PREINSTALLED_PENDLE: PreinstalledPetal = PreinstalledPetal {
     name: "pendle",
     repository: "https://github.com/bloom-directory/bloom-petal-pendle",
-    commit: "56840b76070d09e7d225f4486c8b2b1df2a24e2f",
-    release_tag: "v0.1.0",
-    archive: "pendle-v0.1.0.petal.tar.gz",
-    expected_hash: Some("17848b8267d369f28156f1b6820eed5185bbf226346630312a4417b241ab8a8d"),
-    archive_sha256: "4951861f73a92b9dd3a02baa1920171f1377a66b3128e65cca7d957aeb87fbac",
+    commit: "3124ce3f7c6274c191e4a7463ee09de9522627d0",
+    release_tag: "v0.1.1",
+    archive: "pendle-v0.1.1.petal.tar.gz",
+    expected_hash: Some("a721aa8f271b551a19862d3114b130bc8d63952d55a6c2a12121e6003f5d95d4"),
+    archive_sha256: "bd0d85fbbfbbe9caf4d7ca19800e417062e4ce049b05dd570fb9b2760f03ccab",
     tooling_commit: "7dd2722db5de305dd63ca4ed03591f3ab82fa40b",
     petal_abi: "bloom.petal-host/triad-compatible-nonauthority-v1",
     default_eligible: true,
     lineage_id: None,
-    release_sequence: 1,
-    predecessor_package_hashes: &[],
+    release_sequence: 2,
+    predecessor_package_hashes: &[
+        "17848b8267d369f28156f1b6820eed5185bbf226346630312a4417b241ab8a8d",
+    ],
     authority_routes: &[],
 };
 
@@ -2377,9 +2417,9 @@ mod tests {
     #[test]
     fn built_in_entries_are_immutable_and_incompatible_petals_are_absent() {
         let near = preinstalled_petal("near-intents").unwrap();
-        assert_eq!(near.release_tag, "v0.1.6");
+        assert_eq!(near.release_tag, "v0.1.7");
         assert_eq!(near.commit.len(), 40);
-        assert_eq!(near.archive, "near-intents-v0.1.6.petal.tar.gz");
+        assert_eq!(near.archive, "near-intents-v0.1.7.petal.tar.gz");
         assert!(near.repository.ends_with("/bloom-petal-near"));
         let enso = preinstalled_petal("enso").unwrap();
         assert_eq!(enso.release_tag, "v0.1.7");
