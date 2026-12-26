@@ -4,7 +4,7 @@ description: "Bloom financial harness: balances, payments, trades, wallet. The p
 homepage: https://bloom.directory
 license: MIT
 metadata:
-  version: 0.5.2
+  version: 0.5.3
 ---
 
 # Bloom
