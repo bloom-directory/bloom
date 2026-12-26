@@ -131,6 +131,9 @@ jobs:
             echo "dry_run=$DRY_RUN"
           } >> "$GITHUB_OUTPUT"
 
+      - name: Check skill setup assertions
+        run: node --test evals/skills/assertions/setup-files.test.mjs
+
       # Generated once, before any build, so dry runs show the changes for
       # review and create and retry publish the same section.
       - name: Generate release changes
