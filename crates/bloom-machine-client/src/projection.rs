@@ -794,16 +794,9 @@ impl WalletProjectionReader for CachedWalletProjectionReader {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
 struct ProjectionCache {
     schema: String,
     wallets: BTreeMap<String, CachedWallet>,
-    /// Retired v1 passkey migration state: still accepted so released caches
-    /// load, but never read or written back.
-    #[serde(default, skip_serializing)]
-    pending_legacy_migrations: Option<serde_json::Value>,
-    #[serde(default, skip_serializing, alias = "reconciled_legacy_migrations")]
-    completed_legacy_migrations: Option<serde_json::Value>,
     /// Wallets whose cached projection is known to be superseded, such as by
     /// a committed policy update. Saved so a restart cannot serve it as a
     /// stale fallback before a live observation replaces it.
@@ -816,8 +809,6 @@ impl ProjectionCache {
         Self {
             schema: CACHE_SCHEMA.to_owned(),
             wallets: BTreeMap::new(),
-            pending_legacy_migrations: None,
-            completed_legacy_migrations: None,
             superseded: BTreeSet::new(),
         }
     }

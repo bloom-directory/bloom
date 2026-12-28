@@ -5449,7 +5449,6 @@ mod tests {
             expected_input_class: token("raw-wallet-import"),
             browser_output_recipient_key: None,
             petal_key_scope: None,
-            legacy_passkey_migration: None,
             wallet_seed_profile: None,
             derivation_requests: Vec::new(),
             account_terms: None,
@@ -6290,7 +6289,6 @@ mod tests {
             expected_input_class: token("generic-custody-v1"),
             browser_output_recipient_key: None,
             petal_key_scope: None,
-            legacy_passkey_migration: None,
             wallet_seed_profile: None,
             derivation_requests: vec![
                 DerivedAccountRequest {

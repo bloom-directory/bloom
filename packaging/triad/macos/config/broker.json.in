@@ -1,7 +1,5 @@
 {
   "journal_path": "@BLOOM_BROKER_STATE_DIR@/journal.db",
-  "authority_path": "@BLOOM_BROKER_STATE_DIR@/authority.db",
-  "ceremony_path": "@BLOOM_BROKER_STATE_DIR@/ceremonies.db",
   "signer_socket_path": "@BLOOM_SIGNER_SOCKET@",
   "broker_signing_key_id": "bloom-broker-signing-@LOGIN_UID@",
   "broker_signing_seed_hex": "@BROKER_SIGNING_SEED_HEX@",

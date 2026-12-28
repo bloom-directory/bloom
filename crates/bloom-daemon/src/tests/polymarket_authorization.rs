@@ -308,7 +308,6 @@ async fn account_one_fixture() -> AuthorizationFixture {
                 expected_input_class: Token::new("bip39-mnemonic").unwrap(),
                 browser_output_recipient_key: None,
                 petal_key_scope: None,
-                legacy_passkey_migration: None,
                 wallet_seed_profile: Some(bloom_broker_api::WalletSeedProfile::Bip39MulticurveV1),
                 derivation_requests: vec![],
                 account_terms: None,
