@@ -4,20 +4,15 @@ use zeroize::Zeroize;
 pub(super) mod tests;
 
 #[derive(Deserialize)]
-#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
-pub enum SavedAction {
-    Pay {
-        card_id: String,
-        #[serde(default)]
-        unpaid_checked: bool,
-    },
+#[serde(deny_unknown_fields)]
+pub struct PaySavedCard {
+    pub card_id: String,
 }
 
 pub(super) struct SavedState {
     pub(super) parent: String,
     pub(super) operation: String,
     busy: bool,
-    payment: bool,
     ceremony_url: String,
 }
 impl Drop for SavedState {
@@ -31,10 +26,6 @@ pub(super) type Delivered = (
     Option<Box<CustodyResult>>,
     Option<Box<CustodyOutputHpkeAad>>,
 );
-
-enum Release {
-    Card(Discovery, Recipient),
-}
 
 impl CheckoutService {
     pub(super) fn require_saved_idle(&self) -> Result<()> {
@@ -56,7 +47,7 @@ impl CheckoutService {
                 {
                     status.ceremony_url = Some(s.ceremony_url.clone());
                 }
-                json!({"busy":s.busy,"payment":s.payment,"status":status})
+                json!({"busy":s.busy,"status":status})
             })
     }
     fn saved_done(&self) {
@@ -72,18 +63,14 @@ impl CheckoutService {
             authorize_view(private.as_ref().context("Private view unavailable")?, token)?;
         }
         match self.intake(json!({"method":"saved"})).await? {
-            IntakeResponse::Saved { cards, .. } => Ok(json!({"cards": cards, "records": []})),
-            _ => bail!("Saved details unavailable"),
+            IntakeResponse::Saved { cards, .. } => Ok(json!({"cards": cards})),
+            _ => bail!("Saved cards unavailable"),
         }
     }
 
-    /// Only the authenticated private view can start these operations. The
+    /// Only the authenticated private view can start a saved-card payment. The
     /// public browser remains revoked throughout, including cancelled approval.
-    pub async fn private_saved(
-        self: &Arc<Self>,
-        token: &str,
-        action: SavedAction,
-    ) -> Result<Value> {
+    pub async fn private_saved(self: &Arc<Self>, token: &str, card_id: String) -> Result<Value> {
         let _gate = self.action_gate.lock().await;
         self.require_saved_idle()?;
         let private = self.private.lock().await;
@@ -96,11 +83,12 @@ impl CheckoutService {
             .saved
             .lock()
             .as_ref()
-            .filter(|s| s.parent == checkout.operation_id && s.payment)
+            .filter(|s| s.parent == checkout.operation_id)
             && self.store.get(&previous.operation)?.state != "failed_before_release"
         {
             bail!("An earlier payment may have started; do not pay again");
         }
+        Token::new(&card_id)?;
         let parent = checkout.operation_id.clone();
         let mut tab = checkout.tab.clone();
         tab.target = checkout.view_target.clone();
@@ -108,29 +96,20 @@ impl CheckoutService {
         let operation = hex_token(&rand::random::<[u8; 32]>());
         let recipient = Recipient::generate();
         let challenge = format!("http://127.0.0.1:{}/view", self.view_port);
-        let (release, request, origin, payment) = match action {
-            SavedAction::Pay {
-                card_id,
-                unpaid_checked: _,
-            } => {
-                Token::new(&card_id)?;
-                let discovery = Discovery::read(&tab).await?;
-                let origin = discovery.facts.origin.clone();
-                let recent_attempt_warning = self.store.unresolved(&origin)?.map(|prior_id| {
-                    format!(
-                        "Warning: a recent payment attempt ({}) on this site has an unconfirmed outcome. Check your bank and orders before approving again.",
-                        &prior_id[..8.min(prior_id.len())]
-                    )
-                });
-                let (order_preview, order_fields) = self.approval_order_details(&tab).await;
-                let request = json!({"method":"prepare","operation_id":operation,"card_id":card_id,
-                    "facts":discovery.facts,"recipient_key":recipient.public,
-                    "agent_description":"Requested in your private browser. You checked the merchant order or your bank and confirmed this order has not been paid.",
-                    "challenge_url":challenge,"order_preview":order_preview,
-                    "order_fields":order_fields,"recent_attempt_warning":recent_attempt_warning});
-                (Release::Card(discovery, recipient), request, origin, true)
-            }
-        };
+        let discovery = Discovery::read(&tab).await?;
+        let origin = discovery.facts.origin.clone();
+        let recent_attempt_warning = self.store.unresolved(&origin)?.map(|prior_id| {
+            format!(
+                "Warning: a recent payment attempt ({}) on this site has an unconfirmed outcome. Check your bank and orders before approving again.",
+                &prior_id[..8.min(prior_id.len())]
+            )
+        });
+        let (order_preview, order_fields) = self.approval_order_details(&tab).await;
+        let request = json!({"method":"prepare","operation_id":operation,"card_id":card_id,
+            "facts":discovery.facts,"recipient_key":recipient.public,
+            "agent_description":"Requested in your private browser.",
+            "challenge_url":challenge,"order_preview":order_preview,
+            "order_fields":order_fields,"recent_attempt_warning":recent_attempt_warning});
         let mut status = Status {
             operation_id: operation.clone(),
             state: "requested".into(),
@@ -146,18 +125,10 @@ impl CheckoutService {
         };
         self.store
             .insert(&status, "card", "Requested in private browser")?;
-        let Release::Card(ref d, _) = release;
-        self.store.record_order(
-            &operation,
-            Some(&origin),
-            d.facts
-                .total_minor
-                .and_then(|t| Some((t, d.facts.currency.as_deref()?))),
-            renewal_terms(&d.facts),
-        )?;
+        self.store.record_shop(&operation, Some(&origin))?;
         let response = self.intake(request).await;
         let Ok(IntakeResponse::Prepared { ceremony_url }) = response else {
-            eprintln!("saved-details approval was not prepared");
+            eprintln!("saved-card approval was not prepared");
             let _ = self
                 .intake(json!({"method":"cancel","operation_id":operation}))
                 .await;
@@ -177,12 +148,13 @@ impl CheckoutService {
             parent: parent.clone(),
             operation: operation.clone(),
             busy: true,
-            payment,
             ceremony_url: ceremony_url.clone(),
         });
         let service = self.clone();
         tokio::spawn(async move {
-            service.finish_saved(parent, operation, tab, release).await;
+            service
+                .finish_saved(parent, operation, tab, discovery, recipient)
+                .await;
         });
         status.ceremony_url = Some(ceremony_url);
         Ok(serde_json::to_value(status)?)
@@ -193,7 +165,8 @@ impl CheckoutService {
         parent: String,
         operation: String,
         tab: PrivateTab,
-        release: Release,
+        discovery: Discovery,
+        recipient: Recipient,
     ) {
         let Some(result) = self.await_release(&operation).await else {
             let _gate = self.action_gate.lock().await;
@@ -213,39 +186,32 @@ impl CheckoutService {
             self.saved_done();
             return;
         };
-        let payment = matches!(release, Release::Card(..));
         // Restored if preparation fails and the take-over resumes.
         let parent_state = self.store.get(&parent).map(|s| s.state);
         let stay_signed_in = checkout.stay_signed_in;
-        let filled = match release {
-            Release::Card(discovery, recipient) => {
-                // The fresh passkey approval follows the person's explicit
-                // unpaid-order check, not a generic Done action.
-                self.set_state(&parent, "resolved");
-                checkout.operation_id = operation.clone();
-                checkout.mode = Mode::Card;
-                checkout.tab = tab;
-                checkout.discovery = Some(discovery);
-                checkout.recipient = Some(recipient);
-                checkout.manual_submission = false;
-                checkout.submitted = false;
-                // A session that just received the card is never kept by default.
-                checkout.stay_signed_in = false;
-                self.consume_and_fill(checkout, receipt, aad.map(|v| *v))
-                    .await
-            }
-        };
+        self.set_state(&parent, "resolved");
+        checkout.operation_id = operation.clone();
+        checkout.mode = Mode::Card;
+        checkout.tab = tab;
+        checkout.discovery = Some(discovery);
+        checkout.recipient = Some(recipient);
+        checkout.manual_submission = false;
+        checkout.submitted = false;
+        // A session that just received the card is never kept by default.
+        checkout.stay_signed_in = false;
+        let filled = self
+            .consume_and_fill(checkout, receipt, aad.map(|v| *v))
+            .await;
         if filled.is_err() {
             self.set_state(&operation, "disclosure_unknown");
         }
         self.saved_done();
         // Failed preparation releases nothing and keeps the same browser
         // available for correction and a fresh approval.
-        if payment
-            && self
-                .store
-                .get(&operation)
-                .is_ok_and(|s| s.state == "failed_before_release")
+        if self
+            .store
+            .get(&operation)
+            .is_ok_and(|s| s.state == "failed_before_release")
         {
             checkout.operation_id = parent.clone();
             checkout.mode = Mode::TakeOver;
@@ -258,9 +224,7 @@ impl CheckoutService {
         }
         drop(private);
         drop(gate);
-        if payment {
-            self.watch_outcome(operation).await;
-        }
+        self.watch_outcome(operation).await;
     }
 
     /// Waits for the person's answer. `Some(Some(_))` carries the release,
@@ -271,7 +235,7 @@ impl CheckoutService {
         let deadline = tokio::time::Instant::now() + APPROVAL_RESULT_WAIT;
         let mut delivered = (None, None);
         loop {
-            tokio::time::sleep(Duration::from_millis(75)).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
             if let Ok(IntakeResponse::Result {
                 status,
                 receipt,

@@ -166,16 +166,7 @@ async fn session_intact(service: &CheckoutService, token: &str) {
 #[tokio::test]
 async fn cancelled_payment_preserves_seller_then_changed_price_requires_fresh_approval() {
     let (service, _, token, decision, tasks) = fixture().await;
-    let first = service
-        .private_saved(
-            &token,
-            SavedAction::Pay {
-                card_id: "card".into(),
-                unpaid_checked: false,
-            },
-        )
-        .await
-        .unwrap();
+    let first = service.private_saved(&token, "card".into()).await.unwrap();
     decision.store(2, Ordering::SeqCst);
     idle(&service).await;
     assert_eq!(
@@ -188,16 +179,7 @@ async fn cancelled_payment_preserves_seller_then_changed_price_requires_fresh_ap
     );
     session_intact(&service, &token).await;
     decision.store(0, Ordering::SeqCst);
-    let second = service
-        .private_saved(
-            &token,
-            SavedAction::Pay {
-                card_id: "card".into(),
-                unpaid_checked: true,
-            },
-        )
-        .await
-        .unwrap();
+    let second = service.private_saved(&token, "card".into()).await.unwrap();
     let tab = service.private.lock().await.as_ref().unwrap().tab.clone();
     tab.cdp
         .evaluate(
@@ -243,16 +225,7 @@ async fn approved_payment_submits_once_and_keeps_confirmation_private() {
         .as_mut()
         .unwrap()
         .stay_signed_in = true;
-    let status = service
-        .private_saved(
-            &token,
-            SavedAction::Pay {
-                card_id: "card".into(),
-                unpaid_checked: true,
-            },
-        )
-        .await
-        .unwrap();
+    let status = service.private_saved(&token, "card".into()).await.unwrap();
     let id = status["operation_id"].as_str().unwrap();
     decision.store(1, Ordering::SeqCst);
     idle(&service).await;
@@ -286,18 +259,7 @@ async fn approved_payment_submits_once_and_keeps_confirmation_private() {
             .unwrap(),
         1
     );
-    assert!(
-        service
-            .private_saved(
-                &token,
-                SavedAction::Pay {
-                    card_id: "card".into(),
-                    unpaid_checked: true
-                }
-            )
-            .await
-            .is_err()
-    );
+    assert!(service.private_saved(&token, "card".into()).await.is_err());
     service
         .private_action(
             &token,

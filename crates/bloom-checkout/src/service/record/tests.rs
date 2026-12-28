@@ -229,17 +229,3 @@ async fn a_replaced_record_requires_a_new_approval() {
         .await
         .unwrap();
 }
-
-#[tokio::test]
-async fn saved_login_is_refused_in_favor_of_take_over() {
-    let login = json!({
-        "record_id": "me",
-        "kind": "login",
-        "label": "Shop",
-        "origin": "https://shop.example",
-        "fields": ["username", "password"]
-    });
-    let (f, _) = fixture(login, json!({})).await;
-    let err = unlock(&f.service, OP).await.unwrap_err().to_string();
-    assert!(err.contains("take-over"), "{err}");
-}

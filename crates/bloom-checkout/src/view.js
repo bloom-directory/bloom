@@ -10,8 +10,7 @@ const sessionKey = 'bloom.checkout.session';
 let session = '';
 let frameUrl;
 let reconnectFailures = 0;
-// Saved-details controls appear only when the page has matching fields.
-let hasRecords = false;
+// Saved-card controls appear only when the page has card fields.
 let hasCards = false;
 document.getElementById('controls').disabled = true;
 function privateFetch(path, options = {}) {
@@ -91,24 +90,18 @@ document.getElementById('verdict-failed').addEventListener('click',()=>act({acti
 async function savedOptions() {
   const response = await privateFetch('/saved');
   if (!response.ok) return;
-  const records = await response.json();
-  for (const [id, list, key] of [
-    ['saved-traveler', records.records, 'record_id'],
-    ['saved-card', records.cards, 'card_id'],
-  ]) {
-    if (key === 'record_id') hasRecords = list.length > 0;
-    else hasCards = list.length > 0;
-    const select = document.getElementById(id);
-    select.replaceChildren();
-    for (const item of list) {
-      const option = document.createElement('option');
-      option.value = item[key];
-      option.textContent = key === 'card_id' ? `${item.label} · ${item.brand} •••• ${item.last4}` : item.label;
-      select.append(option);
-    }
+  const {cards} = await response.json();
+  hasCards = cards.length > 0;
+  const select = document.getElementById('saved-card');
+  select.replaceChildren();
+  for (const item of cards) {
+    const option = document.createElement('option');
+    option.value = item.card_id;
+    option.textContent = `${item.label} · ${item.brand} •••• ${item.last4}`;
+    select.append(option);
   }
 }
-async function useSaved(action) {
+async function useSaved(card_id) {
   if (closed || approvalBusy || savedRequestBusy) return;
   savedRequestBusy = true;
   approvalBusy = true;
@@ -118,7 +111,7 @@ async function useSaved(action) {
   try {
     await queue;
     const response = await privateFetch('/saved', {method:'POST',
-      headers:{'Content-Type':'application/json'}, body:JSON.stringify(action)});
+      headers:{'Content-Type':'application/json'}, body:JSON.stringify({card_id})});
     if (!response.ok) {
       const reason = (await response.json().catch(() => ({}))).reason;
       throw Error(reason === 'receiving_origin_unreviewed'
@@ -136,7 +129,7 @@ async function useSaved(action) {
 function showSaved(saved) {
   const link = document.getElementById('saved-approval');
   approvalBusy = savedRequestBusy || !!saved?.busy;
-  for (const id of ['fill-traveler','pay-saved','saved-traveler','saved-card']) {
+  for (const id of ['pay-saved','saved-card']) {
     document.getElementById(id).disabled = approvalBusy;
   }
   if (!saved) { link.hidden = true; link.removeAttribute('href'); return; }
@@ -150,13 +143,9 @@ function showSaved(saved) {
       ? 'No card was filled. Correct the page or request a new approval.'
       : 'The result is uncertain. Check the seller before attempting payment again.');
 }
-document.getElementById('fill-traveler').addEventListener('click', () => {
-  const record_id = document.getElementById('saved-traveler').value;
-  if (record_id) void useSaved({action:'record', record_id});
-});
 document.getElementById('pay-saved').addEventListener('click', () => {
   const card_id = document.getElementById('saved-card').value;
-  if (card_id) void useSaved({action:'pay',card_id});
+  if (card_id) void useSaved(card_id);
 });
 // What each state means for the person watching, in plain words.
 const describe = state => ({
@@ -184,11 +173,9 @@ async function refresh() {
     document.getElementById('purpose').textContent = 'Finish a bank check or complete checkout here. Check the shop and total before paying.';
     document.getElementById('purpose').hidden = false;
     const savedActive = Boolean(state.saved?.busy || state.saved?.status);
-    const showTraveler = hasRecords && (Boolean(state.has_form_fields) || savedActive);
-    const showCard = hasCards && (Boolean(state.has_card_fields) || (savedActive && state.saved?.payment));
-    document.getElementById('traveler-row').hidden = !showTraveler;
+    const showCard = hasCards && (Boolean(state.has_card_fields) || savedActive);
     document.getElementById('card-row').hidden = !showCard;
-    document.getElementById('saved-tools').hidden = !state.can_use_saved || Boolean(state.signing_in) || (!showTraveler && !showCard);
+    document.getElementById('saved-tools').hidden = !state.can_use_saved || Boolean(state.signing_in) || !showCard;
     const canStay = Boolean(state.can_stay_signed_in) && !['submitted','booked','paid'].includes(state.state);
     staySignedIn = canStay && Boolean(state.stay_signed_in);
     document.getElementById('stay-row').hidden = !canStay;

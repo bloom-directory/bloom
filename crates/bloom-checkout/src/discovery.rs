@@ -62,26 +62,9 @@ pub(crate) struct Discovery {
     pay_label: Option<String>,
 }
 
-/// Whether a frame may take card or saved values: any HTTPS frame on the
-/// approved checkout page (plus localhost in tests with `fixture` enabled).
-pub(crate) fn frame_chain_reviewed(
-    frame_origin: &str,
-    ancestors: &[String],
-    top_origin: &str,
-    fixture: bool,
-) -> bool {
-    let allowed = |origin: &str| provider_hosts_card_fields(origin, top_origin, fixture);
-    allowed(frame_origin)
-        && ancestors.last().map(String::as_str) == Some(top_origin)
-        && ancestors.iter().all(|a| a == top_origin || allowed(a))
-}
-
-pub(crate) fn provider_hosts_card_fields(
-    frame_origin: &str,
-    _top_origin: &str,
-    fixture: bool,
-) -> bool {
-    url::Url::parse(frame_origin).is_ok_and(|u| {
+/// Whether an origin is HTTPS (plus localhost in tests with `fixture` enabled).
+fn is_https_frame(origin: &str, fixture: bool) -> bool {
+    url::Url::parse(origin).is_ok_and(|u| {
         if u.scheme() == "https" && u.host_str().is_some() {
             return true;
         }
@@ -390,11 +373,13 @@ impl Discovery {
                 .fields
                 .iter()
                 .any(|field| field.kind != "name" || frame.origin != origin)
-                && !(if frame.ancestors.is_empty() {
-                    provider_hosts_card_fields(&frame.origin, &origin, fixture)
-                } else {
-                    frame_chain_reviewed(&frame.origin, &frame.ancestors, &origin, fixture)
-                })
+                && !(is_https_frame(&frame.origin, fixture)
+                    && (frame.ancestors.is_empty()
+                        || (frame.ancestors.last().map(String::as_str) == Some(origin.as_str())
+                            && frame
+                                .ancestors
+                                .iter()
+                                .all(|a| a == &origin || is_https_frame(a, fixture)))))
         }) {
             return Err(
                 anyhow::Error::new(PreparationReason::ReceivingOriginUnreviewed)
@@ -408,13 +393,6 @@ impl Discovery {
         let facts = CheckoutFacts {
             origin,
             payment_frame_origins,
-            total_minor: None,
-            currency: None,
-            installments: None,
-            recurring: false,
-            renewal_minor: None,
-            renewal_period: None,
-            renewal_starts_on: None,
         };
         facts.validate().map_err(|_| {
             anyhow::Error::new(PreparationReason::FactsUnreadable)
@@ -459,8 +437,9 @@ impl Discovery {
         })
     }
 
-    /// Checks that the top-page origin and payment frame owner chains have not changed.
-    async fn recheck_facts(&self, tab: &PrivateTab) -> Result<()> {
+    /// Checks that the top-page origin, payment frame owner chains, and
+    /// optionally field validity (`check_valid`) have not changed.
+    async fn check(&self, tab: &PrivateTab, check_valid: bool) -> Result<()> {
         let target = tab
             .cdp
             .call(None, "Target.getTargetInfo", json!({"targetId":tab.target}))
@@ -475,22 +454,15 @@ impl Discovery {
         for frame in &self.frames {
             check_frame_owners(tab, &frame.owners).await?;
             let current = run(tab, &frame.session, frame.world, Script::Valid).await?;
-            if current["origin"] != frame.origin {
-                bail!("Payment frame origin changed");
+            if current["origin"] != frame.origin || (check_valid && current["valid"] != true) {
+                bail!("Payment targets changed");
             }
         }
         Ok(())
     }
 
     pub async fn recheck(&self, tab: &PrivateTab) -> Result<()> {
-        self.recheck_facts(tab).await?;
-        for frame in &self.frames {
-            let current = run(tab, &frame.session, frame.world, Script::Valid).await?;
-            if current["origin"] != frame.origin || current["valid"] != true {
-                bail!("Payment targets changed");
-            }
-        }
-        Ok(())
+        self.check(tab, true).await
     }
 
     /// Each completed insertion is tracked; a failed insertion may already have disclosed.
@@ -527,7 +499,7 @@ impl Discovery {
     /// True only when the pay control was clicked. False is a known local
     /// validation stop or missing pay button, not an ambiguous payment attempt.
     pub async fn submit(&self, tab: &PrivateTab) -> Result<bool> {
-        self.recheck_facts(tab).await.context(BeforeSubmit)?;
+        self.check(tab, false).await.context(BeforeSubmit)?;
         let response = match run(tab, &self.facts_session, self.main_world, Script::Submit).await {
             Ok(response) => response,
             Err(_) => return Ok(false),
@@ -683,28 +655,8 @@ pub(crate) mod tests {
 
     #[test]
     fn https_frames_are_allowed_and_http_frames_are_rejected() {
-        assert!(provider_hosts_card_fields(
-            "https://pay.example",
-            "https://shop.example",
-            false
-        ));
-        assert!(!provider_hosts_card_fields(
-            "http://pay.example",
-            "https://shop.example",
-            false
-        ));
-        assert!(frame_chain_reviewed(
-            "https://pay.example",
-            &["https://shop.example".into()],
-            "https://shop.example",
-            false
-        ));
-        assert!(!frame_chain_reviewed(
-            "https://pay.example",
-            &["http://evil.example".into(), "https://shop.example".into()],
-            "https://shop.example",
-            false
-        ));
+        assert!(is_https_frame("https://pay.example", false));
+        assert!(!is_https_frame("http://pay.example", false));
     }
 
     #[tokio::test]
@@ -721,7 +673,7 @@ pub(crate) mod tests {
             pay_label: Some("注文を確定する".into()),
         };
         let discovery = Discovery::read_with(&tab, false, &words).await.unwrap();
-        assert_eq!(discovery.facts.total_minor, None);
+        assert!(discovery.facts.origin.starts_with("https://"));
         assert_eq!(discovery.frames.len(), 1);
         assert_eq!(discovery.frames[0].fields.len(), 2);
 
