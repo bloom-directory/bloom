@@ -110,9 +110,7 @@ impl AddressBookHandler {
         if book.entries.contains_key(name.as_str()) {
             Ok(Entry::writable_file(name))
         } else {
-            // Allow lookup on any valid alias name so writes can create.
-            AddressBook::validate_alias(name).map_err(|e| HandlerError::invalid(e.to_string()))?;
-            Ok(Entry::writable_file(name))
+            Err(HandlerError::NotFound(path.to_string_path()))
         }
     }
 
@@ -263,5 +261,34 @@ mod tests {
         let entries = h.list(&VfsPath::root()).await.unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].name, "new");
+    }
+
+    #[tokio::test]
+    async fn lookup_missing_alias_returns_not_found() {
+        let d = dir();
+        let p = d.path().join("addressbook.toml");
+        let h = AddressBookHandler::open(&p).unwrap();
+        let missing = VfsPath::parse("/alice").unwrap();
+        assert!(matches!(
+            h.lookup(&missing).await,
+            Err(HandlerError::NotFound(_))
+        ));
+        let invalid = VfsPath::parse("/bad alias").unwrap();
+        assert!(matches!(
+            h.lookup(&invalid).await,
+            Err(HandlerError::NotFound(_))
+        ));
+
+        h.write(&missing, b"0x000000000000000000000000000000000000beef")
+            .await
+            .unwrap();
+        let found = h.lookup(&missing).await.unwrap();
+        assert_eq!(found.name, "alice");
+
+        h.write(&missing, b"delete").await.unwrap();
+        assert!(matches!(
+            h.lookup(&missing).await,
+            Err(HandlerError::NotFound(_))
+        ));
     }
 }
