@@ -6,8 +6,8 @@
 //!
 //!   1. Fail-closed on expiry. Once the validator's block height passes a
 //!      staged transfer's `last_valid_block_height`, `confirm` MUST refuse to
-//!      sign or broadcast — even with owner approval already active, so the
-//!      only possible reason to refuse is the expired blockhash.
+//!      sign or broadcast, whether the owner was never asked or has already
+//!      approved.
 //!   2. Recovery via restage. Writing `restage` rebuilds the SAME economic
 //!      intent (same account pin, destination, lamports) with a FRESH blockhash
 //!      as a new replacement entry, marks the old one `failed`/`Expired`, and
@@ -511,12 +511,12 @@ async fn solana_expired_blockhash_fails_closed_then_restages() -> Result<()> {
     }
     println!("    block height {current} now exceeds T1's window {t1_lvbh}");
 
-    // 7. Confirm expired T1 when no ceremony was ever prepared: Bloom
-    //    inline-restages T1 into a fresh replacement T2 and returns T2's
-    //    approval challenge without signing or broadcasting T1.
+    // 7. Confirm expired T1 when no ceremony was ever prepared: Bloom refuses
+    //    it without signing or broadcasting, keeps it pending, and records
+    //    that it must be sent again.
     step(
         "7",
-        "confirm expired unasked T1 inline-restages into fresh T2 (no sign, no broadcast)",
+        "confirm expired unasked T1 must fail closed (no sign, no broadcast)",
     );
     let confirm_t1 = VfsPath::parse(&format!(
         "/wallets/alice/0/chains/solana-local/outbox/pending/{t1_id}/confirm"
@@ -531,7 +531,17 @@ async fn solana_expired_blockhash_fails_closed_then_restages() -> Result<()> {
             ));
         }
     };
-    println!("    confirm inline-restaged and asked for T2 approval: {refusal_msg}");
+    println!("    confirm correctly refused: {refusal_msg}");
+    assert!(
+        refusal_msg.contains("expired") && refusal_msg.contains("send.tx again"),
+        "the refusal must say the blockhash expired and to send again, got: {refusal_msg}"
+    );
+    let last_error = read_json(
+        &daemon,
+        &format!("/wallets/alice/0/chains/solana-local/outbox/pending/{t1_id}/last_error.json"),
+    )
+    .await?;
+    assert_eq!(last_error["kind"].as_str(), Some("blockhash_expired"));
     // The signer was never asked to sign the expired message.
     assert!(
         broker.sign_calls.lock().is_empty(),
@@ -556,8 +566,17 @@ async fn solana_expired_blockhash_fails_closed_then_restages() -> Result<()> {
     );
     println!("    no signing call, T1 not in sent/, destination still 0");
 
-    // 8. Verify inline restage moved T1 to failed/Expired and named T2.
-    step("8", "verify inline restage advice names replacement T2");
+    // 8. Restage T1 -> a fresh replacement, T1 marked failed/Expired.
+    step("8", "restage T1 into a fresh replacement T2");
+    let restage_t1 = VfsPath::parse(&format!(
+        "/wallets/alice/0/chains/solana-local/outbox/pending/{t1_id}/restage"
+    ))
+    .unwrap();
+    daemon
+        .vfs
+        .write(&restage_t1, b"y\n")
+        .await
+        .map_err(|e| anyhow!("restage write: {e}"))?;
     let advice = read_json(
         &daemon,
         &format!("/wallets/alice/0/chains/solana-local/outbox/failed/{t1_id}/restage_advice.json"),
@@ -577,10 +596,6 @@ async fn solana_expired_blockhash_fails_closed_then_restages() -> Result<()> {
         .ok_or_else(|| anyhow!("restage advice missing replacement_id"))?
         .to_string();
     assert_ne!(t2_id, t1_id, "the replacement must be a new entry");
-    assert!(
-        refusal_msg.contains(&t2_id),
-        "inline-restage confirm must point at replacement id {t2_id}, got: {refusal_msg}"
-    );
     println!("    replacement id = {t2_id}");
 
     // T1 is now terminal: failed/, status Expired, and gone from pending/.

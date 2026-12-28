@@ -3693,3 +3693,35 @@ fn petals_install_rejects_untrusted_owner_and_raw_remote_wasm() {
         ));
     stop_ipc_server(server, server_thread);
 }
+
+/// A confirm refused because the blockhash expired is no approval wait,
+/// though the page's estimated close is still ahead: the command fails
+/// without handing on a link that can no longer approve anything.
+#[test]
+fn wallet_confirm_fails_when_the_blockhash_expired_under_a_live_link() {
+    let home = fresh_home();
+    let mut files = std::collections::HashMap::new();
+    files.insert(
+        "/alice/0/chains/solana-devnet/outbox/pending/sol-0001/approval_challenge.json"
+            .to_string(),
+        b"{\"schema\":\"bloom.solana-approval-challenge/1\",\"ceremony_url\":\"https://approve.example/c/1\",\"expiry_ms\":32503680000000}".to_vec(),
+    );
+    let handler = Arc::new(ServingHandler {
+        files,
+        write_error: HandlerError::Refused(
+            "staged blockhash expired, or expires too soon to ask the owner: it is valid until block height 10, and the current block height is 11: write the transfer to send.tx again".into(),
+        ),
+    });
+    let vfs = bloom_vfs::Vfs::builder().mount("wallets", handler).build();
+    let (server, server_thread) = spawn_ipc_server(home.path(), vfs);
+
+    bloom_cmd(home.path())
+        .args(["wallet", "confirm", "alice", "solana-devnet", "sol-0001"])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains("approve.example").not())
+        .stderr(predicate::str::contains("staged blockhash expired"))
+        .stderr(predicate::str::contains("approve.example").not());
+
+    stop_ipc_server(server, server_thread);
+}

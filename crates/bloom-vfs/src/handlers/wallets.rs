@@ -3622,14 +3622,10 @@ fn record_confirm_error(
     let message = error.to_string();
     let (kind, next) = if let Some(next) = possibly_signed {
         ("possibly_signed", next)
-    } else if message.contains("not allowed by the wallet policy")
-        || message.contains("allows no Solana")
-    {
+    } else if message.contains(SOLANA_EXPIRED_UNASKED) {
         (
-            "destination_not_allowed",
-            format!(
-                "The wallet policy does not allow this destination, so the Broker would refuse the approval and the owner was not asked. Have the owner add it to allowed_destinations in wallets/{wallet}/policy.json, then write confirm again."
-            ),
+            "blockhash_expired",
+            "This Solana entry's blockhash expired before the owner was asked, so it can never be sent and confirming it again fails the same way. Write the same transfer to send.tx again: Bloom stages it with a fresh blockhash and asks the owner.".to_owned(),
         )
     } else if message.contains("POLICY_APPROVAL_REQUIRED") {
         (
@@ -3758,6 +3754,11 @@ const SOLANA_WRONG_CLUSTER: &str = "Nothing new was staged. An RPC endpoint of t
      another cluster than the genesis the chain is pinned to, so no change to the transfer and \
      no retry passes. Ask the operator to correct the chain's `endpoints` or its \
      `expected_genesis_base58` in Bloom's config";
+
+/// The start of a confirm's refusal of a Solana entry that can never be sent:
+/// its blockhash expired before the owner was asked. `last_error.json` keys
+/// its guidance on it, since a mount shows only the error code.
+const SOLANA_EXPIRED_UNASKED: &str = "staged blockhash expired before the owner was asked";
 
 /// A Solana refusal that only time clears: the same request later may pass.
 /// The CLI reports it as a conflict, not an internal failure.
@@ -5772,9 +5773,9 @@ impl WalletsHandler {
                         .exists() =>
                 {
                     return Err(HandlerError::Refused(format!(
-                        "staged blockhash expired before the owner was asked (valid until block \
-                         height {last_valid_block_height}, current {current}): write the transfer \
-                         to send.tx again"
+                        "{SOLANA_EXPIRED_UNASKED} (valid until block height \
+                         {last_valid_block_height}, current {current}): write the transfer to \
+                         send.tx again"
                     )));
                 }
                 // Another confirm (Bloom's own, on the owner's approval) sent
@@ -11245,9 +11246,23 @@ value = "0""#,
         );
         assert_eq!(
             outbox.list("alice", "solana-devnet", pending).unwrap(),
-            vec![expired_id]
+            vec![expired_id.clone()]
         );
         assert_eq!(broker.signs.load(std::sync::atomic::Ordering::SeqCst), 0);
+        // A mount shows only the code, so the entry's record says the same.
+        let record: serde_json::Value = serde_json::from_slice(
+            &handler
+                .read(
+                    &VfsPath::parse(&format!(
+                        "{outbox_path}/pending/{expired_id}/{CONFIRM_ERROR_FILE}"
+                    ))
+                    .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(record["kind"], "blockhash_expired", "{record}");
     }
 
     /// Once a ceremony exists for an entry, an expired blockhash is reported
@@ -11825,10 +11840,11 @@ value = "0""#,
     }
 
     /// A restage on a chain re-pinned to another cluster is told the cluster
-    /// changed, before any policy check: a policy change could not make it
-    /// restage, so the caller is never sent to ask the owner for one.
+    /// changed, even when the destination is no longer allowed either: no
+    /// policy change could make it restage, so the caller is never sent to
+    /// ask the owner for one.
     #[tokio::test]
-    async fn a_restage_on_a_repinned_chain_says_so_before_the_policy() {
+    async fn a_restage_on_a_repinned_chain_says_the_cluster_changed() {
         let node = spawn_solana_node().await;
         let broker = std::sync::Arc::new(SolanaApprovingBroker::new());
         let (fixed, _, _) =
@@ -16376,6 +16392,31 @@ value = "0""#,
             None,
         );
         assert!(!moved.exists());
+    }
+
+    /// A mount shows a confirm refused for an expired, never-asked Solana
+    /// entry only as a code, so its record says to send again, not to
+    /// confirm again.
+    #[test]
+    fn confirm_error_record_tells_an_expired_unasked_solana_entry_to_send_again() {
+        let directory = tempfile::tempdir().unwrap();
+        record_confirm_error(
+            directory.path(),
+            "alice",
+            "sol-1",
+            &HandlerError::Refused(format!(
+                "{SOLANA_EXPIRED_UNASKED} (valid until block height 1, current 2): write the transfer to send.tx again"
+            )),
+            None,
+        );
+        let record: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(directory.path().join(CONFIRM_ERROR_FILE)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(record["kind"], "blockhash_expired");
+        let next = record["next"].as_str().unwrap();
+        assert!(next.contains("send.tx again"), "{next}");
+        assert!(!next.contains("write confirm again"), "{next}");
     }
 
     /// A handler whose write permit matches its outbox home, with one
