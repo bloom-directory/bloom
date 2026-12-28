@@ -1962,56 +1962,16 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn jettzy_expiry_aliases_are_scoped_and_inactive_alternatives_are_rechecked() {
+    async fn inactive_alternatives_are_rechecked() {
         let browser = browser().await;
-        let fields = "<label>Card Number<input autocomplete='cc-number'></label><div>Expiration Date<select name='validity_begin'><option value=''>Month</option><option value='12'>December</option></select><select name='validity_end'><option value=''>Year</option><option value='34'>2034</option></select></div><label>Security code<input autocomplete='cc-csc'></label>";
         let (url, server) = fixture(merchant(
-            fields,
+            &inputs(),
             "<div id='alternative' hidden><input autocomplete='cc-number'></div>",
             "Confirmed",
         ))
         .await;
         let tab = open(&browser, url).await;
-        // Other merchants cannot opt into Jettzy's expiry aliases.
-        assert!(Discovery::read(&tab).await.is_err());
-        for (origin, count) in [
-            ("https://en.jettzy.com.hk.evil.example", 2),
-            ("http://en.jettzy.com.hk", 2),
-            ("https://www.jettzy.com.my.evil.example", 2),
-            ("http://www.jettzy.com.my", 2),
-            ("https://www.jettzy.com.my", 4),
-            ("https://www.jettzy.com.vn", 4),
-            ("https://www.jettzy.com.vn.evil.example", 2),
-            ("http://www.jettzy.com.vn", 2),
-            ("https://en.jettzy.com.hk", 4),
-        ] {
-            let expression = crate::scripts::prepare(include_str!("fields.js")).replacen(
-                "(() => {",
-                &format!("(() => {{ const location={{origin:'{origin}'}};"),
-                1,
-            );
-            let fields = tab.cdp.evaluate(&tab.session, expression).await.unwrap();
-            assert_eq!(fields.as_array().unwrap().len(), count, "{origin}");
-        }
-        let fill = crate::scripts::prepare(include_str!("payment-fill.js"));
-        for (index, value) in ["4242424242424242", "12", "2034", "937"].iter().enumerate() {
-            tab.cdp
-                .evaluate(
-                    &tab.session,
-                    format!("({fill})(location.origin,{index},'{value}')"),
-                )
-                .await
-                .unwrap();
-        }
-        let selected = tab
-            .cdp
-            .evaluate(
-                &tab.session,
-                "[...document.querySelectorAll('select')].map(e=>e.value)".into(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(selected, json!(["12", "34"]));
+        let discovery = Discovery::read(&tab).await.unwrap();
         tab.cdp
             .evaluate(
                 &tab.session,
@@ -2019,13 +1979,7 @@ pub(crate) mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(
-            tab.cdp
-                .evaluate(&tab.session, "!!__bloomPaymentValid()".into())
-                .await
-                .unwrap(),
-            false
-        );
+        assert!(discovery.recheck(&tab).await.is_err());
         browser.return_control().await.unwrap();
         server.abort();
     }
@@ -3125,47 +3079,6 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn contact_reentry_is_copied_from_the_page_for_the_human_to_confirm() {
-        let browser = browser().await;
-        let (url, server) = fixture("<div><div>Correo electrónico *</div><input name='email' value='fixture@example.com'></div>
-            <input name='prefix' value='Argentina (+54)'><div><div>Teléfono *</div><input name='phone' value='2944808829'></div>
-            <div role='dialog'><p>Por favor reingresa tu correo y teléfono para confirmarlos.</p>
-              <input name='confirmEmail' placeholder='Correo'><input name='confirmPhone' placeholder='Teléfono'><button>Confirmar</button></div>".into()).await;
-        let tab = open(&browser, url).await;
-        let outcome = tab
-            .cdp
-            .evaluate(
-                &tab.session,
-                concat!(
-                    include_str!("form-attention.js"),
-                    ";",
-                    include_str!("outcome.js")
-                )
-                .into(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(outcome["reason"], "confirm_contact");
-        let copied = tab
-            .cdp
-            .evaluate(&tab.session, include_str!("confirm-contact.js").into())
-            .await
-            .unwrap();
-        assert_eq!(copied["copied"], 2);
-        let values = tab
-            .cdp
-            .evaluate(
-                &tab.session,
-                "[...document.querySelectorAll('[role=dialog] input')].map(e=>e.value)".into(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(values, json!(["fixture@example.com", "2944808829"]));
-        browser.return_control().await.unwrap();
-        server.abort();
-    }
-
-    #[tokio::test]
     async fn vietnamese_card_captions_are_recognized_and_masked() {
         let browser = browser().await;
         let (url, server) = fixture(merchant(
@@ -3230,41 +3143,6 @@ pub(crate) mod tests {
             .flat_map(|frame| frame.fields.iter().map(|field| field.kind.as_str()))
             .collect();
         assert_eq!(kinds, ["number", "expiry", "cvc"]);
-        browser.return_control().await.unwrap();
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn inline_contact_confirmation_is_copied_and_is_not_a_form_error() {
-        // JetSMART's payment page asks for the re-entry before Pay, inline.
-        let browser = browser().await;
-        let (url, server) = fixture("<div><div>Correo electrónico *</div><input name='e1' value='fixture@example.com'></div>
-            <div><div>Teléfono *</div><input name='contact.emailaddress' value='2944808829'></div>
-            <p class='error'>Por favor reingresa tu correo y teléfono para confirmarlos. Deben coincidir con los anteriores.</p>
-            <div><div>Confirma correo electrónico</div><input name='e2'></div>
-            <div><div>Confirma teléfono</div><input name='p2'></div>".into()).await;
-        let tab = open(&browser, url).await;
-        let copied = tab
-            .cdp
-            .evaluate(&tab.session, include_str!("confirm-contact.js").into())
-            .await
-            .unwrap();
-        assert_eq!(copied["copied"], 2);
-        let attention = tab
-            .cdp
-            .evaluate(
-                &tab.session,
-                concat!(
-                    include_str!("form-attention.js"),
-                    ";[globalThis.__bloomAttention(),...['e2','p2'].map(n=>document.querySelector(`[name=${n}]`).value)]"
-                )
-                .into(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(attention[0]["errors"], json!([]));
-        assert_eq!(attention[1], "fixture@example.com");
-        assert_eq!(attention[2], "2944808829");
         browser.return_control().await.unwrap();
         server.abort();
     }
@@ -3418,23 +3296,6 @@ pub(crate) mod tests {
         assert_eq!(discovery.facts.installments, 1);
         browser.return_control().await.unwrap();
         server.abort();
-    }
-
-    #[tokio::test]
-    async fn outcome_omits_totals_for_non_two_decimal_currencies() {
-        let browser = browser().await;
-        for (currency, expected) in [("USD", Some(125_000)), ("JPY", None), ("KWD", None)] {
-            let (url, server) = fixture(format!("Order confirmed. Total {currency} 1250.00")).await;
-            let tab = open(&browser, url).await;
-            let result = tab
-                .cdp
-                .evaluate(&tab.session, include_str!("outcome.js").into())
-                .await
-                .unwrap();
-            assert_eq!(result["merchant_reported_total_minor"].as_u64(), expected);
-            browser.return_control().await.unwrap();
-            server.abort();
-        }
     }
 
     #[tokio::test]

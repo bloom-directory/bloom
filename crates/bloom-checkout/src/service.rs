@@ -806,9 +806,8 @@ impl CheckoutService {
                             return Err(Refusal::Blocked { operation_id }.into());
                         }
                     }
-                    self.store.insert(&status, kind, &agent_description)?;
                     status.state = "preparing".into();
-                    self.store.update(&status)?;
+                    self.store.insert(&status, kind, &agent_description)?;
                     self.store.record_order(
                         &operation_id,
                         shop.as_deref(),
@@ -856,9 +855,38 @@ impl CheckoutService {
                             "order_preview":order_preview,
                             "order_fields":order_fields})
                         }
-                        _ => {
-                            json!({"method":"manual","operation_id":operation_id,"card_id":card_id,
-                            "agent_description":agent_description,"challenge_url":challenge_url})
+                        (None, _) => {
+                            status.state = if mode == Mode::TakeOver {
+                                "human_control".into()
+                            } else {
+                                "manual_required".into()
+                            };
+                            status.view_url = Some(challenge_url);
+                            self.store.update(&status)?;
+                            let value = serde_json::to_value(&status)?;
+                            *private = Some(PrivateCheckout {
+                                operation_id: operation_id.clone(),
+                                mode,
+                                view_target: tab.target.clone(),
+                                view_session: tab.session.clone(),
+                                seen_pages: std::collections::HashSet::from([tab.target.clone()]),
+                                tab,
+                                discovery: None,
+                                recipient: None,
+                                capability,
+                                session: None,
+                                approved: true,
+                                manual_submission: false,
+                                submitted: false,
+                                // Only the person keeps a session, by ticking the box.
+                                stay_signed_in: false,
+                            });
+                            let service = self.clone();
+                            let operation_id = operation_id.clone();
+                            tokio::spawn(async move {
+                                service.watch_outcome(operation_id).await;
+                            });
+                            return Ok((value, true));
                         }
                     };
                     match self.intake(request).await {
@@ -1502,7 +1530,6 @@ impl CheckoutService {
 
     async fn watch_outcome(&self, id: String) {
         let mut started = tokio::time::Instant::now();
-        let mut copied_contact = false;
         let mut shown_problem = false;
         let mut last_success = None;
         loop {
@@ -1589,16 +1616,6 @@ impl CheckoutService {
                     };
                     let outcome = result["result"]["value"].clone();
                     let is_top = context.parent_id.is_none();
-                    if outcome["reason"] == "confirm_contact" && !copied_contact {
-                        // Copy the contact email and phone already on the page into
-                        // the re-entry fields; the human checks them and confirms.
-                        copied_contact = true;
-                        let _ = tokio::time::timeout(
-                            Duration::from_secs(2),
-                            tab.cdp.call(Some(&context.session),"Runtime.evaluate",
-                                json!({"contextId":context.world,"expression":include_str!("confirm-contact.js"),"returnByValue":true})),
-                        ).await;
-                    }
                     if outcome["state"] == "needs_input" && !shown_problem {
                         // The person sees one screen of the page: bring the
                         // first marked field onto it, once.
@@ -4560,7 +4577,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_store_failure_after_prepare_cancels_the_approval_and_returns_shopping() {
-        let (_, browser, url, server) = shopping_service("<h1>Account</h1>").await;
+        let (_, browser, url, server) =
+            shopping_service("<h1>Checkout</h1><p>Total USD 3.99</p><button>Pay</button>").await;
         let root = tempfile::tempdir().unwrap();
         let socket = root.path().join("broker.sock");
         let service = CheckoutService::new(
@@ -4615,13 +4633,13 @@ mod tests {
                 username_ref: None,
                 words: Default::default(),
                 agent_description: "Fixture".into(),
-                take_over: true,
+                take_over: false,
                 resolves: None,
             })
             .await
             .unwrap_err();
         assert!(format!("{error:#}").contains("injected"), "{error:#}");
-        assert_eq!(*methods.lock(), ["manual", "cancel"]);
+        assert_eq!(*methods.lock(), ["site", "cancel"]);
         assert_eq!(
             service.store.get(&id).unwrap().state,
             "failed_before_release"
@@ -4721,7 +4739,7 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(refused.contains("needs a take-over"), "{refused}");
-        let unapproved = service
+        let direct = service
             .request(Request::Checkout {
                 operation_id: "2".repeat(64),
                 card_id: None,
@@ -4735,7 +4753,12 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(unapproved["state"], "failed_before_release");
+        assert_eq!(direct["state"], "human_control");
+        assert_eq!(service.store.get(&prior).unwrap().state, "uncertain");
+        service
+            .finish(&"2".repeat(64), Mode::TakeOver, false)
+            .await
+            .unwrap();
         assert_eq!(service.store.get(&prior).unwrap().state, "uncertain");
         // Done alone cannot establish whether the earlier charge happened.
         let tab = browser.handoff().await.unwrap();

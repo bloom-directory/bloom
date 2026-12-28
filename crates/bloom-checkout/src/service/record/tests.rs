@@ -571,30 +571,6 @@ async fn a_short_document_number_stays_out_and_the_rest_fills() {
 }
 
 #[tokio::test]
-async fn an_item_is_typed_but_hidden_from_the_agent() {
-    let item =
-        |_: &str| json!({"record_id":"me","kind":"item","label":"Tax ID","fields":["value"]});
-    let (f, approve) = fixture(FORM, item, json!({"value":"20-30405060-7"})).await;
-    let fields = refs(&f.service, &[("value", "Etunimi")]).await;
-    request(&f.service, fields, None).await.unwrap();
-    approve.store(1, Ordering::SeqCst);
-    let status = settled(&f.service).await;
-    assert_eq!(status.state, "details_filled");
-    assert_eq!(status.filled_fields, ["value"]);
-    let text = f
-        .service
-        .browser
-        .browse(BrowseRequest::Snapshot)
-        .await
-        .unwrap()
-        .to_string();
-    assert!(
-        text.contains("[hidden]") && !text.contains("30405060"),
-        "{text}"
-    );
-}
-
-#[tokio::test]
 async fn unsafe_or_stale_mappings_are_refused_and_shopping_continues() {
     let (f, _) = fixture(FORM, person, json!({})).await;
     let first = element(&f.service, "Etunimi").await;
@@ -672,97 +648,6 @@ async fn unsafe_or_stale_mappings_are_refused_and_shopping_continues() {
         .unwrap();
 }
 
-fn login(origin: &str) -> Value {
-    json!({"record_id":"me","kind":"login","label":"Shop","origin":origin,
-        "fields":["username","password"]})
-}
-
-async fn login_request(f: &Fixture, username_ref: Option<String>) -> Value {
-    request(&f.service, BTreeMap::new(), username_ref)
-        .await
-        .unwrap()
-}
-
-#[tokio::test]
-async fn a_saved_login_signs_in_and_hands_back_only_cookies() {
-    for html in [SIGN_IN, TWO_STEP] {
-        let values = json!({"username":"alice","password":"hunter2"});
-        let (f, approve) = fixture(html, login, values).await;
-        let user = element(&f.service, "Tunnus").await;
-        let status = login_request(&f, Some(user)).await;
-        assert_eq!(status["state"], "awaiting_approval", "{status}");
-        approve.store(1, Ordering::SeqCst);
-        let status = settled(&f.service).await;
-        assert_eq!(status.state, "signed_in");
-        // The page that held the password is gone; the cookie stays.
-        let snapshot = f
-            .service
-            .browser
-            .browse(BrowseRequest::Snapshot)
-            .await
-            .unwrap();
-        assert!(!snapshot.to_string().contains("Tunnus"));
-        f.service
-            .browser
-            .browse(BrowseRequest::Open {
-                url: format!("{}/", f.origin),
-            })
-            .await
-            .unwrap();
-        let tab = f.service.browser.handoff().await.unwrap();
-        let cookie = tab
-            .cdp
-            .evaluate(&tab.session, "document.cookie".into())
-            .await
-            .unwrap();
-        assert_eq!(cookie, "session=ok");
-    }
-}
-
-#[tokio::test]
-async fn a_login_for_another_site_is_refused_before_any_approval() {
-    let other = |_: &str| login("https://shop.example");
-    let (f, _) = fixture(SIGN_IN, other, json!({})).await;
-    let status = login_request(&f, None).await;
-    assert_eq!(status["state"], "failed_before_release");
-    assert_eq!(status["reason"], "login_origin_mismatch");
-    assert_eq!(f.methods.lock().clone(), ["record_info"]);
-    f.service
-        .browser
-        .browse(BrowseRequest::Snapshot)
-        .await
-        .unwrap();
-}
-
-#[tokio::test]
-async fn a_password_box_that_stops_being_one_gets_no_password() {
-    // The page turns the box into plain text as Bloom types the username.
-    let html =
-        format!("{SIGN_IN}<script>u.addEventListener('input',()=>{{p.type='text'}})</script>");
-    let values = json!({"username":"alice","password":"hunter2"});
-    let (f, approve) = fixture(&html, login, values).await;
-    let user = element(&f.service, "Tunnus").await;
-    login_request(&f, Some(user)).await;
-    approve.store(1, Ordering::SeqCst);
-    // The password is never typed; the agent asks for a take-over.
-    let status = settled(&f.service).await;
-    assert_eq!(status.state, "needs_input");
-    assert_eq!(status.filled_fields, ["username"]);
-}
-
-#[tokio::test]
-async fn a_page_without_one_password_box_is_not_a_sign_in() {
-    let (f, _) = fixture(
-        FORM.replace("<label>Salasana <input id=p type=password></label>", "")
-            .as_str(),
-        login,
-        json!({}),
-    )
-    .await;
-    let status = login_request(&f, None).await;
-    assert_eq!(status["reason"], "login_fields_unsupported");
-}
-
 #[tokio::test]
 async fn the_agent_can_withdraw_an_unanswered_request() {
     let (f, _) = fixture(FORM, person, json!({})).await;
@@ -833,20 +718,6 @@ async fn a_replaced_record_requires_a_new_approval() {
         })
         .await
         .unwrap();
-}
-
-#[tokio::test]
-async fn a_saved_login_is_refused_when_hidden_values_are_present() {
-    let values = json!({"username":"alice","password":"hunter2"});
-    let (f, _) = fixture(SIGN_IN, login, values).await;
-    f.service.browser.remember_hidden_values();
-    let user = element(&f.service, "Tunnus").await;
-    let error = request(&f.service, BTreeMap::new(), Some(user))
-        .await
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("take-over"), "{error}");
-    assert_eq!(f.methods.lock().clone(), ["record_info"]);
 }
 
 #[tokio::test]

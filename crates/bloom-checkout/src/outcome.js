@@ -13,10 +13,7 @@
   const purchaseConfirmed = /(?:payment|purchase) (?:was |has been )?(?:confirmed|successful|received|approved|completed)|(?:compra|pago) (?:ha sido |fue |está )?(?:confirmad[oa]|aprobad[oa]|exitos[oa]|acreditad[oa])|pagamento (?:aprovado|confirmado)|zahlung erfolgreich|paiement (?:confirmé|accepté)|(?:e-?ticket|ticket number|n[uú]mero (?:de )?(?:billete|boleto))\s*[:#]?\s*\d{3}[- ]?\d{10}\b/i.exec(text);
   if (booking && purchaseConfirmed && !failed) return {state:'booked',source:'merchant-reported',confirmation_reached:true,order_id:booking[1],
     merchant_reported_total_minor:null,currency:null,phrase:purchaseConfirmed[0].toLowerCase()};
-  // A request to re-enter contact details: the payment may be in progress, so
-  // the state stays as it is; checkout copies the details for the human.
   const attention = globalThis.__bloomAttention?.();
-  if (attention?.confirm_contact) return {state:'waiting',reason:'confirm_contact'};
   // A form error after the click: the merchant kept the human on the form.
   if (attention && (attention.errors.length || attention.invalid)) return {state:'needs_input',reason:'form_errors'};
   if (booking) return {state:'waiting',reason:'reservation_reference_only',order_id:booking[1]};
@@ -37,10 +34,7 @@
   const amounts = [...text.matchAll(/(?:total|amount paid|charged)\s*[:]?\s*([A-Za-z]{3})\s*([0-9]+)\.([0-9]{2})\b/gi)]
     .filter(m => /^[A-Z]{3}$/.test(m[1]) && isoCodes.has(m[1]));
   const amount = amounts.length === 1 ? amounts[0] : null;
-  // This reader accepts two decimal places only. Do not misstate currencies
-  // whose ISO minor unit has a different exponent.
-  const nonTwoDecimal = new Set('BIF CLP DJF GNF ISK JPY KMF KRW PYG RWF UGX UYI VND VUV XAF XOF XPF BHD IQD JOD KWD LYD OMR TND CLF UYW'.split(' '));
-  const total = amount && !nonTwoDecimal.has(amount[1]) ? Number(amount[2])*100+Number(amount[3]) : null;
+  const total = amount ? Number(amount[2])*100+Number(amount[3]) : null;
   // A success phrase is not paid. Checkout accepts it only after a recorded
   // submission, only from the top document, and only if it is new.
   return {state:'payment_phrase',source:'merchant-reported',confirmation_reached:true,order_id:id,

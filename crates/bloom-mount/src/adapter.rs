@@ -1104,11 +1104,14 @@ impl BloomFs {
     /// Whether it is safe to render `path` at GETATTR time so we can
     /// return the real `st_size`.
     ///
-    /// Single gate: `is_read_side_effecting`. Defaults false; handlers
+    /// Gate: `is_read_side_effecting`. Defaults false; handlers
     /// override and return true for paths whose read triggers signing,
     /// broadcast, or other externally-visible action (canonical case:
     /// `wallets/<w>/sign/*`). Stat'ing those must not fire the side
-    /// effect, so we report `size = 0` for them.
+    /// effect, so we report `size = 0` for them. A write sink whose read
+    /// only explains it (`is_write_sink`) also reports `size = 0`: an
+    /// append writes at the file size, and an incomplete synchronous
+    /// write is refused.
     ///
     /// Mode bits are *not* a useful gate here. Many writable files
     /// (mode 0o644) are also legitimately readable — addressbook
@@ -1125,10 +1128,7 @@ impl BloomFs {
         if e.kind != EntryKind::File {
             return false;
         }
-        if self.vfs.is_read_side_effecting(path) {
-            return false;
-        }
-        true
+        !self.vfs.is_read_side_effecting(path) && !self.vfs.is_write_sink(path)
     }
 
     /// Render `path` with in-flight dedup and a hard timeout. Reuses
@@ -4094,6 +4094,62 @@ mod tests {
         let attrs = fs.getattr(&ctx, &confirm).await.unwrap();
         assert_eq!(attrs.size, 0);
         assert_eq!(attrs.mode & 0o777, 0o644);
+    }
+
+    /// A command sink whose read explains what to write.
+    #[derive(Default)]
+    struct HelpSinkHandler(parking_lot::Mutex<Vec<Vec<u8>>>);
+    #[async_trait]
+    impl Handler for HelpSinkHandler {
+        async fn lookup(&self, p: &VfsPath) -> Result<Entry, HandlerError> {
+            match p.segments() {
+                [] => Ok(Entry::dir("")),
+                [s] if s == "send.tx" => Ok(Entry::writable_file("send.tx")),
+                _ => Err(HandlerError::NotFound(p.to_string_path())),
+            }
+        }
+        async fn read(&self, _: &VfsPath) -> Result<Vec<u8>, HandlerError> {
+            Ok(b"Write a body to `send.tx`.\n".to_vec())
+        }
+        async fn write(&self, _: &VfsPath, data: &[u8]) -> Result<(), HandlerError> {
+            self.0.lock().push(data.to_vec());
+            Ok(())
+        }
+        async fn list(&self, _: &VfsPath) -> Result<Vec<Entry>, HandlerError> {
+            Ok(vec![Entry::writable_file("send.tx")])
+        }
+        fn is_write_sink(&self, p: &VfsPath) -> bool {
+            matches!(p.segments(), [s] if s == "send.tx")
+        }
+    }
+
+    /// An append writes at the size GETATTR reports. A sink that reads as
+    /// help must report 0, or the append lands after the help and the
+    /// synchronous write is refused as incomplete.
+    #[tokio::test]
+    async fn help_sink_reports_size_zero_so_an_append_dispatches() {
+        let sink = Arc::new(HelpSinkHandler::default());
+        let vfs = Vfs::builder().mount("box", sink.clone()).build();
+        let fs = BloomFs::new(vfs.clone());
+        let ctx = fake_ctx();
+        let dir = fs.lookup(&ctx, &BloomHandle::Root, "box").await.unwrap();
+        let send = fs.lookup(&ctx, &dir, "send.tx").await.unwrap();
+        let path = VfsPath::parse("/box/send.tx").unwrap();
+        assert!(!vfs.read(&path).await.unwrap().is_empty());
+
+        let size = fs.getattr(&ctx, &send).await.unwrap().size;
+        assert_eq!(size, 0);
+        let body = b"send 1 ETH to 0x0000000000000000000000000000000000000001\n";
+        fs.write(
+            &ctx,
+            &send,
+            size,
+            Bytes::copy_from_slice(body),
+            WriteStability::FileSync,
+        )
+        .await
+        .unwrap();
+        assert_eq!(*sink.0.lock(), vec![body.to_vec()]);
     }
 
     #[tokio::test]
