@@ -3861,7 +3861,6 @@ const PUBLIC_SOLANA_OUTBOX_ARTIFACTS: &[&str] = &[
     "approval_challenge.json",
     "restage_advice.json",
     bloom_solana_tx::types::UNRESOLVED_FILE,
-    bloom_solana_tx::types::CONFIRMATION_FILE,
     CONFIRM_ERROR_FILE,
 ];
 
@@ -4219,22 +4218,6 @@ impl Handler for WalletsHandler {
     fn is_async_write_command(&self, path: &VfsPath) -> bool {
         let segs = path.segments();
         matches!(segs, [_, leaf] if leaf == "policy.json")
-    }
-
-    /// A Solana cancel moves the pending entry and signs nothing; an EVM
-    /// cancel signs a same-nonce replacement. The family comes from the
-    /// configured chain registries, as dispatch does, so an EVM chain an
-    /// operator named `solana-*` is not mistaken for Solana.
-    fn is_local_outbox_cancel(&self, path: &VfsPath) -> bool {
-        matches!(
-            path.segments(),
-            [_wallet, _account, chains, chain, outbox, pending, _id, cancel]
-                if chains == "chains"
-                    && outbox == "outbox"
-                    && pending == "pending"
-                    && cancel == "cancel"
-                    && self.is_solana_chain(chain)
-        )
     }
 
     /// Command sinks whose read only explains what to write:
@@ -11340,7 +11323,7 @@ value = "0""#,
                 &VfsPath::parse(&format!("{outbox_path}/new.tx")).unwrap(),
                 serde_json::to_vec(&serde_json::json!({
                     "destination": bs58::encode([0xbbu8; 32]).into_string(),
-                    "lamports": 1_000_000, "test_network": true
+                    "lamports": 1_000_000
                 }))
                 .unwrap()
                 .as_slice(),
@@ -11407,7 +11390,7 @@ value = "0""#,
                 &VfsPath::parse(&format!("{outbox_path}/new.tx")).unwrap(),
                 serde_json::to_vec(&serde_json::json!({
                     "destination": bs58::encode([0xbbu8; 32]).into_string(),
-                    "lamports": 1_000_000, "test_network": true
+                    "lamports": 1_000_000
                 }))
                 .unwrap()
                 .as_slice(),
@@ -11471,7 +11454,7 @@ value = "0""#,
                 &VfsPath::parse(&format!("{outbox_path}/new.tx")).unwrap(),
                 serde_json::to_vec(&serde_json::json!({
                     "destination": bs58::encode([0xbbu8; 32]).into_string(),
-                    "lamports": 1_000_000, "test_network": true
+                    "lamports": 1_000_000
                 }))
                 .unwrap()
                 .as_slice(),
@@ -11528,7 +11511,7 @@ value = "0""#,
                 &VfsPath::parse(&format!("{outbox_path}/new.tx")).unwrap(),
                 serde_json::to_vec(&serde_json::json!({
                     "destination": bs58::encode([0xbbu8; 32]).into_string(),
-                    "lamports": 1_000_000, "test_network": true
+                    "lamports": 1_000_000
                 }))
                 .unwrap()
                 .as_slice(),
@@ -11578,7 +11561,7 @@ value = "0""#,
                 &VfsPath::parse("/alice/0/chains/solana-devnet/outbox/new.tx").unwrap(),
                 serde_json::to_vec(&serde_json::json!({
                     "destination": bs58::encode([0xbbu8; 32]).into_string(),
-                    "lamports": 1_000_000, "test_network": true
+                    "lamports": 1_000_000
                 }))
                 .unwrap()
                 .as_slice(),
@@ -17668,43 +17651,6 @@ value = "0""#,
             );
         }
         registry
-    }
-
-    /// The write lanes forward a cancel unguarded only when it signs nothing.
-    /// That is decided by the configured chain registry, so a Solana cluster
-    /// with any name qualifies and an unconfigured `solana-*` name (an
-    /// operator's EVM chain, say) does not.
-    #[test]
-    fn only_a_configured_solana_chains_cancel_is_local() {
-        let f = make_handler();
-        let registry = bloom_solana::SolanaChainRegistry::new();
-        registry.add(
-            bloom_solana::SolanaClient::build(&bloom_solana::SolanaSpec {
-                name: "my-cluster".into(),
-                endpoints: vec![bloom_solana::EndpointSpec {
-                    url: "http://127.0.0.1:9".into(),
-                    weight: 100,
-                    cu_per_sec: None,
-                    max_rps: None,
-                    http_only: true,
-                }],
-                expected_genesis_base58: Some("test-genesis".into()),
-            })
-            .unwrap(),
-        );
-        let handler = f.handler.clone().with_solana_reads(registry);
-        let local = |path: &str| handler.is_local_outbox_cancel(&VfsPath::parse(path).unwrap());
-        assert!(local("/w/0/chains/my-cluster/outbox/pending/sol-1/cancel"));
-        for path in [
-            "/w/0/chains/solana-lookalike/outbox/pending/tx-1/cancel",
-            "/w/0/chains/bitcoin/outbox/pending/btc-1/cancel",
-            "/w/0/chains/base/outbox/pending/tx-1/cancel",
-            "/w/0/chains/my-cluster/outbox/pending/sol-1/confirm",
-            "/w/0/chains/my-cluster/outbox/pending/sol-1/replace",
-            "/w/0/chains/my-cluster/outbox/failed/sol-1/cancel",
-        ] {
-            assert!(!local(path), "{path}");
-        }
     }
 
     /// A reads-only Solana handler over a BIP-39 wallet whose account `n`

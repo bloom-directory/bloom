@@ -38,11 +38,9 @@ entry's blockhash expires before the owner is asked, write the transfer to
 
 The confirm answers with the result, `sent/<id>/receipt.json`, written at
 finality (about 13 s after the transfer lands); one whose `outcome` is
-`failed` landed but did not transfer, and is final. `confirmation.json`
-beside it shows the latest view an RPC reported, sooner; it can lag a fork the
-cluster dropped until the blockhash expires, and is removed if no RPC reports
-the transfer then; `unresolved.md` then says what
-to check, and goes if an RPC reports the transfer later. `broadcast_attempted.json`
-and `receipt.json` carry the signature, with an explorer link on mainnet-beta
-and devnet. A refusal is in `failed/<id>/`.
+`failed` landed but did not transfer, and is final. If no RPC reports the
+transfer after its blockhash expires, `unresolved.md` says what to check, and
+goes if an RPC reports the transfer later. `broadcast_attempted.json` and
+`receipt.json` carry the signature, with an explorer link on mainnet-beta and
+devnet. A refusal is in `failed/<id>/`.
 `docs/examples/solana-account-aware-reads-and-transfer.md` has the details.

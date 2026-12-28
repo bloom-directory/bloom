@@ -99,13 +99,11 @@ approves. The owner is never asked twice for one transfer.
 ## 5. Read the result
 
 Bloom writes `receipt.json` only at **finality**, about 13 s after the
-transfer lands. Its reconciler polls every 2 s and publishes the cluster's
-view in the meantime, so expect `confirmation.json` within seconds and the
-receipt 15 to 20 s after broadcast:
+transfer lands. Its reconciler polls every 2 s, so expect the receipt 15 to
+20 s after broadcast:
 
 ```sh
 cat latest/broadcast_attempted.json                # the signature and explorer_url
-cat latest/confirmation.json                       # processed / confirmed, slot
 cat latest/receipt.json                            # outcome, slot, confirmation_status, explorer_url
 ```
 

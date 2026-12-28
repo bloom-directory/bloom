@@ -99,12 +99,6 @@ pub struct SolanaSentEntry {
 pub const RECEIPT_FILE: &str = "receipt.json";
 /// Operator notice on a `sent` transfer that no RPC reports after expiry.
 pub const UNRESOLVED_FILE: &str = "unresolved.md";
-/// The latest non-final observation of a sent transfer, rewritten as the
-/// cluster's view changes. An observation, not an outcome: `processed` and
-/// `confirmed` can still be forked away, which is why the receipt waits for
-/// finality. It exists so a reader sees the transfer landing within seconds
-/// instead of staring at a bare `sent` for the half minute finality takes.
-pub const CONFIRMATION_FILE: &str = "confirmation.json";
 
 /// Where to look a signature up, for the clusters Bloom pins by default. A
 /// local validator or an unknown cluster has no explorer.
@@ -141,24 +135,6 @@ pub struct SolanaReceipt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub explorer_url: Option<String>,
 }
-
-/// The `confirmation.json` sibling: what the cluster last said about a sent
-/// transfer, until and including its finality.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SolanaConfirmation {
-    pub schema: String,
-    pub signature: String,
-    pub slot: u64,
-    /// `processed` or `confirmed` while the transfer is not final; at
-    /// finality `finalized`, written just before the receipt.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub confirmation_status: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub err: Option<serde_json::Value>,
-    pub observed_at_ms: u64,
-}
-
-pub const CONFIRMATION_SCHEMA: &str = "bloom.solana-confirmation/1";
 
 impl SolanaReceipt {
     pub fn is_success(&self) -> bool {

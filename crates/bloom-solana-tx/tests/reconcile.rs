@@ -270,50 +270,6 @@ async fn unseen_signature_stays_unreconciled() {
     );
 }
 
-/// At finality `confirmation.json` is brought up to `finalized` before the
-/// receipt is written. An entry with a receipt is never revisited, so if
-/// that write fails the receipt must wait for the next tick; written first,
-/// it would leave `processed` beside it for good.
-#[tokio::test]
-async fn no_receipt_is_written_while_the_final_confirmation_cannot_be() {
-    let endpoint = spawn_status_stub(Some(32), false, true, 2).await;
-    let dir = TempDir::new().unwrap();
-    let outbox = SolanaOutbox::new(dir.path().join("outbox")).unwrap();
-    let s = sent_entry("0001-00001");
-    outbox.write_pending(&s, "plan").unwrap();
-    let entry = outbox.read("alice", "solana-devnet", "0001-00001").unwrap();
-    outbox
-        .write_broadcast_attempt(&entry, s.signature.as_deref().unwrap(), b"raw", 1)
-        .unwrap();
-    outbox.transition(&entry, SolanaOutboxState::Sent).unwrap();
-    // A directory where `confirmation.json` goes: writing it fails.
-    let sent = outbox.read("alice", "solana-devnet", "0001-00001").unwrap();
-    let blocked = sent.dir.join(bloom_solana_tx::types::CONFIRMATION_FILE);
-    std::fs::create_dir(&blocked).unwrap();
-    std::fs::write(blocked.join("keep"), b"").unwrap();
-
-    let registry = SolanaChainRegistry::new();
-    registry.add(client(&endpoint));
-    let reconciler = SolanaReconciler::new(outbox.clone(), registry, audit(&dir));
-    reconciler.tick().await;
-    assert!(
-        outbox
-            .read_receipt("alice", "solana-devnet", "0001-00001")
-            .unwrap()
-            .is_none()
-    );
-
-    // Once it can be written, the next tick writes both.
-    std::fs::remove_dir_all(&blocked).unwrap();
-    assert_eq!(reconciler.tick().await, 1);
-    assert!(
-        outbox
-            .read_receipt("alice", "solana-devnet", "0001-00001")
-            .unwrap()
-            .is_some()
-    );
-}
-
 #[tokio::test]
 async fn processed_signature_stays_unreconciled() {
     let endpoint = spawn_status_stub(Some(1), false, false, 2).await;
@@ -337,16 +293,6 @@ async fn processed_signature_stays_unreconciled() {
             .unwrap()
             .is_none()
     );
-    // The cluster's non-final view is published beside the entry, so a
-    // reader sees the transfer landing before the receipt exists.
-    let sent = outbox.read("alice", "solana-devnet", "0001-00001").unwrap();
-    let confirmation: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(sent.dir.join(bloom_solana_tx::types::CONFIRMATION_FILE)).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(confirmation["confirmation_status"], "processed");
-    assert_eq!(confirmation["slot"], 42);
-    assert_eq!(confirmation["signature"], s.signature.as_deref().unwrap());
 }
 
 /// A finalized receipt of a transfer staged on a cluster Bloom pins links
@@ -397,13 +343,6 @@ async fn a_finalized_receipt_links_the_explorer_for_a_pinned_cluster() {
             .as_str()
         )
     );
-    // `confirmation.json` reaches the final view with the receipt.
-    let sent = outbox.read("alice", "solana-devnet", "0001-00001").unwrap();
-    let confirmation: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(sent.dir.join(bloom_solana_tx::types::CONFIRMATION_FILE)).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(confirmation["confirmation_status"], "finalized");
 }
 
 /// Every endpoint answering `null` after the window does not prove the
@@ -416,7 +355,6 @@ async fn unanimous_absence_after_expiry_stays_unresolved() {
     let dir = TempDir::new().unwrap();
     let outbox = seed_sent(&dir);
 
-    // An earlier tick saw it `processed`, on a fork since dropped.
     let entry = outbox
         .read_in_state(
             "alice",
@@ -425,11 +363,6 @@ async fn unanimous_absence_after_expiry_stays_unresolved() {
             SolanaOutboxState::Sent,
         )
         .unwrap();
-    std::fs::write(
-        entry.dir.join("confirmation.json"),
-        br#"{"schema":"bloom.solana-confirmation/1","confirmation_status":"processed"}"#,
-    )
-    .unwrap();
 
     let registry = SolanaChainRegistry::new();
     registry.add(two_endpoint_client(&first, &second));
@@ -444,17 +377,7 @@ async fn unanimous_absence_after_expiry_stays_unresolved() {
     assert_eq!(outbox.walk_all_sent().unwrap().len(), 1);
     let notice = std::fs::read_to_string(entry.dir.join("unresolved.md")).unwrap();
     assert!(notice.contains(sent_entry("x").signature.as_deref().unwrap()));
-    // Staged on a test cluster: a rehearsal, never called a payment.
-    assert!(
-        notice.starts_with(
-            "solana-devnet moves test SOL with no value: this is a rehearsal, not a payment."
-        ),
-        "{notice}"
-    );
     assert!(!notice.contains("payment is done"), "{notice}");
-    // The `processed` view no longer holds, so it is not left to read as a
-    // landing beside the notice.
-    assert!(!entry.dir.join("confirmation.json").exists());
 }
 
 #[tokio::test]
@@ -682,11 +605,6 @@ async fn a_later_sighting_removes_the_unresolved_notice() {
     let reconciler = SolanaReconciler::new(outbox.clone(), registry, audit(&dir));
 
     assert_eq!(reconciler.tick().await, 0);
-    let confirmation: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(entry.dir.join(bloom_solana_tx::types::CONFIRMATION_FILE)).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(confirmation["confirmation_status"], "processed");
     assert!(!entry.dir.join("unresolved.md").exists());
 }
 
@@ -853,46 +771,4 @@ async fn a_failed_height_read_is_not_retried_within_a_tick() {
     let one = height_calls(1).await;
     assert!(one > 0);
     assert_eq!(height_calls(3).await, one);
-}
-
-/// After expiry, when endpoints disagree on a transfer they all see, the
-/// published view is the most advanced one, not the first to answer.
-#[tokio::test]
-async fn the_most_advanced_view_is_published() {
-    let seen = |confirmation_status: &str| json!({"slot": 42, "confirmations": 1, "err": null, "confirmation_status": confirmation_status});
-    let processed = seen("processed");
-    // The preferred endpoint misses the signature in the batched call, then
-    // lags at `processed`; its peer has it `confirmed`.
-    let preferred = spawn_scripted_stub(move |method, call| match method {
-        "getSignatureStatuses" if call == 1 => status_answer(serde_json::Value::Null, 1),
-        "getSignatureStatuses" => status_answer(processed.clone(), 1),
-        _ => r#"{"jsonrpc":"2.0","id":1,"result":5}"#.to_string(),
-    })
-    .await;
-    let confirmed = seen("confirmed");
-    let backup = spawn_scripted_stub(move |method, _| match method {
-        "getSignatureStatuses" => status_answer(confirmed.clone(), 1),
-        _ => r#"{"jsonrpc":"2.0","id":1,"result":5}"#.to_string(),
-    })
-    .await;
-    let dir = TempDir::new().unwrap();
-    let outbox = seed_sent(&dir);
-    let registry = SolanaChainRegistry::new();
-    registry.add(two_endpoint_client(&preferred, &backup));
-    let reconciler = SolanaReconciler::new(outbox.clone(), registry, audit(&dir));
-
-    assert_eq!(reconciler.tick().await, 0);
-    let entry = outbox
-        .read_in_state(
-            "alice",
-            "solana-devnet",
-            "0001-00001",
-            SolanaOutboxState::Sent,
-        )
-        .unwrap();
-    let confirmation: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(entry.dir.join(bloom_solana_tx::types::CONFIRMATION_FILE)).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(confirmation["confirmation_status"], "confirmed");
 }
