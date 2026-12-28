@@ -1,4 +1,4 @@
-//! Read/broadcast Bitcoin Esplora client and chain registry.
+//! Read/broadcast Bitcoin Esplora client.
 
 #![forbid(unsafe_code)]
 
@@ -6,51 +6,16 @@ pub mod client;
 pub mod error;
 pub mod types;
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
-
 pub use client::BitcoinClient;
 pub use error::BitcoinError;
 pub use types::{BitcoinChainStatus, EsploraTxStatus, EsploraUtxo, FeeEstimates};
-
-/// Registry of configured Bitcoin Esplora clients, keyed by chain name.
-#[derive(Clone, Default)]
-pub struct BitcoinChainRegistry {
-    clients: BTreeMap<String, Arc<BitcoinClient>>,
-}
-
-impl BitcoinChainRegistry {
-    pub fn insert(&mut self, name: impl Into<String>, client: Arc<BitcoinClient>) {
-        self.clients.insert(name.into(), client);
-    }
-
-    pub fn get(&self, name: &str) -> Option<Arc<BitcoinClient>> {
-        self.clients.get(name).cloned()
-    }
-
-    pub fn names(&self) -> Vec<String> {
-        self.clients.keys().cloned().collect()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.clients.is_empty()
-    }
-
-    pub fn len(&self) -> usize {
-        self.clients.len()
-    }
-
-    pub fn iter(&self) -> impl Iterator<Item = (&String, &Arc<BitcoinClient>)> {
-        self.clients.iter()
-    }
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use axum::routing::{get, post};
     use axum::{Router, extract::Path};
-    use bloom_proto::{BITCOIN_MAINNET_GENESIS_HASH, BitcoinSpec, EndpointSpec};
+    use bloom_proto::{BITCOIN_MAINNET_GENESIS_HASH, BitcoinConfig, EndpointSpec};
     use tokio::net::TcpListener;
 
     async fn spawn_mock_esplora(genesis: &'static str) -> String {
@@ -112,8 +77,7 @@ mod tests {
     #[tokio::test]
     async fn client_reads_verifies_genesis_and_broadcasts() {
         let url = spawn_mock_esplora(BITCOIN_MAINNET_GENESIS_HASH).await;
-        let client = BitcoinClient::new(BitcoinSpec {
-            name: "bitcoin".into(),
+        let client = BitcoinClient::new(BitcoinConfig {
             endpoints: vec![EndpointSpec {
                 url,
                 weight: 100,
@@ -121,7 +85,6 @@ mod tests {
                 max_rps: None,
                 http_only: true,
             }],
-            expected_genesis_hex: Some(BITCOIN_MAINNET_GENESIS_HASH.into()),
         })
         .unwrap();
 
@@ -156,8 +119,7 @@ mod tests {
     async fn client_rejects_mismatched_genesis() {
         let wrong_genesis = "1111111111111111111111111111111111111111111111111111111111111111";
         let url = spawn_mock_esplora(wrong_genesis).await;
-        let client = BitcoinClient::new(BitcoinSpec {
-            name: "bitcoin".into(),
+        let client = BitcoinClient::new(BitcoinConfig {
             endpoints: vec![EndpointSpec {
                 url,
                 weight: 100,
@@ -165,31 +127,9 @@ mod tests {
                 max_rps: None,
                 http_only: true,
             }],
-            expected_genesis_hex: Some(BITCOIN_MAINNET_GENESIS_HASH.into()),
         })
         .unwrap();
         let err = client.tip_height().await.unwrap_err();
         assert!(matches!(err, BitcoinError::GenesisMismatch { .. }));
-    }
-
-    #[tokio::test]
-    async fn client_refuses_broadcast_and_genesis_verify_without_pin() {
-        let url = spawn_mock_esplora(BITCOIN_MAINNET_GENESIS_HASH).await;
-        let client = BitcoinClient::new(BitcoinSpec {
-            name: "bitcoin".into(),
-            endpoints: vec![EndpointSpec {
-                url,
-                weight: 100,
-                cu_per_sec: None,
-                max_rps: None,
-                http_only: true,
-            }],
-            expected_genesis_hex: None,
-        })
-        .unwrap();
-        let err = client.broadcast_tx("02000000").await.unwrap_err();
-        assert!(matches!(err, BitcoinError::MissingGenesisPin(_)));
-        let err = client.verify_genesis_live().await.unwrap_err();
-        assert!(matches!(err, BitcoinError::MissingGenesisPin(_)));
     }
 }

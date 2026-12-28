@@ -117,7 +117,7 @@ pub struct StatusHandler {
     /// Read-only Solana clients. Chain status is chain-scoped, so it lives
     /// here rather than being repeated under every wallet.
     pub solana_chains: Option<bloom_solana::SolanaChainRegistry>,
-    pub bitcoin_chains: Option<bloom_bitcoin::BitcoinChainRegistry>,
+    pub bitcoin: Option<Arc<bloom_bitcoin::BitcoinClient>>,
     pub wallet_projections: Option<Arc<dyn WalletProjectionReader>>,
     pub tx_engine: TxEngine,
     pub audit: Arc<AuditLog>,
@@ -204,7 +204,7 @@ impl StatusHandler {
             ceremony_broker: None,
             chains,
             solana_chains: None,
-            bitcoin_chains: None,
+            bitcoin: None,
             wallet_projections: Some(wallet_projections),
             tx_engine,
             audit,
@@ -239,8 +239,8 @@ impl StatusHandler {
         self
     }
 
-    pub fn with_bitcoin_chains(mut self, chains: bloom_bitcoin::BitcoinChainRegistry) -> Self {
-        self.bitcoin_chains = Some(chains);
+    pub fn with_bitcoin(mut self, client: Option<Arc<bloom_bitcoin::BitcoinClient>>) -> Self {
+        self.bitcoin = client;
         self
     }
 
@@ -339,13 +339,13 @@ impl StatusHandler {
     }
 
     fn bitcoin_client(&self, name: &str) -> Option<Arc<bloom_bitcoin::BitcoinClient>> {
-        self.bitcoin_chains.as_ref().and_then(|c| c.get(name))
+        self.bitcoin.as_ref().filter(|_| name == "bitcoin").cloned()
     }
 
     fn bitcoin_chain_names(&self) -> Vec<String> {
-        self.bitcoin_chains
+        self.bitcoin
             .as_ref()
-            .map(|c| c.names())
+            .map(|_| vec!["bitcoin".to_owned()])
             .unwrap_or_default()
     }
 

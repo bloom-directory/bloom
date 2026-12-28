@@ -5,11 +5,11 @@ use bloom_broker_api::{
     ApprovalLifecycleState, AssetId, BITCOIN_SYSTEM_TRANSFER_VERIFIER_DIGEST_BYTES,
     BITCOIN_SYSTEM_TRANSFER_VERIFIER_ID, ClaimAssurance, CryptoSuite, DecimalU64, DecimalU256,
     DeclaredDebit, DeclaredDestination, DeclaredFee, Digest32, KeyRef, OperationId,
-    ProvenanceCatalog, ProvenanceSubject, RequestNonce, SystemChainContext, SystemUseClaim, Token,
-    ValueLimit,
+    ProtocolErrorCode, ProvenanceCatalog, ProvenanceSubject, RequestNonce, SystemChainContext,
+    SystemUseClaim, Token, ValueLimit,
 };
 use bloom_machine_client::{
-    ExactPayloadSignOutcome, ExactSystemBatchSignRequest, MachineBrokerClient,
+    ExactPayloadBatchSignRequest, ExactPayloadSignOutcome, MachineBrokerClient,
 };
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
@@ -69,11 +69,64 @@ pub enum BitcoinApprovalStatus {
     Terminal,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BitcoinSignError {
+    Conflict(String),
+    Permanent(String),
+    Transient(String),
+}
+
+impl BitcoinSignError {
+    pub fn from_protocol(err: bloom_broker_api::ProtocolError) -> Self {
+        let message = format!("Broker signing failed: {err}");
+        match err.code {
+            ProtocolErrorCode::OperationIdConflict => Self::Conflict(message),
+            ProtocolErrorCode::MalformedFrame
+            | ProtocolErrorCode::LimitExceededFrame
+            | ProtocolErrorCode::UnknownField
+            | ProtocolErrorCode::UnknownMethod
+            | ProtocolErrorCode::SelectorMismatch
+            | ProtocolErrorCode::SuiteNotAllowed
+            | ProtocolErrorCode::KeyrefMismatch
+            | ProtocolErrorCode::LimitExceededOperations
+            | ProtocolErrorCode::LimitExceededSignatures
+            | ProtocolErrorCode::LimitExceededValue
+            | ProtocolErrorCode::LimitExceededRate
+            | ProtocolErrorCode::SignerRateBackstopDenied
+            | ProtocolErrorCode::ClaimInvalid
+            | ProtocolErrorCode::ProvenanceMismatch
+            | ProtocolErrorCode::CeremonyKindMismatch
+            | ProtocolErrorCode::QuotaExceeded
+            | ProtocolErrorCode::BackendUnsupported
+            | ProtocolErrorCode::BackendInvalidRequest => Self::Permanent(message),
+            _ => Self::Transient(message),
+        }
+    }
+
+    pub fn is_conflict(&self) -> bool {
+        matches!(self, Self::Conflict(_))
+    }
+
+    pub fn is_permanent(&self) -> bool {
+        matches!(self, Self::Permanent(_))
+    }
+}
+
+impl std::fmt::Display for BitcoinSignError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Conflict(m) | Self::Permanent(m) | Self::Transient(m) => f.write_str(m),
+        }
+    }
+}
+
+impl std::error::Error for BitcoinSignError {}
+
 pub trait BitcoinSigningBackend: Send + Sync {
     fn sign_transfer<'a>(
         &'a self,
         request: SignBitcoinTransferRequest<'a>,
-    ) -> Pin<Box<dyn Future<Output = Result<BitcoinSignOutcome, String>> + Send + 'a>>;
+    ) -> Pin<Box<dyn Future<Output = Result<BitcoinSignOutcome, BitcoinSignError>> + Send + 'a>>;
 
     fn approval_status<'a>(
         &'a self,
@@ -177,12 +230,13 @@ impl BitcoinTransferSigner {
     pub async fn sign_transfer(
         &self,
         request: SignBitcoinTransferRequest<'_>,
-    ) -> Result<BitcoinSignOutcome, String> {
+    ) -> Result<BitcoinSignOutcome, BitcoinSignError> {
         let evidence = BitcoinTransferEvidence {
             unsigned_tx_hex: request.unsigned_tx_hex,
             prev_txs_hex: request.prev_txs_hex,
         };
-        let evidence_bytes = serde_json::to_vec(&evidence).map_err(|e| e.to_string())?;
+        let evidence_bytes = serde_json::to_vec(&evidence)
+            .map_err(|e| BitcoinSignError::Permanent(e.to_string()))?;
         let evidence_digest = Digest32::from_bytes(Sha256::digest(&evidence_bytes).into());
 
         let ordered_hashes: Vec<Digest32> = request
@@ -199,7 +253,9 @@ impl BitcoinTransferSigner {
         let maximum_native_debit = request
             .amount_sats
             .checked_add(request.fee_sats)
-            .ok_or_else(|| "Bitcoin transfer amount plus fee overflows u64".to_owned())?;
+            .ok_or_else(|| {
+                BitcoinSignError::Permanent("Bitcoin transfer amount plus fee overflows u64".into())
+            })?;
 
         let attempt_bytes = request.approval_attempt.to_le_bytes();
         let entry_id_bytes = request.entry_id.as_bytes();
@@ -214,49 +270,58 @@ impl BitcoinTransferSigner {
             request.unsigned_tx_hex,
             request.prev_txs_hex,
             request.approval_attempt,
-        )?;
+        )
+        .map_err(BitcoinSignError::Permanent)?;
         let signing_operation_id = bitcoin_signing_operation_id(
             request.entry_id,
             request.unsigned_tx_hex,
             request.prev_txs_hex,
             request.approval_attempt,
-        )?;
+        )
+        .map_err(BitcoinSignError::Permanent)?;
 
         let system_use_claim = SystemUseClaim {
-            component_id: Token::new("bloom-machine").map_err(|e| e.to_string())?,
-            action_class: Token::new(BITCOIN_CONFIRM_ACTION_CLASS).map_err(|e| e.to_string())?,
-            operation_class: Token::new("bitcoin.native-transfer").map_err(|e| e.to_string())?,
+            component_id: Token::new("bloom-machine")
+                .map_err(|e| BitcoinSignError::Permanent(e.to_string()))?,
+            action_class: Token::new(BITCOIN_CONFIRM_ACTION_CLASS)
+                .map_err(|e| BitcoinSignError::Permanent(e.to_string()))?,
+            operation_class: Token::new("bitcoin.native-transfer")
+                .map_err(|e| BitcoinSignError::Permanent(e.to_string()))?,
             crypto_suite: CryptoSuite::Secp256k1Sha256Recoverable,
             payload_digest: evidence_digest.clone(),
             ordered_hashes: ordered_hashes.clone(),
             declared_debits: vec![DeclaredDebit {
                 asset: AssetId {
-                    chain: Token::new("bitcoin").map_err(|e| e.to_string())?,
+                    chain: Token::new("bitcoin")
+                        .map_err(|e| BitcoinSignError::Permanent(e.to_string()))?,
                     asset: "native".to_owned(),
                 },
                 amount: DecimalU256::parse(request.amount_sats.to_string())
-                    .map_err(|e| e.to_string())?,
+                    .map_err(|e| BitcoinSignError::Permanent(e.to_string()))?,
             }],
             declared_destinations: vec![DeclaredDestination {
-                chain: Token::new("bitcoin").map_err(|e| e.to_string())?,
+                chain: Token::new("bitcoin")
+                    .map_err(|e| BitcoinSignError::Permanent(e.to_string()))?,
                 destination: request.destination.to_owned(),
             }],
             declared_fee: DeclaredFee::Fee {
-                chain: Token::new("bitcoin").map_err(|e| e.to_string())?,
+                chain: Token::new("bitcoin")
+                    .map_err(|e| BitcoinSignError::Permanent(e.to_string()))?,
                 asset: "native".to_owned(),
                 amount: DecimalU256::parse(request.fee_sats.to_string())
-                    .map_err(|e| e.to_string())?,
+                    .map_err(|e| BitcoinSignError::Permanent(e.to_string()))?,
             },
             nonce: request_nonce.clone(),
             chain_context: SystemChainContext {
-                chain_family: Token::new("bitcoin").map_err(|e| e.to_string())?,
+                chain_family: Token::new("bitcoin")
+                    .map_err(|e| BitcoinSignError::Permanent(e.to_string()))?,
                 genesis_hash: request.genesis_hash.to_owned(),
                 recent_blockhash: String::new(),
                 last_valid_block_height: DecimalU64::new(0),
             },
             claim_assurance: ClaimAssurance::ProofVerified {
                 verifier_id: Token::new(BITCOIN_SYSTEM_TRANSFER_VERIFIER_ID)
-                    .map_err(|e| e.to_string())?,
+                    .map_err(|e| BitcoinSignError::Permanent(e.to_string()))?,
                 verifier_digest: Digest32::from_bytes(
                     BITCOIN_SYSTEM_TRANSFER_VERIFIER_DIGEST_BYTES,
                 ),
@@ -266,18 +331,21 @@ impl BitcoinTransferSigner {
 
         let value_limit = ValueLimit {
             asset: AssetId {
-                chain: Token::new("bitcoin").map_err(|e| e.to_string())?,
+                chain: Token::new("bitcoin")
+                    .map_err(|e| BitcoinSignError::Permanent(e.to_string()))?,
                 asset: "native".to_owned(),
             },
             lifetime: DecimalU256::parse(maximum_native_debit.to_string())
-                .map_err(|e| e.to_string())?,
+                .map_err(|e| BitcoinSignError::Permanent(e.to_string()))?,
             rolling_windows: Vec::new(),
         };
 
         let outcome = self
             .broker
-            .sign_exact_system_batch_recovering(ExactSystemBatchSignRequest {
-                wallet_id: Token::new(request.wallet_id).map_err(|e| e.to_string())?,
+            .sign_exact_payload_batch_recovering(ExactPayloadBatchSignRequest {
+                message_review_payload: None,
+                wallet_id: Token::new(request.wallet_id)
+                    .map_err(|e| BitcoinSignError::Permanent(e.to_string()))?,
                 preimages,
                 claimed_hashes: ordered_hashes,
                 crypto_suite: CryptoSuite::Secp256k1Sha256Recoverable,
@@ -291,29 +359,30 @@ impl BitcoinTransferSigner {
                 expires_at_ms: DecimalU64::new(request.expires_at_ms),
                 canonical_plan_facts_digest: request.canonical_plan_facts_digest,
                 approval_id: request.approval_id,
-                system_use_claim,
-                claim_assurance_evidence: evidence_bytes,
+                petal_use_claim: None,
+                system_use_claim: Some(system_use_claim),
+                claim_assurance_evidence: Some(evidence_bytes),
                 approval_value_limits: vec![value_limit],
                 account_key_ref: Some(request.account_key_ref),
             })
             .await
-            .map_err(|e| format!("Broker signing failed: {e}"))?;
+            .map_err(BitcoinSignError::from_protocol)?;
 
         match outcome {
             ExactPayloadSignOutcome::Signed(signed) => {
                 if signed.signatures.len() != request.preimage_sha256s.len() {
-                    return Err(format!(
+                    return Err(BitcoinSignError::Transient(format!(
                         "Signer returned {} signatures for {} inputs",
                         signed.signatures.len(),
                         request.preimage_sha256s.len()
-                    ));
+                    )));
                 }
                 let mut sigs = Vec::with_capacity(signed.signatures.len());
                 for (i, sig) in signed.signatures.iter().enumerate() {
                     let raw = sig.bytes.decode();
-                    let arr: [u8; 65] = raw
-                        .try_into()
-                        .map_err(|_| format!("input {i} signature is not 65 bytes"))?;
+                    let arr: [u8; 65] = raw.try_into().map_err(|_| {
+                        BitcoinSignError::Transient(format!("input {i} signature is not 65 bytes"))
+                    })?;
                     sigs.push(arr);
                 }
                 Ok(BitcoinSignOutcome::Signed { signatures: sigs })
@@ -401,7 +470,8 @@ impl BitcoinSigningBackend for BitcoinTransferSigner {
     fn sign_transfer<'a>(
         &'a self,
         request: SignBitcoinTransferRequest<'a>,
-    ) -> Pin<Box<dyn Future<Output = Result<BitcoinSignOutcome, String>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<BitcoinSignOutcome, BitcoinSignError>> + Send + 'a>>
+    {
         Box::pin(BitcoinTransferSigner::sign_transfer(self, request))
     }
 

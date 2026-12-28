@@ -6,7 +6,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::chain::BitcoinSpec;
+use crate::chain::BitcoinConfig;
 use crate::chain::ChainSpec;
 use crate::chain::SolanaSpec;
 
@@ -54,9 +54,9 @@ pub struct Config {
     /// Map of Solana chain name -> spec.
     #[serde(default)]
     pub solana_chains: BTreeMap<String, SolanaSpec>,
-    /// Map of Bitcoin chain name -> spec.
+    /// Bitcoin mainnet Esplora configuration.
     #[serde(default)]
-    pub bitcoin_chains: BTreeMap<String, BitcoinSpec>,
+    pub bitcoin: BitcoinConfig,
     #[serde(default)]
     pub etherscan: Option<EtherscanConfig>,
     /// Trusted, daemon-owned runtime settings for installed Petals.
@@ -739,20 +739,15 @@ impl Config {
                     ),
                 },
             )]),
-            bitcoin_chains: BTreeMap::from([(
-                "bitcoin".into(),
-                BitcoinSpec {
-                    name: "bitcoin".into(),
-                    endpoints: vec![crate::chain::EndpointSpec {
-                        url: "https://mempool.space/api".into(),
-                        weight: 100,
-                        cu_per_sec: None,
-                        max_rps: None,
-                        http_only: true,
-                    }],
-                    expected_genesis_hex: Some(crate::chain::BITCOIN_MAINNET_GENESIS_HASH.into()),
-                },
-            )]),
+            bitcoin: BitcoinConfig {
+                endpoints: vec![crate::chain::EndpointSpec {
+                    url: "https://mempool.space/api".into(),
+                    weight: 100,
+                    cu_per_sec: None,
+                    max_rps: None,
+                    http_only: true,
+                }],
+            },
             etherscan: None,
             petals: PetalsConfig::default(),
             setup: SetupConfig::default(),
@@ -903,21 +898,17 @@ impl Config {
         }
         if !self.solana_chains.contains_key("solana-mainnet")
             && !self.chains.contains_key("solana-mainnet")
-            && !self.bitcoin_chains.contains_key("solana-mainnet")
         {
             self.solana_chains.insert(
                 "solana-mainnet".into(),
                 defaults.solana_chains.remove("solana-mainnet").unwrap(),
             );
         }
-        if !self.bitcoin_chains.contains_key("bitcoin")
+        if self.bitcoin.endpoints.is_empty()
             && !self.chains.contains_key("bitcoin")
             && !self.solana_chains.contains_key("bitcoin")
         {
-            self.bitcoin_chains.insert(
-                "bitcoin".into(),
-                defaults.bitcoin_chains.remove("bitcoin").unwrap(),
-            );
+            self.bitcoin = defaults.bitcoin;
         }
         for spec in self.chains.values_mut() {
             spec.infer_op_stack();
@@ -982,53 +973,30 @@ impl Config {
                 )));
             }
         }
-        for name in self.bitcoin_chains.keys() {
-            if self.chains.contains_key(name) {
-                return Err(ConfigError::Invalid(format!(
-                    "chain name '{name}' is configured in both chains and bitcoin_chains"
-                )));
+        if !self.bitcoin.endpoints.is_empty() {
+            if self.chains.contains_key("bitcoin") {
+                return Err(ConfigError::Invalid(
+                    "chain name 'bitcoin' is configured in both chains and bitcoin".into(),
+                ));
             }
-            if self.solana_chains.contains_key(name) {
-                return Err(ConfigError::Invalid(format!(
-                    "chain name '{name}' is configured in both solana_chains and bitcoin_chains"
-                )));
+            if self.solana_chains.contains_key("bitcoin") {
+                return Err(ConfigError::Invalid(
+                    "chain name 'bitcoin' is configured in both solana_chains and bitcoin".into(),
+                ));
             }
-        }
-        for (key, spec) in &self.bitcoin_chains {
-            if key != &spec.name {
-                return Err(ConfigError::Invalid(format!(
-                    "bitcoin_chains key '{key}' != name '{}'",
-                    spec.name
-                )));
-            }
-            if spec.endpoints.is_empty() {
-                return Err(ConfigError::Invalid(format!(
-                    "bitcoin chain '{key}' has no endpoints"
-                )));
-            }
-            for endpoint in &spec.endpoints {
+            for endpoint in &self.bitcoin.endpoints {
                 let Some((scheme, _)) = endpoint.url.split_once("://") else {
                     return Err(ConfigError::Invalid(format!(
-                        "bitcoin chain '{key}' endpoint '{}' has no URL scheme",
+                        "bitcoin endpoint '{}' has no URL scheme",
                         endpoint.url
                     )));
                 };
                 if !matches!(scheme, "http" | "https") {
                     return Err(ConfigError::Invalid(format!(
-                        "bitcoin chain '{key}' endpoint '{}' must use http:// or https://",
+                        "bitcoin endpoint '{}' must use http:// or https://",
                         endpoint.url
                     )));
                 }
-            }
-            let valid_pin = spec
-                .expected_genesis_hex
-                .as_deref()
-                .map(str::trim)
-                .is_some_and(|pin| pin.len() == 64 && pin.bytes().all(|b| b.is_ascii_hexdigit()));
-            if !valid_pin {
-                return Err(ConfigError::Invalid(format!(
-                    "bitcoin chain '{key}' must configure a 64-hex expected_genesis_hex pin"
-                )));
             }
         }
         // The Solana read registry, transfer engines, and outbox entries all
@@ -2518,29 +2486,5 @@ rpc_urls = ["https://mainnet.optimism.io"]
         std::fs::set_permissions(&managed, std::fs::Permissions::from_mode(0o755)).unwrap();
         saved.unwrap();
         assert!(Config::load(&path).unwrap().setup.complete);
-    }
-
-    #[test]
-    fn bitcoin_chain_requires_valid_genesis_pin() {
-        let mut cfg = Config::local_default();
-        cfg.bitcoin_chains
-            .get_mut("bitcoin")
-            .unwrap()
-            .expected_genesis_hex = None;
-        let err = cfg.validate().unwrap_err().to_string();
-        assert!(
-            err.contains("expected_genesis_hex"),
-            "unexpected error: {err}"
-        );
-
-        cfg.bitcoin_chains
-            .get_mut("bitcoin")
-            .unwrap()
-            .expected_genesis_hex = Some("not-a-64-hex-hash".to_owned());
-        let err = cfg.validate().unwrap_err().to_string();
-        assert!(
-            err.contains("expected_genesis_hex"),
-            "unexpected error: {err}"
-        );
     }
 }

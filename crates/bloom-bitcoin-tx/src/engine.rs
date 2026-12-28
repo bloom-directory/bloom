@@ -9,8 +9,8 @@ use sha2::{Digest as _, Sha256};
 
 use crate::outbox::{BitcoinOutbox, BitcoinOutboxState, validate_entry_id};
 use crate::signing::{
-    BitcoinApprovalStatus, BitcoinSignOutcome, BitcoinSigningBackend, BitcoinTransferSigner,
-    SignBitcoinTransferRequest, bitcoin_signing_operation_id,
+    BitcoinApprovalStatus, BitcoinSignError, BitcoinSignOutcome, BitcoinSigningBackend,
+    BitcoinTransferSigner, SignBitcoinTransferRequest, bitcoin_signing_operation_id,
 };
 use crate::tx::{
     UtxoSpendability, assemble_signed_p2wpkh_tx, classify_utxo, derive_p2wpkh_address, format_btc,
@@ -151,7 +151,7 @@ impl BitcoinTransferEngine {
 
         let genesis_hash = self
             .client
-            .verify_genesis_live()
+            .genesis_hash()
             .await
             .map_err(|e| e.to_string())?;
         let estimates = self
@@ -352,7 +352,7 @@ impl BitcoinTransferEngine {
         wallet: &str,
         chain: &str,
         id: &str,
-    ) -> Result<BitcoinSignOutcome, String> {
+    ) -> Result<BitcoinSignOutcome, BitcoinSignError> {
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -366,46 +366,31 @@ impl BitcoinTransferEngine {
         chain: &str,
         id: &str,
         now_ms: u64,
-    ) -> Result<BitcoinSignOutcome, String> {
+    ) -> Result<BitcoinSignOutcome, BitcoinSignError> {
         let _guard = self.lock.lock().await;
-        validate_entry_id(id)?;
-        let signer = self
-            .signer
-            .as_ref()
-            .ok_or_else(|| "Bitcoin transfer signer is not configured".to_owned())?;
+        validate_entry_id(id).map_err(BitcoinSignError::Permanent)?;
+        let signer = self.signer.as_ref().ok_or_else(|| {
+            BitcoinSignError::Permanent("Bitcoin transfer signer is not configured".to_owned())
+        })?;
         let mut staged = self
             .outbox
             .load(wallet, chain, BitcoinOutboxState::Pending, id)
-            .map_err(|e| e.to_string())?;
-
-        // Re-check live endpoint genesis against the configured pin and the
-        // staged entry's genesis hash before signing or broadcasting.
-        let live_genesis = self
-            .client
-            .verify_genesis_live()
-            .await
-            .map_err(|e| e.to_string())?;
-        if !live_genesis.eq_ignore_ascii_case(&staged.genesis_hash) {
-            return Err(format!(
-                "live Bitcoin genesis '{live_genesis}' does not match staged genesis '{}'",
-                staged.genesis_hash
-            ));
-        }
+            .map_err(|e| BitcoinSignError::Transient(e.to_string()))?;
 
         // Refuse to sign a replacement or transfer whose ancestor or inputs
         // are already spent by a Confirmed transfer in `sent/`.
         let sent_entries = self
             .outbox
             .list_entries(wallet, chain, BitcoinOutboxState::Sent)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| BitcoinSignError::Transient(e.to_string()))?;
         if let Some(ref orig_id) = staged.replaces_unresolved_id
             && sent_entries
                 .iter()
                 .any(|e| &e.id == orig_id && e.status == BitcoinTxStatus::Confirmed)
         {
-            return Err(format!(
+            return Err(BitcoinSignError::Permanent(format!(
                 "cannot confirm replacement '{id}': original transfer '{orig_id}' is already confirmed"
-            ));
+            )));
         }
         let confirmed_inputs: HashSet<(String, u32)> = sent_entries
             .iter()
@@ -417,9 +402,9 @@ impl BitcoinTransferEngine {
             .iter()
             .any(|i| confirmed_inputs.contains(&(i.txid.clone(), i.vout)))
         {
-            return Err(format!(
+            return Err(BitcoinSignError::Permanent(format!(
                 "cannot confirm transfer '{id}': one or more inputs were already spent by a confirmed transfer"
-            ));
+            )));
         }
 
         let preimage_sha256s: Vec<[u8; 32]> = staged
@@ -429,13 +414,17 @@ impl BitcoinTransferEngine {
                 hex::decode(h)
                     .ok()
                     .and_then(|b| b.try_into().ok())
-                    .ok_or_else(|| "corrupt preimage_sha256 hex".to_owned())
+                    .ok_or_else(|| {
+                        BitcoinSignError::Permanent("corrupt preimage_sha256 hex".to_owned())
+                    })
             })
             .collect::<Result<_, _>>()?;
         let compressed_pubkey: [u8; 33] = hex::decode(&staged.sender_compressed_pubkey_hex)
             .ok()
             .and_then(|b| b.try_into().ok())
-            .ok_or_else(|| "corrupt sender_compressed_pubkey_hex".to_owned())?;
+            .ok_or_else(|| {
+                BitcoinSignError::Permanent("corrupt sender_compressed_pubkey_hex".to_owned())
+            })?;
 
         let plan_md = render_plan_md(&staged);
         let plan_digest = Digest32::from_bytes(Sha256::digest(plan_md.as_bytes()).into());
@@ -444,7 +433,11 @@ impl BitcoinTransferEngine {
         // local timestamps or Broker error text.
         let mut recovered_signatures: Option<Vec<[u8; 65]>> = None;
         if let Some(ref existing_id) = staged.approval_id {
-            match signer.approval_status(existing_id.clone()).await? {
+            match signer
+                .approval_status(existing_id.clone())
+                .await
+                .map_err(BitcoinSignError::Transient)?
+            {
                 BitcoinApprovalStatus::Pending {
                     ceremony_url,
                     ceremony_expires_at_ms,
@@ -472,10 +465,12 @@ impl BitcoinTransferEngine {
                         &staged.unsigned_tx_hex,
                         &staged.prev_txs_hex,
                         staged.approval_attempt,
-                    )?;
+                    )
+                    .map_err(BitcoinSignError::Permanent)?;
                     if let Some(signatures) = signer
                         .recover_signed_transfer(signing_op_id, preimage_sha256s.len())
-                        .await?
+                        .await
+                        .map_err(BitcoinSignError::Transient)?
                     {
                         recovered_signatures = Some(signatures);
                     } else {
@@ -486,7 +481,7 @@ impl BitcoinTransferEngine {
                         staged.approval_attempt = staged.approval_attempt.saturating_add(1);
                         self.outbox
                             .save(BitcoinOutboxState::Pending, &staged, None)
-                            .map_err(|e| e.to_string())?;
+                            .map_err(|e| BitcoinSignError::Transient(e.to_string()))?;
                     }
                 }
                 BitcoinApprovalStatus::Cancelled => {
@@ -501,8 +496,8 @@ impl BitcoinTransferEngine {
                             BitcoinOutboxState::Failed,
                             &staged,
                         )
-                        .map_err(|e| e.to_string())?;
-                    return Err(msg);
+                        .map_err(|e| BitcoinSignError::Transient(e.to_string()))?;
+                    return Err(BitcoinSignError::Permanent(msg));
                 }
                 BitcoinApprovalStatus::Terminal => {
                     staged.approval_id = None;
@@ -512,7 +507,7 @@ impl BitcoinTransferEngine {
                     staged.approval_attempt = staged.approval_attempt.saturating_add(1);
                     self.outbox
                         .save(BitcoinOutboxState::Pending, &staged, None)
-                        .map_err(|e| e.to_string())?;
+                        .map_err(|e| BitcoinSignError::Transient(e.to_string()))?;
                 }
             }
         }
@@ -530,7 +525,7 @@ impl BitcoinTransferEngine {
             staged.approval_attempt = staged.approval_attempt.saturating_add(1);
             self.outbox
                 .save(BitcoinOutboxState::Pending, &staged, None)
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| BitcoinSignError::Transient(e.to_string()))?;
         }
 
         // Persist approval timestamps before calling prepare so retries after a
@@ -545,7 +540,7 @@ impl BitcoinTransferEngine {
                     staged.approval_expires_at_ms = Some(e);
                     self.outbox
                         .save(BitcoinOutboxState::Pending, &staged, None)
-                        .map_err(|e| e.to_string())?;
+                        .map_err(|e| BitcoinSignError::Transient(e.to_string()))?;
                     (i, e)
                 }
             };
@@ -575,13 +570,14 @@ impl BitcoinTransferEngine {
             {
                 Ok(outcome) => outcome,
                 Err(err) => {
-                    if err.contains("OPERATION_ID_CONFLICT") {
+                    if err.is_conflict() {
                         let signing_op_id = bitcoin_signing_operation_id(
                             &staged.id,
                             &staged.unsigned_tx_hex,
                             &staged.prev_txs_hex,
                             staged.approval_attempt,
-                        )?;
+                        )
+                        .map_err(BitcoinSignError::Permanent)?;
                         match signer
                             .recover_signed_transfer(signing_op_id, preimage_sha256s.len())
                             .await
@@ -598,11 +594,13 @@ impl BitcoinTransferEngine {
                                 return Err(err);
                             }
                             Err(recover_err) => {
-                                return Err(format!("{err} (recovery failed: {recover_err})"));
+                                return Err(BitcoinSignError::Transient(format!(
+                                    "{err} (recovery failed: {recover_err})"
+                                )));
                             }
                         }
                     } else {
-                        if staged.approval_id.is_none() && is_definite_prepare_refusal(&err) {
+                        if staged.approval_id.is_none() && err.is_permanent() {
                             staged.approval_issued_at_ms = None;
                             staged.approval_expires_at_ms = None;
                             staged.approval_attempt = staged.approval_attempt.saturating_add(1);
@@ -625,16 +623,18 @@ impl BitcoinTransferEngine {
                 staged.approval_expires_at_ms = Some(ceremony_expires_at_ms);
                 self.outbox
                     .save(BitcoinOutboxState::Pending, &staged, None)
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| BitcoinSignError::Transient(e.to_string()))?;
                 Ok(outcome)
             }
             BitcoinSignOutcome::Signed { ref signatures } => {
-                verify_p2wpkh_signatures(&compressed_pubkey, &preimage_sha256s, signatures)?;
+                verify_p2wpkh_signatures(&compressed_pubkey, &preimage_sha256s, signatures)
+                    .map_err(BitcoinSignError::Transient)?;
                 let (signed_hex, txid) = assemble_signed_p2wpkh_tx(
                     &staged.unsigned_tx_hex,
                     &compressed_pubkey,
                     signatures,
-                )?;
+                )
+                .map_err(BitcoinSignError::Transient)?;
                 // Persist signed bytes + txid in `sent/` BEFORE broadcasting so
                 // a network timeout after Esplora accepted the tx can never be
                 // cancelled or double-paid. Keep `error` set until Esplora
@@ -652,7 +652,7 @@ impl BitcoinTransferEngine {
                         BitcoinOutboxState::Sent,
                         &staged,
                     )
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| BitcoinSignError::Transient(e.to_string()))?;
                 match self.client.broadcast_tx(&signed_hex).await {
                     Ok(broadcast_txid) => {
                         if broadcast_txid != txid {
@@ -665,7 +665,7 @@ impl BitcoinTransferEngine {
                         staged.error = None;
                         self.outbox
                             .save(BitcoinOutboxState::Sent, &staged, None)
-                            .map_err(|e| e.to_string())?;
+                            .map_err(|e| BitcoinSignError::Transient(e.to_string()))?;
                         self.client.invalidate_address_cache(&staged.sender_address);
                         Ok(outcome)
                     }
@@ -675,7 +675,7 @@ impl BitcoinTransferEngine {
                         );
                         staged.error = Some(msg.clone());
                         let _ = self.outbox.save(BitcoinOutboxState::Sent, &staged, None);
-                        Err(msg)
+                        Err(BitcoinSignError::Transient(msg))
                     }
                 }
             }
@@ -817,21 +817,4 @@ pub fn render_plan_md(staged: &StagedBitcoinTransfer) -> String {
         ));
     }
     out
-}
-
-pub fn is_definite_prepare_refusal(err: &str) -> bool {
-    const DEFINITE_MARKERS: &[&str] = &[
-        "POLICY_DENIED",
-        "CLAIM_INVALID",
-        "SELECTOR_MISMATCH",
-        "MALFORMED_FRAME",
-        "BACKEND_UNSUPPORTED",
-        "APPROVAL_DENIED",
-        "LIMIT_EXCEEDED",
-        "outside wallet policy",
-        "refused",
-        "rejected",
-        "denied",
-    ];
-    DEFINITE_MARKERS.iter().any(|marker| err.contains(marker))
 }

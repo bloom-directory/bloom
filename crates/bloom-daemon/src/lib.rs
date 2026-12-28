@@ -4404,7 +4404,7 @@ pub struct Daemon {
     /// staged blockhash is genuinely past its validity window before
     /// terminalizing an entry.
     pub solana_chains: bloom_solana::SolanaChainRegistry,
-    pub bitcoin_chains: bloom_bitcoin::BitcoinChainRegistry,
+    pub bitcoin: Option<Arc<bloom_bitcoin::BitcoinClient>>,
     pub bitcoin_engines:
         std::collections::BTreeMap<String, Arc<bloom_bitcoin_tx::BitcoinTransferEngine>>,
 }
@@ -4920,37 +4920,43 @@ impl Daemon {
             String,
             Arc<bloom_bitcoin_tx::BitcoinTransferEngine>,
         > = std::collections::BTreeMap::new();
-        let mut bitcoin_chain_registry = bloom_bitcoin::BitcoinChainRegistry::default();
-        for (name, spec) in &config.bitcoin_chains {
-            let client = match bloom_bitcoin::BitcoinClient::new(spec.clone()) {
-                Ok(client) => Arc::new(client),
-                Err(e) => {
-                    warn!(chain = %name, error = %e, "daemon.bitcoin_chain_degraded");
-                    continue;
-                }
-            };
-            bitcoin_chain_registry.insert(name.clone(), client.clone());
-            let signer = match (&broker, &provenance_catalog) {
-                (Some(broker), Some(catalog)) => {
-                    match bloom_bitcoin_tx::BitcoinTransferSigner::from_catalog(
-                        broker.clone(),
-                        catalog,
-                    ) {
-                        Ok(s) => Some(Arc::new(s)),
-                        Err(e) => {
-                            warn!(chain = %name, error = %e, "daemon.bitcoin_signer_skipped");
-                            None
+        let bitcoin_client = if config.bitcoin.endpoints.is_empty() {
+            None
+        } else {
+            match bloom_bitcoin::BitcoinClient::new(config.bitcoin.clone()) {
+                Ok(client) => {
+                    let client = Arc::new(client);
+                    let signer = match (&broker, &provenance_catalog) {
+                        (Some(broker), Some(catalog)) => {
+                            match bloom_bitcoin_tx::BitcoinTransferSigner::from_catalog(
+                                broker.clone(),
+                                catalog,
+                            ) {
+                                Ok(s) => Some(Arc::new(s)),
+                                Err(e) => {
+                                    warn!(chain = "bitcoin", error = %e, "daemon.bitcoin_signer_skipped");
+                                    None
+                                }
+                            }
                         }
-                    }
+                        _ => None,
+                    };
+                    let outbox = bloom_bitcoin_tx::BitcoinOutbox::new(home.bitcoin_outbox_dir())
+                        .map_err(|e| DaemonError::Outbox(e.to_string()))?;
+                    let engine = bloom_bitcoin_tx::BitcoinTransferEngine::new(
+                        client.clone(),
+                        outbox,
+                        signer,
+                    );
+                    bitcoin_engines.insert("bitcoin".to_owned(), Arc::new(engine));
+                    Some(client)
                 }
-                _ => None,
-            };
-            let outbox = bloom_bitcoin_tx::BitcoinOutbox::new(home.bitcoin_outbox_dir())
-                .map_err(|e| DaemonError::Outbox(e.to_string()))?;
-            let engine = bloom_bitcoin_tx::BitcoinTransferEngine::new(client, outbox, signer);
-            bitcoin_engines.insert(name.clone(), Arc::new(engine));
-        }
-        let has_bitcoin_chains = !bitcoin_chain_registry.is_empty();
+                Err(e) => {
+                    warn!(chain = "bitcoin", error = %e, "daemon.bitcoin_chain_degraded");
+                    None
+                }
+            }
+        };
 
         let address_book_path = home.root().join("addressbook.toml");
         let address_book = match AddressBook::load(&address_book_path) {
@@ -5167,7 +5173,7 @@ impl Daemon {
             )
             .with_ceremony_broker(broker.clone())
             .with_solana_chains(solana_chain_registry.clone())
-            .with_bitcoin_chains(bitcoin_chain_registry.clone())
+            .with_bitcoin(bitcoin_client.clone())
             .with_mempool_statuses(initial_mempool_statuses)
             .with_update_snapshot_fn(Arc::new(move || {
                 // Always produce a snapshot. The VFS renders the
@@ -5539,10 +5545,11 @@ impl Daemon {
             bump_shutdown.push(solana_reconciler.spawn());
             debug!("daemon.solana_reconciler_spawned");
         }
-        if has_bitcoin_chains && tokio::runtime::Handle::try_current().is_ok() {
+        if let Some(btc_client) = bitcoin_client.clone()
+            && tokio::runtime::Handle::try_current().is_ok()
+        {
             let btc_outbox = bloom_bitcoin_tx::BitcoinOutbox::new(home.bitcoin_outbox_dir())
                 .map_err(|e| DaemonError::Outbox(e.to_string()))?;
-            let btc_registry = bitcoin_chain_registry.clone();
             let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
             bump_shutdown.push(tx);
             tokio::spawn(async move {
@@ -5554,9 +5561,9 @@ impl Daemon {
                         _ = ticker.tick() => {
                             if let Ok(pairs) = btc_outbox.list_wallets_and_chains() {
                                 for (wallet, chain) in pairs {
-                                    if let Some(client) = btc_registry.get(&chain) {
+                                    if chain == "bitcoin" {
                                         let reconciler = bloom_bitcoin_tx::BitcoinReconciler::new(
-                                            client,
+                                            btc_client.clone(),
                                             btc_outbox.clone(),
                                         );
                                         if let Err(err) = reconciler.reconcile_wallet_chain(&wallet, &chain).await {
@@ -5680,7 +5687,7 @@ impl Daemon {
             update_shutdown: Arc::new(parking_lot::Mutex::new(Vec::new())),
             wallet_projection_refresh_started: Arc::new(AtomicBool::new(false)),
             solana_chains: solana_chain_registry,
-            bitcoin_chains: bitcoin_chain_registry,
+            bitcoin: bitcoin_client,
             bitcoin_engines,
             active_session_slots: Some(active_session_slots),
         })

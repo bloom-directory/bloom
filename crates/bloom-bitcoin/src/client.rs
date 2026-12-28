@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use bloom_proto::BitcoinSpec;
+use bloom_proto::{BITCOIN_MAINNET_GENESIS_HASH, BitcoinConfig};
 use parking_lot::RwLock;
 use reqwest::StatusCode;
 
@@ -36,18 +36,18 @@ struct ClientCache {
     raw_txs: HashMap<String, String>,
 }
 
-/// Esplora HTTP client for a single configured Bitcoin network.
+/// Esplora HTTP client for Bitcoin mainnet.
 pub struct BitcoinClient {
-    spec: BitcoinSpec,
+    config: BitcoinConfig,
     http: reqwest::Client,
     cache_ttl: Duration,
     cache: RwLock<ClientCache>,
 }
 
 impl BitcoinClient {
-    pub fn new(spec: BitcoinSpec) -> Result<Self, BitcoinError> {
-        if spec.endpoints.is_empty() {
-            return Err(BitcoinError::NoEndpoints(spec.name));
+    pub fn new(config: BitcoinConfig) -> Result<Self, BitcoinError> {
+        if config.endpoints.is_empty() {
+            return Err(BitcoinError::NoEndpoints);
         }
         let http = reqwest::Client::builder()
             .timeout(HTTP_TIMEOUT)
@@ -58,7 +58,7 @@ impl BitcoinClient {
                 last_error: e.to_string(),
             })?;
         Ok(Self {
-            spec,
+            config,
             http,
             cache_ttl: DEFAULT_CACHE_TTL,
             cache: RwLock::new(ClientCache::default()),
@@ -66,11 +66,7 @@ impl BitcoinClient {
     }
 
     pub fn chain_name(&self) -> &str {
-        &self.spec.name
-    }
-
-    pub fn expected_genesis_hex(&self) -> Option<&str> {
-        self.spec.expected_genesis_hex.as_deref()
+        "bitcoin"
     }
 
     pub fn invalidate_address_cache(&self, address: &str) {
@@ -78,31 +74,16 @@ impl BitcoinClient {
     }
 
     fn endpoint_urls(&self) -> Vec<String> {
-        self.spec
+        self.config
             .endpoints
             .iter()
             .map(|e| e.url.trim_end_matches('/').to_owned())
             .collect()
     }
 
-    fn required_genesis_pin(&self) -> Result<String, BitcoinError> {
-        let Some(pin) = self.spec.expected_genesis_hex.as_deref().map(str::trim) else {
-            return Err(BitcoinError::MissingGenesisPin(self.spec.name.clone()));
-        };
-        if pin.len() != 64 || !pin.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(BitcoinError::MissingGenesisPin(self.spec.name.clone()));
-        }
-        Ok(pin.to_ascii_lowercase())
-    }
-
-    async fn verify_endpoint_genesis(
-        &self,
-        base_url: &str,
-        force_live: bool,
-    ) -> Result<String, BitcoinError> {
-        let expected_norm = self.required_genesis_pin()?;
-        if !force_live && self.cache.read().verified_endpoints.contains(base_url) {
-            return Ok(expected_norm);
+    async fn verify_endpoint_genesis(&self, base_url: &str) -> Result<String, BitcoinError> {
+        if self.cache.read().verified_endpoints.contains(base_url) {
+            return Ok(BITCOIN_MAINNET_GENESIS_HASH.to_owned());
         }
         let url = format!("{base_url}/block-height/0");
         let resp =
@@ -135,10 +116,10 @@ impl BitcoinClient {
                 detail: format!("invalid genesis hash '{actual}'"),
             });
         }
-        if actual != expected_norm {
+        if actual != BITCOIN_MAINNET_GENESIS_HASH {
             return Err(BitcoinError::GenesisMismatch {
                 endpoint: base_url.to_owned(),
-                expected: expected_norm,
+                expected: BITCOIN_MAINNET_GENESIS_HASH.to_owned(),
                 actual,
             });
         }
@@ -154,11 +135,8 @@ impl BitcoinClient {
     ) -> Result<(StatusCode, String), BitcoinError> {
         let mut last_error = String::from("no endpoints tried");
         for base in self.endpoint_urls() {
-            if let Err(err) = self.verify_endpoint_genesis(&base, false).await {
-                if matches!(
-                    err,
-                    BitcoinError::GenesisMismatch { .. } | BitcoinError::MissingGenesisPin(_)
-                ) {
+            if let Err(err) = self.verify_endpoint_genesis(&base).await {
+                if matches!(err, BitcoinError::GenesisMismatch { .. }) {
                     return Err(err);
                 }
                 last_error = err.to_string();
@@ -187,24 +165,11 @@ impl BitcoinClient {
     }
 
     pub async fn genesis_hash(&self) -> Result<String, BitcoinError> {
-        self.genesis_hash_inner(false).await
-    }
-
-    /// Re-verify live endpoint genesis against the required pin without
-    /// relying on the cached endpoint verification set.
-    pub async fn verify_genesis_live(&self) -> Result<String, BitcoinError> {
-        self.genesis_hash_inner(true).await
-    }
-
-    async fn genesis_hash_inner(&self, force_live: bool) -> Result<String, BitcoinError> {
         let mut last_error = String::from("no endpoints tried");
         for base in self.endpoint_urls() {
-            match self.verify_endpoint_genesis(&base, force_live).await {
+            match self.verify_endpoint_genesis(&base).await {
                 Ok(hash) => return Ok(hash),
-                Err(
-                    err @ (BitcoinError::GenesisMismatch { .. }
-                    | BitcoinError::MissingGenesisPin(_)),
-                ) => return Err(err),
+                Err(err @ BitcoinError::GenesisMismatch { .. }) => return Err(err),
                 Err(err) => last_error = err.to_string(),
             }
         }
@@ -370,14 +335,10 @@ impl BitcoinClient {
 
     /// Broadcast a signed raw transaction (hex) via `POST /tx`, returning the txid.
     pub async fn broadcast_tx(&self, raw_tx_hex: &str) -> Result<String, BitcoinError> {
-        self.required_genesis_pin()?;
         let mut last_error = String::from("no endpoints tried");
         for base in self.endpoint_urls() {
-            if let Err(err) = self.verify_endpoint_genesis(&base, true).await {
-                if matches!(
-                    err,
-                    BitcoinError::GenesisMismatch { .. } | BitcoinError::MissingGenesisPin(_)
-                ) {
+            if let Err(err) = self.verify_endpoint_genesis(&base).await {
+                if matches!(err, BitcoinError::GenesisMismatch { .. }) {
                     return Err(err);
                 }
                 last_error = err.to_string();
@@ -427,13 +388,13 @@ impl BitcoinClient {
         let tip_height = self.tip_height().await?;
         let fees = self.fee_estimates().await?;
         Ok(BitcoinChainStatus {
-            chain: self.spec.name.clone(),
+            chain: self.chain_name().to_owned(),
             genesis_hash,
             tip_height,
             fast_fee_sat_vb: fees.fast_sat_vb,
             medium_fee_sat_vb: fees.medium_sat_vb,
             slow_fee_sat_vb: fees.slow_sat_vb,
-            endpoint_count: self.spec.endpoints.len(),
+            endpoint_count: self.config.endpoints.len(),
         })
     }
 }

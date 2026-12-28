@@ -905,7 +905,9 @@ impl BrokerExactPayloadSigner {
             approval_id: state.approval_id.clone(),
             account_key_ref: self.account_key_ref.clone(),
             petal_use_claim: Some(claim.clone()),
+            system_use_claim: None,
             claim_assurance_evidence: claim_assurance_evidence.map(<[u8]>::to_vec),
+            approval_value_limits: Vec::new(),
         };
         let response = self.broker.sign_reusable_petal_payload_batch(request).await;
         if let Some(mut attempt) = attempt
@@ -1105,7 +1107,9 @@ impl BrokerExactPayloadSigner {
             approval_id: state.approval_id.clone(),
             account_key_ref: self.account_key_ref.clone(),
             petal_use_claim: Some(claim.clone()),
+            system_use_claim: None,
             claim_assurance_evidence: claim_assurance_evidence.map(<[u8]>::to_vec),
+            approval_value_limits: Vec::new(),
         };
         if let Some((approval_id, ceremony_url, ceremony_expires_at_ms)) =
             self.awaiting_owner(state.approval_id.as_ref()).await?

@@ -24,9 +24,7 @@ path's own account; one naming another account is rejected.
 
 To create another account number, write `{"request_id":"<id>"}` to
 `wallets/<wallet>/new`. The ceremony creates the EVM, Solana, and Bitcoin keys
-under the number Signer chooses. On an upgraded BIP-39 wallet whose account 0
-predates Bitcoin support, write `{"request_id":"<id>","bitcoin_only":true}` to
-backfill its Bitcoin key at account 0. Reusing the request ID resumes or returns
+under the number Signer chooses. Reusing the request ID resumes or returns
 that same creation. Reading `new` reports `failed`, `expired` or `cancelled`
 when a ceremony ends unsuccessfully; write a new request ID to start another.
 

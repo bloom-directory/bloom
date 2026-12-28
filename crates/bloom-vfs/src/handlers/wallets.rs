@@ -15182,8 +15182,7 @@ value = "0""#,
             let outbox =
                 bloom_bitcoin_tx::BitcoinOutbox::new(tmp.path().join(".bitcoin-outbox")).unwrap();
             let client = Arc::new(
-                bloom_bitcoin::BitcoinClient::new(bloom_proto::BitcoinSpec {
-                    name: "bitcoin".into(),
+                bloom_bitcoin::BitcoinClient::new(bloom_proto::BitcoinConfig {
                     endpoints: vec![bloom_proto::EndpointSpec {
                         url: "http://127.0.0.1:1".into(),
                         weight: 100,
@@ -15191,7 +15190,6 @@ value = "0""#,
                         max_rps: None,
                         http_only: true,
                     }],
-                    expected_genesis_hex: Some(bloom_proto::BITCOIN_MAINNET_GENESIS_HASH.into()),
                 })
                 .unwrap(),
             );
@@ -15280,12 +15278,12 @@ value = "0""#,
                 .expect("broadcast_attempted.json must be readable");
             assert!(String::from_utf8_lossy(&raw).contains("min relay fee not met"));
 
-            // M4: account 1 has no Bitcoin key; error must hint bitcoin_only.
+            // Account 1 has no Bitcoin key.
             let missing_btc = vfs(format!("/{}/1/chains/bitcoin/address", f.wallet_name));
             let err = handler.read(&missing_btc).await.unwrap_err().to_string();
             assert!(
-                err.contains("bitcoin_only") && err.contains("wallets/<wallet>/new"),
-                "missing bitcoin_only hint in error: {err}"
+                err.contains("has no Bitcoin key"),
+                "unexpected missing-key error: {err}"
             );
         }
     }

@@ -375,7 +375,7 @@ jobs:
     uses: ./.github/workflows/macos-unix-conformance.yml
     with:
       broker_ref: d7550dcfb11db8a8fca9395b4516305630b6343e
-      signer_ref: dd0f2f40bf204762fdd52fa894c6a37f34f6220d
+      signer_ref: 1afbe99c0ac11aef033b61480068a8976861518d
 
   linux_w0_isolation:
     name: Linux W0 principal and socket isolation

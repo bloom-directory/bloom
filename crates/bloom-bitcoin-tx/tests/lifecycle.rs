@@ -19,7 +19,7 @@ use bloom_bitcoin_tx::{
     assemble_signed_p2wpkh_tx, derive_p2wpkh_address,
 };
 use bloom_broker_api::{Digest32, KeyRef, KeySpec, Token};
-use bloom_proto::{BITCOIN_MAINNET_GENESIS_HASH, BitcoinSpec, EndpointSpec};
+use bloom_proto::{BITCOIN_MAINNET_GENESIS_HASH, BitcoinConfig, EndpointSpec};
 use k256::ecdsa::SigningKey;
 use parking_lot::RwLock;
 use tokio::net::TcpListener;
@@ -177,8 +177,7 @@ async fn stage_sign_assemble_confirm_and_cascade_eviction_unresolved() {
 
     let url = spawn_esplora(state.clone()).await;
     let client = Arc::new(
-        BitcoinClient::new(BitcoinSpec {
-            name: "bitcoin".into(),
+        BitcoinClient::new(BitcoinConfig {
             endpoints: vec![EndpointSpec {
                 url,
                 weight: 100,
@@ -186,7 +185,6 @@ async fn stage_sign_assemble_confirm_and_cascade_eviction_unresolved() {
                 max_rps: None,
                 http_only: true,
             }],
-            expected_genesis_hex: Some(BITCOIN_MAINNET_GENESIS_HASH.into()),
         })
         .unwrap(),
     );
@@ -496,8 +494,7 @@ async fn replacing_a_replacement_refuses_if_ancestor_confirmed_and_sweep_expires
         .to_string();
     }
     let base_url = spawn_esplora(state.clone()).await;
-    let spec = BitcoinSpec {
-        name: "bitcoin".into(),
+    let spec = BitcoinConfig {
         endpoints: vec![EndpointSpec {
             url: base_url,
             weight: 100,
@@ -505,7 +502,6 @@ async fn replacing_a_replacement_refuses_if_ancestor_confirmed_and_sweep_expires
             max_rps: None,
             http_only: true,
         }],
-        expected_genesis_hex: Some(BITCOIN_MAINNET_GENESIS_HASH.into()),
     };
     let client = Arc::new(BitcoinClient::new(spec).unwrap());
     let engine =
@@ -655,8 +651,12 @@ impl bloom_bitcoin_tx::BitcoinSigningBackend for FakeBitcoinBackend {
         request: bloom_bitcoin_tx::SignBitcoinTransferRequest<'a>,
     ) -> std::pin::Pin<
         Box<
-            dyn std::future::Future<Output = Result<bloom_bitcoin_tx::BitcoinSignOutcome, String>>
-                + Send
+            dyn std::future::Future<
+                    Output = Result<
+                        bloom_bitcoin_tx::BitcoinSignOutcome,
+                        bloom_bitcoin_tx::BitcoinSignError,
+                    >,
+                > + Send
                 + 'a,
         >,
     > {
@@ -739,8 +739,7 @@ async fn confirm_with_fake_broker_handles_pending_active_and_broadcast_failure()
     }
     let url = spawn_esplora(state.clone()).await;
     let client = Arc::new(
-        BitcoinClient::new(BitcoinSpec {
-            name: "bitcoin".into(),
+        BitcoinClient::new(BitcoinConfig {
             endpoints: vec![EndpointSpec {
                 url,
                 weight: 100,
@@ -748,7 +747,6 @@ async fn confirm_with_fake_broker_handles_pending_active_and_broadcast_failure()
                 max_rps: None,
                 http_only: true,
             }],
-            expected_genesis_hex: Some(BITCOIN_MAINNET_GENESIS_HASH.into()),
         })
         .unwrap(),
     );
@@ -806,7 +804,8 @@ async fn confirm_with_fake_broker_handles_pending_active_and_broadcast_failure()
     let err = engine
         .confirm("main", "bitcoin", &staged.id)
         .await
-        .unwrap_err();
+        .unwrap_err()
+        .to_string();
     assert!(err.contains("broadcast failed"), "unexpected error: {err}");
     let sent_dir = outbox.entry_dir("main", "bitcoin", BitcoinOutboxState::Sent, &staged.id);
     let intent_val: serde_json::Value =
@@ -842,7 +841,10 @@ async fn owner_decline_moves_entry_to_failed_and_cancel_cancels_ceremony() {
         ) -> std::pin::Pin<
             Box<
                 dyn std::future::Future<
-                        Output = Result<bloom_bitcoin_tx::BitcoinSignOutcome, String>,
+                        Output = Result<
+                            bloom_bitcoin_tx::BitcoinSignOutcome,
+                            bloom_bitcoin_tx::BitcoinSignError,
+                        >,
                     > + Send
                     + 'a,
             >,
@@ -913,8 +915,7 @@ async fn owner_decline_moves_entry_to_failed_and_cancel_cancels_ceremony() {
     }
     let url = spawn_esplora(state).await;
     let client = Arc::new(
-        BitcoinClient::new(BitcoinSpec {
-            name: "bitcoin".into(),
+        BitcoinClient::new(BitcoinConfig {
             endpoints: vec![EndpointSpec {
                 url,
                 weight: 100,
@@ -922,7 +923,6 @@ async fn owner_decline_moves_entry_to_failed_and_cancel_cancels_ceremony() {
                 max_rps: None,
                 http_only: true,
             }],
-            expected_genesis_hex: Some(BITCOIN_MAINNET_GENESIS_HASH.into()),
         })
         .unwrap(),
     );
@@ -964,7 +964,8 @@ async fn owner_decline_moves_entry_to_failed_and_cancel_cancels_ceremony() {
     let err = engine
         .confirm("main", "bitcoin", &staged.id)
         .await
-        .unwrap_err();
+        .unwrap_err()
+        .to_string();
     assert!(err.contains("owner declined"), "unexpected error: {err}");
     assert!(
         outbox
@@ -1003,7 +1004,7 @@ async fn owner_decline_moves_entry_to_failed_and_cancel_cancels_ceremony() {
 #[tokio::test]
 async fn refused_first_prepare_resets_timestamps_and_raises_attempt_after_11_minutes() {
     struct FlakyPrepareBackend {
-        fail_next: parking_lot::Mutex<Option<String>>,
+        fail_next: parking_lot::Mutex<Option<bloom_bitcoin_tx::BitcoinSignError>>,
         seen_attempts: parking_lot::Mutex<Vec<(u32, u64, u64)>>,
         approval_id: bloom_broker_api::Digest32,
     }
@@ -1015,7 +1016,10 @@ async fn refused_first_prepare_resets_timestamps_and_raises_attempt_after_11_min
         ) -> std::pin::Pin<
             Box<
                 dyn std::future::Future<
-                        Output = Result<bloom_bitcoin_tx::BitcoinSignOutcome, String>,
+                        Output = Result<
+                            bloom_bitcoin_tx::BitcoinSignOutcome,
+                            bloom_bitcoin_tx::BitcoinSignError,
+                        >,
                     > + Send
                     + 'a,
             >,
@@ -1093,8 +1097,7 @@ async fn refused_first_prepare_resets_timestamps_and_raises_attempt_after_11_min
     }
     let url = spawn_esplora(state).await;
     let client = Arc::new(
-        BitcoinClient::new(BitcoinSpec {
-            name: "bitcoin".into(),
+        BitcoinClient::new(BitcoinConfig {
             endpoints: vec![EndpointSpec {
                 url,
                 weight: 100,
@@ -1102,14 +1105,15 @@ async fn refused_first_prepare_resets_timestamps_and_raises_attempt_after_11_min
                 max_rps: None,
                 http_only: true,
             }],
-            expected_genesis_hex: Some(BITCOIN_MAINNET_GENESIS_HASH.into()),
         })
         .unwrap(),
     );
     let temp = tempfile::tempdir().unwrap();
     let outbox = BitcoinOutbox::new(temp.path().join("btc-outbox")).unwrap();
     let backend = Arc::new(FlakyPrepareBackend {
-        fail_next: parking_lot::Mutex::new(Some("Broker transport timeout".into())),
+        fail_next: parking_lot::Mutex::new(Some(bloom_bitcoin_tx::BitcoinSignError::Transient(
+            "Broker transport timeout".into(),
+        ))),
         seen_attempts: parking_lot::Mutex::new(Vec::new()),
         approval_id: bloom_broker_api::Digest32::from_bytes([0xef; 32]),
     });
@@ -1175,7 +1179,9 @@ async fn refused_first_prepare_resets_timestamps_and_raises_attempt_after_11_min
         )
         .await
         .unwrap();
-    *backend.fail_next.lock() = Some("POLICY_DENIED: destination outside wallet policy".into());
+    *backend.fail_next.lock() = Some(bloom_bitcoin_tx::BitcoinSignError::Permanent(
+        "POLICY_DENIED: destination outside wallet policy".into(),
+    ));
     assert!(
         engine
             .confirm_at("main", "bitcoin", &staged2.id, t1)
@@ -1202,8 +1208,7 @@ async fn superseded_parent_cascades_superseded_to_descendant() {
     );
     let url = spawn_esplora(state).await;
     let client = Arc::new(
-        BitcoinClient::new(BitcoinSpec {
-            name: "bitcoin".into(),
+        BitcoinClient::new(BitcoinConfig {
             endpoints: vec![EndpointSpec {
                 url,
                 weight: 100,
@@ -1211,7 +1216,6 @@ async fn superseded_parent_cascades_superseded_to_descendant() {
                 max_rps: None,
                 http_only: true,
             }],
-            expected_genesis_hex: Some(BITCOIN_MAINNET_GENESIS_HASH.into()),
         })
         .unwrap(),
     );
@@ -1378,8 +1382,7 @@ async fn confirm_exhausted_approval_recovers_signed_result_without_re_requesting
     }
     let url = spawn_esplora(state.clone()).await;
     let client = Arc::new(
-        BitcoinClient::new(BitcoinSpec {
-            name: "bitcoin".into(),
+        BitcoinClient::new(BitcoinConfig {
             endpoints: vec![EndpointSpec {
                 url,
                 weight: 100,
@@ -1387,7 +1390,6 @@ async fn confirm_exhausted_approval_recovers_signed_result_without_re_requesting
                 max_rps: None,
                 http_only: true,
             }],
-            expected_genesis_hex: Some(BITCOIN_MAINNET_GENESIS_HASH.into()),
         })
         .unwrap(),
     );
@@ -1406,7 +1408,10 @@ async fn confirm_exhausted_approval_recovers_signed_result_without_re_requesting
         ) -> std::pin::Pin<
             Box<
                 dyn std::future::Future<
-                        Output = Result<bloom_bitcoin_tx::BitcoinSignOutcome, String>,
+                        Output = Result<
+                            bloom_bitcoin_tx::BitcoinSignOutcome,
+                            bloom_bitcoin_tx::BitcoinSignError,
+                        >,
                     > + Send
                     + 'a,
             >,
@@ -1562,8 +1567,7 @@ async fn corrupt_outbox_entry_fails_closed_for_locks_and_stage() {
     }
     let url = spawn_esplora(state).await;
     let client = Arc::new(
-        BitcoinClient::new(BitcoinSpec {
-            name: "bitcoin".into(),
+        BitcoinClient::new(BitcoinConfig {
             endpoints: vec![EndpointSpec {
                 url,
                 weight: 100,
@@ -1571,7 +1575,6 @@ async fn corrupt_outbox_entry_fails_closed_for_locks_and_stage() {
                 max_rps: None,
                 http_only: true,
             }],
-            expected_genesis_hex: Some(BITCOIN_MAINNET_GENESIS_HASH.into()),
         })
         .unwrap(),
     );
@@ -1713,8 +1716,7 @@ async fn shallow_confirmation_keeps_inputs_locked_and_demotes_on_reorg() {
     let url = spawn_esplora(state.clone()).await;
     let make_client = || {
         Arc::new(
-            BitcoinClient::new(BitcoinSpec {
-                name: "bitcoin".into(),
+            BitcoinClient::new(BitcoinConfig {
                 endpoints: vec![EndpointSpec {
                     url: url.clone(),
                     weight: 100,
@@ -1722,7 +1724,6 @@ async fn shallow_confirmation_keeps_inputs_locked_and_demotes_on_reorg() {
                     max_rps: None,
                     http_only: true,
                 }],
-                expected_genesis_hex: Some(BITCOIN_MAINNET_GENESIS_HASH.into()),
             })
             .unwrap(),
         )
@@ -1892,8 +1893,7 @@ async fn stage_refused_without_signer_and_locks_nothing() {
     }
     let base_url = spawn_esplora(state).await;
     let client = Arc::new(
-        BitcoinClient::new(BitcoinSpec {
-            name: "bitcoin".into(),
+        BitcoinClient::new(BitcoinConfig {
             endpoints: vec![EndpointSpec {
                 url: base_url,
                 weight: 100,
@@ -1901,7 +1901,6 @@ async fn stage_refused_without_signer_and_locks_nothing() {
                 max_rps: None,
                 http_only: true,
             }],
-            expected_genesis_hex: Some(BITCOIN_MAINNET_GENESIS_HASH.into()),
         })
         .unwrap(),
     );
@@ -1964,8 +1963,7 @@ async fn superseded_unique_inputs_stay_locked_until_winner_final_and_reorg_resto
     let base_url = spawn_esplora(state.clone()).await;
     let make_client = || {
         Arc::new(
-            BitcoinClient::new(BitcoinSpec {
-                name: "bitcoin".into(),
+            BitcoinClient::new(BitcoinConfig {
                 endpoints: vec![EndpointSpec {
                     url: base_url.clone(),
                     weight: 100,
@@ -1973,7 +1971,6 @@ async fn superseded_unique_inputs_stay_locked_until_winner_final_and_reorg_resto
                     max_rps: None,
                     http_only: true,
                 }],
-                expected_genesis_hex: Some(BITCOIN_MAINNET_GENESIS_HASH.into()),
             })
             .unwrap(),
         )
@@ -2218,8 +2215,7 @@ async fn all_sweep_fails_closed_when_evidence_exceeds_broker_wire_limit() {
 
     let base_url = spawn_esplora(state).await;
     let client = Arc::new(
-        BitcoinClient::new(BitcoinSpec {
-            name: "bitcoin".into(),
+        BitcoinClient::new(BitcoinConfig {
             endpoints: vec![EndpointSpec {
                 url: base_url,
                 weight: 100,
@@ -2227,7 +2223,6 @@ async fn all_sweep_fails_closed_when_evidence_exceeds_broker_wire_limit() {
                 max_rps: None,
                 http_only: true,
             }],
-            expected_genesis_hex: Some(BITCOIN_MAINNET_GENESIS_HASH.into()),
         })
         .unwrap(),
     );
@@ -2391,8 +2386,7 @@ async fn stage_rejects_disagreeing_esplora_prev_tx() {
         }
         let base_url = spawn_esplora(state).await;
         let client = Arc::new(
-            BitcoinClient::new(BitcoinSpec {
-                name: "bitcoin".into(),
+            BitcoinClient::new(BitcoinConfig {
                 endpoints: vec![EndpointSpec {
                     url: base_url,
                     weight: 100,
@@ -2400,7 +2394,6 @@ async fn stage_rejects_disagreeing_esplora_prev_tx() {
                     max_rps: None,
                     http_only: true,
                 }],
-                expected_genesis_hex: Some(BITCOIN_MAINNET_GENESIS_HASH.into()),
             })
             .unwrap(),
         );
@@ -2484,8 +2477,7 @@ async fn fail_unapproved_pending_unlocks_utxos_and_cancel_works_offline() {
     }
     let base_url = spawn_esplora(state).await;
     let client = Arc::new(
-        BitcoinClient::new(BitcoinSpec {
-            name: "bitcoin".into(),
+        BitcoinClient::new(BitcoinConfig {
             endpoints: vec![EndpointSpec {
                 url: base_url,
                 weight: 100,
@@ -2493,7 +2485,6 @@ async fn fail_unapproved_pending_unlocks_utxos_and_cancel_works_offline() {
                 max_rps: None,
                 http_only: true,
             }],
-            expected_genesis_hex: Some(BITCOIN_MAINNET_GENESIS_HASH.into()),
         })
         .unwrap(),
     );
@@ -2547,8 +2538,7 @@ async fn fail_unapproved_pending_unlocks_utxos_and_cancel_works_offline() {
 
     // L3: cancel must succeed even when Esplora is completely unreachable.
     let dead_client = Arc::new(
-        BitcoinClient::new(BitcoinSpec {
-            name: "bitcoin".into(),
+        BitcoinClient::new(BitcoinConfig {
             endpoints: vec![EndpointSpec {
                 url: "http://127.0.0.1:1".into(),
                 weight: 100,
@@ -2556,7 +2546,6 @@ async fn fail_unapproved_pending_unlocks_utxos_and_cancel_works_offline() {
                 max_rps: None,
                 http_only: true,
             }],
-            expected_genesis_hex: Some(BITCOIN_MAINNET_GENESIS_HASH.into()),
         })
         .unwrap(),
     );
@@ -2608,8 +2597,7 @@ async fn reconciler_skips_rebroadcast_when_pending_replacement_exists() {
     }
     let base_url = spawn_esplora(state.clone()).await;
     let client = Arc::new(
-        BitcoinClient::new(BitcoinSpec {
-            name: "bitcoin".into(),
+        BitcoinClient::new(BitcoinConfig {
             endpoints: vec![EndpointSpec {
                 url: base_url,
                 weight: 100,
@@ -2617,7 +2605,6 @@ async fn reconciler_skips_rebroadcast_when_pending_replacement_exists() {
                 max_rps: None,
                 http_only: true,
             }],
-            expected_genesis_hex: Some(BITCOIN_MAINNET_GENESIS_HASH.into()),
         })
         .unwrap(),
     );
@@ -2719,8 +2706,7 @@ async fn confirm_rejects_bad_signature_before_moving_to_sent() {
     }
     let base_url = spawn_esplora(state).await;
     let client = Arc::new(
-        BitcoinClient::new(BitcoinSpec {
-            name: "bitcoin".into(),
+        BitcoinClient::new(BitcoinConfig {
             endpoints: vec![EndpointSpec {
                 url: base_url,
                 weight: 100,
@@ -2728,7 +2714,6 @@ async fn confirm_rejects_bad_signature_before_moving_to_sent() {
                 max_rps: None,
                 http_only: true,
             }],
-            expected_genesis_hex: Some(BITCOIN_MAINNET_GENESIS_HASH.into()),
         })
         .unwrap(),
     );
@@ -2741,7 +2726,10 @@ async fn confirm_rejects_bad_signature_before_moving_to_sent() {
         ) -> std::pin::Pin<
             Box<
                 dyn std::future::Future<
-                        Output = Result<bloom_bitcoin_tx::BitcoinSignOutcome, String>,
+                        Output = Result<
+                            bloom_bitcoin_tx::BitcoinSignOutcome,
+                            bloom_bitcoin_tx::BitcoinSignError,
+                        >,
                     > + Send
                     + 'a,
             >,
@@ -2803,7 +2791,8 @@ async fn confirm_rejects_bad_signature_before_moving_to_sent() {
     let err = engine
         .confirm("main", "bitcoin", &staged.id)
         .await
-        .unwrap_err();
+        .unwrap_err()
+        .to_string();
     assert!(
         err.contains("signature verification failed"),
         "expected signature verification error, got: {err}"

@@ -4826,8 +4826,7 @@ mod tests {
             .unwrap();
 
         let client = Arc::new(
-            bloom_bitcoin::BitcoinClient::new(bloom_proto::BitcoinSpec {
-                name: "bitcoin".into(),
+            bloom_bitcoin::BitcoinClient::new(bloom_proto::BitcoinConfig {
                 endpoints: vec![bloom_proto::EndpointSpec {
                     url: base_url,
                     weight: 100,
@@ -4835,7 +4834,6 @@ mod tests {
                     max_rps: None,
                     http_only: true,
                 }],
-                expected_genesis_hex: Some(bloom_proto::BITCOIN_MAINNET_GENESIS_HASH.into()),
             })
             .unwrap(),
         );

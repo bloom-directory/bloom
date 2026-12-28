@@ -2,10 +2,8 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum BitcoinError {
-    #[error("no Esplora endpoints configured for chain '{0}'")]
-    NoEndpoints(String),
-    #[error("bitcoin chain '{0}' requires a 64-hex expected_genesis_hex pin")]
-    MissingGenesisPin(String),
+    #[error("no Esplora endpoints configured for bitcoin")]
+    NoEndpoints,
     #[error("genesis hash mismatch on {endpoint}: expected {expected}, got {actual}")]
     GenesisMismatch {
         endpoint: String,

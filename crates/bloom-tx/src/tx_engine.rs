@@ -4378,7 +4378,9 @@ impl TxEngine {
                 approval_id: state.approval_id.clone(),
                 account_key_ref: key.selector.clone(),
                 petal_use_claim: None,
+                system_use_claim: None,
                 claim_assurance_evidence: None,
+                approval_value_limits: Vec::new(),
             };
             if state.approval_id.is_some() {
                 state.expected_operation_digest = Some(expected_evm_batch_sign_operation_digest(

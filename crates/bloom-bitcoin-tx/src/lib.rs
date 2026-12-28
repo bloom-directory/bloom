@@ -9,14 +9,13 @@ pub mod signing;
 pub mod tx;
 pub mod types;
 
-pub use engine::{
-    BitcoinAccountPin, BitcoinTransferEngine, is_definite_prepare_refusal, render_plan_md,
-};
+pub use engine::{BitcoinAccountPin, BitcoinTransferEngine, render_plan_md};
 pub use outbox::{BitcoinOutbox, BitcoinOutboxState, FINAL_CONFIRMATIONS, OutboxError};
 pub use reconcile::BitcoinReconciler;
 pub use signing::{
-    BITCOIN_CONFIRM_ACTION_CLASS, BitcoinApprovalStatus, BitcoinSignOutcome, BitcoinSigningBackend,
-    BitcoinTransferSigner, SignBitcoinTransferRequest, bitcoin_approval_operation_id,
+    BITCOIN_CONFIRM_ACTION_CLASS, BitcoinApprovalStatus, BitcoinSignError, BitcoinSignOutcome,
+    BitcoinSigningBackend, BitcoinTransferSigner, SignBitcoinTransferRequest,
+    bitcoin_approval_operation_id,
 };
 pub use tx::{
     MAX_ANCESTOR_DEPTH, MAX_FEE_RATE_SAT_VB, MAX_FEE_SATS, MAX_INPUTS, MIN_FEE_RATE_SAT_VB,
