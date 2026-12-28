@@ -1283,6 +1283,9 @@ fn petals_commands_route_through_ipc_while_home_write_lock_is_live() {
         .assert()
         .success()
         .stderr(predicate::str::contains("already open for writing").not())
+        .stdout(predicate::str::contains("Installing Petal from"))
+        .stdout(predicate::str::contains("Validating Petal package..."))
+        .stdout(predicate::str::contains("Installing Petal demo..."))
         .stdout(predicate::str::contains("petal_mount: petals/demo/"));
 
     bloom_cmd(home.path())

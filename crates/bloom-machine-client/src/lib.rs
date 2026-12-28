@@ -341,6 +341,15 @@ impl UnixMachineBrokerService {
                 duration_ms,
                 outcome = "ok"
             ),
+            Err(error) if is_expected_read_only_not_found(&method, error) => tracing::debug!(
+                event = "rpc.request_completed",
+                peer_service_id = self.broker.service_id.as_str(),
+                method = method.as_str(),
+                operation_id = operation_id.as_deref().unwrap_or(""),
+                duration_ms,
+                outcome = "error",
+                protocol_error_code = error.code.as_str()
+            ),
             Err(error) => tracing::warn!(
                 event = "rpc.request_completed",
                 peer_service_id = self.broker.service_id.as_str(),
@@ -353,6 +362,10 @@ impl UnixMachineBrokerService {
         }
         result
     }
+}
+
+fn is_expected_read_only_not_found(method: &Token, error: &ProtocolError) -> bool {
+    is_read_only_method(method) && error.code == ProtocolErrorCode::ApprovalNotFound
 }
 
 fn checkpoint_outcome(outcome: CheckpointDecisionOutcome) -> &'static str {
@@ -6395,5 +6408,36 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(batch.code, ProtocolErrorCode::ServiceUnavailable);
+    }
+
+    #[test]
+    fn read_only_approval_not_found_logs_at_debug_while_other_errors_stay_warn() {
+        let not_found = ProtocolError::new(
+            ProtocolErrorCode::ApprovalNotFound,
+            "wallet does not exist yet",
+        );
+        let unavailable =
+            ProtocolError::new(ProtocolErrorCode::ServiceUnavailable, "broker unavailable");
+
+        assert!(is_expected_read_only_not_found(
+            &token("wallet.get_public"),
+            &not_found
+        ));
+        assert!(is_expected_read_only_not_found(
+            &token("policy.read"),
+            &not_found
+        ));
+        assert!(!is_expected_read_only_not_found(
+            &token("wallet.get_public"),
+            &unavailable
+        ));
+        assert!(!is_expected_read_only_not_found(
+            &token("signing.sign"),
+            &not_found
+        ));
+        assert!(!is_expected_read_only_not_found(
+            &token("policy.commit_update"),
+            &not_found
+        ));
     }
 }

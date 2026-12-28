@@ -5659,3 +5659,101 @@ fn installers_wait_for_a_slow_machine_and_report_a_plain_timeout() {
     let installer = fs::read_to_string(release_script("install-macos.sh")).unwrap();
     assert!(installer.contains("previous Bloom release is reinstated and its services are loaded"));
 }
+
+#[test]
+fn linux_upgrade_recovers_and_rewrites_missing_per_uid_systemd_units() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("root");
+    fs::create_dir(&root).unwrap();
+    let release_a = make_installer_payload(&directory.path().join("release-a"));
+    let (release_b, new_digest) = make_linux_candidate_payload(
+        directory.path(),
+        "release-b",
+        b"candidate broker binary\n",
+        b"release-b manifest\n",
+    );
+    install_linux_logins(&root, &release_a, &[("1000", "alice")]);
+
+    let missing_units = [
+        "usr/lib/systemd/system/bloom-broker@.service",
+        "usr/lib/systemd/system/bloom-signer@.service",
+        "usr/lib/systemd/system/bloom-broker-ceremony@.socket",
+        "usr/lib/systemd/system/bloom-broker-ceremony-ipv6@.socket",
+    ];
+    for unit in missing_units {
+        fs::remove_file(root.join(unit)).unwrap();
+        assert!(!root.join(unit).exists());
+    }
+
+    // On a live host where the per-UID unit templates were removed, systemctl
+    // reports LoadState=not-found / ActiveState=inactive and returns rc=5 if
+    // `systemctl stop` is called unconditionally. Both stop_linux_release_set
+    // and recover_interrupted_linux_upgrade must treat absent inactive units
+    // as a harmless no-op instead of wedging the upgrade transaction.
+    let old_digest = hex::encode(Sha256::digest(
+        fs::read(release_a.join("SHA256SUMS")).unwrap(),
+    ));
+    let harness = write_linux_live_harness(
+        directory.path(),
+        r#"
+systemctl() {
+  printf '%s\n' "$*" >> "$log"
+  local unit="${2:-}"
+  local template="$root/usr/lib/systemd/system/${unit%@*}@.service"
+  case "$1:${3:-}" in
+    show:--property=LoadState)
+      if [[ -f "$template" ]]; then echo loaded; else echo not-found; fi ;;
+    show:--property=ActiveState) echo inactive ;;
+    stop:*) [[ -f "$template" ]] || { echo "Unit $unit not loaded" >&2; return 5; } ;;
+    daemon-reload:*) return 0 ;;
+    *) return 0 ;;
+  esac
+}
+install_linux_release "$root" "$arg3" "$arg2"
+begin_linux_upgrade "$root" "$arg1" "$arg2"
+stop_linux_release_set "$root"
+recover_interrupted_linux_upgrade "$root"
+"#,
+    );
+    let log = directory.path().join("missing-units-live.log");
+    let live_check = Command::new(&harness)
+        .arg(release_script("install-linux.sh"))
+        .arg(&root)
+        .arg(&log)
+        .arg(&old_digest)
+        .arg(&new_digest)
+        .arg(&release_b)
+        .output()
+        .unwrap();
+    assert!(
+        live_check.status.success(),
+        "stop/recovery failed with missing units: {}",
+        String::from_utf8_lossy(&live_check.stderr)
+    );
+    assert!(
+        !root.join("var/lib/bloom/upgrade-transaction").exists(),
+        "recovery should retire the upgrade transaction instead of preserving it"
+    );
+
+    // Running the upgrade to release B restores all four systemd unit files
+    // from the staged payload and finishes cleanly.
+    let upgraded = run_linux_installer(
+        &root,
+        &["install", "1000", "alice", release_b.to_str().unwrap()],
+    );
+    assert!(
+        upgraded.status.success(),
+        "upgrade failed with missing units: {}",
+        String::from_utf8_lossy(&upgraded.stderr)
+    );
+    assert!(
+        !root.join("var/lib/bloom/upgrade-transaction").exists(),
+        "upgrade transaction should be retired after upgrade"
+    );
+    for unit in missing_units {
+        assert!(
+            root.join(unit).is_file(),
+            "upgrade must rewrite missing systemd unit {unit}"
+        );
+    }
+}

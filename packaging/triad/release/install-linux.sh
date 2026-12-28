@@ -926,8 +926,8 @@ stop_linux_release_set() {
     systemctl stop "bloom-session@$uid.path" 2>/dev/null || true
     systemctl stop "bloom-broker-ceremony@$uid.socket" 2>/dev/null || true
     systemctl stop "bloom-broker-ceremony-ipv6@$uid.socket" 2>/dev/null || true
-    systemctl stop "bloom-broker@$uid.service" || stop_status=1
-    systemctl stop "bloom-signer@$uid.service" || stop_status=1
+    stop_linux_service_if_present "bloom-broker@$uid.service" || stop_status=1
+    stop_linux_service_if_present "bloom-signer@$uid.service" || stop_status=1
   done
   return "$stop_status"
 }

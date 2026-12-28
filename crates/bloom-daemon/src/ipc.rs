@@ -1718,6 +1718,17 @@ impl IpcServer {
                 ));
             }
             let is_dir = std::fs::metadata(&path)?.is_dir();
+            if is_dir {
+                let _ = context.emit(
+                    IpcOutputStream::Stdout,
+                    b"Validating Petal package...\n".to_vec(),
+                );
+            } else {
+                let _ = context.emit(
+                    IpcOutputStream::Stdout,
+                    b"Extracting and verifying Petal archive...\n".to_vec(),
+                );
+            }
             let package = if is_dir {
                 bloom_petals::package::PreparedPetalPackage::from_dir(&path)?
             } else {
@@ -1734,6 +1745,10 @@ impl IpcServer {
                     "Petal install cancelled by disconnected client",
                 ));
             }
+            let _ = context.emit(
+                IpcOutputStream::Stdout,
+                format!("Installing Petal {}...\n", consent.name).into_bytes(),
+            );
             let (result, meta, index) =
                 context.commit_petal_package(&runner, package, None, None)?;
             Ok(json!({
