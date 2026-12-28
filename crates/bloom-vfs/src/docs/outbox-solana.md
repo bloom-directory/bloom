@@ -7,10 +7,8 @@ Write one JSON body to `send.tx` to send SOL:
 ```
 
 `solana-devnet` moves test SOL with no value: use it only when the user names
-devnet. A payment goes on `solana-mainnet`. On any cluster but mainnet-beta
-(by its genesis, not the chain's name) the body must add `"test_network":true`,
-and on mainnet-beta it must not; a mismatch stages nothing. Such a transfer says so in its plan and its result; never
-report one as a payment.
+devnet. A payment goes on `solana-mainnet`. Never report a devnet transfer as a
+payment.
 
 The write asks the owner and gives their approval link. Then write `y` to
 the `confirm` it names: it sends once they have approved. Writing `cancel`
@@ -33,14 +31,9 @@ transaction is signed and can land until its blockhash expires: do not stage
 it again until `receipt.json` or `unresolved.md` appears beside it.
 
 `new.tx` takes the same body and only stages it. `latest/` is the entry
-staged last, and `plan.md` in it is what will be signed. A destination the
-wallet policy does not allow is refused at staging, with the policy change
-that fixes it. An entry whose message expires before the owner is asked is
-staged again by the next `confirm`, which answers with the replacement (on a
-mount, `failed/<id>/restage_advice.json` names it); one
-swept to `failed/` first says so in `restage.md`, and `y` to its `restage`
-stages it again without asking the owner: `restage_advice.json` beside it
-then names the replacement, whose `confirm` asks them.
+staged last, and `plan.md` in it is what will be signed. If an unsigned
+entry's blockhash expires before the owner is asked, write the transfer to
+`send.tx` again.
 
 The confirm answers with the result, `sent/<id>/receipt.json`; one whose
 `outcome` is `failed` landed but did not transfer, and is final. A refusal is
