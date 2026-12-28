@@ -3822,6 +3822,14 @@ async fn print_receipt(
     Ok(())
 }
 
+/// Whether a confirm was refused because the entry's blockhash expired: its
+/// approval page, if any, can no longer send it.
+fn blockhash_expired(error: &std::io::Error) -> bool {
+    error
+        .to_string()
+        .contains(bloom_solana_tx::engine::BLOCKHASH_EXPIRED)
+}
+
 fn confirm_context_note(projection: &ConfirmProjection) -> Option<String> {
     match projection {
         ConfirmProjection::Ceremony { url, .. } => Some(format!(
@@ -5631,13 +5639,13 @@ async fn wallet_confirm(
     let projection = confirm_projection(client_endpoint, &wallet, account, &chain, &id).await;
     match (outcome, &projection) {
         (
-            Err((code, _)),
+            Err((code, ref error)),
             Some(ConfirmProjection::Ceremony {
                 url,
                 expires_at_ms,
                 petal_next,
             }),
-        ) if code == IPC_ERR_PERMISSION_DENIED => {
+        ) if code == IPC_ERR_PERMISSION_DENIED && !blockhash_expired(error) => {
             print_approval_pending(url, *expires_at_ms, petal_next.as_deref(), &retry);
             // Nothing is signed or broadcast yet, so exit 0 would tell
             // a script the transaction went out.
@@ -5652,7 +5660,9 @@ async fn wallet_confirm(
             print_receipt(client_endpoint, &wallet, account, &chain, &id, *solana).await
         }
         (Err((_, error)), Some(context)) => {
-            if let Some(note) = confirm_context_note(context) {
+            if let Some(note) = confirm_context_note(context)
+                && !blockhash_expired(&error)
+            {
                 eprintln!("Note: {note}");
             }
             Err(anyhow::Error::new(error).context(format!(

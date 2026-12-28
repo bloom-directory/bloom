@@ -50,10 +50,11 @@ cat $BLOOM/wallets/<wallet>/policy-updates/latest/approval_challenge.json   # ap
 cp /tmp/policy.json $BLOOM/wallets/<wallet>/policy.json                     # commits once approved
 ```
 
-A destination the policy does not allow is refused when it is staged, with
-the reason, the allowed list and the policy change that fixes it; the owner's
-phone is never involved. Try one unlisted address first to see it. The paying
-account's own address is refused too, allowed or not: a transfer to itself
+Bloom stages a transfer to any address and asks the owner; the Broker
+refuses one to a destination the policy does not allow when the owner
+approves, and nothing is signed. Add the destination before sending, or the
+owner is asked for a transfer that cannot go through. The paying account's
+own address is refused too, allowed or not: a transfer to itself
 has a two-account layout the Broker's transfer verifier rejects, so pay a
 second account you control, or the incinerator
 (`1nc1nerator11111111111111111111111111111111`) if you only want the SOL gone.

@@ -116,7 +116,7 @@ For an expired pending entry, writing non-empty content to `restage` creates a
 new immutable stage with the same destination and lamports but a fresh
 blockhash and fee quote. The old entry becomes `failed/expired` and links to
 the replacement through `restage_advice.json`; approval and signature state
-are not reused. `bloom wallet restage` is the same write from the CLI. A
+are not reused. A
 blockhash too close to expiry for `sign` to ask the owner counts as expired.
 Restage refuses while the entry's approval can still send it: its page awaits
 the owner, or the owner approved (or Bloom recorded the signature) and Bloom's
@@ -124,15 +124,14 @@ watch is sending, and the cluster has not passed the entry's last valid block.
 It also refuses, staging no replacement, when the RPC answers with the entry's
 own blockhash.
 
-Two paths handle an expired entry without being asked. The expiry sweep does
-not restage: it writes `restage.md` beside an unsigned entry it retires,
-naming the sink and the command, because nobody is watching an entry the
-sweep finds. A `confirm`
-of an entry whose blockhash expired before any ceremony was prepared (no
-approval challenge, no recorded signature, no broadcast marker) restages it
-and asks the owner for the replacement in the same write; the response names
-the replacement's challenge. Once a ceremony, signature or broadcast marker
-exists, an expired entry is left for the operator exactly as before.
+Nothing restages an entry without being asked. The expiry sweep moves an
+unsigned expired entry to `failed/` with status `expired`. A `confirm` of an
+entry whose blockhash expired before any ceremony was prepared (no approval
+challenge, no recorded signature, no broadcast marker) is refused without
+signing, leaves the entry pending, and records `kind: blockhash_expired` in
+its `last_error.json`: the caller writes the transfer to `send.tx` again.
+Once a ceremony, signature or broadcast marker exists, an expired entry is
+left for the operator exactly as before.
 
 A `sent` transfer gets a receipt only from a finalized observation, from the
 failover endpoint or from any configured endpoint asked directly. If no

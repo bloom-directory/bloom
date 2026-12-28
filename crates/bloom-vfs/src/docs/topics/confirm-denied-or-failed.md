@@ -25,7 +25,9 @@ An entry a Petal staged is confirmed where that Petal's README says, and that
 confirm never waits for approval: retry it there once the owner approves.
 `Operation not permitted` on the entry's own `confirm` means either that Petal
 confirms it (its `plan.md` says where) or the owner declined: tell the human; do
-not retry.
+not retry. On a Solana entry read its `last_error.json` first:
+`kind: blockhash_expired` means it expired before the owner was asked and can
+never be sent; write the same transfer to `send.tx` again.
 Identify an entry by its `intent.json` and `plan.md`, never by position.
 
 When a Petal stages a canonical ERC-20 `transfer(address,uint256)` with no
