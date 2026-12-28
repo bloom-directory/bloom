@@ -654,14 +654,27 @@ async fn solana_expired_blockhash_fails_closed_then_restages() -> Result<()> {
     );
     println!("    T2 blockhash={t2_blockhash} fee={t2_fee} (T1 blockhash was {t1_blockhash})");
 
-    // 10. Confirm T2. Step 7's inline restage already prepared T2's sealed
-    //     approval challenge; activating approval now lets confirm (or Bloom's
-    //     completer) sign and broadcast T2.
-    step("10", "confirm T2: approve, sign, broadcast");
+    // 10. Confirm T2. A restage only stages the replacement, so the first
+    //     confirm prepares T2's sealed approval challenge and asks the owner;
+    //     activating approval then lets confirm (or Bloom's completer) sign
+    //     and broadcast T2.
+    step(
+        "10",
+        "confirm T2: prepare the ceremony, approve, sign, broadcast",
+    );
     let confirm_t2 = VfsPath::parse(&format!(
         "/wallets/alice/0/chains/solana-local/outbox/pending/{t2_id}/confirm"
     ))
     .unwrap();
+    let prepared = daemon.vfs.write(&confirm_t2, b"y\n").await;
+    assert!(
+        prepared.is_err(),
+        "the first confirm of T2 must ask the owner, not send"
+    );
+    assert!(
+        broker.sign_calls.lock().is_empty(),
+        "nothing is signed before the owner approves T2"
+    );
     let t2_challenge = read_json(
         &daemon,
         &format!(
