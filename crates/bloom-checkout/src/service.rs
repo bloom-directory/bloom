@@ -707,9 +707,8 @@ impl CheckoutService {
                             return Err(Refusal::Blocked { operation_id }.into());
                         }
                     }
-                    self.store.insert(&status, kind, &agent_description)?;
                     status.state = "preparing".into();
-                    self.store.update(&status)?;
+                    self.store.insert(&status, kind, &agent_description)?;
                     self.store.record_order(
                         &operation_id,
                         shop.as_deref(),
@@ -1384,7 +1383,6 @@ impl CheckoutService {
 
     async fn watch_outcome(&self, id: String) {
         let mut started = tokio::time::Instant::now();
-        let mut copied_contact = false;
         let mut last_success = None;
         loop {
             tokio::time::sleep(Duration::from_millis(500)).await;
@@ -1468,16 +1466,6 @@ impl CheckoutService {
                     };
                     let outcome = result["result"]["value"].clone();
                     let is_top = context.parent_id.is_none();
-                    if outcome["reason"] == "confirm_contact" && !copied_contact {
-                        // Copy the contact email and phone already on the page into
-                        // the re-entry fields; the human checks them and confirms.
-                        copied_contact = true;
-                        let _ = tokio::time::timeout(
-                            Duration::from_secs(2),
-                            tab.cdp.call(Some(&context.session),"Runtime.evaluate",
-                                json!({"contextId":context.world,"expression":include_str!("confirm-contact.js"),"returnByValue":true})),
-                        ).await;
-                    }
                     observed.push((is_top, outcome));
                 }
                 let attempt = matches!(status.state.as_str(), "submitted" | "needs_input");
