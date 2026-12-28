@@ -535,9 +535,25 @@ impl MountRenderCache {
 /// cold expensive leaf (e.g. `chains/<c>/tx/<h>/error.json`) cannot
 /// stampede when NFS clients retry slow ops.
 ///
-/// `FsError` is cloneable, so native and Petal `HandlerError` values can be
+/// Distinguishes a lookup failure (path disappeared after LOOKUP) from a
+/// read failure on a path whose fresh lookup still succeeded.
+#[derive(Clone, Debug)]
+enum RenderError {
+    Lookup(FsError),
+    Read { entry: Entry, error: FsError },
+}
+
+impl RenderError {
+    fn fs_error(&self) -> FsError {
+        match self {
+            Self::Lookup(error) | Self::Read { error, .. } => *error,
+        }
+    }
+}
+
+/// `RenderError` is cloneable, so native and Petal `HandlerError` values can be
 /// mapped through Bloom's existing NFS semantics before the future is shared.
-type RenderFuture = Shared<BoxFuture<'static, Result<RenderedFile, FsError>>>;
+type RenderFuture = Shared<BoxFuture<'static, Result<RenderedFile, RenderError>>>;
 
 /// One stable, ordered directory view used by GETATTR and every READDIR page.
 struct DirectorySnapshot {
@@ -1134,7 +1150,7 @@ impl BloomFs {
     /// Render `path` with in-flight dedup and a hard timeout. Reuses
     /// an existing render future for the same path if one is already
     /// running.
-    async fn render_with_dedup(&self, path: &VfsPath) -> Result<RenderedFile, FsError> {
+    async fn render_with_dedup(&self, path: &VfsPath) -> Result<RenderedFile, RenderError> {
         let fut: RenderFuture = {
             let mut map = self.in_flight.lock();
             if let Some(existing) = map.get(path) {
@@ -1158,11 +1174,17 @@ impl BloomFs {
                                     entry,
                                     bytes: Bytes::from(b),
                                 }),
-                                Ok(Err(e)) => Err(map_err(e)),
-                                Err(_) => Err(FsError::Io),
+                                Ok(Err(e)) => Err(RenderError::Read {
+                                    entry,
+                                    error: map_err(e),
+                                }),
+                                Err(_) => Err(RenderError::Read {
+                                    entry,
+                                    error: FsError::Io,
+                                }),
                             }
                         }
-                        Err(error) => Err(map_err(error)),
+                        Err(error) => Err(RenderError::Lookup(map_err(error))),
                     };
                     // Remove ourselves from the in-flight map so the
                     // next request after this resolves can start a
@@ -1237,49 +1259,58 @@ impl FileSystem for BloomFs {
                                 self.render_cache.put(path, rendered, RENDER_CACHE_TTL);
                                 len
                             }
-                            Err(FsError::IsDirectory) => {
-                                // Lookup already proved this is a file. Bloom's
-                                // existing NotAFile -> IsDirectory mapping
-                                // therefore identifies a deliberate unreadable
-                                // command sink rather than a failed data read.
-                                self.render_cache.put_error(
-                                    path,
-                                    FsError::IsDirectory,
-                                    RENDER_CACHE_TTL,
-                                );
-                                debug!(path = %path, "mount.adapter.getattr.unreadable_file_sink");
-                                e.size
-                            }
-                            Err(error) => {
-                                if e.size > 0 && matches!(error, FsError::Io) {
-                                    // The handler supplied a trustworthy local
-                                    // size hint. Keep filesystem metadata
-                                    // usable when rendering dynamic content
-                                    // fails, and leave the error uncached so
-                                    // an explicit READ can retry the backend.
-                                    warn!(path = %path, ?error, "mount.adapter.getattr.using_size_hint_after_render_failure");
-                                    e.size
-                                } else if e.mode & 0o200 != 0 && matches!(error, FsError::NotFound)
-                                {
-                                    // A writable file whose record does not
-                                    // exist yet, e.g. a Petal record whose
-                                    // parameterized route LOOKUP matches but
-                                    // which no WRITE has created. NFS OPEN
-                                    // finds such a name via LOOKUP, skips
-                                    // CREATE, and fails if its attrs fail, so
-                                    // the write that would create it can never
-                                    // be issued. Report the entry's size only
-                                    // for NotFound and leave the error
-                                    // uncached so READ still surfaces it; real
-                                    // backend or IO errors still fail GETATTR.
-                                    debug!(path = %path, ?error, "mount.adapter.getattr.writable_render_not_found");
-                                    e.size
-                                } else {
-                                    self.render_cache.put_error(path, error, RENDER_CACHE_TTL);
-                                    warn!(path = %path, ?error, "mount.adapter.getattr.render_failed");
-                                    return Err(error);
+                            Err(render_error) => match render_error {
+                                RenderError::Read {
+                                    error: FsError::IsDirectory,
+                                    ..
                                 }
-                            }
+                                | RenderError::Lookup(FsError::IsDirectory) => {
+                                    // Lookup already proved this is a file. Bloom's
+                                    // existing NotAFile -> IsDirectory mapping
+                                    // therefore identifies a deliberate unreadable
+                                    // command sink rather than a failed data read.
+                                    self.render_cache.put_error(
+                                        path,
+                                        FsError::IsDirectory,
+                                        RENDER_CACHE_TTL,
+                                    );
+                                    debug!(path = %path, "mount.adapter.getattr.unreadable_file_sink");
+                                    e.size
+                                }
+                                RenderError::Read {
+                                    entry: fresh_entry,
+                                    error: FsError::NotFound,
+                                } if fresh_entry.mode & 0o200 != 0 => {
+                                    // A writable file whose fresh LOOKUP still
+                                    // succeeds but whose record does not exist
+                                    // yet, e.g. a Petal record whose
+                                    // parameterized route LOOKUP matches before
+                                    // the first WRITE. Report the entry's size
+                                    // only for read-time NotFound (not when
+                                    // LOOKUP itself failed after deletion) and
+                                    // leave the error uncached so READ still
+                                    // surfaces it.
+                                    debug!(path = %path, "mount.adapter.getattr.writable_render_not_found");
+                                    attrs_entry = fresh_entry.clone();
+                                    fresh_entry.size
+                                }
+                                other => {
+                                    let error = other.fs_error();
+                                    if e.size > 0 && matches!(error, FsError::Io) {
+                                        // The handler supplied a trustworthy local
+                                        // size hint. Keep filesystem metadata
+                                        // usable when rendering dynamic content
+                                        // fails, and leave the error uncached so
+                                        // an explicit READ can retry the backend.
+                                        warn!(path = %path, ?error, "mount.adapter.getattr.using_size_hint_after_render_failure");
+                                        e.size
+                                    } else {
+                                        self.render_cache.put_error(path, error, RENDER_CACHE_TTL);
+                                        warn!(path = %path, ?error, "mount.adapter.getattr.render_failed");
+                                        return Err(error);
+                                    }
+                                }
+                            },
                         },
                     }
                 } else {
@@ -4324,6 +4355,59 @@ mod tests {
         let record = fs.lookup(&ctx, &dir, "state.json").await.unwrap();
         let error = fs.getattr(&ctx, &record).await.unwrap_err();
         assert_eq!(error, FsError::Io);
+    }
+
+    /// A writable file that existed at LOOKUP time but was deleted before
+    /// GETATTR (so fresh `vfs.lookup` returns NotFound) must fail GETATTR
+    /// with NotFound instead of reporting stale size 0.
+    #[tokio::test]
+    async fn deleted_writable_file_returns_not_found_on_getattr() {
+        struct EphemeralWritableHandler {
+            present: std::sync::atomic::AtomicBool,
+        }
+        #[async_trait]
+        impl Handler for EphemeralWritableHandler {
+            async fn lookup(&self, p: &VfsPath) -> Result<Entry, HandlerError> {
+                match p.segments() {
+                    [] => Ok(Entry::dir("")),
+                    [s] if s == "override.json"
+                        && self.present.load(std::sync::atomic::Ordering::SeqCst) =>
+                    {
+                        Ok(Entry::writable_file("override.json"))
+                    }
+                    _ => Err(HandlerError::NotFound(p.to_string_path())),
+                }
+            }
+            async fn read(&self, p: &VfsPath) -> Result<Vec<u8>, HandlerError> {
+                if self.present.load(std::sync::atomic::Ordering::SeqCst) {
+                    Ok(b"{}".to_vec())
+                } else {
+                    Err(HandlerError::NotFound(p.to_string_path()))
+                }
+            }
+            async fn list(&self, p: &VfsPath) -> Result<Vec<Entry>, HandlerError> {
+                if p.is_root() {
+                    Ok(Vec::new())
+                } else {
+                    Err(HandlerError::NotADir(p.to_string_path()))
+                }
+            }
+        }
+
+        let handler = Arc::new(EphemeralWritableHandler {
+            present: std::sync::atomic::AtomicBool::new(true),
+        });
+        let vfs = Vfs::builder().mount("box", handler.clone()).build();
+        let fs = BloomFs::new(vfs);
+        let ctx = fake_ctx();
+        let dir = fs.lookup(&ctx, &BloomHandle::Root, "box").await.unwrap();
+        let record = fs.lookup(&ctx, &dir, "override.json").await.unwrap();
+
+        handler
+            .present
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let error = fs.getattr(&ctx, &record).await.unwrap_err();
+        assert_eq!(error, FsError::NotFound);
     }
 
     /// Handler that exposes a read-only file whose `read` actually
