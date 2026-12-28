@@ -2457,6 +2457,12 @@ fn component_import_caps(name: &str) -> Option<&'static [&'static str]> {
     if name == "bloom:key/derive@0.1.0" {
         return Some(&["bloom:key.derive"]);
     }
+    if name == "bloom:tx/outbox@0.1.0" {
+        return None;
+    }
+    if name == "bloom:tx/outbox@0.2.0" {
+        return Some(&["bloom:tx.outbox"]);
+    }
     bloom_petal_contract::capabilities_for_import(name)
 }
 
@@ -2483,6 +2489,12 @@ fn component_host_interface(name: &str) -> Option<ComponentHostInterface> {
     if name == "bloom:key/derive@0.1.0" {
         return Some(ComponentHostInterface::KeyDerive);
     }
+    if name == "bloom:tx/outbox@0.1.0" {
+        return None;
+    }
+    if name == "bloom:tx/outbox@0.2.0" {
+        return Some(ComponentHostInterface::TxOutbox);
+    }
     match bloom_petal_contract::host_interface(name)? {
         ContractHostInterface::HttpFetch => Some(ComponentHostInterface::HttpFetch),
         ContractHostInterface::StoreKv => Some(ComponentHostInterface::StoreKv),
@@ -2496,7 +2508,7 @@ fn component_host_interface(name: &str) -> Option<ComponentHostInterface> {
     }
 }
 
-/// Whether a route component imports `confirm` from `bloom:tx/outbox@0.1.0`.
+/// Whether a route component imports `confirm` from `bloom:tx/outbox@0.2.0`.
 /// wit-component keeps only the interface functions a component calls, so a
 /// route that only stages or inspects entries does not import it.
 pub fn component_imports_outbox_confirm(wasm: &[u8]) -> Result<bool, PetalError> {
@@ -2504,7 +2516,7 @@ pub fn component_imports_outbox_confirm(wasm: &[u8]) -> Result<bool, PetalError>
         .validate_all(wasm)
         .map_err(|e| PetalError::InvalidWasm(e.to_string()))?;
     let Some(wasmparser::component_types::ComponentEntityType::Instance(outbox)) = types
-        .component_item_for_import("bloom:tx/outbox@0.1.0")
+        .component_item_for_import("bloom:tx/outbox@0.2.0")
         .map(|item| item.ty)
     else {
         return Ok(false);
@@ -4907,12 +4919,17 @@ mod tests {
                 .map(|name| format!(r#"(export "{name}" (func))"#))
                 .collect();
             wat::parse_str(format!(
-                r#"(component (import "bloom:tx/outbox@0.1.0" (instance {exports})))"#
+                r#"(component (import "bloom:tx/outbox@0.2.0" (instance {exports})))"#
             ))
             .unwrap()
         };
         assert!(component_imports_outbox_confirm(&route("stage confirm inspect")).unwrap());
         assert!(!component_imports_outbox_confirm(&route("stage inspect")).unwrap());
+        let old_v010 = wat::parse_str(
+            r#"(component (import "bloom:tx/outbox@0.1.0" (instance (export "confirm" (func)))))"#,
+        )
+        .unwrap();
+        assert!(!component_imports_outbox_confirm(&old_v010).unwrap());
         let unrelated = wat::parse_str(
             r#"(component (import "bloom:http/fetch@0.1.0" (instance (export "confirm" (func)))))"#,
         )
@@ -6797,6 +6814,107 @@ paths = ["/*"]
         assert!(matches!(
             host_func_export(interface, "inspect"),
             Some(HostFuncExport::EvmTxInspect)
+        ));
+    }
+
+    #[test]
+    fn petal_component_outbox_requires_v020_and_rejects_v010_by_name() {
+        assert_eq!(
+            component_import_caps("bloom:tx/outbox@0.2.0"),
+            Some(&["bloom:tx.outbox"][..])
+        );
+        assert!(matches!(
+            component_host_interface("bloom:tx/outbox@0.2.0"),
+            Some(ComponentHostInterface::TxOutbox)
+        ));
+        assert!(component_import_caps("bloom:tx/outbox@0.1.0").is_none());
+        assert!(component_host_interface("bloom:tx/outbox@0.1.0").is_none());
+        assert!(component_import_caps("bloom:tx/outbox@0.3.0").is_none());
+        assert!(component_host_interface("bloom:tx/outbox@0.3.0").is_none());
+
+        let tmp_old = tempfile::tempdir().unwrap();
+        write_petal_package_with_manifest_and_route(
+            tmp_old.path(),
+            br#"schema = "bloom.petal.package.v1"
+name = "echo"
+[caps]
+allowed = ["bloom:tx.outbox"]
+"#,
+            &route_component(&["metadata", "read"], &["bloom:tx/outbox@0.1.0"]),
+        );
+        let err = PreparedPetalPackage::from_dir(tmp_old.path()).unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains("bloom:tx/outbox@0.1.0"),
+            "expected unsupported import version in error, got: {message}"
+        );
+        assert!(
+            message.contains("unsupported host item"),
+            "expected unsupported host item error, got: {message}"
+        );
+
+        let v020_shape = r#"(component
+          (type $interface
+            (instance
+              (type $maybe-u64 (option u64))
+              (type $maybe-string (option string))
+              (type $evm-tx (record
+                (field "wallet" string)
+                (field "chain" string)
+                (field "to" string)
+                (field "value-wei" string)
+                (field "data-hex" string)
+                (field "nonce" $maybe-u64)
+                (field "max-fee-per-gas" $maybe-string)
+                (field "max-priority-fee-per-gas" $maybe-string)))
+              (export "evm-transaction" (type $evm-tx-export (eq $evm-tx)))
+              (type $approval (record
+                (field "action-id" string)
+                (field "expires-ms" u64)))
+              (export "approval-required" (type $approval-export (eq $approval)))
+              (type $staged (record
+                (field "outbox-id" string)
+                (field "plan-md" string)
+                (field "approval" (option $approval-export))))
+              (export "staged-transaction" (type $staged-export (eq $staged)))
+              (type $inspection (record
+                (field "outbox-id" string)
+                (field "state" string)
+                (field "tx-hash" $maybe-string)
+                (field "receipt-json" $maybe-string)))
+              (export "inspection" (type $inspection-export (eq $inspection)))
+              (type $stage-outcome (result $staged-export (error string)))
+              (type $stage (func (param "tx" $evm-tx-export) (result $stage-outcome)))
+              (export "stage" (func (type $stage)))
+              (type $confirm (func
+                (param "wallet" string)
+                (param "chain" string)
+                (param "outbox-id" string)
+                (param "acknowledge-warnings" bool)
+                (result $stage-outcome)))
+              (export "confirm" (func (type $confirm)))
+              (type $inspect-outcome (result $inspection-export (error string)))
+              (type $inspect (func
+                (param "wallet" string)
+                (param "chain" string)
+                (param "outbox-id" string)
+                (result $inspect-outcome)))
+              (export "inspect" (func (type $inspect)))))
+          (import "bloom:tx/outbox@0.2.0"
+            (instance (type $interface))))"#;
+        assert!(host_import_instance_matches(
+            ComponentHostInterface::TxOutbox,
+            v020_shape,
+        ));
+
+        // Former 0.1.0 shape with ceremony-url must not match the frozen 0.2.0 ABI.
+        let legacy_ceremony_url_shape = v020_shape.replace(
+            r#"(field "expires-ms" u64)))"#,
+            r#"(field "expires-ms" u64) (field "ceremony-url" string)))"#,
+        );
+        assert!(!host_import_instance_matches(
+            ComponentHostInterface::TxOutbox,
+            &legacy_ceremony_url_shape,
         ));
     }
 

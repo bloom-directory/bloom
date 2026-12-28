@@ -148,7 +148,7 @@ pub struct EvmTransactionRequest {
 }
 
 /// Generic staged-EVM transaction state returned through
-/// `bloom:tx/outbox@0.1.0`.
+/// `bloom:tx/outbox@0.2.0`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EvmOutboxOutcome {
     pub outbox_id: String,

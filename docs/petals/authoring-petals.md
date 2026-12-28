@@ -71,7 +71,7 @@ Supported component imports map to manifest capabilities as follows:
 | `bloom:store/kv@0.1.0` | `bloom:store` plus `[store]` namespaces |
 | `bloom:sign/signing@0.2.0` | `bloom:sign` plus `[sign].allowed_intents`; exact payload, optional Signer-owned Petal KeyRef selector, and atomic ordered batches |
 | `bloom:key/derive@0.1.0` | `bloom:key.derive`; routes delegating child-key operation classes must also use `[[key.derive]]` |
-| `bloom:tx/outbox@0.1.0` | `bloom:tx.outbox` |
+| `bloom:tx/outbox@0.2.0` | `bloom:tx.outbox` |
 | `bloom:chain/read@0.1.0` | `bloom:chain` |
 | `bloom:vfs/readwrite@0.1.0` | `bloom:vfs.read` and/or `bloom:vfs.write`, according to used exports |
 | `bloom:env/runtime@0.1.0` | no additional capability |
