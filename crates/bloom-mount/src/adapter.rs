@@ -2462,10 +2462,9 @@ mod tests {
             "/wallets/minnow/sealed-approvals/approval-id/revoke",
             "/wallets/minnow/sealed-approvals/revoke_all",
             "/requests/pending/req_1/confirm",
-            // Non-EVM outbox cancel signs nothing and reaches the handler.
+            // A Solana outbox cancel signs nothing and reaches the handler.
             "/wallets/minnow/0/chains/solana-devnet/outbox/pending/sol-1/cancel",
             "/wallets/minnow/0/chains/solana-mainnet/outbox/pending/sol-1/cancel",
-            "/wallets/minnow/0/chains/bitcoin/outbox/pending/btc-1/cancel",
         ] {
             let p = VfsPath::parse(path).unwrap();
             assert!(!bloom_vfs::write_path_uses_wallet_signer(&p), "{path}");
@@ -2477,6 +2476,7 @@ mod tests {
             "/wallets/minnow/sign/typed_data",
             "/wallets/minnow/0/chains/polygon/outbox/pending/0001/replace",
             "/wallets/minnow/0/chains/polygon/outbox/pending/0001/cancel",
+            "/wallets/minnow/0/chains/bitcoin/outbox/pending/btc-1/cancel",
         ] {
             let p = VfsPath::parse(path).unwrap();
             assert!(bloom_vfs::write_path_uses_wallet_signer(&p), "{path}");

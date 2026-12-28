@@ -701,6 +701,14 @@ fn replace_retired_urls(urls: &mut Vec<String>, retired: &str, defaults: &[&str]
     }
 }
 
+/// Whether a chain name is one only a Solana cluster may carry: `solana` or
+/// `solana-*`, ignoring case. The IPC and mount lanes treat a `cancel` on such
+/// a chain as signing nothing, so no EVM chain may be named so.
+pub fn is_solana_chain_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == "solana" || lower.starts_with("solana-")
+}
+
 impl Config {
     /// An agentic-wallet default: public EVM networks and Solana mainnet. A local
     /// Anvil node is opt-in; an unreachable default endpoint stalls every read of
@@ -959,6 +967,18 @@ impl Config {
                 return Err(ConfigError::Invalid(format!(
                     "chain '{}' has no rpc_urls or rpc_endpoints",
                     k
+                )));
+            }
+        }
+        // The IPC and mount lanes let a `cancel` through unguarded on a chain
+        // named like Solana, where it only discards a pending entry; an EVM
+        // cancel signs a replacement. A Solana-like name on an EVM chain
+        // would carry its cancel past that guard.
+        for name in self.chains.keys() {
+            if is_solana_chain_name(name) {
+                return Err(ConfigError::Invalid(format!(
+                    "EVM chain name '{name}' is reserved for Solana clusters (solana or solana-*); \
+                     rename it in chains"
                 )));
             }
         }
@@ -1241,6 +1261,27 @@ mod tests {
             err.to_string().contains("ethereum"),
             "error should name the colliding chain: {err}"
         );
+    }
+
+    /// An EVM chain may not carry a Solana-like name: the IPC and mount
+    /// lanes would let its signing `cancel` through as a Solana one.
+    #[test]
+    fn an_evm_chain_named_like_solana_is_refused() {
+        let with_evm_chain = |name: &str| {
+            let mut cfg = Config::local_default();
+            let mut spec = cfg.chains["ethereum"].clone();
+            spec.name = name.into();
+            cfg.chains.insert(name.into(), spec);
+            cfg.validate()
+        };
+        for name in ["solana-neon", "Solana-X", "solana"] {
+            let err = with_evm_chain(name).unwrap_err();
+            assert!(
+                err.to_string().contains("reserved for Solana"),
+                "{name}: {err}"
+            );
+        }
+        with_evm_chain("neon-solana").unwrap();
     }
 
     #[test]
@@ -1746,13 +1787,14 @@ native_symbol = "POL"
         assert_configs_equivalent(&Config::load(&path).unwrap(), &loaded);
     }
 
+    /// A Solana cluster named like a default EVM chain keeps the name. The
+    /// reverse, an EVM chain named like a Solana cluster, does not validate
+    /// (`an_evm_chain_named_like_solana_is_refused`).
     #[test]
     fn migration_respects_names_in_the_other_chain_family() {
         let mut cfg = Config::local_default();
-        let mut evm = cfg.chains.remove("arc").unwrap();
-        evm.name = "solana-mainnet".into();
-        cfg.chains.insert(evm.name.clone(), evm);
-        let mut solana = cfg.solana_chains.remove("solana-mainnet").unwrap();
+        cfg.chains.remove("arc").unwrap();
+        let mut solana = cfg.solana_chains["solana-devnet"].clone();
         solana.name = "arc".into();
         cfg.solana_chains.insert(solana.name.clone(), solana);
         let expected = cfg.clone();
@@ -1809,7 +1851,9 @@ native_symbol = "POL"
             loaded.solana_chains["solana-mainnet"].endpoints[0].url,
             "https://operator.example/solana"
         );
-        // A name the operator already uses for an EVM chain is respected.
+        // A name the operator already uses for an EVM chain is not taken
+        // over, and the config is refused until they rename that chain: an
+        // EVM chain named like Solana would pass the lanes' cancel guard.
         let mut taken = Config::local_default();
         taken.solana_chains.remove("solana-devnet").unwrap();
         let mut evm = taken.chains["arc"].clone();
@@ -1817,8 +1861,9 @@ native_symbol = "POL"
         taken.chains.insert(evm.name.clone(), evm);
         let expected = taken.clone();
         taken.migrate();
-        taken.validate().unwrap();
         assert_configs_equivalent(&taken, &expected);
+        let refused = taken.validate().unwrap_err();
+        assert!(refused.to_string().contains("rename it"), "{refused}");
         // Saving and loading the migrated config is a fixed point.
         loaded.save(&path).unwrap();
         assert_configs_equivalent(&Config::load(&path).unwrap(), &loaded);

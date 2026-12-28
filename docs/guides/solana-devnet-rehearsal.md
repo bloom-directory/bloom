@@ -132,7 +132,8 @@ it returns an error telling you to write the transfer to `send.tx` again.
 ## 7. Cancel
 
 A pending entry that was never broadcast is discarded locally; no signature,
-no ceremony. From the mount, over IPC or from the CLI:
+no ceremony. From the mount, over IPC or from the CLI (on a cluster not
+named `solana` or `solana-*`, only the CLI):
 
 ```sh
 printf 'y' > pending/<id>/cancel

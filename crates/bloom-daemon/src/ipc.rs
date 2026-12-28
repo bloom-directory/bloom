@@ -4203,10 +4203,9 @@ summary = "Demo app used by IPC tests."
             "/wallets/minnow/sealed-approvals/approval-1/revoke",
             "/wallets/minnow/0/chains/polygon/outbox/new.tx",
             "/wallets/minnow/0/chains/polygon/outbox/pending/0001/confirm",
-            // Non-EVM outbox cancel signs nothing and reaches the handler directly.
+            // A Solana outbox cancel signs nothing and reaches the handler directly.
             "/wallets/minnow/0/chains/solana-devnet/outbox/pending/sol-1/cancel",
             "/wallets/minnow/0/chains/solana-mainnet/outbox/pending/sol-1/cancel",
-            "/wallets/minnow/0/chains/bitcoin/outbox/pending/btc-1/cancel",
             // Paid-request confirm reaches its Broker exact-signing handler.
             "/requests/latest/confirm",
             "/requests/req_123/confirm",
@@ -4222,14 +4221,18 @@ summary = "Demo app used by IPC tests."
             "/wallets/minnow/0/chains/polygon/outbox/pending/0001/cancel",
             "/wallets/minnow/0/chains/polygon/outbox/pending/0001/replace",
             "/wallets/minnow/0/chains/solana-devnet/outbox/pending/sol-2/replace",
+            // Only a Solana-named chain's cancel passes: Bloom has no other
+            // outbox whose cancel signs nothing.
+            "/wallets/minnow/0/chains/bitcoin/outbox/pending/btc-1/cancel",
+            "/wallets/minnow/0/chains/localnet/outbox/pending/sol-1/cancel",
         ] {
             let p = VfsPath::parse(path).unwrap();
             assert!(bloom_vfs::write_path_uses_wallet_signer(&p), "{path}");
         }
     }
 
-    /// EVM `cancel` and `replace` stay guarded at the IPC lane; Solana and
-    /// Bitcoin `cancel` sign nothing and reach the handler.
+    /// EVM `cancel` and `replace` stay guarded at the IPC lane; a Solana
+    /// `cancel` signs nothing and reaches the handler.
     #[tokio::test]
     async fn raw_ipc_write_guards_evm_cancel_and_replace_but_forwards_solana_cancel() {
         let server = IpcServer::new(registry_vfs(), "0", vec![]);
@@ -4246,12 +4249,13 @@ summary = "Demo app used by IPC tests."
         };
         assert_eq!(write("base", "replace").await.error.unwrap().code, -32007);
         assert_eq!(write("base", "cancel").await.error.unwrap().code, -32007);
-        for chain in ["solana-devnet", "solana-mainnet", "bitcoin"] {
+        assert_eq!(write("bitcoin", "cancel").await.error.unwrap().code, -32007);
+        for chain in ["solana-devnet", "solana-mainnet"] {
             let local_cancel = write(chain, "cancel").await;
             assert_ne!(
                 local_cancel.error.map(|error| error.code),
                 Some(-32007),
-                "{chain}: a non-EVM cancel must reach the handler"
+                "{chain}: a Solana cancel must reach the handler"
             );
         }
     }

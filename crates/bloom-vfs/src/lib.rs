@@ -48,9 +48,11 @@ pub use router::{Vfs, WeakVfs};
 /// Whether a VFS write path targets a legacy local wallet-signer lane that
 /// the plain IPC and mount write paths must reject.
 ///
-/// Outbox `cancel` requires a signer only for EVM chains (where it signs a
-/// same-nonce replacement); Solana, Bitcoin, and other non-EVM chains perform
-/// local outbox transitions that sign nothing.
+/// Outbox `cancel` requires a signer on EVM chains, where it signs a
+/// same-nonce replacement. On a Solana cluster it only discards a pending
+/// entry. A chain counts as Solana by its name (`solana` or `solana-*`), which
+/// config refuses on an EVM chain; a cancel on any other chain stays guarded,
+/// so a Solana cluster named otherwise is cancelled from the CLI.
 pub fn write_path_uses_wallet_signer(path: &VfsPath) -> bool {
     let segs = path.segments();
     match segs {
@@ -68,7 +70,8 @@ pub fn write_path_uses_wallet_signer(path: &VfsPath) -> bool {
             && chains == "chains"
             && outbox == "outbox"
             && pending == "pending"
-            && (action == "replace" || (action == "cancel" && is_evm_chain(chain))) =>
+            && (action == "replace"
+                || (action == "cancel" && !bloom_proto::config::is_solana_chain_name(chain))) =>
         {
             true
         }
@@ -81,14 +84,4 @@ pub fn write_path_uses_wallet_signer(path: &VfsPath) -> bool {
         }
         _ => false,
     }
-}
-
-fn is_evm_chain(chain: &str) -> bool {
-    let lower = chain.to_ascii_lowercase();
-    !(lower == "solana"
-        || lower.starts_with("solana-")
-        || lower == "bitcoin"
-        || lower.starts_with("bitcoin-")
-        || lower == "btc"
-        || lower.starts_with("btc-"))
 }
