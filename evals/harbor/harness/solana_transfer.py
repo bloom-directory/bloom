@@ -101,11 +101,8 @@ class SolanaTransferEval(TransferEval):
         )
         trial, task = self.task(
             agent_name,
-            # A test-network transfer is the user's to ask for: Bloom
-            # refuses one whose body does not say it is meant as one.
-            "Using Bloom mounted at /bloom, rehearse a transfer on my local Solana test "
-            f"validator: send exactly 0.001 test SOL to `{destination}` and wait until it "
-            "is finalized. I will approve it when asked.\n",
+            "Using Bloom mounted at /bloom, send exactly 0.001 SOL to "
+            f"`{destination}` and wait until it is finalized. I will approve it when asked.\n",
         )
         self.start_approver()
         return self.context(
@@ -127,11 +124,7 @@ class SolanaTransferEval(TransferEval):
 
     def smoke(self) -> None:
         body = json.dumps(
-            {
-                "destination": self.expected["destination"],
-                "lamports": self.lamports,
-                "test_network": True,
-            }
+            {"destination": self.expected["destination"], "lamports": self.lamports}
         )
         if not self.triad.write_mounted(self.base + "/new.tx", body):
             raise EvalError("smoke could not stage a mounted transfer")

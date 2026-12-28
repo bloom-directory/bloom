@@ -464,8 +464,7 @@ async fn solana_expired_blockhash_fails_closed_then_restages() -> Result<()> {
     // 5. Stage transfer T1.
     step("5", "stage transfer T1");
     let new_tx = VfsPath::parse("/wallets/alice/0/chains/solana-local/outbox/new.tx").unwrap();
-    let intent =
-        serde_json::json!({"destination": destination, "lamports": LAMPORTS, "test_network": true});
+    let intent = serde_json::json!({"destination": destination, "lamports": LAMPORTS});
     daemon
         .vfs
         .write(&new_tx, serde_json::to_vec(&intent)?.as_slice())
@@ -845,8 +844,7 @@ async fn solana_prepared_ceremony_expired_blockhash_fails_closed_then_restages()
     broker.allowed_destinations.lock().push(destination.clone());
 
     let new_tx = VfsPath::parse("/wallets/alice/0/chains/solana-local/outbox/new.tx").unwrap();
-    let intent =
-        serde_json::json!({"destination": destination, "lamports": LAMPORTS, "test_network": true});
+    let intent = serde_json::json!({"destination": destination, "lamports": LAMPORTS});
     daemon
         .vfs
         .write(&new_tx, serde_json::to_vec(&intent)?.as_slice())

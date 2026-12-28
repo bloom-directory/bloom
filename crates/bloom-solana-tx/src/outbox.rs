@@ -782,14 +782,6 @@ impl SolanaOutbox {
             &entry.dir,
             "restage_advice.json",
             &serde_json::to_vec_pretty(&advice)?,
-        )?;
-        self.write_artefact(
-            &entry.dir,
-            "restage.md",
-            format!(
-                "The staged blockhash expired. Replacement: `{replacement_id}`. Review its fresh intent and plan before confirming.\n"
-            )
-            .as_bytes(),
         )
     }
 
@@ -890,41 +882,6 @@ impl SolanaOutbox {
             expired.state = state;
             expired.dir = dir;
             self.rewrite_intent(&expired)?;
-            if state == SolanaOutboxState::Failed {
-                // The entry carried no signature, so nothing can have landed.
-                // Say so beside it, and say how to send the same transfer:
-                // the sweep is the only writer that retires an entry nobody
-                // is watching.
-                self.write_artefact(
-                    &expired.dir,
-                    "restage.md",
-                    format!(
-                        "This transfer expired before it was signed: its blockhash stopped being \
-                         valid at block {}. Nothing was sent.\n\n\
-                         To send it, write `y` to `restage` beside this file, or run \
-                         `bloom wallet restage {} {} {} [--account <n>]` with the number of \
-                         the account it was staged from{}: that stages the same account, \
-                         destination and amount again with a fresh blockhash. It does not \
-                         ask the owner: `restage_advice.json` here then names the \
-                         replacement, and writing `y` to its `confirm` asks them.\n",
-                        expired.staged.last_valid_block_height,
-                        expired.staged.wallet,
-                        expired.staged.chain,
-                        expired.staged.id,
-                        expired
-                            .staged
-                            .account_fingerprint
-                            .as_deref()
-                            .map(|fingerprint| format!(
-                                " (the one whose fingerprint is {fingerprint} in \
-                                 `wallets/{}/accounts.json`)",
-                                expired.staged.wallet
-                            ))
-                            .unwrap_or_default(),
-                    )
-                    .as_bytes(),
-                )?;
-            }
             count += 1;
         }
         Ok(count)

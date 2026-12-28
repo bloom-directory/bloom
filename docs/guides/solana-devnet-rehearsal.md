@@ -62,14 +62,10 @@ second account you control, or the incinerator
 
 ```sh
 cd $BLOOM/wallets/<wallet>/<n>/chains/solana-devnet/outbox
-printf '%s' '{"destination":"<destination address>","lamports":10000000,"test_network":true}' > send.tx
+printf '%s' '{"destination":"<destination address>","lamports":10000000}' > send.tx
 cat latest/plan.md
 cat latest/approval_challenge.json
 ```
-
-`"test_network":true` says the body is meant for a test cluster: devnet
-refuses a body without it, and `solana-mainnet` refuses one with it, so a
-rehearsal body can never move real SOL.
 
 `send.tx` stages and asks the owner in one write; the error carries the
 approval link, and `approval_challenge.json` repeats it with `expiry_ms`. Give
@@ -82,10 +78,10 @@ and an agent's second confirm routinely lost that race.
 150 blocks, and devnet produces blocks faster than mainnet (roughly 250 a
 minute against mainnet's 130 to 150), so the approval page closes about 36 s
 after staging, when Bloom estimates the blockhash dies. An owner who has not
-approved by then finds the page closed, and the entry is swept to `failed/`
-with `restage.md`. Have the phone unlocked and the owner ready before you
-write `send.tx`; a rehearsal that fails this way has shown you the sweep, not
-a bug. Mainnet's window is the minute the agent docs describe.
+approved by then finds the page closed, and the entry is swept to `failed/`.
+Have the phone unlocked and the owner ready before you write `send.tx`; a
+rehearsal that fails this way has shown you the sweep, not a bug. Mainnet's
+window is the minute the agent docs describe.
 
 Watch it happen:
 
@@ -119,33 +115,20 @@ already sent entry by its signature with the explorer link and waits up to
 35 s for the finalized receipt; a receipt whose `outcome` is `failed` makes it
 exit non-zero.
 
-## 6. Let one expire, then restage it
+## 6. Let one expire
 
 Stage with `new.tx` (which does not ask the owner) and wait about two minutes
 without confirming. The expiry sweep moves the entry to `failed/` with status
-`expired` and writes `restage.md` beside it saying what to do; the CLI has
-the same restage as a command:
+`expired`:
 
 ```sh
-printf '%s' '{"destination":"<destination address>","lamports":10000000,"test_network":true}' > new.tx
+printf '%s' '{"destination":"<destination address>","lamports":10000000}' > new.tx
 sleep 150
 ls failed/
-cat failed/<id>/restage.md
-bloom wallet restage <wallet> solana-devnet <id> [--account <n>]
 ```
 
-Then try the other order: stage, wait about 40 s until the blockhash has
-expired, and write `y` to `pending/<id>/confirm`. The sweep runs once a
-minute and retires an expired entry on its next pass, so if `pending/<id>/`
-is already gone, the entry is in `failed/` with `restage.md`: take that path
-instead, or stage again and confirm sooner. Nothing was approved or signed,
-so the confirm stages the transfer again itself and answers with the replacement's approval link; `bloom wallet
-confirm` prints `Restaged as <replacement>` and the replacement's approval
-link.
-
-The replacement is a fresh entry with the same account, destination and
-amount and a new blockhash. It needs its own approval: confirm it as in
-step 4. Approval and signature state never carry over from the expired entry.
+If an unsigned entry's blockhash expires before the owner is asked, confirming
+it returns an error telling you to write the transfer to `send.tx` again.
 
 ## 7. Cancel
 

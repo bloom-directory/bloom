@@ -424,13 +424,7 @@ fn sweep_expired_removes_only_expired() {
         )
         .unwrap();
     assert_eq!(expired.staged.status, SolanaTxStatus::Expired);
-    // Nobody was watching the entry the sweep retired, so it says what to do.
-    let advice = std::fs::read_to_string(expired.dir.join("restage.md")).unwrap();
-    assert!(
-        advice.contains("expired before it was signed")
-            && advice.contains("bloom wallet restage alice solana-devnet 0001-00001"),
-        "{advice}"
-    );
+    assert!(!expired.dir.join("restage.md").exists());
     assert!(
         outbox
             .read_in_state(

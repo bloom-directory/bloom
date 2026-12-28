@@ -286,7 +286,6 @@ async fn local_validator_lifecycle_stage_sign_broadcast_reconcile() {
             Default::default(),
             &destination,
             transfer_lamports,
-            true,
             now_ms(),
         )
         .await
