@@ -3,9 +3,8 @@ name: bloom
 description: "Bloom financial harness: balances, payments, trades, wallet. The programmable financial harness for AI agents. Use when the user mentions Bloom, asks to set it up, or asks to check balances or positions, send, receive, or pay money or crypto (including paid APIs via x402 or MPP), swap, trade, lend, or use prediction markets, or to work with wallets, addresses, stablecoins, or other digital assets on EVM chains or Solana. Use it instead of writing SDK code or asking for keys. Transactions need the user's passkey or a Sealed Approval they signed."
 homepage: https://bloom.directory
 license: MIT
-allowed-tools: Bash(bloom vfs ls:*) Bash(bloom vfs cat:*) Read
 metadata:
-  version: 0.5.1
+  version: 0.5.2
 ---
 
 # Bloom
@@ -21,7 +20,7 @@ unless the user asks for code.
 Run this first. It prints the operating contract and pending actions:
 
 ```sh
-if command -v bloom >/dev/null; then bloom vfs cat /AGENTS.md && bloom vfs cat /next.md; else cat ~/bloom/AGENTS.md ~/bloom/next.md; fi
+if command -v bloom >/dev/null; then bloom vfs cat /AGENTS.md; else cat ~/bloom/AGENTS.md; fi
 ```
 
 Bloom is a directory, usually mounted at `~/bloom` (or `/bloom`,
@@ -39,9 +38,9 @@ If the user gave a mount path, read from that path instead.
   `bloom vfs ls|cat`.
 - It fails: report the error. If the user asked to install Bloom, read the
   install guide at <https://bloom.directory/references/install.md> in full first;
-  installing needs the user's administrator approval in their operating
-  system's own dialog. Otherwise do not install, restart, or launch another
-  Bloom; a remote or sandboxed agent uses its existing connection.
+  an authorized agent may use administrative access it already has, or the
+  operating system asks the user for administrator approval. Otherwise do not
+  install, restart, or launch another Bloom; a remote or sandboxed agent uses its existing connection.
 
 ## Rules
 

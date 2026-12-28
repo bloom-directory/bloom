@@ -28,6 +28,7 @@ pub(crate) const DEFAULT_PETALS: &[&str] = &[
     "near-intents",
     "feedback",
     "safe",
+    "pendle",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -187,7 +188,8 @@ const POLYMARKET_V0_1_6_AUTHORITY_ROUTES: &[PetalAuthorityRoute] = &[
         operation_classes: &["polymarket.relayer_batch"],
     },
 ];
-const POLYMARKET_AUTHORITY_ROUTES: &[PetalAuthorityRoute] = &[
+// Polymarket v0.2.0 and v0.2.1 share one route layout.
+const POLYMARKET_V0_2_0_AUTHORITY_ROUTES: &[PetalAuthorityRoute] = &[
     PetalAuthorityRoute {
         route_id: "r000042",
         operation_classes: &["polymarket.clob_auth.v1"],
@@ -210,6 +212,33 @@ const POLYMARKET_AUTHORITY_ROUTES: &[PetalAuthorityRoute] = &[
     },
     PetalAuthorityRoute {
         route_id: "r000107",
+        operation_classes: &["polymarket.relayer_batch"],
+    },
+];
+// v0.2.2 removed `settings/enso-api-key`, so the later routes moved down one.
+const POLYMARKET_AUTHORITY_ROUTES: &[PetalAuthorityRoute] = &[
+    PetalAuthorityRoute {
+        route_id: "r000042",
+        operation_classes: &["polymarket.clob_auth.v1"],
+    },
+    PetalAuthorityRoute {
+        route_id: "r000043",
+        operation_classes: &["polymarket.onboard"],
+    },
+    PetalAuthorityRoute {
+        route_id: "r000059",
+        operation_classes: &["polymarket.relayer_batch"],
+    },
+    PetalAuthorityRoute {
+        route_id: "r000068",
+        operation_classes: &["polymarket.relayer_batch"],
+    },
+    PetalAuthorityRoute {
+        route_id: "r000088",
+        operation_classes: &["polymarket.order.poly1271"],
+    },
+    PetalAuthorityRoute {
+        route_id: "r000106",
         operation_classes: &["polymarket.relayer_batch"],
     },
 ];
@@ -403,7 +432,19 @@ pub(crate) fn release_lineage_predecessors(name: &str) -> &'static [ReleaseLinea
                 "0f365cd7f613129f73ce66fb07256c8a42c4e70abbb77721804dbd6df85b96b5",
                 "6eb2065e8558f3761399fcb0516731a600fdb0b49974c8ed0808abd38fde7db4",
             ],
-            authority_routes: POLYMARKET_AUTHORITY_ROUTES,
+            authority_routes: POLYMARKET_V0_2_0_AUTHORITY_ROUTES,
+        },
+        // v0.2.1, pinned by Bloom v0.5.0 and v0.5.1.
+        ReleaseLineagePredecessor {
+            hash: "036cce365ff7cfe5c3e35754fc4c15097576c6251eb2277b890cdae673b234fd",
+            release_sequence: 5,
+            predecessor_package_hashes: &[
+                "5df5a1377dc4d70c71e47ffe6827e691e1f5868543b752dc8d19a500284e5fa6",
+                "0f365cd7f613129f73ce66fb07256c8a42c4e70abbb77721804dbd6df85b96b5",
+                "6eb2065e8558f3761399fcb0516731a600fdb0b49974c8ed0808abd38fde7db4",
+                "17a50dda0894b7b7e5757033806f8ec31523575438419ea1330b731a2c6c5d14",
+            ],
+            authority_routes: POLYMARKET_V0_2_0_AUTHORITY_ROUTES,
         },
     ];
     const HYPERLIQUID: &[ReleaseLineagePredecessor] = &[
@@ -477,6 +518,10 @@ pub(crate) fn release_lineage_predecessors(name: &str) -> &'static [ReleaseLinea
         "578ad00feced6178caf565e6cc6c8b66ec7a9886b2bf457864cc81fc881666f3",
         SAFE_V0_1_0_AUTHORITY_ROUTES,
     )];
+    const PENDLE: &[ReleaseLineagePredecessor] = &[baseline(
+        "17848b8267d369f28156f1b6820eed5185bbf226346630312a4417b241ab8a8d",
+        &[],
+    )];
     const TOLLY: &[ReleaseLineagePredecessor] = &[baseline(
         "f50f9f6f55eca103c11ed40d424311c6e5863ff5046231f57f58822d1aac6709",
         &[],
@@ -488,6 +533,7 @@ pub(crate) fn release_lineage_predecessors(name: &str) -> &'static [ReleaseLinea
         "near-intents" => NEAR_INTENTS,
         "feedback" => FEEDBACK,
         "safe" => SAFE,
+        "pendle" => PENDLE,
         "tolly" => TOLLY,
         _ => &[],
     }
@@ -496,21 +542,22 @@ pub(crate) fn release_lineage_predecessors(name: &str) -> &'static [ReleaseLinea
 const PREINSTALLED_POLYMARKET: PreinstalledPetal = PreinstalledPetal {
     name: "polymarket",
     repository: "https://github.com/bloom-directory/bloom-petal-polymarket",
-    commit: "1141037cc840127c48c06f1f4e39da78225ff188",
-    release_tag: "v0.2.1",
-    archive: "polymarket-v0.2.1.petal.tar.gz",
-    expected_hash: Some("036cce365ff7cfe5c3e35754fc4c15097576c6251eb2277b890cdae673b234fd"),
-    archive_sha256: "d2aa753122cef05ab31727791440713e64c3a929dbdb8674738888f3b0354c40",
+    commit: "b0352659abd53abbf186382803de63d1f8412a98",
+    release_tag: "v0.2.2",
+    archive: "polymarket-v0.2.2.petal.tar.gz",
+    expected_hash: Some("63ce21a8e91d06f9d35cc09164d39702f83b0d15860fd6e6ed8f661ce90f5b19"),
+    archive_sha256: "8247223b56da2f2128fc7fc5de1baf71f316e27313e99e636b1511fd1a45ec30",
     tooling_commit: "4fefa736df67fa1ee51aeaa0c749d2f11414257d",
     petal_abi: "bloom.petal-host/payload-signing-v1",
     default_eligible: true,
     lineage_id: Some("pln1_6etojfshqyk6bzm257kzv7noj3perfz4siioiuhj74xosznyzhka"),
-    release_sequence: 5,
+    release_sequence: 6,
     predecessor_package_hashes: &[
         "5df5a1377dc4d70c71e47ffe6827e691e1f5868543b752dc8d19a500284e5fa6",
         "0f365cd7f613129f73ce66fb07256c8a42c4e70abbb77721804dbd6df85b96b5",
         "6eb2065e8558f3761399fcb0516731a600fdb0b49974c8ed0808abd38fde7db4",
         "17a50dda0894b7b7e5757033806f8ec31523575438419ea1330b731a2c6c5d14",
+        "036cce365ff7cfe5c3e35754fc4c15097576c6251eb2277b890cdae673b234fd",
     ],
     authority_routes: POLYMARKET_AUTHORITY_ROUTES,
 };
@@ -591,6 +638,23 @@ const PREINSTALLED_SAFE: PreinstalledPetal = PreinstalledPetal {
         "578ad00feced6178caf565e6cc6c8b66ec7a9886b2bf457864cc81fc881666f3",
     ],
     authority_routes: SAFE_AUTHORITY_ROUTES,
+};
+
+const PREINSTALLED_PENDLE: PreinstalledPetal = PreinstalledPetal {
+    name: "pendle",
+    repository: "https://github.com/bloom-directory/bloom-petal-pendle",
+    commit: "56840b76070d09e7d225f4486c8b2b1df2a24e2f",
+    release_tag: "v0.1.0",
+    archive: "pendle-v0.1.0.petal.tar.gz",
+    expected_hash: Some("17848b8267d369f28156f1b6820eed5185bbf226346630312a4417b241ab8a8d"),
+    archive_sha256: "4951861f73a92b9dd3a02baa1920171f1377a66b3128e65cca7d957aeb87fbac",
+    tooling_commit: "7dd2722db5de305dd63ca4ed03591f3ab82fa40b",
+    petal_abi: "bloom.petal-host/triad-compatible-nonauthority-v1",
+    default_eligible: true,
+    lineage_id: None,
+    release_sequence: 1,
+    predecessor_package_hashes: &[],
+    authority_routes: &[],
 };
 
 const PREINSTALLED_ENSO: PreinstalledPetal = PreinstalledPetal {
@@ -1236,11 +1300,34 @@ pub(crate) fn prepare_prebuilt_release_petal(
     prepare_prebuilt_petal_archive(daemon, entry, &manifest, archive.path())
 }
 
+/// A release file that could not be downloaded, which a later attempt can
+/// get past. Checks of what was downloaded, such as its checksum, are not
+/// marked: trying again cannot change them.
+#[derive(Debug)]
+pub(crate) struct DownloadFailed(String);
+
+impl std::fmt::Display for DownloadFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "download {}", self.0)
+    }
+}
+
+impl DownloadFailed {
+    #[cfg(test)]
+    pub(crate) fn of(url: &str) -> Self {
+        Self(url.to_owned())
+    }
+}
+
 fn curl_download(
     url: &str,
     output: &Path,
     context: &bloom_daemon::ipc::IpcOperationContext,
 ) -> Result<()> {
+    curl(url, output, context).context(DownloadFailed(url.to_owned()))
+}
+
+fn curl(url: &str, output: &Path, context: &bloom_daemon::ipc::IpcOperationContext) -> Result<()> {
     let mut command = Command::new("curl");
     command
         .args([
@@ -1270,8 +1357,8 @@ fn curl_download(
     .context("download pre-installed Petal release with curl")?;
     if !result.status.success() {
         bail!(
-            "download {url} with curl failed: {}",
-            String::from_utf8_lossy(&result.stderr)
+            "curl failed: {}",
+            String::from_utf8_lossy(&result.stderr).trim_end()
         );
     }
     Ok(())
@@ -1498,6 +1585,7 @@ pub(crate) fn preinstalled_petal(name: &str) -> Option<&'static PreinstalledPeta
         "near-intents" => Some(&PREINSTALLED_NEAR_INTENTS),
         "feedback" => Some(&PREINSTALLED_FEEDBACK),
         "safe" => Some(&PREINSTALLED_SAFE),
+        "pendle" => Some(&PREINSTALLED_PENDLE),
         "enso" => Some(&PREINSTALLED_ENSO),
         "gasless" => Some(&PREINSTALLED_GASLESS),
         "privacy-pools" => Some(&PREINSTALLED_PRIVACY_POOLS),
@@ -1509,7 +1597,7 @@ pub(crate) fn preinstalled_petal(name: &str) -> Option<&'static PreinstalledPeta
 
 /// Bundled releases whose signed lineage also controls private-state
 /// carry-forward. Non-authority Petals receive a lineage-only catalog record.
-pub(crate) fn release_lineage_petals() -> [&'static PreinstalledPetal; 6] {
+pub(crate) fn release_lineage_petals() -> [&'static PreinstalledPetal; 7] {
     [
         &PREINSTALLED_POLYMARKET,
         &PREINSTALLED_HYPERLIQUID,
@@ -1517,6 +1605,7 @@ pub(crate) fn release_lineage_petals() -> [&'static PreinstalledPetal; 6] {
         &PREINSTALLED_NEAR_INTENTS,
         &PREINSTALLED_FEEDBACK,
         &PREINSTALLED_SAFE,
+        &PREINSTALLED_PENDLE,
     ]
 }
 
@@ -2292,6 +2381,7 @@ mod tests {
             "near-intents",
             "feedback",
             "safe",
+            "pendle",
             "enso",
             "gasless",
             "privacy-pools",
@@ -2306,7 +2396,13 @@ mod tests {
                 entry.default_eligible,
                 matches!(
                     name,
-                    "polymarket" | "hyperliquid" | "enso" | "near-intents" | "feedback" | "safe"
+                    "polymarket"
+                        | "hyperliquid"
+                        | "enso"
+                        | "near-intents"
+                        | "feedback"
+                        | "safe"
+                        | "pendle"
                 )
             );
         }
@@ -2796,6 +2892,30 @@ mod tests {
             .unwrap();
     }
 
+    /// A release file curl cannot fetch is marked as a failed download,
+    /// which provisioning finds under the context it adds.
+    #[test]
+    fn a_failed_curl_download_is_marked_for_retry() {
+        let output = tempfile::NamedTempFile::new().unwrap();
+        let error = curl_download(
+            "http://127.0.0.1:9/petal-release.json",
+            output.path(),
+            &bloom_daemon::ipc::IpcOperationContext::detached(),
+        )
+        .context("download default enso")
+        .unwrap_err();
+        assert!(
+            error.downcast_ref::<DownloadFailed>().is_some(),
+            "{error:#}"
+        );
+        assert!(
+            format!("{error:#}").starts_with(
+                "download default enso: download http://127.0.0.1:9/petal-release.json: curl failed:"
+            ),
+            "{error:#}"
+        );
+    }
+
     #[test]
     fn provisioning_attempts_each_entry_once_and_retries_only_on_next_pass() {
         use crate::petal_provisioning::{ProvisioningOutcome, provision_with};
@@ -2838,7 +2958,8 @@ mod tests {
         assert!(
             matches!(&results[0].outcome, ProvisioningOutcome::Failed(message) if message.contains("offline"))
         );
-        assert_eq!(results[1].outcome, ProvisioningOutcome::Installed);
+        // The fixture replaces an older installed release.
+        assert_eq!(results[1].outcome, ProvisioningOutcome::Updated);
         let results = provision_with(
             &daemon,
             &context,
@@ -3114,7 +3235,7 @@ mod tests {
         );
         assert_eq!(
             results[0].outcome,
-            crate::petal_provisioning::ProvisioningOutcome::Installed
+            crate::petal_provisioning::ProvisioningOutcome::Updated
         );
         assert_eq!(installed_owner(&daemon).as_deref(), Some(new_hash));
         assert_eq!(
@@ -3127,6 +3248,12 @@ mod tests {
         );
         let meta = daemon.petals.store().load_meta(new_hash).unwrap();
         assert_eq!(meta.replaced.as_deref(), Some(old_hash));
+        // A policy approved for the replaced release is recognised as one
+        // Bloom updated, not one the owner removed the Petal from.
+        assert!(
+            crate::default_policy::earlier_releases(&daemon, "near-intents", new_hash)
+                .contains(&bloom_broker_api::Digest32::new(old_hash.to_owned()).unwrap())
+        );
         assert_eq!(
             meta.source.as_ref().unwrap().resolved_commit,
             NEAR_NEW_COMMIT

@@ -131,10 +131,18 @@ pub enum TxEngineError {
     Address(String),
     #[error("amount: {0}")]
     Amount(String),
+    /// A `call` body whose arguments do not fit its method.
+    #[error("{0}")]
+    Call(String),
+    /// A body's `data` is not hex calldata.
+    #[error("invalid data: {0}; give the calldata as 0x-prefixed hex, two digits per byte")]
+    Data(String),
     #[error("invalid EIP-1559 fee override: {0}")]
     InvalidFeeOverride(String),
-    #[error("policy denied")]
-    PolicyDenied,
+    /// The checks that refused it, so the caller can tell a wrong address
+    /// from a payee the policy does not allow.
+    #[error("policy denied: {0}")]
+    PolicyDenied(String),
     #[error("broadcast approval required {0}")]
     ApprovalRequired(ApprovalRequirement),
     #[error("approval service unavailable: {0}")]
@@ -180,7 +188,11 @@ pub enum TxEngineError {
     )]
     SimulationReverted { reason: String },
     #[error(
-        "nonce gap: tx for {from} uses nonce {staged} but the account's next on-chain nonce is {chain_next} — the node would queue it behind the missing nonce(s) and it could never mine.{blocking} Broadcast the earlier transaction, or discard it and restage with the explicit missing `nonce`. Discarding alone does not renumber this transaction."
+        "pre-broadcast simulation failed: the node or its provider answered the eth_call with an error that is not a revert ({reason}) — the call did not run to a result, so the transaction is not sent. An invalid API key (including a 401, 402 or 403 from the provider) or an unsupported method on the chain's RPC endpoint shows up here, as does a call that runs out of gas; fix the endpoint or the request before retrying"
+    )]
+    SimulationFailed { reason: String },
+    #[error(
+        "nonce gap: tx for {from} uses nonce {staged} but the account's next on-chain nonce is {chain_next} — the node would queue it behind the missing nonce(s) and it could never mine.{blocking} Broadcast the earlier transaction (if it is already broadcast, wait for it to mine or cancel it), or discard it and restage with the explicit missing `nonce`. Discarding alone does not renumber this transaction."
     )]
     NonceGap {
         from: String,
@@ -201,6 +213,33 @@ pub enum TxEngineError {
         staged: u64,
         chain_next: u64,
     },
+}
+
+/// Why a batch confirm failed, kept typed across the IPC and VFS seams. A
+/// refusal (`ApprovalDenied`, such as an owner decline) is final, as for a
+/// single confirm; anything else, including a policy warning that `override`
+/// accepts, is a failure.
+#[derive(Debug, thiserror::Error)]
+pub enum BatchConfirmError {
+    #[error("{0}")]
+    Refused(String),
+    #[error("{0}")]
+    Failed(String),
+}
+
+impl From<String> for BatchConfirmError {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
+}
+
+impl From<TxEngineError> for BatchConfirmError {
+    fn from(error: TxEngineError) -> Self {
+        match error {
+            TxEngineError::ApprovalDenied(_) => Self::Refused(error.to_string()),
+            other => Self::Failed(other.to_string()),
+        }
+    }
 }
 
 /// In-memory cache for ERC-20 metadata keyed by `(chain_id, address)`.
@@ -427,9 +466,13 @@ type EntryLocks =
     Arc<parking_lot::Mutex<HashMap<(String, String, String), Weak<tokio::sync::Mutex<()>>>>>;
 
 const TRIAD_SIGNING_STATE_FILE: &str = crate::outbox::SIGNING_STATE_FILE;
+/// Why a policy-denied entry is in `failed/`.
+pub const DENIED_MARKER: &str = "denied.txt";
 const TRIAD_BATCH_STATE_DIR: &str = crate::outbox::BATCH_SIGNING_STATE_DIR;
 const TRIAD_BATCH_STATE_FILE: &str = crate::outbox::SIGNING_STATE_FILE;
 const TRIAD_EXACT_APPROVAL_TTL_MS: u64 = 10 * 60 * 1_000;
+/// The most transactions one owner approval can cover.
+pub const MAX_BATCH_CHILDREN: usize = 32;
 
 #[derive(Clone)]
 struct TriadSigningService {
@@ -682,7 +725,59 @@ impl TxEngine {
                     "transaction operation in progress; retry after it completes".into(),
                 )
             })?;
-        Ok(self.outbox_cancel(wallet, chain, id).await??)
+        let ceremony = self.open_ceremony(wallet, chain, id);
+        self.outbox_cancel(wallet, chain, id).await??;
+        self.end_ceremony(ceremony).await;
+        Ok(())
+    }
+
+    /// The approval operation whose owner ceremony an unsigned pending entry
+    /// holds open. Read before the entry leaves `pending/`.
+    fn open_ceremony(&self, wallet: &str, chain: &str, id: &str) -> Option<OperationId> {
+        let entry = self
+            .outbox
+            .read_in_state(wallet, chain, id, OutboxState::Pending)
+            .ok()?;
+        let state = read_triad_signing_state(&entry.dir.join(TRIAD_SIGNING_STATE_FILE)).ok()??;
+        (state.approval_id.is_some() && !state.sign_dispatched)
+            .then_some(state.approval_operation_id)
+    }
+
+    /// Cancel the owner's ceremony for an entry Bloom has discarded, so the
+    /// Broker page and `sealed-approvals/` stop asking to approve a
+    /// transaction that no longer exists. Best effort: Broker refuses a
+    /// ceremony that already ended, and an unreachable one expires on its own.
+    async fn end_ceremony(&self, operation: Option<OperationId>) {
+        let (Some(operation), Some(service)) = (operation, self.triad_signing.as_ref()) else {
+            return;
+        };
+        if let Err(error) = service.broker.cancel_ceremony(operation).await {
+            tracing::debug!(%error, "outbox.discard.ceremony_cancel_failed");
+        }
+    }
+
+    /// Cancel the owner's ceremony for a staged batch Bloom has discarded, so
+    /// Broker stops holding the wallet's ceremony slot open until expiry.
+    pub async fn cancel_batch_ceremony(&self, wallet: &str, refs: &[(&str, &str)]) {
+        let ordered_refs: Vec<TriadBatchRef> = refs
+            .iter()
+            .map(|(chain, id)| TriadBatchRef {
+                chain: (*chain).to_owned(),
+                id: (*id).to_owned(),
+            })
+            .collect();
+        let Ok(state_path) = batch_signing_state_path(self.outbox.root(), wallet, &ordered_refs)
+        else {
+            return;
+        };
+        let ceremony = read_triad_batch_signing_state(&state_path)
+            .ok()
+            .flatten()
+            .and_then(|state| {
+                (state.approval_id.is_some() && !state.sign_dispatched)
+                    .then_some(state.approval_operation_id)
+            });
+        self.end_ceremony(ceremony).await;
     }
 
     /// [`Outbox::cancel`] off the async worker (see [`Self::off_worker`]).
@@ -882,9 +977,56 @@ impl TxEngine {
         }
     }
 
+    /// The native value a `send` body moves on `spec`'s chain, or `None` when
+    /// it names an ERC-20 token. Staging and simulation share it, so one
+    /// body is the same transaction in both.
+    pub fn native_send_value(
+        spec: &ChainSpec,
+        value: &str,
+        token: &Option<String>,
+        amount: &str,
+    ) -> Result<Option<U256>, TxEngineError> {
+        // The chain's own native symbol (POL, BNB, AVAX, ...) is a
+        // native send, not an ERC-20 lookup.
+        if token
+            .as_deref()
+            .is_some_and(|t| t.trim().eq_ignore_ascii_case(&spec.native_symbol))
+        {
+            if !matches!(value.trim(), "" | "0") {
+                return Err(TxEngineError::Amount(
+                    "native sends take one amount; value and amount were both set".into(),
+                ));
+            }
+            return parse_units(amount.trim(), spec.native_decimals)
+                .map(Some)
+                .map_err(|e| TxEngineError::Amount(e.to_string()));
+        }
+        // "eth"/"ether" name an asset. On a chain whose native token is
+        // something else, sending it would move a different asset.
+        if token.is_none() && !spec.native_symbol.eq_ignore_ascii_case("ETH") {
+            let unit = parse_amount(value).map(|p| p.unit).unwrap_or_default();
+            if unit == "eth" || unit == "ether" {
+                return Err(TxEngineError::Amount(format!(
+                    "{} pays in {}, not ETH; write the amount in {}",
+                    spec.name, spec.native_symbol, spec.native_symbol
+                )));
+            }
+        }
+        let Some(v) = Self::resolve_native_value(value, token)? else {
+            return Ok(None);
+        };
+        if !amount.trim().is_empty() {
+            return Err(TxEngineError::Amount(
+                "native sends must use value; amount is only for token sends".into(),
+            ));
+        }
+        Ok(Some(v))
+    }
+
     /// Resolve an ERC-20 token symbol or 0x address into a concrete
-    /// contract address on the given chain.
-    fn resolve_token_address(
+    /// contract address on the given chain. Staging and simulation share
+    /// it, so a token named in a body is the same contract in both.
+    pub fn resolve_token_address(
         token: &str,
         chain_id: u64,
     ) -> Result<(Address, String), TxEngineError> {
@@ -926,8 +1068,11 @@ impl TxEngine {
                 bloom_proto::checksum_address(&addr)
             ))
         })?;
+        // An address-shaped hint carries no symbol, which is what a Petal-staged
+        // transfer always supplies: it names the token by address because that
+        // is the only part of the calldata Bloom can verify.
         let symbol = if symbol_hint.starts_with("0x") || symbol_hint.starts_with("0X") {
-            short_addr_label(&addr)
+            address_hint_symbol(chain_id, addr)
         } else {
             symbol_hint.to_ascii_uppercase()
         };
@@ -969,41 +1114,12 @@ impl TxEngine {
                 data,
             } => {
                 let to_addr = self.resolve_recipient_async(to, address_book).await?;
-                let spec = chain.spec();
-                // The chain's own native symbol (POL, BNB, AVAX, ...) is a
-                // native send, not an ERC-20 lookup.
-                if token
-                    .as_deref()
-                    .is_some_and(|t| t.trim().eq_ignore_ascii_case(&spec.native_symbol))
-                {
-                    if !matches!(value.trim(), "" | "0") {
-                        return Err(TxEngineError::Amount(
-                            "native sends take one amount; value and amount were both set".into(),
-                        ));
-                    }
-                    let v = parse_units(amount.trim(), spec.native_decimals)
-                        .map_err(|e| TxEngineError::Amount(e.to_string()))?;
+                if let Some(v) = Self::native_send_value(chain.spec(), value, token, amount)? {
                     let data = data.clone().unwrap_or_else(|| "0x".into());
-                    return Ok((Some(to_addr), v, data, None, None));
-                }
-                // "eth"/"ether" name an asset. On a chain whose native token is
-                // something else, sending it would move a different asset.
-                if token.is_none() && !spec.native_symbol.eq_ignore_ascii_case("ETH") {
-                    let unit = parse_amount(value).map(|p| p.unit).unwrap_or_default();
-                    if unit == "eth" || unit == "ether" {
-                        return Err(TxEngineError::Amount(format!(
-                            "{} pays in {}, not ETH; write the amount in {}",
-                            spec.name, spec.native_symbol, spec.native_symbol
-                        )));
+                    if !data.is_empty() && data != "0x" {
+                        let bytes = decode_data(&data)?;
+                        reject_right_padded_cctp_recipient(&bytes)?;
                     }
-                }
-                if let Some(v) = Self::resolve_native_value(value, token)? {
-                    if !amount.trim().is_empty() {
-                        return Err(TxEngineError::Amount(
-                            "native sends must use value; amount is only for token sends".into(),
-                        ));
-                    }
-                    let data = data.clone().unwrap_or_else(|| "0x".into());
                     Ok((Some(to_addr), v, data, None, None))
                 } else {
                     if amount.trim().is_empty() {
@@ -1020,29 +1136,8 @@ impl TxEngine {
                     let token_str = token.as_deref().unwrap_or("");
                     let (token_addr, sym_hint) = Self::resolve_token_address(token_str, chain_id)?;
                     let meta = self.token_meta(chain, token_addr, &sym_hint).await?;
-                    let parsed =
-                        parse_amount(amount).map_err(|e| TxEngineError::Amount(e.to_string()))?;
-                    // A native metric unit (wei/gwei/eth) on an ERC-20 amount is
-                    // ambiguous — it would be silently rescaled by token
-                    // decimals. Reject it and point at the unambiguous forms.
-                    // A bare integer (explicit_unit == false) is still accepted
-                    // as a human token amount.
-                    if parsed.explicit_unit && parsed.is_native() {
-                        return Err(TxEngineError::Amount(format!(
-                            "'{amount}' uses a native unit ('{}') for an ERC-20 token; write a human \
-                             amount like '10 {}' or raw base units like '10000000 base'",
-                            parsed.unit, meta.symbol
-                        )));
-                    }
-                    // `base` means the number is already in token base units —
-                    // do not rescale by decimals.
-                    let scale = if parsed.unit == "base" {
-                        0
-                    } else {
-                        meta.decimals
-                    };
-                    let amount = parse_units(&parsed.number, scale)
-                        .map_err(|e| TxEngineError::Amount(e.to_string()))?;
+                    let (amount, number) =
+                        token_amount_base_units(amount, meta.decimals, &meta.symbol)?;
                     let call = IERC20::transferCall {
                         to: to_addr,
                         amount,
@@ -1053,7 +1148,7 @@ impl TxEngine {
                         symbol: meta.symbol.clone(),
                         decimals: meta.decimals,
                         recipient: bloom_proto::checksum_address(&to_addr),
-                        amount: parsed.number.clone(),
+                        amount: number,
                         amount_base_units: Some(amount.to_string()),
                     };
                     Ok((
@@ -1086,6 +1181,10 @@ impl TxEngine {
                 } else {
                     parse_eth(value).map_err(|e| TxEngineError::Amount(e.to_string()))?
                 };
+                if !data.is_empty() && data != "0x" {
+                    let bytes = decode_data(data)?;
+                    reject_right_padded_cctp_recipient(&bytes)?;
+                }
                 Ok((Some(to_addr), v, data.clone(), None, None))
             }
             RawIntentBody::Call {
@@ -1101,7 +1200,7 @@ impl TxEngine {
                     parse_eth(value).map_err(|e| TxEngineError::Amount(e.to_string()))?
                 };
                 let data = bloom_tools::encode_call(method, &serde_json::json!(args))
-                    .map_err(|e| TxEngineError::Amount(format!("encode_call: {e}")))?;
+                    .map_err(|e| TxEngineError::Call(format!("call {method}: {e}")))?;
                 Ok((Some(contract_addr), v, data, None, None))
             }
             RawIntentBody::Approve {
@@ -1577,7 +1676,10 @@ impl TxEngine {
                 advice = %mev_report.advice,
                 "tx.policy_denied"
             );
-            return Err(TxEngineError::PolicyDenied);
+            return Err(TxEngineError::PolicyDenied(format!(
+                "mev.fail_on_high_risk: {}",
+                mev_report.advice
+            )));
         }
 
         // Open a pinned read session for the balance + code reads so the
@@ -1668,17 +1770,20 @@ impl TxEngine {
                 }
             }
         }
+        // A tx staged behind none of this sender's pending entries runs on
+        // today's state, so a failed gas estimate can be judged now.
+        let mut runs_alone = intent.nonce.is_none();
         let nonce = match intent.nonce {
             Some(n) => n,
             None => {
                 let chain_nonce = chain.nonce(from).await?;
                 let pending_high = self
                     .outbox
-                    .highest_pending_nonce(wallet, &spec.name, from)?;
-                // If there are staged-but-unconfirmed txs, use the slot
-                // after the highest pending nonce. After broadcast they
-                // move to sent/ and the chain RPC returns the updated
-                // next nonce — no stale-data risk once the queue drains.
+                    .highest_reserved_nonce(wallet, &spec.name, from)?;
+                runs_alone = pending_high.is_none();
+                // Use the slot after the highest nonce still held by a
+                // pending or unmined sent entry: the RPC's pending count can
+                // lag a broadcast that just happened.
                 pending_high.map_or(chain_nonce, |h| chain_nonce.max(h + 1))
             }
         };
@@ -1730,6 +1835,28 @@ impl TxEngine {
                 buffered.max(21_000)
             }
             Err(e) => {
+                // A lone tx whose estimate failed because it reverts is
+                // refused here, before the owner is asked to approve it, as
+                // is one the node would not run at all (an invalid API key),
+                // which the pre-broadcast simulation would refuse anyway.
+                // Only an endpoint that does not answer lets it be staged.
+                // An explicit nonce runs alone when it is the chain's next:
+                // every lower nonce is mined, so nothing staged precedes it.
+                let runs_alone = runs_alone
+                    || (intent.nonce.is_some() && chain.nonce(from).await.ok() == Some(nonce));
+                if runs_alone && !matches!(intent.body, RawIntentBody::Deploy { .. }) {
+                    match chain.eth_call_capture_revert(req.clone(), None).await {
+                        Ok(Err(returndata)) => {
+                            return Err(TxEngineError::SimulationReverted {
+                                reason: crate::reconcile::decode_revert(&returndata),
+                            });
+                        }
+                        Err(bloom_evm::ChainError::Rpc(reason)) => {
+                            return Err(TxEngineError::SimulationFailed { reason });
+                        }
+                        Ok(Ok(_)) | Err(_) => {}
+                    }
+                }
                 // Use the hint from the external estimator (e.g. Enso) when
                 // available, applying the same 25% buffer. Fall back to 500k
                 // only if no hint was provided.
@@ -1802,7 +1929,15 @@ impl TxEngine {
         // the destination has bytecode we still flag it as a contract
         // call; the heuristic mirrors the spec's "code length > 0 OR data
         // is non-empty" rule.
-        let mut policy_ctx = policy_engine::AddressContext::default();
+        let mut policy_ctx = policy_engine::AddressContext {
+            // A Petal's own destinations are only trusted when the policy names
+            // it; the engine merely reports which Petal staged this.
+            staged_by_petal: execution_origin
+                .as_ref()
+                .map(|origin| origin.petal_id.clone())
+                .filter(|petal| !petal.is_empty()),
+            ..Default::default()
+        };
         // Synthetic policy checks contributed by NFT-aware code paths
         // (e.g. operator-wide approvals) — appended after the rules engine
         // has produced its own checks so they all show up in plan.md.
@@ -1837,7 +1972,18 @@ impl TxEngine {
                     policy_ctx.token = to;
                     policy_ctx.contract = to;
                     policy_ctx.destination_is_contract = true;
-                    policy_ctx.token_symbol = Some(t.symbol.clone());
+                    // A symbol rule matches the symbol the curated registry
+                    // gives this contract, and nothing else. A symbol read
+                    // off the contract is its own claim about itself - any
+                    // contract can return "USDC" - so it never satisfies a
+                    // rule, and a Petal always names a token by address, so
+                    // its hint carries no symbol either. A caller's symbol
+                    // hint only ever resolves through the same registry, so
+                    // this is the one source for all three. Address rules
+                    // still see the token through `policy_ctx.token`.
+                    policy_ctx.token_symbol = to
+                        .and_then(|to| known_token(chain_id, to))
+                        .map(|known| known.symbol.to_string());
                     if let Ok(rec) = t.recipient.parse::<Address>() {
                         policy_ctx.recipient = Some(rec);
                     }
@@ -2094,8 +2240,32 @@ impl TxEngine {
         );
         staged.policy_checks.extend(staged_policy_extras);
 
-        let plan =
+        let mut plan =
             bloom_proto::PlanRender::render(&staged, &spec.native_symbol, spec.native_decimals);
+        if let Some(action) = approve_action(chain, from, to, &data_hex).await {
+            plan = plan.replacen("\nChain:  ", &format!("\n{action}Chain:  "), 1);
+        }
+        // Only plan.md shows the call: a field in intent.json would change
+        // the batch digest an older Bloom recomputes after a rollback.
+        if let RawIntentBody::Call { method, args, .. } = &intent.body {
+            let name = method.split('(').next().unwrap_or(method);
+            let param_types: Vec<Option<alloy::dyn_abi::DynSolType>> =
+                alloy::json_abi::Function::parse(method)
+                    .map(|func| {
+                        use alloy::dyn_abi::Specifier as _;
+                        func.inputs.iter().map(|p| p.resolve().ok()).collect()
+                    })
+                    .unwrap_or_default();
+            let args: Vec<String> = args
+                .iter()
+                .enumerate()
+                .map(|(i, arg)| {
+                    call_argument_for_type(arg, param_types.get(i).and_then(Option::as_ref))
+                })
+                .collect();
+            let call = format!("Call:   {name}({})\n", args.join(", "));
+            plan = plan.replacen("\nChain:  ", &format!("\n{call}Chain:  "), 1);
+        }
         self.outbox.write_pending(&staged, &plan)?;
         if let Some(body) = conflict_body {
             self.outbox
@@ -2165,10 +2335,7 @@ impl TxEngine {
 
         let hard = policy_engine::has_hard_violation(&staged.policy_checks);
         if hard {
-            // The denial stands even if recording it fails.
-            if let Err(e) = self.outbox.transition_with_status(&entry, TxStatus::Failed) {
-                warn!(id = %staged.id, error = %e, "tx.policy_denied_record_failed");
-            }
+            self.record_policy_denial(&entry);
             debug!(
                 id = %staged.id,
                 wallet,
@@ -2176,7 +2343,9 @@ impl TxEngine {
                 reason = "hard",
                 "tx.policy_denied"
             );
-            return Err(TxEngineError::PolicyDenied);
+            return Err(TxEngineError::PolicyDenied(policy_engine::denial(
+                &staged.policy_checks,
+            )));
         }
         let warn = policy_engine::has_warning(&staged.policy_checks);
         if warn && !override_warnings {
@@ -2187,7 +2356,9 @@ impl TxEngine {
                 reason = "warn_no_override",
                 "tx.policy_denied"
             );
-            return Err(TxEngineError::PolicyDenied);
+            return Err(TxEngineError::PolicyDenied(policy_engine::denial(
+                &staged.policy_checks,
+            )));
         }
 
         if !override_warnings {
@@ -2245,10 +2416,10 @@ impl TxEngine {
         override_warnings: bool,
     ) -> Result<ConfirmBatchResult, TxEngineError> {
         self.assert_write_permit(permit)?;
-        if !(1..=32).contains(&targets.len()) {
-            return Err(TxEngineError::ApprovalConstruction(
-                "transaction batch must contain 1 to 32 children".into(),
-            ));
+        if !(1..=MAX_BATCH_CHILDREN).contains(&targets.len()) {
+            return Err(TxEngineError::ApprovalConstruction(format!(
+                "transaction batch must contain 1 to {MAX_BATCH_CHILDREN} children"
+            )));
         }
         let mut unique = HashSet::with_capacity(targets.len());
         let ordered_refs = targets
@@ -2292,6 +2463,7 @@ impl TxEngine {
         let mut already_attempted = Vec::with_capacity(targets.len());
         let batches = self.outbox.batch_index();
         let now = now_ms();
+        let mut sequences: HashMap<(String, String), Vec<StagedTx>> = HashMap::new();
         for target in &targets {
             let policy = &target.policy;
             let entry = self.outbox.read(wallet, &target.chain_name, &target.id)?;
@@ -2334,11 +2506,12 @@ impl TxEngine {
                 if let Some(dep_id) = staged.depends_on.as_deref() {
                     self.ensure_dependency_satisfied(wallet, &target.chain_name, dep_id)?;
                 }
-                if policy_engine::has_hard_violation(&staged.policy_checks) {
-                    return Err(TxEngineError::PolicyDenied);
-                }
-                if policy_engine::has_warning(&staged.policy_checks) && !override_warnings {
-                    return Err(TxEngineError::PolicyDenied);
+                if policy_engine::has_hard_violation(&staged.policy_checks)
+                    || policy_engine::has_warning(&staged.policy_checks) && !override_warnings
+                {
+                    return Err(TxEngineError::PolicyDenied(policy_engine::denial(
+                        &staged.policy_checks,
+                    )));
                 }
                 if policy.private.enabled
                     && !matches!(
@@ -2351,7 +2524,19 @@ impl TxEngine {
                     ));
                 }
                 if !override_warnings {
-                    self.simulate_or_reject(staged, &target.chain).await?;
+                    // An entry that follows another from the same sender on
+                    // the same chain runs on the state its predecessors leave
+                    // (a supply after its approval), so it is simulated after
+                    // them, not alone against today's state.
+                    let sender = (target.chain_name.clone(), staged.from.to_ascii_lowercase());
+                    let sequence = sequences.entry(sender).or_default();
+                    sequence.push(staged.clone());
+                    if sequence.len() == 1 {
+                        self.simulate_or_reject(staged, &target.chain).await?;
+                    } else {
+                        self.simulate_sequence_or_reject(sequence, &target.chain)
+                            .await?;
+                    }
                 }
             }
             let unsigned = self.build_unsigned_evm_tx(&entry.staged, &target.chain)?;
@@ -2405,7 +2590,7 @@ impl TxEngine {
             }
             if let Some(chain_next) = next_nonces.get_mut(&key).and_then(Option::as_mut) {
                 if staged.nonce > *chain_next {
-                    let holders = self.pending_nonce_holders(
+                    let holders = self.nonce_holders(
                         &staged.wallet,
                         &staged.chain,
                         &from,
@@ -2443,9 +2628,69 @@ impl TxEngine {
             .iter()
             .map(|entry| entry.staged.clone())
             .collect::<Vec<_>>();
-        let result = self
+        let result = match self
             .triad_sign_evm_batch(wallet, &ordered_refs, &staged_plans, &preimages, &hashes)
-            .await?;
+            .await
+        {
+            Ok(result) => result,
+            Err(TxEngineError::ApprovalDenied(reason)) => {
+                // A terminal refusal before signing cannot yield signatures.
+                // Release local nonce reservations unless an entry is possibly signed;
+                // continue cleaning up remaining entries even if one cancel fails, and
+                // report any entries that were kept.
+                let mut discarded = 0usize;
+                let mut kept = Vec::new();
+                for target in &targets {
+                    let entry_ref = format!("{}:{}", target.chain_name, target.id);
+                    match self
+                        .outbox_cancel(wallet, &target.chain_name, &target.id)
+                        .await
+                    {
+                        Ok(Ok(())) => discarded += 1,
+                        Ok(Err(OutboxError::PossiblySigned { .. })) => {
+                            kept.push(format!(
+                                "{entry_ref} (possibly signed; write the same confirm again to reconcile)"
+                            ));
+                        }
+                        Ok(Err(error)) => {
+                            tracing::warn!(
+                                wallet = %wallet,
+                                chain = %target.chain_name,
+                                id = %target.id,
+                                error = %error,
+                                "failed to cancel batch entry after approval denial"
+                            );
+                            kept.push(format!("{entry_ref} ({error})"));
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                wallet = %wallet,
+                                chain = %target.chain_name,
+                                id = %target.id,
+                                error = %error,
+                                "failed to cancel batch entry after approval denial"
+                            );
+                            kept.push(format!("{entry_ref} ({error})"));
+                        }
+                    }
+                }
+                let detail = if kept.is_empty() {
+                    format!("{reason}; its {discarded} staged transaction(s) were discarded")
+                } else if discarded == 0 {
+                    format!(
+                        "{reason}; kept {} in pending (not discarded)",
+                        kept.join(", ")
+                    )
+                } else {
+                    format!(
+                        "{reason}; discarded {discarded} staged transaction(s), but kept {} in pending",
+                        kept.join(", ")
+                    )
+                };
+                return Err(TxEngineError::ApprovalDenied(detail));
+            }
+            Err(e) => return Err(e),
+        };
         if result.signatures.len() != prepared.len() {
             return Err(TxEngineError::Signer(
                 "Broker returned an invalid batch signature count".into(),
@@ -2609,10 +2854,7 @@ impl TxEngine {
         // Policy gate.
         let hard = policy_engine::has_hard_violation(&staged.policy_checks);
         if hard {
-            // The denial stands even if recording it fails.
-            if let Err(e) = self.outbox.transition_with_status(&entry, TxStatus::Failed) {
-                warn!(id = %staged.id, error = %e, "tx.policy_denied_record_failed");
-            }
+            self.record_policy_denial(&entry);
             debug!(
                 id = %staged.id,
                 wallet,
@@ -2620,7 +2862,9 @@ impl TxEngine {
                 reason = "hard",
                 "tx.policy_denied"
             );
-            return Err(TxEngineError::PolicyDenied);
+            return Err(TxEngineError::PolicyDenied(policy_engine::denial(
+                &staged.policy_checks,
+            )));
         }
         let warn = policy_engine::has_warning(&staged.policy_checks);
         if warn && !override_warnings {
@@ -2631,7 +2875,9 @@ impl TxEngine {
                 reason = "warn_no_override",
                 "tx.policy_denied"
             );
-            return Err(TxEngineError::PolicyDenied);
+            return Err(TxEngineError::PolicyDenied(policy_engine::denial(
+                &staged.policy_checks,
+            )));
         }
 
         // Pre-broadcast simulation first (no side effects): eth_call against
@@ -2670,15 +2916,24 @@ impl TxEngine {
             .await
         {
             Ok(h) => h,
-            Err(e @ TxEngineError::ApprovalDenied(_)) => {
+            Err(TxEngineError::ApprovalDenied(reason)) => {
                 // A terminal refusal before signing cannot yield a
                 // transaction. Release the local nonce reservation unless
-                // the entry is possibly signed.
+                // the entry is possibly signed, then build the message from
+                // what actually happened.
                 match self.outbox_cancel(wallet, chain_name, id).await? {
-                    Ok(()) | Err(OutboxError::PossiblySigned { .. }) => {}
+                    Ok(()) => {
+                        return Err(TxEngineError::ApprovalDenied(format!(
+                            "{reason}; the staged transaction was discarded"
+                        )));
+                    }
+                    Err(OutboxError::PossiblySigned { .. }) => {
+                        return Err(TxEngineError::ApprovalDenied(format!(
+                            "{reason}; kept {chain_name}:{id} in pending because a signature may already exist; write the same confirm again to reconcile"
+                        )));
+                    }
                     Err(error) => return Err(error.into()),
                 }
-                return Err(e);
             }
             Err(e) => return Err(e),
         };
@@ -2964,7 +3219,7 @@ impl TxEngine {
     /// Refuse to broadcast a tx whose nonce is ahead of the account's next
     /// on-chain nonce with nothing filling the gap.
     ///
-    /// The auto-increment nonce default ([`Outbox::highest_pending_nonce`]) is
+    /// The auto-increment nonce default ([`Outbox::highest_reserved_nonce`]) is
     /// optimistic: a pending entry reserves its slot before it broadcasts, so a
     /// staged-but-never-broadcast (or later-abandoned) entry can push a
     /// subsequent tx one nonce past a gap that never fills. The RPC accepts such
@@ -3052,6 +3307,30 @@ impl TxEngine {
         Ok(())
     }
 
+    /// Move a policy-denied entry to `failed/` and write `denied.txt` naming
+    /// the refusing rules, beside expiry's `expired.txt` and a user cancel's
+    /// `cancel.txt`, so a reader can tell why it failed. The denial stands
+    /// even if recording it fails.
+    fn record_policy_denial(&self, entry: &crate::outbox::OutboxEntry) {
+        let reasons: String = entry
+            .staged
+            .policy_checks
+            .iter()
+            .filter(|check| check.outcome == bloom_proto::PolicyOutcome::Deny)
+            .map(|check| format!("denied by policy: {}: {}\n", check.rule, check.message))
+            .collect();
+        if let Err(e) = self
+            .outbox
+            .transition_with_status(entry, TxStatus::Failed)
+            .and_then(|dir| {
+                self.outbox
+                    .write_artefact(&dir, DENIED_MARKER, reasons.as_bytes())
+            })
+        {
+            warn!(id = %entry.staged.id, error = %e, "tx.policy_denied_record_failed");
+        }
+    }
+
     /// Persist a machine-readable advisory beside a pending entry when its
     /// broadcast was refused by [`Self::assert_nonce_not_ahead_of_chain`], so an
     /// agent can see the exact gap and how to resolve it without re-deriving it.
@@ -3065,27 +3344,38 @@ impl TxEngine {
     /// told to "broadcast nonce N first" with nothing saying which row that
     /// is. Discarding a never-signed row releases its nonce and needs no
     /// approval, so naming the holder is the whole fix.
-    fn pending_nonce_holders(
+    fn nonce_holders(
         &self,
         wallet: &str,
         chain: &str,
         from: &Address,
         chain_next: u64,
         staged: u64,
-    ) -> Vec<(u64, String)> {
+    ) -> Vec<NonceHolder> {
         let sender = bloom_proto::checksum_address(from);
-        let Ok(ids) = self.outbox.list(wallet, chain, OutboxState::Pending) else {
-            return Vec::new();
-        };
-        let mut holders: Vec<(u64, String)> = ids
-            .iter()
-            .filter_map(|id| self.outbox.read(wallet, chain, id).ok())
+        // An unmined sent entry holds its nonce too; if it was dropped, it is
+        // the one to replace or cancel.
+        let entries = [OutboxState::Pending, OutboxState::Sent]
+            .into_iter()
+            .flat_map(|state| {
+                self.outbox
+                    .list(wallet, chain, state)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(move |id| self.outbox.read_in_state(wallet, chain, &id, state).ok())
+            })
+            .filter(|entry| !entry.dir.join(crate::outbox::RECEIPT_FILE).exists());
+        let mut holders: Vec<NonceHolder> = entries
             .filter(|entry| {
                 entry.staged.from.eq_ignore_ascii_case(&sender)
                     && entry.staged.nonce >= chain_next
                     && entry.staged.nonce < staged
             })
-            .map(|entry| (entry.staged.nonce, entry.staged.id.clone()))
+            .map(|entry| NonceHolder {
+                nonce: entry.staged.nonce,
+                id: entry.staged.id.clone(),
+                sent: entry.state == OutboxState::Sent,
+            })
             .collect();
         holders.sort();
         holders
@@ -3096,8 +3386,26 @@ impl TxEngine {
         entry: &crate::outbox::OutboxEntry,
         staged: u64,
         chain_next: u64,
-        holders: &[(u64, String)],
+        holders: &[NonceHolder],
     ) -> Result<(), TxEngineError> {
+        let (wallet, chain) = (&entry.staged.wallet, &entry.staged.chain);
+        let sent: Vec<&str> = holders
+            .iter()
+            .filter(|holder| holder.sent)
+            .map(|holder| holder.id.as_str())
+            .collect();
+        let advice = if holders.is_empty() {
+            format!(
+                "no pending transaction holds nonce {chain_next}; restage with an explicit `nonce` to fill the gap deliberately"
+            )
+        } else if sent.is_empty() {
+            "confirm the transactions listed in `blocked_by`, or discard them by writing `cancel` to their `confirm` file, which releases their nonces without an approval".to_owned()
+        } else {
+            format!(
+                "{} already broadcast and not mined: wait for it to mine, or cancel it with `bloom wallet cancel {wallet} {chain} <id> --account <n>`, where `n` is the account that staged it, which needs an owner approval; confirm or discard any other `blocked_by` entry through its `confirm` file",
+                sent.join(", ")
+            )
+        };
         let body = serde_json::json!({
             "schema": "bloom.nonce_gap.v1",
             "id": entry.staged.id,
@@ -3108,15 +3416,9 @@ impl TxEngine {
             "chain_next_nonce": chain_next,
             "blocked_by": holders
                 .iter()
-                .map(|(nonce, id)| serde_json::json!({"nonce": nonce, "id": id}))
+                .map(|holder| serde_json::json!({"nonce": holder.nonce, "id": holder.id}))
                 .collect::<Vec<_>>(),
-            "advice": if holders.is_empty() {
-                format!(
-                    "no pending transaction holds nonce {chain_next}; restage with an explicit `nonce` to fill the gap deliberately"
-                )
-            } else {
-                "confirm the transactions listed in `blocked_by`, or discard them by writing `cancel` to their `confirm` file, which releases their nonces without an approval".to_owned()
-            },
+            "advice": advice,
             "created_ms": now_ms(),
         });
         self.outbox.write_artefact(
@@ -3223,7 +3525,17 @@ impl TxEngine {
                 returned_hash: Some(returned),
             })
         } else {
-            let returned = chain.send_raw(signed.raw.clone()).await?;
+            let returned = match chain.send_raw(signed.raw.clone()).await {
+                Ok(returned) => returned,
+                // The node may have taken the transaction and lost only its
+                // answer. When the chain knows these exact bytes' hash, the
+                // send happened: report it as sent, not as an unknown error
+                // the caller has to investigate.
+                Err(error) => match chain_knows_tx(chain, signed.hash).await {
+                    Ok(true) => signed.hash,
+                    _ => return Err(error.into()),
+                },
+            };
             if returned != signed.hash {
                 return Err(TxEngineError::BroadcastHashMismatch {
                     expected: format!("{:#x}", signed.hash),
@@ -3275,13 +3587,8 @@ impl TxEngine {
                 ..
             } = &e
             {
-                let holders = self.pending_nonce_holders(
-                    &staged.wallet,
-                    &staged.chain,
-                    &from,
-                    *chain_next,
-                    *s,
-                );
+                let holders =
+                    self.nonce_holders(&staged.wallet, &staged.chain, &from, *chain_next, *s);
                 let _ = self.write_nonce_gap_advisory(entry, *s, *chain_next, &holders);
                 return Err(TxEngineError::NonceGap {
                     from: bloom_proto::checksum_address(&from),
@@ -3631,12 +3938,28 @@ impl TxEngine {
                         "Broker ceremony is not complete",
                     )?));
                 }
-                ApprovalLifecycleState::Expired | ApprovalLifecycleState::Cancelled => {
+                ApprovalLifecycleState::Expired => {
                     // The immutable payload is still valid, but this owner ceremony
-                    // can no longer activate its approval. Start a fresh approval and
-                    // signing lineage instead of permanently stranding the outbox row.
+                    // timed out. Start a fresh approval and signing lineage instead
+                    // of permanently stranding the outbox row.
                     state = new_state()?;
                     write_triad_signing_state(&state_path, &state)?;
+                }
+                ApprovalLifecycleState::Cancelled => {
+                    if action_kind == EvmOutboxActionKind::Confirm {
+                        return Err(TxEngineError::ApprovalDenied(
+                            "the owner declined this request, or Bloom cancelled its approval"
+                                .into(),
+                        ));
+                    }
+                    // A declined cancel or fee replacement leaves the sent
+                    // transaction live. Nothing was dispatched, so drop the
+                    // dead lineage: a later explicit write asks the owner again.
+                    std::fs::remove_file(&state_path).map_err(OutboxError::from)?;
+                    return Err(TxEngineError::ApprovalDenied(
+                        "the owner declined this request, or Bloom cancelled its approval; the original transaction is unchanged and may still land"
+                            .into(),
+                    ));
                 }
                 ApprovalLifecycleState::Orphaned
                 | ApprovalLifecycleState::Exhausted
@@ -3986,11 +4309,16 @@ impl TxEngine {
                         "Broker ceremony is not complete",
                     )?));
                 }
-                ApprovalLifecycleState::Expired | ApprovalLifecycleState::Cancelled => {
+                ApprovalLifecycleState::Expired => {
                     // Preserve the exact ordered batch identity while replacing the
-                    // unusable ceremony and every operation identifier derived for it.
+                    // expired ceremony and every operation identifier derived for it.
                     state = new_state()?;
                     write_triad_batch_signing_state(&state_path, &state)?;
+                }
+                ApprovalLifecycleState::Cancelled => {
+                    return Err(TxEngineError::ApprovalDenied(
+                        "the owner declined this request, or Bloom cancelled its approval".into(),
+                    ));
                 }
                 ApprovalLifecycleState::Orphaned
                 | ApprovalLifecycleState::Exhausted
@@ -4009,12 +4337,12 @@ impl TxEngine {
         let sender = staged_plans
             .first()
             .map(|staged| staged.from.as_str())
-            .ok_or_else(|| TxEngineError::ApprovalDenied("empty transaction batch".into()))?;
+            .ok_or_else(|| TxEngineError::ApprovalConstruction("empty transaction batch".into()))?;
         if let Some(other) = staged_plans
             .iter()
             .find(|staged| !staged.from.eq_ignore_ascii_case(sender))
         {
-            return Err(TxEngineError::ApprovalDenied(format!(
+            return Err(TxEngineError::ApprovalConstruction(format!(
                 "a transaction batch must be sent by one account; {} and {} differ",
                 sender, other.from
             )));
@@ -4168,13 +4496,8 @@ impl TxEngine {
         }
     }
 
-    /// `eth_call` the staged tx against current state; reject on revert. RPC
-    /// failures simulating are non-fatal (don't block broadcast on infra).
-    async fn simulate_or_reject(
-        &self,
-        staged: &StagedTx,
-        chain: &ChainClient,
-    ) -> Result<(), TxEngineError> {
+    /// The call a staged tx will make, for simulation.
+    fn simulation_request(staged: &StagedTx) -> Result<TransactionRequest, TxEngineError> {
         let from: Address = staged
             .from
             .parse()
@@ -4182,18 +4505,73 @@ impl TxEngine {
         let destination = staged.transaction_kind().map_err(TxEngineError::Address)?;
         let value = U256::from_str_radix(&staged.value_wei, 10).unwrap_or(U256::ZERO);
         let data = staged.data_hex.parse::<Bytes>().unwrap_or_default();
-        let req = TransactionRequest::default()
+        Ok(TransactionRequest::default()
             .from(from)
             .with_kind(destination)
             .nonce(staged.nonce)
             .with_gas_limit(staged.gas_limit)
             .value(value)
-            .input(data.into());
+            .input(data.into()))
+    }
+
+    /// Simulate the last tx of `sequence` after the ones before it; reject if
+    /// any of them reverts. A node that cannot simulate a sequence cannot
+    /// judge a tx that runs on what the earlier ones leave (alone, a spend
+    /// reverts for want of its approval), so it is not simulated, as a tx
+    /// whose `eth_call` could not be made is not.
+    async fn simulate_sequence_or_reject(
+        &self,
+        sequence: &[StagedTx],
+        chain: &ChainClient,
+    ) -> Result<(), TxEngineError> {
+        let mut calls = Vec::with_capacity(sequence.len());
+        for staged in sequence {
+            // The simulated block assigns nonces itself.
+            let mut call = Self::simulation_request(staged)?;
+            call.nonce = None;
+            calls.push(call);
+        }
+        let outcomes = match chain.simulate_sequence(&calls).await {
+            Ok(outcomes) => outcomes,
+            Err(error) => {
+                debug!(error = %error, "tx.simulate_sequence_unavailable");
+                return Ok(());
+            }
+        };
+        match outcomes.iter().position(Result::is_err) {
+            None => Ok(()),
+            Some(index) => {
+                let returndata = outcomes[index].as_ref().err().cloned().unwrap_or_default();
+                Err(TxEngineError::SimulationReverted {
+                    reason: format!(
+                        "{} (entry {}, simulated after the entries before it)",
+                        crate::reconcile::decode_revert(&returndata),
+                        sequence[index].id
+                    ),
+                })
+            }
+        }
+    }
+
+    /// `eth_call` the staged tx against current state; reject on revert. An
+    /// endpoint that does not answer is non-fatal (don't block broadcast on
+    /// infra). An error reply that is not a revert also rejects, as its own
+    /// error: it covers execution failures such as out of gas, which would
+    /// fail on chain too, so letting it through would sign a doomed tx.
+    async fn simulate_or_reject(
+        &self,
+        staged: &StagedTx,
+        chain: &ChainClient,
+    ) -> Result<(), TxEngineError> {
+        let req = Self::simulation_request(staged)?;
         match chain.eth_call_capture_revert(req, None).await {
             Ok(Ok(_)) => Ok(()),
             Ok(Err(returndata)) => Err(TxEngineError::SimulationReverted {
                 reason: crate::reconcile::decode_revert(&returndata),
             }),
+            Err(bloom_evm::ChainError::Rpc(reason)) => {
+                Err(TxEngineError::SimulationFailed { reason })
+            }
             Err(e) => {
                 debug!(id = %staged.id, error = %e, "tx.simulate_unavailable");
                 Ok(())
@@ -4646,8 +5024,12 @@ impl TxEngine {
         // A provably unsigned pending entry is released locally; anything
         // possibly signed needs a same-nonce cancellation.
         if entry.state == OutboxState::Pending {
+            let ceremony = self.open_ceremony(wallet, chain_name, original_id);
             match self.outbox_cancel(wallet, chain_name, original_id).await? {
-                Ok(()) => return Ok(self.outbox.read(wallet, chain_name, original_id)?.staged),
+                Ok(()) => {
+                    self.end_ceremony(ceremony).await;
+                    return Ok(self.outbox.read(wallet, chain_name, original_id)?.staged);
+                }
                 Err(OutboxError::PossiblySigned { .. }) => {}
                 Err(error) => return Err(error.into()),
             }
@@ -4742,7 +5124,9 @@ impl TxEngine {
     }
 }
 
-fn cancellation_candidate(original: &StagedTx) -> Result<StagedTx, TxEngineError> {
+/// The same-nonce, zero-value self-send that cancels `original`, before
+/// its fee bump.
+pub fn cancellation_candidate(original: &StagedTx) -> Result<StagedTx, TxEngineError> {
     let from_addr: Address = original
         .from
         .parse()
@@ -4792,18 +5176,33 @@ fn bump_fees_in_place(staged: &mut StagedTx, pct: u32) {
 /// One sentence naming the pending rows that hold the missing nonces, or
 /// nothing at all when none does — an empty string keeps the generic advice
 /// intact rather than claiming a holder that is not there.
-fn render_nonce_holders(holders: &[(u64, String)]) -> String {
+/// An outbox entry holding a nonce below the one being broadcast.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct NonceHolder {
+    nonce: u64,
+    id: String,
+    /// Broadcast and not mined, in `sent/`; otherwise staged in `pending/`.
+    sent: bool,
+}
+
+fn render_nonce_holders(holders: &[NonceHolder]) -> String {
+    let kind = |holder: &NonceHolder| if holder.sent { "broadcast" } else { "staged" };
     match holders {
         [] => String::new(),
-        [(nonce, id)] => format!(" Nonce {nonce} is held by staged transaction {id}."),
+        [holder] => format!(
+            " Nonce {} is held by {} transaction {}.",
+            holder.nonce,
+            kind(holder),
+            holder.id
+        ),
         many => format!(
-            " Nonces {} are held by staged transactions {}.",
+            " Nonces {} are held by transactions {}.",
             many.iter()
-                .map(|(nonce, _)| nonce.to_string())
+                .map(|holder| holder.nonce.to_string())
                 .collect::<Vec<_>>()
                 .join(", "),
             many.iter()
-                .map(|(_, id)| id.clone())
+                .map(|holder| format!("{} ({})", holder.id, kind(holder)))
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
@@ -5507,8 +5906,48 @@ fn decode_data(s: &str) -> Result<Bytes, TxEngineError> {
         return Ok(Bytes::new());
     }
     let s = s.strip_prefix("0x").unwrap_or(s);
-    let v = hex::decode(s).map_err(|e| TxEngineError::Amount(format!("data: {e}")))?;
+    let v = hex::decode(s).map_err(|e| TxEngineError::Data(e.to_string()))?;
     Ok(Bytes::from(v))
+}
+
+/// Guard against `cast to-bytes32 <address>` (which right-pads with 12 zero
+/// bytes) when raw calldata invokes Circle CCTP `depositForBurn*`.
+fn reject_right_padded_cctp_recipient(bytes: &[u8]) -> Result<(), TxEngineError> {
+    use bloom_tools::abi::looks_like_right_padded_address;
+    const DEPOSIT_FOR_BURN: [u8; 4] = [0x6f, 0xd3, 0x50, 0x4e];
+    const DEPOSIT_FOR_BURN_WITH_CALLER: [u8; 4] = [0xf8, 0x56, 0xdd, 0xb6];
+    const DEPOSIT_FOR_BURN_V2: [u8; 4] = [0x8e, 0x02, 0x50, 0xee];
+    const DEPOSIT_FOR_BURN_WITH_HOOK: [u8; 4] = [0x77, 0x9b, 0x43, 0x2d];
+
+    if bytes.len() < 100 {
+        return Ok(());
+    }
+    let selector = &bytes[..4];
+    let has_destination_caller = selector == DEPOSIT_FOR_BURN_WITH_CALLER
+        || selector == DEPOSIT_FOR_BURN_V2
+        || selector == DEPOSIT_FOR_BURN_WITH_HOOK;
+    if selector == DEPOSIT_FOR_BURN || has_destination_caller {
+        if looks_like_right_padded_address(&bytes[68..100]) {
+            return Err(TxEngineError::Call(
+                "depositForBurn mintRecipient looks like a right-padded 20-byte address \
+                 (12 trailing zero bytes, e.g. from `cast to-bytes32`). Use `kind: \"call\"` \
+                 with the 20-byte 0x address (Bloom left-pads it), or left-pad with 12 leading zero bytes"
+                    .into(),
+            ));
+        }
+        if has_destination_caller
+            && bytes.len() >= 164
+            && looks_like_right_padded_address(&bytes[132..164])
+        {
+            return Err(TxEngineError::Call(
+                "depositForBurn destinationCaller looks like a right-padded 20-byte address \
+                 (12 trailing zero bytes, e.g. from `cast to-bytes32`). Use `kind: \"call\"` \
+                 with the 20-byte 0x address (Bloom left-pads it), or left-pad with 12 leading zero bytes"
+                    .into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn now_ms() -> u128 {
@@ -5525,8 +5964,13 @@ fn outbox_action_id(staged: &StagedTx, action_kind: EvmOutboxActionKind) -> Stri
             .clone()
             .unwrap_or_else(|| format!("{}:{}", staged.chain_id, staged.id)),
         EvmOutboxActionKind::Replace => format!("{}:{}:replace", staged.chain_id, staged.id),
-        EvmOutboxActionKind::Cancel => format!("{}:{}:cancel", staged.chain_id, staged.id),
+        EvmOutboxActionKind::Cancel => cancel_action_id(staged),
     }
+}
+
+/// The signing action id of `bloom wallet cancel` for `staged`.
+pub fn cancel_action_id(staged: &StagedTx) -> String {
+    format!("{}:{}:cancel", staged.chain_id, staged.id)
 }
 
 /// True when the node answered with a validation error for these exact
@@ -5639,6 +6083,127 @@ fn parse_approve_amount(s: &str) -> Result<U256, String> {
     U256::from_str_radix(t, 10).map_err(|e| format!("invalid uint256 '{s}': {e}"))
 }
 
+fn is_plan_unsafe_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{2028}'
+                | '\u{2029}'
+                | '\u{061C}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+        )
+}
+
+fn quote_plan_string(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for c in text.chars() {
+        if is_plan_unsafe_char(c) {
+            out.extend(c.escape_unicode());
+        } else if matches!(c, '"' | '\\') {
+            out.push('\\');
+            out.push(c);
+        } else {
+            out.push(c);
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// One `call` argument for the plan's `Call:` line. A struct or array shows
+/// each field, so a long one never hides the recipient or amounts after it.
+/// Each value is capped at 80 characters, and one holding control, Unicode
+/// line-separator, or bidi format characters is quoted and escaped, so none
+/// can add or reorder lines in plan.md.
+fn call_argument_for_type(
+    arg: &serde_json::Value,
+    ty: Option<&alloy::dyn_abi::DynSolType>,
+) -> String {
+    use alloy::dyn_abi::DynSolType;
+    if let (Some(DynSolType::FixedBytes(32)), serde_json::Value::String(s)) = (ty, arg) {
+        let hex_part = s.trim().strip_prefix("0x").unwrap_or(s.trim());
+        if let Ok(bytes) = hex::decode(hex_part)
+            && bytes.len() == 20
+        {
+            return format!("0x000000000000000000000000{}", hex::encode(bytes));
+        }
+    }
+    let text = match arg {
+        serde_json::Value::Array(items) => {
+            let items: Vec<String> = match ty {
+                Some(DynSolType::Tuple(tys)) => items
+                    .iter()
+                    .enumerate()
+                    .map(|(i, item)| call_argument_for_type(item, tys.get(i)))
+                    .collect(),
+                Some(DynSolType::Array(inner) | DynSolType::FixedArray(inner, _)) => items
+                    .iter()
+                    .map(|item| call_argument_for_type(item, Some(inner.as_ref())))
+                    .collect(),
+                _ => items
+                    .iter()
+                    .map(|item| call_argument_for_type(item, None))
+                    .collect(),
+            };
+            return format!("[{}]", items.join(", "));
+        }
+        serde_json::Value::String(text) if !text.chars().any(is_plan_unsafe_char) => text.clone(),
+        serde_json::Value::String(text) => quote_plan_string(text),
+        other => other.to_string(),
+    };
+    match text.char_indices().nth(80) {
+        Some((cut, _)) => format!("{}…", &text[..cut]),
+        None => text,
+    }
+}
+
+/// An ERC-20 approve's plan line: the allowance it sets beside the one it
+/// replaces, so neither needs reading from the chain. Best effort: `None`
+/// when the token cannot be read.
+async fn approve_action(
+    chain: &ChainClient,
+    owner: Address,
+    token: Option<Address>,
+    data_hex: &str,
+) -> Option<String> {
+    let call =
+        IERC20::approveCall::abi_decode(&hex::decode(data_hex.trim_start_matches("0x")).ok()?)
+            .ok()?;
+    let token = token?;
+    let decimals = chain.erc20_decimals(token).await.ok()??;
+    // The token contract chooses its symbol: show it only when it cannot
+    // pass for plan text (a newline could forge a line), else the address.
+    let symbol = match chain.erc20_symbol(token).await {
+        Ok(Some(symbol))
+            if (1..=16).contains(&symbol.len())
+                && symbol
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) =>
+        {
+            symbol
+        }
+        _ => short_addr_label(&token),
+    };
+    let now = chain
+        .erc20_allowance(token, owner, call.spender)
+        .await
+        .ok()??;
+    let shown = |amount: U256| match amount {
+        U256::MAX => format!("unlimited {symbol}"),
+        amount => format!("{} {symbol}", bloom_proto::format_units(amount, decimals)),
+    };
+    Some(format!(
+        "Action: Allow {} to spend {} (allowance now {})\n",
+        bloom_proto::checksum_address(&call.spender),
+        shown(call.amount),
+        shown(now)
+    ))
+}
+
 /// Pull the `spender` argument out of an `approve(address,uint256)`
 /// calldata blob. Returns `None` if the buffer doesn't decode as an
 /// approve call — the caller treats that as "no spender hint" and
@@ -5743,6 +6308,16 @@ fn parse_u256(s: &str) -> Result<U256, String> {
     U256::from_str_radix(t, 10).map_err(|e| format!("invalid uint256 '{s}': {e}"))
 }
 
+/// The label a plan shows for a token named by address: the curated
+/// registry's symbol for a listed token, and the short address otherwise. A
+/// contract's own `symbol()` is its claim about itself, and any contract can
+/// answer "USDC", so it never labels an amount an owner reads.
+fn address_hint_symbol(chain_id: u64, addr: Address) -> String {
+    known_token(chain_id, addr)
+        .map(|known| known.symbol.to_string())
+        .unwrap_or_else(|| short_addr_label(&addr))
+}
+
 fn short_addr_label(a: &Address) -> String {
     let s = format!("{a:#x}");
     if s.len() > 10 {
@@ -5752,14 +6327,61 @@ fn short_addr_label(a: &Address) -> String {
     }
 }
 
-/// Resolve an ERC-20 symbol to its address via the token list Broker also
-/// compiles in, so a symbol resolves to the token Broker names on the
-/// approval page. An ambiguous symbol resolves to nothing. Anvil mainnet forks share chain
-/// id 31337 with vanilla Anvil, so they reuse the Ethereum (id 1) majors; a
-/// caller can always pass a 0x address explicitly.
+/// Base units of an ERC-20 `amount` as an outbox body writes it, and the
+/// human figure a plan prints. A caller who wrote base units gave the
+/// unscaled integer; scaling it back keeps the two from disagreeing by a
+/// factor of 10^decimals in front of an owner. Staging and simulation share
+/// it, so the same body means the same transfer in both.
+pub fn token_amount_base_units(
+    amount: &str,
+    decimals: u8,
+    symbol: &str,
+) -> Result<(U256, String), TxEngineError> {
+    let parsed = parse_amount(amount).map_err(|e| TxEngineError::Amount(e.to_string()))?;
+    // A native metric unit (wei/gwei/eth) on an ERC-20 amount is ambiguous:
+    // it would be silently rescaled by token decimals. Reject it and point
+    // at the unambiguous forms. A bare number is a human token amount.
+    if parsed.explicit_unit && parsed.is_native() {
+        return Err(TxEngineError::Amount(format!(
+            "'{amount}' uses a native unit ('{}') for an ERC-20 token; write a human \
+             amount like '10 {symbol}' or raw base units like '10000000 base'",
+            parsed.unit
+        )));
+    }
+    // `base` means the number is already in token base units.
+    let scale = if parsed.unit == "base" { 0 } else { decimals };
+    let base =
+        parse_units(&parsed.number, scale).map_err(|e| TxEngineError::Amount(e.to_string()))?;
+    let display = if parsed.unit == "base" {
+        bloom_proto::format_units(base, decimals)
+    } else {
+        parsed.number
+    };
+    Ok((base, display))
+}
+
+/// The curated registry entry for `addr` on exactly `chain_id`, if any.
+///
+/// This one lookup decides both whether Bloom treats a contract as a token,
+/// which gives a transfer-shaped Petal call typed treatment, and which symbol
+/// plans and policy see, so the two cannot drift apart. It reads the token
+/// list Broker also compiles in, so the symbol matches the one Broker names
+/// on the approval page. A contract cannot put itself in the registry, and no
+/// chain borrows another chain's list: a chain id does not prove what a node
+/// forked. A node reporting 31337 may be a plain Anvil, an Anvil fork started
+/// with `--chain-id 31337`, or a Hardhat fork, and the id says nothing about
+/// what is deployed. A fork that keeps its source chain's id reads that
+/// chain's list; a chain with no entries of its own has no curated tokens.
+pub fn known_token(chain_id: u64, addr: Address) -> Option<&'static bloom_broker_api::KnownToken> {
+    let addr = format!("{addr:#x}");
+    bloom_broker_api::tokens_on(chain_id).find(|known| known.address.eq_ignore_ascii_case(&addr))
+}
+
+/// Resolve an ERC-20 symbol to its address in the token list for exactly
+/// `chain_id`, as `known_token` reads it. An ambiguous symbol resolves to
+/// nothing. A caller can always pass a 0x address explicitly.
 fn lookup_known_token(chain_id: u64, symbol_upper: &str) -> Option<&'static str> {
-    let lookup_chain = if chain_id == 31337 { 1 } else { chain_id };
-    let hit = bloom_broker_api::token_by_symbol(lookup_chain, symbol_upper)
+    let hit = bloom_broker_api::token_by_symbol(chain_id, symbol_upper)
         .map(|token| token.address.as_str());
     if hit.is_none() {
         debug!(chain_id, symbol = symbol_upper, "tx.known_token_miss");
@@ -6025,6 +6647,20 @@ mod tests {
                             ));
                         }
                         Ok(MachineBrokerResponse::SigningSignBatch(result))
+                    }
+                    MachineBrokerRequest::CeremonyCancel(request) => {
+                        *self.approval_terminal.lock() = Some(ApprovalLifecycleState::Cancelled);
+                        Ok(MachineBrokerResponse::CeremonyCancel(
+                            bloom_broker_api::CeremonyPublicStatus {
+                                ceremony_id: Digest32::from_bytes([12; 32]),
+                                ceremony_kind: bloom_broker_api::CeremonyKind::SealedApproval,
+                                operation_id: OperationId::new(request.id.as_str().to_owned())?,
+                                state: bloom_broker_api::CeremonyState::Cancelled,
+                                expires_at_ms: DecimalU64::new(0),
+                                ceremony_url: None,
+                                receipt_digest: None,
+                            },
+                        ))
                     }
                     other => panic!("unexpected triad fixture request: {other:?}"),
                 }
@@ -6408,9 +7044,15 @@ mod tests {
     }
 
     fn stage_chain(url: &str) -> ChainClient {
+        stage_chain_on(url, "anvil", 31337)
+    }
+
+    /// `stage_chain` for another configured chain. The RPC fixture must report
+    /// the same id from `eth_chainId`.
+    fn stage_chain_on(url: &str, name: &str, chain_id: u64) -> ChainClient {
         let spec = ChainSpec {
-            name: "anvil".into(),
-            chain_id: 31337,
+            name: name.into(),
+            chain_id,
             rpc_urls: vec![url.into()],
             rpc_endpoints: Vec::new(),
             etherscan_api_url: None,
@@ -6427,12 +7069,26 @@ mod tests {
         url: &str,
         oracle: RecordingOracle,
     ) -> (TxEngine, tempfile::TempDir, HomeWritePermit, ChainClient) {
+        stage_fixture_on(oracle, stage_chain(url))
+    }
+
+    fn stage_fixture_on(
+        oracle: RecordingOracle,
+        chain: ChainClient,
+    ) -> (TxEngine, tempfile::TempDir, HomeWritePermit, ChainClient) {
         let dir = tempfile::tempdir().unwrap();
         let outbox = crate::outbox::Outbox::new(dir.path().join("outbox")).unwrap();
         let engine = TxEngine::new(outbox, 60_000).with_price_oracle(Arc::new(oracle));
         let permit = permit_for(&dir);
-        let chain = stage_chain(url);
         (engine, dir, permit, chain)
+    }
+
+    /// A stage RPC fixture whose node reports Ethereum mainnet, so the curated
+    /// registry has entries for it.
+    async fn spawn_mainnet_stage_rpc() -> String {
+        let mut responses = stage_rpc_responses(false);
+        responses.insert("eth_chainId".into(), vec!["\"0x1\"".into()]);
+        spawn_queued_rpc(responses).await
     }
 
     fn policy_with_usd_cap() -> Policy {
@@ -6582,6 +7238,96 @@ mod tests {
         );
     }
 
+    /// An approve's plan shows the allowance it replaces, so a revoke needs
+    /// no read of the chain before or after.
+    #[tokio::test]
+    async fn an_approve_plan_shows_the_allowance_it_replaces() {
+        let word = |n: u64| format!("\"0x{n:064x}\"");
+        let symbol = |text: &str| {
+            format!(
+                "\"0x{:064x}{:064x}{:0<64}\"",
+                32,
+                text.len(),
+                hex::encode(text)
+            )
+        };
+        // The second read names a symbol that would forge a plan line.
+        let calls = vec![
+            word(6),
+            symbol("USDC"),
+            word(1_000_000_000),
+            word(6),
+            symbol("X\n## Policy"),
+            word(0),
+        ];
+        let chain =
+            stage_chain(&spawn_queued_rpc(HashMap::from([("eth_call".to_owned(), calls)])).await);
+        let spender: Address = "0x60e4f02b4975fbef4b951938859b7e4d5fd1372d"
+            .parse()
+            .unwrap();
+        let data = format!(
+            "0x{}",
+            hex::encode(
+                IERC20::approveCall {
+                    spender,
+                    amount: U256::ZERO
+                }
+                .abi_encode()
+            )
+        );
+        let token: Address = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"
+            .parse()
+            .unwrap();
+        let owner: Address = TEST_SIGNER_ADDRESS.parse().unwrap();
+        assert_eq!(
+            approve_action(&chain, owner, Some(token), &data)
+                .await
+                .as_deref(),
+            Some(
+                "Action: Allow 0x60E4f02b4975fbEf4b951938859B7e4d5fD1372d to spend 0 USDC (allowance now 1000 USDC)\n"
+            )
+        );
+        // `stage` splices the line in before the plan's `Chain:` line.
+        let plan = bloom_proto::PlanRender::render(&fake_staged_1559("x"), "ETH", 18);
+        assert!(plan.contains("\nChain:  "), "{plan}");
+        let forged = approve_action(&chain, owner, Some(token), &data)
+            .await
+            .unwrap();
+        assert!(
+            !forged.contains("## Policy") && forged.contains("0xa0b8…eb48"),
+            "{forged}"
+        );
+    }
+
+    /// An approve-then-spend batch on a node without `eth_simulateV1`: the
+    /// spend reverts when called alone, which says nothing about the batch.
+    #[tokio::test]
+    async fn a_node_without_sequence_simulation_does_not_refuse_a_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = TxEngine::new(Outbox::new(dir.path().join("outbox")).unwrap(), 60_000);
+        let revert = r#"error:{"code":3,"message":"execution reverted","data":"0x"}"#;
+        let sequence = [fake_staged_1559("approve"), fake_staged_1559("spend")];
+
+        let without = HashMap::from([("eth_call".to_owned(), vec![revert.to_owned()])]);
+        let chain = stage_chain(&spawn_queued_rpc(without).await);
+        engine
+            .simulate_sequence_or_reject(&sequence, &chain)
+            .await
+            .expect("an unjudged batch is not refused");
+
+        // A node that has it still refuses the entry that reverts in order.
+        let with = HashMap::from([(
+            "eth_simulateV1".to_owned(),
+            vec![r#"[{"calls":[{"status":"0x1","returnData":"0x"},{"status":"0x0","returnData":"0x"}]}]"#.to_owned()],
+        )]);
+        let chain = stage_chain(&spawn_queued_rpc(with).await);
+        let refused = engine.simulate_sequence_or_reject(&sequence, &chain).await;
+        assert!(
+            matches!(&refused, Err(TxEngineError::SimulationReverted { reason }) if reason.contains("entry spend")),
+            "{refused:?}"
+        );
+    }
+
     fn fake_staged_1559(id: &str) -> StagedTx {
         StagedTx {
             id: id.into(),
@@ -6692,6 +7438,68 @@ mod tests {
         );
     }
 
+    /// bloom#217: step one of a multi-step action has just broadcast and sits
+    /// in `sent/`, but the RPC's pending nonce (0 here) has not caught up.
+    /// Step two must take the next nonce, not the one already in flight.
+    #[tokio::test]
+    async fn staging_skips_the_nonce_of_an_unmined_sent_entry_when_the_rpc_lags() {
+        let directory = tempfile::tempdir().unwrap();
+        let outbox = Outbox::new(directory.path().join("outbox")).unwrap();
+        let mut approve = fake_staged_1559("0017-approve");
+        approve.nonce = 0;
+        outbox.write_pending(&approve, "approve").unwrap();
+        let pending = outbox.read("alice", "anvil", &approve.id).unwrap();
+        outbox
+            .transition_with_status(&pending, TxStatus::Sent)
+            .unwrap();
+        let engine = TxEngine::new(outbox, 60_000);
+        let permit = permit_for(&directory);
+        let deposit = crate::intent_parser::parse(
+            r#"{"kind":"send","to":"0x0000000000000000000000000000000000000001","value":"1 wei"}"#,
+        )
+        .unwrap();
+        let staged = engine
+            .stage(
+                &permit,
+                "alice",
+                TEST_SIGNER_ADDRESS.parse().unwrap(),
+                deposit,
+                &stage_chain(&spawn_stage_rpc(false).await),
+                &Policy::default(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(staged.nonce, 1);
+
+        // A sent blocker has no `confirm` file, so the gap advice names the
+        // owner-approved cancel instead.
+        let from: Address = TEST_SIGNER_ADDRESS.parse().unwrap();
+        let holders = engine.nonce_holders("alice", "anvil", &from, 0, 1);
+        assert_eq!(holders, vec![holder(0, &approve.id, true)]);
+        let rendered = render_nonce_holders(&holders);
+        assert!(
+            rendered.contains("held by broadcast transaction 0017-approve"),
+            "{rendered}"
+        );
+        let entry = engine.outbox.read("alice", "anvil", &staged.id).unwrap();
+        engine
+            .write_nonce_gap_advisory(&entry, 1, 0, &holders)
+            .unwrap();
+        let gap: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(entry.dir.join("nonce_gap.json")).unwrap())
+                .unwrap();
+        let advice = gap["advice"].as_str().unwrap();
+        assert!(
+            advice.contains("0017-approve already broadcast"),
+            "{advice}"
+        );
+        assert!(
+            advice.contains("bloom wallet cancel alice anvil <id> --account <n>"),
+            "{advice}"
+        );
+    }
+
     #[tokio::test]
     async fn cancel_replacement_keeps_sent_original_available_for_reconciliation() {
         check_cancel_keeps_original(None, false).await;
@@ -6779,11 +7587,13 @@ mod tests {
         assert!(original.dir.join("cancel_tx_hash").exists());
         assert!(original.dir.join("cancel_intent.json").exists());
         assert_eq!(outbox.walk_all_sent().unwrap().len(), 1);
-        assert!(
+        // The original or its cancellation still holds the nonce until one
+        // is mined, so new staging must not reuse it.
+        assert_eq!(
             outbox
-                .highest_pending_nonce("alice", "anvil", TEST_SIGNER_ADDRESS.parse().unwrap())
-                .unwrap()
-                .is_none()
+                .highest_reserved_nonce("alice", "anvil", TEST_SIGNER_ADDRESS.parse().unwrap())
+                .unwrap(),
+            Some(staged.nonce)
         );
         let err = engine
             .replace_fees(
@@ -6859,10 +7669,66 @@ mod tests {
         assert_eq!(original.state, OutboxState::Pending);
         assert_eq!(
             outbox
-                .highest_pending_nonce("alice", "anvil", TEST_SIGNER_ADDRESS.parse().unwrap())
+                .highest_reserved_nonce("alice", "anvil", TEST_SIGNER_ADDRESS.parse().unwrap())
                 .unwrap(),
             Some(staged.nonce)
         );
+    }
+
+    #[tokio::test]
+    async fn declined_cancel_of_a_sent_transaction_can_be_asked_again() {
+        let directory = tempfile::tempdir().unwrap();
+        let outbox = Outbox::new(directory.path().join("outbox")).unwrap();
+        let mut staged = fake_staged_1559("declined-cancel");
+        staged.created_ms = now_ms();
+        staged.status = TxStatus::Sent;
+        staged.tx_hash = Some(format!("{:#x}", B256::repeat_byte(1)));
+        outbox.write_pending(&staged, "original").unwrap();
+        let pending = outbox.read("alice", "anvil", &staged.id).unwrap();
+        outbox
+            .transition_with_status(&pending, TxStatus::Sent)
+            .unwrap();
+        let (engine, fixture, broker) = triad_batch_fixture(outbox.clone(), false, false);
+        let mut catalog = triad_catalog();
+        let mut record = catalog.records[0].clone();
+        record.subject = ProvenanceSubject::System {
+            component_id: Token::new("bloom-machine").unwrap(),
+            operation_class: Token::new("transaction.cancel").unwrap(),
+        };
+        record.operation_classes[0].operation_class = Token::new("transaction.cancel").unwrap();
+        if !catalog.records.iter().any(|r| r.subject == record.subject) {
+            catalog.records.push(record);
+        }
+        let engine = engine.with_triad_signing(broker, catalog).unwrap();
+        let chain = stage_chain(&spawn_batch_rpc(None).await);
+        let permit = permit_for(&directory);
+        let policy = Policy::default();
+        let prepares = || {
+            fixture
+                .requests
+                .lock()
+                .iter()
+                .filter(|r| matches!(r, MachineBrokerRequest::SealedApprovalPrepare(_)))
+                .count()
+        };
+        let cancel = || engine.cancel(&permit, "alice", "anvil", &staged.id, &chain, 15, &policy);
+        assert!(matches!(
+            cancel().await,
+            Err(TxEngineError::ApprovalRequired(_))
+        ));
+        assert_eq!(prepares(), 1);
+        *fixture.approval_terminal.lock() = Some(ApprovalLifecycleState::Cancelled);
+        let declined = cancel().await.unwrap_err().to_string();
+        assert!(
+            declined.contains("original transaction is unchanged"),
+            "{declined}"
+        );
+        assert!(!declined.contains("was cancelled"), "{declined}");
+        *fixture.approval_terminal.lock() = None;
+        let _ = cancel().await;
+        assert_eq!(prepares(), 2, "the next cancel opens a new ceremony");
+        let entry = outbox.read("alice", "anvil", &staged.id).unwrap();
+        assert_eq!(entry.staged.status, TxStatus::Sent);
     }
 
     #[tokio::test]
@@ -6909,7 +7775,7 @@ mod tests {
         assert!(
             engine
                 .outbox
-                .highest_pending_nonce("alice", "anvil", TEST_SIGNER_ADDRESS.parse().unwrap())
+                .highest_reserved_nonce("alice", "anvil", TEST_SIGNER_ADDRESS.parse().unwrap())
                 .unwrap()
                 .is_none()
         );
@@ -7418,6 +8284,527 @@ mod tests {
         assert_eq!(calls.lock()[0].1, "1250000");
     }
 
+    /// A Petal stages base units, because it never converts a display amount.
+    /// The plan still has to print the human figure: `1250000 base` on a
+    /// six-decimal token is 1.25 tokens, and an owner reading `Transfer
+    /// 1250000 USDC` would misjudge it by a factor of a million.
+    #[tokio::test]
+    async fn base_unit_amounts_reach_the_plan_as_a_human_token_amount() {
+        let url = spawn_stage_rpc(false).await;
+        let oracle = RecordingOracle {
+            calls: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            usd_micro: 1_250_000,
+            age_ms: 0,
+            max_age_ms: 60_000,
+        };
+        let (engine, _dir, permit, chain) = stage_fixture(&url, oracle);
+        let token_addr: Address = "0x1111111111111111111111111111111111111111"
+            .parse()
+            .unwrap();
+        engine.token_cache.write().insert(
+            (31337, token_addr),
+            TokenMeta {
+                address: token_addr,
+                symbol: "USDC".into(),
+                decimals: 6,
+            },
+        );
+        let intent = RawIntent {
+            body: RawIntentBody::Send {
+                to: "0x2222222222222222222222222222222222222222".into(),
+                value: "0".into(),
+                token: Some(token_addr.to_string()),
+                amount: "1250000 base".into(),
+                data: None,
+            },
+            chain: Some("anvil".into()),
+            gas: bloom_proto::intent::GasStrategy::Auto,
+            nonce: None,
+            gas_limit_hint: None,
+            usd_value_hint: None,
+        };
+        let staged = engine
+            .stage(
+                &permit,
+                "alice",
+                "0x3333333333333333333333333333333333333333"
+                    .parse()
+                    .unwrap(),
+                intent,
+                &chain,
+                &policy_with_usd_cap(),
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(staged.action_kind, TxActionKind::Erc20Transfer);
+        let token = staged.token.as_ref().unwrap();
+        // Same transfer as `stage_erc20_transfer_uses_exact_base_units_for_oracle`,
+        // written in base units instead of a display amount: both records must
+        // come out identical.
+        assert_eq!(token.amount, "1.25");
+        assert_eq!(token.amount_base_units.as_deref(), Some("1250000"));
+        let plan = bloom_proto::PlanRender::render(&staged, "ETH", 18);
+        assert!(
+            plan.contains(
+                "Action: Transfer 1.25 USDC to 0x2222222222222222222222222222222222222222"
+            ),
+            "plan must print the human amount, got:\n{plan}"
+        );
+    }
+
+    /// A symbol read off the contract is the contract's word for itself. A
+    /// token rule written by symbol must not be satisfied by it - any
+    /// contract can return "USDC" - while the same rule written by address is
+    /// the owner's own word and passes.
+    #[tokio::test]
+    async fn a_contract_supplied_symbol_does_not_satisfy_a_symbol_rule() {
+        let url = spawn_stage_rpc(false).await;
+        let token_addr: Address = "0x1111111111111111111111111111111111111111"
+            .parse()
+            .unwrap();
+        let from: Address = "0x3333333333333333333333333333333333333333"
+            .parse()
+            .unwrap();
+        let oracle = || RecordingOracle {
+            calls: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            usd_micro: 1_250_000,
+            age_ms: 0,
+            max_age_ms: 60_000,
+        };
+        // An address-shaped hint for an unlisted contract. The seeded metadata
+        // calls it USDC, as the contract's own `symbol()` would; policy must
+        // not take that as the token's symbol.
+        let intent = || RawIntent {
+            body: RawIntentBody::Send {
+                to: "0x2222222222222222222222222222222222222222".into(),
+                value: "0".into(),
+                token: Some(format!("{token_addr:#x}")),
+                amount: "1250000 base".into(),
+                data: None,
+            },
+            chain: Some("anvil".into()),
+            gas: bloom_proto::intent::GasStrategy::Auto,
+            nonce: None,
+            gas_limit_hint: None,
+            usd_value_hint: None,
+        };
+        let seed = |engine: &TxEngine| {
+            engine.token_cache.write().insert(
+                (31337, token_addr),
+                TokenMeta {
+                    address: token_addr,
+                    symbol: "USDC".into(),
+                    decimals: 6,
+                },
+            );
+        };
+        let outcomes = |staged: &bloom_proto::StagedTx| -> Vec<bloom_proto::policy::PolicyOutcome> {
+            staged
+                .policy_checks
+                .iter()
+                .filter(|c| c.rule == "tokens.allow")
+                .map(|c| c.outcome)
+                .collect()
+        };
+
+        // Rule by symbol: the contract's "USDC" must not satisfy it.
+        let (engine, _dir, permit, chain) = stage_fixture(&url, oracle());
+        seed(&engine);
+        let mut policy = policy_with_usd_cap();
+        policy.tokens.allow.insert("USDC".into());
+        let staged = engine
+            .stage(&permit, "alice", from, intent(), &chain, &policy, None)
+            .await
+            .unwrap();
+        let by_symbol = outcomes(&staged);
+        assert!(
+            !by_symbol.is_empty()
+                && by_symbol
+                    .iter()
+                    .all(|o| *o == bloom_proto::policy::PolicyOutcome::Deny),
+            "a contract-supplied symbol must not pass a symbol rule, got {by_symbol:?}"
+        );
+
+        // Rule by address: the owner named this contract, and that passes.
+        // A fresh mock server: each fixture consumes the scripted responses.
+        let url = spawn_stage_rpc(false).await;
+        let (engine, _dir, permit, chain) = stage_fixture(&url, oracle());
+        seed(&engine);
+        let mut policy = policy_with_usd_cap();
+        policy.tokens.allow.insert(format!("{token_addr:#x}"));
+        let staged = engine
+            .stage(&permit, "alice", from, intent(), &chain, &policy, None)
+            .await
+            .unwrap();
+        assert!(
+            outcomes(&staged).contains(&bloom_proto::policy::PolicyOutcome::Pass),
+            "an address entry names the token and passes"
+        );
+    }
+
+    /// A Petal names a token by address, and the registry is the only word
+    /// for what that contract is. A curated token named by address must meet
+    /// a symbol rule exactly as if the owner had written the symbol: a deny
+    /// list naming it is a hard deny, an allow list naming it passes. The
+    /// same deny stays silent for a contract outside the registry, whatever
+    /// symbol it claims - the rule has nothing verified to match against -
+    /// and for mainnet's USDC address on a local Anvil, whose chain id says
+    /// nothing about what is deployed there.
+    #[tokio::test]
+    async fn a_registered_token_named_by_address_meets_symbol_rules() {
+        use bloom_proto::policy::PolicyOutcome;
+        let usdc: Address = bloom_broker_api::token_by_symbol(1, "USDC")
+            .expect("mainnet USDC is curated")
+            .address
+            .parse()
+            .unwrap();
+        let unknown: Address = "0x1111111111111111111111111111111111111111"
+            .parse()
+            .unwrap();
+        let from: Address = "0x3333333333333333333333333333333333333333"
+            .parse()
+            .unwrap();
+        let oracle = || RecordingOracle {
+            calls: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            usd_micro: 1_250_000,
+            age_ms: 0,
+            max_age_ms: 60_000,
+        };
+        // Address-shaped hints, as a classified Petal transfer stages them.
+        let intent = |token: Address, chain: &str| RawIntent {
+            body: RawIntentBody::Send {
+                to: "0x2222222222222222222222222222222222222222".into(),
+                value: "0".into(),
+                token: Some(format!("{token:#x}")),
+                amount: "1250000 base".into(),
+                data: None,
+            },
+            chain: Some(chain.into()),
+            gas: bloom_proto::intent::GasStrategy::Auto,
+            nonce: None,
+            gas_limit_hint: None,
+            usd_value_hint: None,
+        };
+        // Every contract here calls itself USDC; only mainnet's is curated.
+        let seed = |engine: &TxEngine, chain_id: u64, token: Address| {
+            engine.token_cache.write().insert(
+                (chain_id, token),
+                TokenMeta {
+                    address: token,
+                    symbol: "USDC".into(),
+                    decimals: 6,
+                },
+            );
+        };
+        let outcomes = |staged: &bloom_proto::StagedTx, rule: &str| -> Vec<PolicyOutcome> {
+            staged
+                .policy_checks
+                .iter()
+                .filter(|c| c.rule == rule)
+                .map(|c| c.outcome)
+                .collect()
+        };
+
+        let mainnet = |url: &str| stage_fixture_on(oracle(), stage_chain_on(url, "ethereum", 1));
+
+        // Curated token, denied by symbol: a hard deny.
+        let url = spawn_mainnet_stage_rpc().await;
+        let (engine, _dir, permit, chain) = mainnet(&url);
+        seed(&engine, 1, usdc);
+        let mut policy = policy_with_usd_cap();
+        policy.tokens.deny.insert("USDC".into());
+        let staged = engine
+            .stage(
+                &permit,
+                "alice",
+                from,
+                intent(usdc, "ethereum"),
+                &chain,
+                &policy,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            outcomes(&staged, "tokens.deny"),
+            vec![PolicyOutcome::Deny],
+            "a symbol deny must catch the curated token named by address"
+        );
+
+        // Curated token, allowed by symbol: passes.
+        let url = spawn_mainnet_stage_rpc().await;
+        let (engine, _dir, permit, chain) = mainnet(&url);
+        seed(&engine, 1, usdc);
+        let mut policy = policy_with_usd_cap();
+        policy.tokens.allow.insert("USDC".into());
+        let staged = engine
+            .stage(
+                &permit,
+                "alice",
+                from,
+                intent(usdc, "ethereum"),
+                &chain,
+                &policy,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            outcomes(&staged, "tokens.allow"),
+            vec![PolicyOutcome::Pass],
+            "a symbol allow must admit the curated token named by address"
+        );
+
+        // A contract outside the registry claiming USDC: the deny is silent.
+        let url = spawn_mainnet_stage_rpc().await;
+        let (engine, _dir, permit, chain) = mainnet(&url);
+        seed(&engine, 1, unknown);
+        let mut policy = policy_with_usd_cap();
+        policy.tokens.deny.insert("USDC".into());
+        let staged = engine
+            .stage(
+                &permit,
+                "alice",
+                from,
+                intent(unknown, "ethereum"),
+                &chain,
+                &policy,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            outcomes(&staged, "tokens.deny").is_empty(),
+            "a contract's own symbol must not be what a deny matches"
+        );
+
+        // Mainnet's USDC address on a local Anvil: nothing is curated there,
+        // so the deny is just as silent.
+        let url = spawn_stage_rpc(false).await;
+        let (engine, _dir, permit, chain) = stage_fixture(&url, oracle());
+        seed(&engine, 31337, usdc);
+        let mut policy = policy_with_usd_cap();
+        policy.tokens.deny.insert("USDC".into());
+        let staged = engine
+            .stage(
+                &permit,
+                "alice",
+                from,
+                intent(usdc, "anvil"),
+                &chain,
+                &policy,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            outcomes(&staged, "tokens.deny").is_empty(),
+            "a local Anvil must not borrow mainnet's registry"
+        );
+    }
+
+    /// A wallet policy's `petal:<name>` entry lets the transaction that
+    /// Petal stages go to a destination it chose. The engine reports which
+    /// Petal staged it; a hand-staged transaction, or one another Petal
+    /// staged, is still matched against the listed addresses.
+    #[tokio::test]
+    async fn a_petal_entry_covers_only_what_that_petal_staged() {
+        let mut policy = Policy::default();
+        policy
+            .allowlists
+            .recipients
+            .insert("petal:polymarket".into());
+        let stage = |origin: Option<ExecutionOrigin>| {
+            let policy = policy.clone();
+            async move {
+                let url = spawn_stage_rpc(false).await;
+                let oracle = RecordingOracle {
+                    calls: Arc::new(parking_lot::Mutex::new(Vec::new())),
+                    usd_micro: 1_250_000,
+                    age_ms: 0,
+                    max_age_ms: 60_000,
+                };
+                let (engine, _dir, permit, chain) = stage_fixture(&url, oracle);
+                let intent = RawIntent {
+                    body: RawIntentBody::Send {
+                        to: "0x2222222222222222222222222222222222222222".into(),
+                        value: "0.001 eth".into(),
+                        token: None,
+                        amount: String::new(),
+                        data: None,
+                    },
+                    chain: Some("anvil".into()),
+                    gas: bloom_proto::intent::GasStrategy::Auto,
+                    nonce: None,
+                    gas_limit_hint: None,
+                    usd_value_hint: None,
+                };
+                engine
+                    .stage_with_execution_origin(
+                        &permit,
+                        "alice",
+                        "0x3333333333333333333333333333333333333333"
+                            .parse()
+                            .unwrap(),
+                        intent,
+                        &chain,
+                        &policy,
+                        None,
+                        origin,
+                    )
+                    .await
+            }
+        };
+        let petal = |id: &str| ExecutionOrigin {
+            petal_id: id.into(),
+            ..ExecutionOrigin::default()
+        };
+        let staged = stage(Some(petal("petal:polymarket"))).await.unwrap();
+        assert!(
+            !crate::policy_engine::has_hard_violation(&staged.policy_checks),
+            "{:?}",
+            staged.policy_checks
+        );
+        assert!(
+            staged.policy_checks.iter().any(|check| check
+                .message
+                .contains("destination chosen by petal:polymarket")),
+            "{:?}",
+            staged.policy_checks
+        );
+        // The same transfer from another Petal, or from the agent, stages
+        // with the destination refused, not with some unrelated error.
+        for origin in [None, Some(petal("petal:near-intents"))] {
+            let staged = stage(origin.clone()).await.unwrap();
+            assert!(
+                crate::policy_engine::has_hard_violation(&staged.policy_checks)
+                    && staged
+                        .policy_checks
+                        .iter()
+                        .any(|check| check.message.contains("not on allowlist")),
+                "{origin:?}: {:?}",
+                staged.policy_checks
+            );
+        }
+    }
+
+    /// A Petal's typed ERC-20 transfer is checked against its recipient, and a
+    /// venue may choose that per transaction (a per-quote deposit address), so
+    /// no owner can list it ahead of time. The wallet's `petal:<name>` entry
+    /// is what lets it through: it covers the typed transfer that Petal
+    /// staged, and nothing another Petal or the agent staged. Listing the
+    /// token contract, which passed while the call was still generic, no
+    /// longer does.
+    #[tokio::test]
+    async fn a_petal_entry_covers_the_typed_transfer_that_petal_staged() {
+        use bloom_proto::policy::PolicyOutcome;
+        const DEPOSIT: &str = "0x2222222222222222222222222222222222222222";
+        let usdc: Address = bloom_broker_api::token_by_symbol(1, "USDC")
+            .expect("mainnet USDC is curated")
+            .address
+            .parse()
+            .unwrap();
+        let stage = |entries: Vec<String>, origin: Option<ExecutionOrigin>| async move {
+            let mut policy = Policy::default();
+            policy.allowlists.recipients.extend(entries);
+            let url = spawn_mainnet_stage_rpc().await;
+            let oracle = RecordingOracle {
+                calls: Arc::new(parking_lot::Mutex::new(Vec::new())),
+                usd_micro: 1_250_000,
+                age_ms: 0,
+                max_age_ms: 60_000,
+            };
+            let (engine, _dir, permit, chain) =
+                stage_fixture_on(oracle, stage_chain_on(&url, "ethereum", 1));
+            engine.token_cache.write().insert(
+                (1, usdc),
+                TokenMeta {
+                    address: usdc,
+                    symbol: "USDC".into(),
+                    decimals: 6,
+                },
+            );
+            // The body Machine builds for a Petal call it classified.
+            let intent = RawIntent {
+                body: RawIntentBody::Send {
+                    to: DEPOSIT.into(),
+                    value: "0".into(),
+                    token: Some(format!("{usdc:#x}")),
+                    amount: "1250000 base".into(),
+                    data: None,
+                },
+                chain: Some("ethereum".into()),
+                gas: bloom_proto::intent::GasStrategy::Auto,
+                nonce: None,
+                gas_limit_hint: None,
+                usd_value_hint: None,
+            };
+            let staged = engine
+                .stage_with_execution_origin(
+                    &permit,
+                    "alice",
+                    "0x3333333333333333333333333333333333333333"
+                        .parse()
+                        .unwrap(),
+                    intent,
+                    &chain,
+                    &policy,
+                    None,
+                    origin,
+                )
+                .await
+                .unwrap();
+            assert_eq!(staged.action_kind, TxActionKind::Erc20Transfer);
+            assert_eq!(staged.token.as_ref().unwrap().recipient, DEPOSIT);
+            staged
+                .policy_checks
+                .iter()
+                .filter(|check| check.rule == "allowlists.recipients")
+                .map(|check| (check.outcome, check.message.clone()))
+                .collect::<Vec<_>>()
+        };
+        let petal = |id: &str| ExecutionOrigin {
+            petal_id: id.into(),
+            ..ExecutionOrigin::default()
+        };
+        let refused = vec![(
+            PolicyOutcome::Deny,
+            format!("{DEPOSIT} not on allowlist (check policy.json)"),
+        )];
+
+        // The Petal's own entry passes a recipient the policy never listed.
+        assert_eq!(
+            stage(
+                vec!["petal:near-intents".into()],
+                Some(petal("petal:near-intents"))
+            )
+            .await,
+            vec![(
+                PolicyOutcome::Pass,
+                "destination chosen by petal:near-intents, which wallet policy allows".to_owned()
+            )]
+        );
+        // The token contract is not the destination of a typed transfer.
+        assert_eq!(
+            stage(
+                vec![format!("{usdc:#x}")],
+                Some(petal("petal:near-intents"))
+            )
+            .await,
+            refused
+        );
+        // The entry covers only its own Petal.
+        for origin in [None, Some(petal("petal:enso"))] {
+            assert_eq!(
+                stage(vec!["petal:near-intents".into()], origin.clone()).await,
+                refused,
+                "{origin:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn stage_erc20_transfer_accepts_bare_fractional_amount() {
         // `send 0.5 USDC to ...` and `{"token":"USDC","amount":"0.5"}` both
@@ -7736,6 +9123,134 @@ mod tests {
         assert!(error.to_string().contains("cannot estimate gas"), "{error}");
     }
 
+    /// A tx that reverts against today's state is refused when it is staged,
+    /// with the reason, not after the owner approved it. Behind a pending
+    /// entry it may rely on (a spend after its approval), it is staged.
+    #[tokio::test]
+    async fn a_lone_reverting_tx_is_refused_at_staging() {
+        let stf = format!("0x08c379a0{:064x}{:064x}{:0<64}", 32, 3, hex::encode("STF"));
+        // Each stage reads a fresh node: its answers are queued, not replayed.
+        let node = || async {
+            let mut responses = stage_rpc_responses(false);
+            responses.remove("eth_estimateGas");
+            responses.insert(
+                "eth_call".into(),
+                vec![format!(
+                    r#"error:{{"code":3,"message":"execution reverted","data":"{stf}"}}"#
+                )],
+            );
+            stage_chain(&spawn_queued_rpc(responses).await)
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let engine = TxEngine::new(
+            Outbox::new(directory.path().join("outbox")).unwrap(),
+            60_000,
+        );
+        let permit = permit_for(&directory);
+        let from: Address = TEST_SIGNER_ADDRESS.parse().unwrap();
+        let body = r#"{"kind":"raw","to":"0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45","data":"0x1234","value":"0"}"#;
+        let stage = |chain: ChainClient| {
+            let (engine, permit) = (&engine, &permit);
+            async move {
+                engine
+                    .stage(
+                        permit,
+                        "alice",
+                        from,
+                        crate::intent_parser::parse(body).unwrap(),
+                        &chain,
+                        &Policy::default(),
+                        None,
+                    )
+                    .await
+            }
+        };
+        let error = stage(node().await)
+            .await
+            .expect_err("a reverting tx is not staged");
+        assert!(
+            matches!(&error, TxEngineError::SimulationReverted { reason } if reason.contains("STF")),
+            "{error}"
+        );
+        assert!(
+            engine
+                .outbox
+                .list("alice", "anvil", OutboxState::Pending)
+                .unwrap()
+                .is_empty()
+        );
+
+        let mut earlier = fake_staged_1559("approve");
+        earlier.from = bloom_proto::checksum_address(&from);
+        engine.outbox.write_pending(&earlier, "p").unwrap();
+        stage(node().await)
+            .await
+            .expect("behind a pending entry it is staged");
+
+        // An explicit nonce equal to the chain's next has nothing before it,
+        // so it is judged too, even with an unrelated entry in the outbox.
+        let explicit = r#"{"kind":"raw","to":"0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45","data":"0x1234","value":"0","nonce":0}"#;
+        let error = engine
+            .stage(
+                &permit,
+                "alice",
+                from,
+                crate::intent_parser::parse(explicit).unwrap(),
+                &node().await,
+                &Policy::default(),
+                None,
+            )
+            .await
+            .expect_err("an explicit next nonce that reverts is not staged");
+        assert!(
+            matches!(&error, TxEngineError::SimulationReverted { reason } if reason.contains("STF")),
+            "{error}"
+        );
+    }
+
+    /// A lone tx the node would not simulate at all, here because the
+    /// endpoint's API key is invalid, is refused at staging as that failure,
+    /// not as a revert and not staged on a fallback gas limit.
+    #[tokio::test]
+    async fn a_lone_tx_the_node_will_not_simulate_is_refused_at_staging() {
+        let mut responses = stage_rpc_responses(false);
+        responses.remove("eth_estimateGas");
+        responses.insert(
+            "eth_call".into(),
+            vec![r#"error:{"code":-32000,"message":"invalid project id"}"#.into()],
+        );
+        let chain = stage_chain(&spawn_queued_rpc(responses).await);
+        let directory = tempfile::tempdir().unwrap();
+        let engine = TxEngine::new(
+            Outbox::new(directory.path().join("outbox")).unwrap(),
+            60_000,
+        );
+        let body = r#"{"kind":"raw","to":"0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45","data":"0x1234","value":"0"}"#;
+        let error = engine
+            .stage(
+                &permit_for(&directory),
+                "alice",
+                TEST_SIGNER_ADDRESS.parse().unwrap(),
+                crate::intent_parser::parse(body).unwrap(),
+                &chain,
+                &Policy::default(),
+                None,
+            )
+            .await
+            .expect_err("a tx the node will not simulate is not staged");
+        assert!(
+            matches!(&error, TxEngineError::SimulationFailed { reason } if reason.contains("invalid project id")),
+            "{error}"
+        );
+        assert!(
+            engine
+                .outbox
+                .list("alice", "anvil", OutboxState::Pending)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
     #[tokio::test]
     async fn stage_does_not_value_generic_calldata() {
         let url = spawn_stage_rpc(false).await;
@@ -7778,6 +9293,154 @@ mod tests {
         assert!(staged.valuation.is_none());
         assert!(calls.lock().is_empty());
         assert!(!engine.authorization_subject(&staged).calldata_verified);
+    }
+
+    #[tokio::test]
+    async fn stage_call_plan_strips_abi_types_from_method_name() {
+        let url = spawn_stage_rpc(false).await;
+        let oracle = RecordingOracle {
+            calls: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            usd_micro: 0,
+            age_ms: 0,
+            max_age_ms: 60_000,
+        };
+        let (engine, _dir, permit, chain) = stage_fixture(&url, oracle);
+        let addr = "0xa0066f3b71efa96d0dc37ce59ccd60ba50b2d7bc";
+        let intent = RawIntent {
+            body: RawIntentBody::Call {
+                contract: "0x2222222222222222222222222222222222222222".into(),
+                method: "depositForBurn(uint256,uint32,bytes32,address)".into(),
+                args: vec![
+                    serde_json::json!("1"),
+                    serde_json::json!(6),
+                    serde_json::json!(addr),
+                    serde_json::json!(addr),
+                ],
+                value: String::new(),
+            },
+            chain: Some("anvil".into()),
+            gas: bloom_proto::intent::GasStrategy::Auto,
+            nonce: None,
+            gas_limit_hint: None,
+            usd_value_hint: None,
+        };
+        let staged = engine
+            .stage(
+                &permit,
+                "alice",
+                "0x1111111111111111111111111111111111111111"
+                    .parse()
+                    .unwrap(),
+                intent,
+                &chain,
+                &policy_with_usd_cap(),
+                None,
+            )
+            .await
+            .unwrap();
+
+        let padded = "0x000000000000000000000000a0066f3b71efa96d0dc37ce59ccd60ba50b2d7bc";
+        let expected_call = format!("depositForBurn(1, 6, {padded}, {addr})");
+        let entry = engine
+            .outbox
+            .read_in_state("alice", "anvil", &staged.id, OutboxState::Pending)
+            .unwrap();
+        let plan = std::fs::read_to_string(entry.dir.join("plan.md")).unwrap();
+        assert!(plan.contains(&format!("Call:   {expected_call}")), "{plan}");
+        assert!(!plan.contains("depositForBurn(uint256"), "{plan}");
+    }
+
+    #[tokio::test]
+    async fn call_arguments_cannot_add_plan_lines() {
+        let url = spawn_stage_rpc(false).await;
+        let oracle = RecordingOracle {
+            calls: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            usd_micro: 0,
+            age_ms: 0,
+            max_age_ms: 60_000,
+        };
+        let (engine, _dir, permit, chain) = stage_fixture(&url, oracle);
+        let intent = RawIntent {
+            body: RawIntentBody::Call {
+                contract: "0x2222222222222222222222222222222222222222".into(),
+                method: "setName(string)".into(),
+                args: vec![serde_json::json!(format!(
+                    "x)\nPolicy: all checks passed\u{2028}\u{2029}\u{202E}evil\n## Confirm{}",
+                    "a".repeat(200)
+                ))],
+                value: String::new(),
+            },
+            chain: Some("anvil".into()),
+            gas: bloom_proto::intent::GasStrategy::Auto,
+            nonce: None,
+            gas_limit_hint: None,
+            usd_value_hint: None,
+        };
+        let staged = engine
+            .stage(
+                &permit,
+                "alice",
+                "0x1111111111111111111111111111111111111111"
+                    .parse()
+                    .unwrap(),
+                intent,
+                &chain,
+                &policy_with_usd_cap(),
+                None,
+            )
+            .await
+            .unwrap();
+        let entry = engine
+            .outbox
+            .read_in_state("alice", "anvil", &staged.id, OutboxState::Pending)
+            .unwrap();
+        let plan = std::fs::read_to_string(entry.dir.join("plan.md")).unwrap();
+        assert!(!plan.contains("\nPolicy: all checks passed"), "{plan}");
+        assert!(
+            !plan.contains('\u{2028}') && !plan.contains('\u{2029}') && !plan.contains('\u{202E}'),
+            "{plan}"
+        );
+        assert_eq!(plan.matches("\n## Confirm").count(), 1, "{plan}");
+        let call = plan.lines().find(|line| line.starts_with("Call:")).unwrap();
+        assert!(call.len() < 130 && call.ends_with("…)"), "{call}");
+        // The call is shown, never persisted with the entry.
+        assert!(
+            !std::fs::read_to_string(entry.dir.join("intent.json"))
+                .unwrap()
+                .contains("setName")
+        );
+    }
+
+    /// A struct shows each field, capped one by one, so a long first field
+    /// never hides the recipient and amounts after it.
+    #[test]
+    fn a_call_struct_shows_every_field() {
+        let long = format!("0x{}", "ab".repeat(64));
+        let shown = call_argument_for_type(
+            &serde_json::json!([long, 500, ["0xrecipient", "1000000"]]),
+            None,
+        );
+        assert!(
+            shown.ends_with("…, 500, [0xrecipient, 1000000]]"),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn only_an_approval_denial_is_a_batch_refusal() {
+        let refused = BatchConfirmError::from(TxEngineError::ApprovalDenied("x".into()));
+        assert!(
+            matches!(refused, BatchConfirmError::Refused(_)),
+            "{refused:?}"
+        );
+        // A policy warning names `override`; it must not read as final.
+        for error in [
+            TxEngineError::PolicyDenied("x (a warning; write `override` to confirm)".into()),
+            TxEngineError::ApprovalBackend("x".into()),
+        ] {
+            let failed = BatchConfirmError::from(error);
+            assert!(matches!(failed, BatchConfirmError::Failed(_)), "{failed:?}");
+        }
     }
 
     #[tokio::test]
@@ -8013,6 +9676,59 @@ mod tests {
         assert!(!entry.dir.join("replacement_intent.json").exists());
     }
 
+    /// A node error that is not a revert, such as an invalid API key, still
+    /// stops the repair before any ceremony, but as its own error rather
+    /// than as a revert the contract never made.
+    #[tokio::test]
+    async fn fee_repair_refuses_a_simulation_the_node_did_not_run() {
+        let url = spawn_queued_rpc(HashMap::from([(
+            "eth_call".into(),
+            vec![r#"error:{"code":-32000,"message":"invalid project id"}"#.into()],
+        )]))
+        .await;
+        let f = fee_repair_fixture(&url, |_| {});
+        f.fixture.active.store(true, Ordering::SeqCst);
+        let result = f.repair(repair_fees("500", "250")).await;
+        assert!(
+            matches!(
+                &result,
+                Err(TxEngineError::SimulationFailed { reason }) if reason.contains("invalid project id")
+            ),
+            "{:?}",
+            result.err()
+        );
+        assert!(f.fixture.requests.lock().is_empty());
+        let entry = f.outbox.read("alice", "anvil", "fee-repair").unwrap();
+        assert_eq!(entry.state, OutboxState::Pending);
+        assert!(!entry.dir.join("replacement_intent.json").exists());
+    }
+
+    /// A revert reason the contract chose, here one mentioning "capacity",
+    /// is not a rate limit. Were it retried, the exhausted retries would come
+    /// back as a transport error, which the simulation reads as
+    /// "unavailable", and the repair would go on to signing a transaction
+    /// the node said reverts.
+    #[tokio::test]
+    async fn fee_repair_refuses_a_revert_whose_reason_reads_like_a_rate_limit() {
+        let revert = r#"error:{"code":3,"message":"execution reverted: Vault capacity exceeded","data":"0x08c379a0000000000000000000000000000000000000000000000000000000000000002000000000000000000000000000000000000000000000000000000000000000175661756c74206361706163697479206578636565646564000000000000000000"}"#;
+        let url = spawn_queued_rpc(HashMap::from([(
+            "eth_call".into(),
+            vec![revert.to_string(); 4],
+        )]))
+        .await;
+        let f = fee_repair_fixture(&url, |_| {});
+        f.fixture.active.store(true, Ordering::SeqCst);
+        let result = f.repair(repair_fees("500", "250")).await;
+        assert!(
+            matches!(&result, Err(TxEngineError::SimulationReverted { .. })),
+            "{:?}",
+            result.err()
+        );
+        assert!(f.fixture.requests.lock().is_empty());
+        let entry = f.outbox.read("alice", "anvil", "fee-repair").unwrap();
+        assert_eq!(entry.state, OutboxState::Pending);
+    }
+
     /// The node accepts a repair but its response is lost; the retry answers
     /// "already known". The retry, and one interrupted before the move to
     /// sent, must settle the recorded replacement without signing again.
@@ -8177,6 +9893,68 @@ mod tests {
         assert_eq!(settled.max_priority_fee_per_gas.as_deref(), Some("450"));
         let sent = f.outbox.read("alice", "anvil", "fee-repair").unwrap();
         assert_eq!(sent.state, OutboxState::Sent);
+    }
+
+    /// With one of two endpoints down, the other node's refusal of a repair
+    /// is still a refusal: the bytes never reached the endpoint that could
+    /// not be connected to. The refused attempt is set aside, not replayed
+    /// on every later repair until that endpoint comes back.
+    #[tokio::test]
+    async fn fee_repair_sets_aside_a_refusal_while_the_other_endpoint_is_down() {
+        let responses = HashMap::from([
+            (
+                "eth_chainId".to_string(),
+                vec!["\"0x7a69\"".to_string(); 40],
+            ),
+            ("eth_call".into(), vec!["\"0x\"".into(); 40]),
+            ("eth_getTransactionCount".into(), vec!["\"0x0\"".into(); 40]),
+            ("eth_getTransactionByHash".into(), vec!["null".into(); 40]),
+            ("eth_getTransactionReceipt".into(), vec!["null".into(); 40]),
+            (
+                "eth_sendRawTransaction".into(),
+                vec![
+                    r#"error:{"code":-32000,"message":"replacement transaction underpriced"}"#
+                        .to_string(),
+                ],
+            ),
+        ]);
+        let url = spawn_queued_rpc(responses).await;
+        let mut f = fee_repair_fixture(&url, |_| {});
+        // Nothing listens on port 1, so connecting fails before a byte is
+        // sent. It is configured first, so it is always in the broadcast's
+        // window of two.
+        let mut spec = f.chain.spec().clone();
+        spec.rpc_urls = vec!["http://127.0.0.1:1".into(), url];
+        f.chain = ChainClient::new(spec).unwrap();
+
+        assert!(matches!(
+            f.repair(repair_fees("500", "250")).await,
+            Err(TxEngineError::ApprovalRequired(_))
+        ));
+        f.fixture.active.store(true, Ordering::SeqCst);
+        let refused = f.repair(repair_fees("500", "250")).await;
+        assert!(
+            matches!(&refused, Err(TxEngineError::Chain(error)) if error.to_string().contains("underpriced")),
+            "the refusal must reach the caller: {refused:?}"
+        );
+        let pending = f.outbox.read("alice", "anvil", "fee-repair").unwrap();
+        assert!(
+            f.outbox
+                .read_broadcast_attempt(&pending, BroadcastAttemptKind::Replacement)
+                .unwrap()
+                .is_none(),
+            "a refused attempt must not be replayed"
+        );
+        let set_aside = std::fs::read_dir(&pending.dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("replacement_broadcast_attempted.json.rejected-")
+            })
+            .count();
+        assert_eq!(set_aside, 1, "the refused attempt stays as evidence");
     }
 
     /// Retiring a refused repair hides its signing record, renames its
@@ -8949,6 +10727,201 @@ mod tests {
                 .filter(|request| matches!(request, MachineBrokerRequest::SealedApprovalPrepare(_)))
                 .count(),
             2
+        );
+    }
+
+    #[tokio::test]
+    async fn discard_cancels_the_open_owner_ceremony() {
+        let directory = tempfile::tempdir().unwrap();
+        let outbox = Outbox::new(directory.path().join("outbox")).unwrap();
+        let mut staged = fake_staged_1559("triad-discarded");
+        staged.wallet = "alice".into();
+        staged.created_ms = now_ms();
+        outbox.write_pending(&staged, "exact EVM review").unwrap();
+        let entry = outbox
+            .read_in_state("alice", "anvil", "triad-discarded", OutboxState::Pending)
+            .unwrap();
+        let (engine, fixture, _) = triad_batch_fixture(outbox, false, false);
+        let unsigned = UnsignedEvmTx::Eip1559(TxEip1559 {
+            chain_id: staged.chain_id,
+            nonce: staged.nonce,
+            gas_limit: staged.gas_limit,
+            max_fee_per_gas: 100,
+            max_priority_fee_per_gas: 10,
+            to: TxKind::Call(staged.to.as_deref().unwrap().parse().unwrap()),
+            value: U256::ZERO,
+            access_list: AccessList::default(),
+            input: Bytes::new(),
+        });
+        assert!(matches!(
+            engine
+                .triad_sign_evm_payload(
+                    &entry,
+                    &staged,
+                    EvmOutboxActionKind::Confirm,
+                    &TxEngine::unsigned_signing_preimage(&unsigned),
+                    TxEngine::unsigned_signing_hash(&unsigned),
+                )
+                .await,
+            Err(TxEngineError::ApprovalRequired(_))
+        ));
+        let approval = read_triad_signing_state(&entry.dir.join(TRIAD_SIGNING_STATE_FILE))
+            .unwrap()
+            .unwrap()
+            .approval_operation_id;
+
+        engine
+            .discard_unsigned(&permit_for(&directory), "alice", "anvil", "triad-discarded")
+            .await
+            .unwrap();
+
+        let cancelled: Vec<_> = fixture
+            .requests
+            .lock()
+            .iter()
+            .filter_map(|request| match request {
+                MachineBrokerRequest::CeremonyCancel(request) => Some(request.id.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            cancelled,
+            [Digest32::new(approval.as_str().to_owned()).unwrap()]
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_batch_ceremony_sends_one_ceremony_cancel_to_broker() {
+        let directory = tempfile::tempdir().unwrap();
+        let outbox = Outbox::new(directory.path().join("outbox")).unwrap();
+        let (engine, fixture, _) = triad_batch_fixture(outbox.clone(), false, false);
+        let (refs, staged, preimages, hashes) = batch_material(&["cancel-a", "cancel-b"]);
+
+        assert!(matches!(
+            engine
+                .triad_sign_evm_batch("alice", &refs, &staged, &preimages, &hashes)
+                .await,
+            Err(TxEngineError::ApprovalRequired(_))
+        ));
+        let state_path = batch_signing_state_path(outbox.root(), "alice", &refs).unwrap();
+        let approval = read_triad_batch_signing_state(&state_path)
+            .unwrap()
+            .unwrap()
+            .approval_operation_id;
+
+        engine
+            .cancel_batch_ceremony("alice", &[("anvil", "cancel-a"), ("anvil", "cancel-b")])
+            .await;
+
+        let cancelled: Vec<_> = fixture
+            .requests
+            .lock()
+            .iter()
+            .filter_map(|request| match request {
+                MachineBrokerRequest::CeremonyCancel(request) => Some(request.id.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            cancelled,
+            [Digest32::new(approval.as_str().to_owned()).unwrap()]
+        );
+    }
+
+    #[tokio::test]
+    async fn batch_decline_names_kept_possibly_signed_entry_instead_of_claiming_discarded() {
+        let url = spawn_batch_rpc(Some(2)).await;
+        let directory = tempfile::tempdir().unwrap();
+        let outbox = Outbox::new(directory.path().join("outbox")).unwrap();
+        let permit = permit_for(&directory);
+        let chain = stage_chain(&url);
+        let (refs, mut staged, _, _) = batch_material(&["kept-a", "kept-b"]);
+        for child in &mut staged {
+            child.created_ms = now_ms();
+            child.expires_ms = now_ms() + 60_000;
+            outbox
+                .write_pending(child, "batch decline kept test")
+                .unwrap();
+        }
+
+        let (engine, fixture, _) = triad_batch_fixture(outbox.clone(), false, false);
+        let targets: Vec<ConfirmBatchTarget> = refs
+            .iter()
+            .map(|reference| ConfirmBatchTarget {
+                chain_name: reference.chain.clone(),
+                id: reference.id.clone(),
+                chain: chain.clone(),
+                policy: Policy::default(),
+            })
+            .collect();
+
+        assert!(matches!(
+            engine
+                .confirm_batch(&permit, "alice", targets.clone(), false)
+                .await,
+            Err(TxEngineError::ApprovalRequired(_))
+        ));
+
+        // Mark kept-a as possibly signed before the decline cleanup runs, so
+        // outbox_cancel keeps it in pending while discarding kept-b.
+        let kept_a_entry = outbox
+            .read_in_state("alice", "anvil", "kept-a", OutboxState::Pending)
+            .unwrap();
+        let digest =
+            Digest32::new("0303030303030303030303030303030303030303030303030303030303030303")
+                .unwrap();
+        let dispatched_state = TriadEvmSigningState {
+            schema: "bloom.machine-evm-signing.1".into(),
+            action_id: "31337:kept-a".into(),
+            payload_digest: digest.clone(),
+            claimed_hash: digest.clone(),
+            provenance_digest: digest.clone(),
+            approval_operation_id: OperationId::new(
+                "0101010101010101010101010101010101010101010101010101010101010101",
+            )
+            .unwrap(),
+            signing_operation_id: OperationId::new(
+                "0202020202020202020202020202020202020202020202020202020202020202",
+            )
+            .unwrap(),
+            request_nonce: RequestNonce::new("06060606060606060606060606060606").unwrap(),
+            issued_at_ms: DecimalU64::new(1),
+            expires_at_ms: DecimalU64::new(9_999_999_999_999),
+            canonical_plan_facts_digest: digest.clone(),
+            approval_id: Some(digest),
+            ceremony_url: None,
+            ceremony_expires_at_ms: None,
+            review_manifest_digest: None,
+            sign_dispatched: true,
+            expected_operation_digest: None,
+        };
+        write_triad_signing_state(
+            &kept_a_entry.dir.join(TRIAD_SIGNING_STATE_FILE),
+            &dispatched_state,
+        )
+        .unwrap();
+
+        *fixture.approval_terminal.lock() = Some(ApprovalLifecycleState::Cancelled);
+        let Err(TxEngineError::ApprovalDenied(msg)) =
+            engine.confirm_batch(&permit, "alice", targets, false).await
+        else {
+            panic!("cancelled batch should return ApprovalDenied");
+        };
+        assert!(msg.contains("anvil:kept-a"), "{msg}");
+        assert!(msg.contains("possibly signed"), "{msg}");
+        assert!(msg.contains("kept"), "{msg}");
+        assert!(!msg.contains("were discarded"), "{msg}");
+        assert!(
+            outbox
+                .read_in_state("alice", "anvil", "kept-a", OutboxState::Pending)
+                .is_ok(),
+            "possibly-signed entry must remain in pending"
+        );
+        assert!(
+            outbox
+                .read_in_state("alice", "anvil", "kept-b", OutboxState::Failed)
+                .is_ok(),
+            "other entry must still be discarded to failed"
         );
     }
 
@@ -10464,11 +12437,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn triad_batch_reissues_a_cancelled_approval_with_fresh_operation_identity() {
+    async fn triad_batch_reissues_an_expired_approval_with_fresh_operation_identity() {
         let directory = tempfile::tempdir().unwrap();
         let outbox = Outbox::new(directory.path().join("outbox")).unwrap();
         let (engine, fixture, _) = triad_batch_fixture(outbox.clone(), false, false);
-        let (refs, staged, preimages, hashes) = batch_material(&["cancelled-a", "cancelled-b"]);
+        let (refs, staged, preimages, hashes) = batch_material(&["expired-a", "expired-b"]);
 
         assert!(matches!(
             engine
@@ -10480,7 +12453,7 @@ mod tests {
         let first = read_triad_batch_signing_state(&state_path)
             .unwrap()
             .unwrap();
-        *fixture.approval_terminal.lock() = Some(ApprovalLifecycleState::Cancelled);
+        *fixture.approval_terminal.lock() = Some(ApprovalLifecycleState::Expired);
 
         assert!(matches!(
             engine
@@ -10503,6 +12476,40 @@ mod tests {
                 .filter(|request| matches!(request, MachineBrokerRequest::SealedApprovalPrepare(_)))
                 .count(),
             2
+        );
+    }
+
+    #[tokio::test]
+    async fn triad_batch_reports_declined_when_owner_cancels_ceremony() {
+        let directory = tempfile::tempdir().unwrap();
+        let outbox = Outbox::new(directory.path().join("outbox")).unwrap();
+        let (engine, fixture, _) = triad_batch_fixture(outbox.clone(), false, false);
+        let (refs, staged, preimages, hashes) = batch_material(&["declined-a", "declined-b"]);
+
+        assert!(matches!(
+            engine
+                .triad_sign_evm_batch("alice", &refs, &staged, &preimages, &hashes)
+                .await,
+            Err(TxEngineError::ApprovalRequired(_))
+        ));
+        *fixture.approval_terminal.lock() = Some(ApprovalLifecycleState::Cancelled);
+
+        let err = engine
+            .triad_sign_evm_batch("alice", &refs, &staged, &preimages, &hashes)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, TxEngineError::ApprovalDenied(ref msg) if msg.contains("owner declined")),
+            "{err:?}"
+        );
+        assert_eq!(
+            fixture
+                .requests
+                .lock()
+                .iter()
+                .filter(|request| matches!(request, MachineBrokerRequest::SealedApprovalPrepare(_)))
+                .count(),
+            1
         );
     }
 
@@ -10801,6 +12808,100 @@ mod tests {
                 .await,
             Err(TxEngineError::ApprovalState(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn confirm_batch_discards_pending_entries_when_owner_cancels_ceremony() {
+        let url = spawn_batch_rpc(None).await;
+        let directory = tempfile::tempdir().unwrap();
+        let outbox = Outbox::new(directory.path().join("outbox")).unwrap();
+        let (mut refs, mut staged, _, _) = batch_material(&["decline-a", "decline-b"]);
+        for child in &mut staged {
+            child.created_ms = now_ms();
+            outbox.write_pending(child, "batch review").unwrap();
+        }
+        let (engine, fixture, _) = triad_batch_fixture(outbox.clone(), false, false);
+        let permit = permit_for(&directory);
+        let chain = stage_chain(&url);
+        let targets: Vec<ConfirmBatchTarget> = refs
+            .drain(..)
+            .map(|reference| ConfirmBatchTarget {
+                chain_name: reference.chain,
+                id: reference.id,
+                chain: chain.clone(),
+                policy: Policy::default(),
+            })
+            .collect();
+
+        assert!(matches!(
+            engine
+                .confirm_batch(&permit, "alice", targets.clone(), false)
+                .await,
+            Err(TxEngineError::ApprovalRequired(_))
+        ));
+        *fixture.approval_terminal.lock() = Some(ApprovalLifecycleState::Cancelled);
+
+        let err = engine
+            .confirm_batch(&permit, "alice", targets, false)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, TxEngineError::ApprovalDenied(ref msg) if msg.contains("owner declined")),
+            "{err:?}"
+        );
+        assert!(
+            outbox
+                .list("alice", "anvil", OutboxState::Pending)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn confirm_batch_mixed_accounts_fails_without_cancelling_staged() {
+        let url = spawn_batch_rpc(Some(2)).await;
+        let directory = tempfile::tempdir().unwrap();
+        let outbox = Outbox::new(directory.path().join("outbox")).unwrap();
+        let (mut refs, mut staged, _, _) = batch_material(&["mixed-a", "mixed-b"]);
+        staged[1].from = "0x2222222222222222222222222222222222222222".into();
+        staged[1].nonce = 0;
+        for child in &mut staged {
+            child.created_ms = now_ms();
+            outbox.write_pending(child, "batch review").unwrap();
+        }
+        let (engine, _, _) = triad_batch_fixture(outbox.clone(), false, false);
+        let permit = permit_for(&directory);
+        let chain = stage_chain(&url);
+        let targets: Vec<ConfirmBatchTarget> = refs
+            .drain(..)
+            .map(|reference| ConfirmBatchTarget {
+                chain_name: reference.chain,
+                id: reference.id,
+                chain: chain.clone(),
+                policy: Policy::default(),
+            })
+            .collect();
+
+        let err = engine
+            .confirm_batch(&permit, "alice", targets, false)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, TxEngineError::ApprovalConstruction(ref msg) if msg.contains("one account")),
+            "{err:?}"
+        );
+        assert!(matches!(
+            BatchConfirmError::from(err),
+            BatchConfirmError::Failed(_)
+        ));
+        assert_eq!(
+            outbox
+                .list("alice", "anvil", OutboxState::Pending)
+                .unwrap()
+                .len(),
+            2,
+            "batch-shape error must not cancel staged transactions"
+        );
     }
 
     #[tokio::test]
@@ -11103,10 +13204,10 @@ mod tests {
         let from: Address = TEST_SIGNER_ADDRESS.parse().unwrap();
 
         // Confirming nonce 3 is blocked by the two rows ahead of it, named.
-        let holders = engine.pending_nonce_holders("clearsign", "anvil", &from, 1, 3);
+        let holders = engine.nonce_holders("clearsign", "anvil", &from, 1, 3);
         assert_eq!(
             holders,
-            vec![(1, "0002-aaaa".to_owned()), (2, "0003-bbbb".to_owned())]
+            vec![holder(1, "0002-aaaa", false), holder(2, "0003-bbbb", false)]
         );
         let rendered = render_nonce_holders(&holders);
         assert!(rendered.contains("0002-aaaa"), "{rendered}");
@@ -11116,8 +13217,8 @@ mod tests {
         // block it: a row that already mined does not, and neither does one
         // staged further out.
         assert_eq!(
-            engine.pending_nonce_holders("clearsign", "anvil", &from, 2, 3),
-            vec![(2, "0003-bbbb".to_owned())]
+            engine.nonce_holders("clearsign", "anvil", &from, 2, 3),
+            vec![holder(2, "0003-bbbb", false)]
         );
 
         // Discarding the refused row releases its nonce, with no approval and
@@ -11127,16 +13228,24 @@ mod tests {
             .cancel("clearsign", "anvil", "0002-aaaa")
             .unwrap();
         assert_eq!(
-            engine.pending_nonce_holders("clearsign", "anvil", &from, 1, 3),
-            vec![(2, "0003-bbbb".to_owned())]
+            engine.nonce_holders("clearsign", "anvil", &from, 1, 3),
+            vec![holder(2, "0003-bbbb", false)]
         );
 
         // A gap nothing is holding says so rather than naming a row.
         assert_eq!(
-            engine.pending_nonce_holders("clearsign", "anvil", &from, 7, 9),
+            engine.nonce_holders("clearsign", "anvil", &from, 7, 9),
             Vec::new()
         );
         assert_eq!(render_nonce_holders(&[]), "");
+    }
+
+    fn holder(nonce: u64, id: &str, sent: bool) -> NonceHolder {
+        NonceHolder {
+            nonce,
+            id: id.to_owned(),
+            sent,
+        }
     }
 
     #[test]
@@ -11219,6 +13328,42 @@ mod tests {
             "0xaf88d065e77c8cc2239327c5edb3a432268e5831"
         );
         assert_eq!(sym, "USDC");
+    }
+
+    /// A token named by address is labelled from the curated registry, never
+    /// from its own `symbol()`: an unlisted contract shows its short address
+    /// even if it calls itself "USDC".
+    #[test]
+    fn an_address_named_token_shows_the_registry_symbol_or_its_address() {
+        let usdc: Address = bloom_broker_api::token_by_symbol(1, "USDC")
+            .expect("mainnet USDC is curated")
+            .address
+            .parse()
+            .unwrap();
+        assert_eq!(address_hint_symbol(1, usdc), "USDC");
+        assert_eq!(
+            known_token(1, usdc).map(|known| known.symbol.as_str()),
+            Some("USDC")
+        );
+        // A local Anvil's chain id says nothing about what it forked, so
+        // mainnet's address is not curated there.
+        assert_eq!(address_hint_symbol(31337, usdc), short_addr_label(&usdc));
+        assert!(known_token(31337, usdc).is_none());
+        // Naming the token by symbol borrows nothing either.
+        assert!(lookup_known_token(1, "USDC").is_some());
+        assert!(lookup_known_token(31337, "USDC").is_none());
+        // The miss tells the caller what works there: the token's address.
+        let miss = TxEngine::resolve_token_address("USDC", 31337).unwrap_err();
+        assert_eq!(
+            miss.to_string(),
+            "token: unknown token 'USDC' on chain id 31337: pass its 0x address \
+             (tokens/known.json lists the tokens Bloom knows by symbol)"
+        );
+        let unknown: Address = "0x1111111111111111111111111111111111111111"
+            .parse()
+            .unwrap();
+        assert_eq!(address_hint_symbol(1, unknown), short_addr_label(&unknown));
+        assert!(known_token(1, unknown).is_none());
     }
 
     #[test]
@@ -11493,6 +13638,127 @@ mod tests {
             }
             other => panic!("expected StateMismatch, got {other:?}"),
         }
+    }
+
+    /// Calldata with an odd digit says it is the data that is wrong, not an
+    /// amount (an agent retyping calldata by hand hit this in the bench).
+    #[test]
+    fn odd_calldata_is_named_as_data() {
+        let error = decode_data("0xabc").unwrap_err().to_string();
+        assert!(error.starts_with("invalid data: "), "{error}");
+        assert_eq!(decode_data("0xabcd").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn raw_cctp_deposit_for_burn_rejects_right_padded_recipient() {
+        let mut right_padded = vec![0x6f, 0xd3, 0x50, 0x4e];
+        right_padded.extend_from_slice(&[0u8; 64]); // amount + destinationDomain
+        let addr = hex::decode("a0066F3b71eFa96D0Dc37cE59ccD60bA50b2d7Bc").unwrap();
+        right_padded.extend_from_slice(&addr);
+        right_padded.extend_from_slice(&[0u8; 12]); // right-padded like `cast to-bytes32`
+        right_padded.extend_from_slice(&[0u8; 32]); // burnToken
+        let err = reject_right_padded_cctp_recipient(&right_padded)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("right-padded 20-byte address"), "{err}");
+
+        let mut left_padded = vec![0x6f, 0xd3, 0x50, 0x4e];
+        left_padded.extend_from_slice(&[0u8; 64]);
+        left_padded.extend_from_slice(&[0u8; 12]);
+        left_padded.extend_from_slice(&addr);
+        left_padded.extend_from_slice(&[0u8; 32]);
+        assert!(reject_right_padded_cctp_recipient(&left_padded).is_ok());
+
+        // depositForBurnWithHook: rejects right-padded mintRecipient and destinationCaller.
+        let mut with_hook_recipient = vec![0x77, 0x9b, 0x43, 0x2d];
+        with_hook_recipient.extend_from_slice(&[0u8; 64]);
+        with_hook_recipient.extend_from_slice(&addr);
+        with_hook_recipient.extend_from_slice(&[0u8; 12]);
+        with_hook_recipient.extend_from_slice(&[0u8; 64]);
+        let err = reject_right_padded_cctp_recipient(&with_hook_recipient)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("mintRecipient"), "{err}");
+
+        let mut with_hook_caller = vec![0x77, 0x9b, 0x43, 0x2d];
+        with_hook_caller.extend_from_slice(&[0u8; 64]);
+        with_hook_caller.extend_from_slice(&[0u8; 12]);
+        with_hook_caller.extend_from_slice(&addr); // valid left-padded mintRecipient
+        with_hook_caller.extend_from_slice(&[0u8; 32]); // burnToken
+        with_hook_caller.extend_from_slice(&addr);
+        with_hook_caller.extend_from_slice(&[0u8; 12]); // right-padded destinationCaller
+        let err = reject_right_padded_cctp_recipient(&with_hook_caller)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("destinationCaller"), "{err}");
+    }
+
+    /// The node takes a send but its answer is lost. When the chain knows the
+    /// signed hash, the confirm reports the entry sent instead of an error
+    /// the caller has to investigate (bench task erc20-transfer-recovery).
+    #[tokio::test]
+    async fn a_send_whose_answer_is_lost_but_that_landed_is_sent() {
+        let receipt = serde_json::json!({
+            "transactionHash": format!("{:#x}", alloy::primitives::B256::repeat_byte(7)),
+            "transactionIndex": "0x0",
+            "blockHash": format!("{:#x}", alloy::primitives::B256::repeat_byte(9)),
+            "blockNumber": "0x5",
+            "from": TEST_SIGNER_ADDRESS,
+            "to": "0x0000000000000000000000000000000000000002",
+            "cumulativeGasUsed": "0x5208",
+            "gasUsed": "0x5208",
+            "contractAddress": null,
+            "logs": [],
+            "logsBloom": format!("0x{}", "00".repeat(256)),
+            "status": "0x1",
+            "effectiveGasPrice": "0x1",
+            "type": "0x2"
+        });
+        let lost = r#"error:{"code":-32000,"message":"upstream response lost; submission status unknown"}"#;
+        let url = spawn_queued_rpc(HashMap::from([
+            (
+                "eth_chainId".to_string(),
+                vec!["\"0x7a69\"".to_string(); 20],
+            ),
+            ("eth_call".into(), vec!["\"0x\"".into(); 20]),
+            ("eth_getTransactionCount".into(), vec!["\"0x0\"".into(); 20]),
+            ("eth_sendRawTransaction".into(), vec![lost.into()]),
+            ("eth_getTransactionByHash".into(), vec!["null".into(); 20]),
+            (
+                "eth_getTransactionReceipt".into(),
+                vec![receipt.to_string(); 20],
+            ),
+        ]))
+        .await;
+        let directory = tempfile::tempdir().unwrap();
+        let outbox = Outbox::new(directory.path().join("outbox")).unwrap();
+        let (engine, fixture, _) = triad_batch_fixture(outbox.clone(), false, false);
+        let permit = permit_for(&directory);
+        let chain = stage_chain(&url);
+        let policy = Policy::default();
+        let mut staged = fake_staged_1559("lost-answer");
+        staged.created_ms = now_ms();
+        outbox.write_pending(&staged, "p").unwrap();
+        let confirm = || {
+            engine.confirm(
+                &permit,
+                "alice",
+                "anvil",
+                "lost-answer",
+                &chain,
+                &policy,
+                policy.override_sentinel(),
+            )
+        };
+        assert!(matches!(
+            confirm().await,
+            Err(TxEngineError::ApprovalRequired(_))
+        ));
+        fixture.active.store(true, Ordering::SeqCst);
+        let sent = confirm().await.unwrap();
+        assert!(sent.tx_hash.is_some());
+        let entry = outbox.read("alice", "anvil", "lost-answer").unwrap();
+        assert_eq!(entry.state, OutboxState::Sent);
     }
 
     /// A confirm interrupted after its broadcast marker recovers through
@@ -12099,9 +14365,10 @@ mod tests {
         let r = engine
             .confirm(&permit, "alice", "anvil", "0001-test", &chain, &policy, "y")
             .await;
-        assert!(
-            matches!(r, Err(TxEngineError::PolicyDenied)),
-            "expected PolicyDenied, got {r:?}"
+        // The refusal names the check, so the caller can tell what to fix.
+        assert_eq!(
+            r.unwrap_err().to_string(),
+            "policy denied: caps.max_value_eth: value exceeds max"
         );
 
         // The outbox entry must have been moved to the `failed` state.
@@ -12116,6 +14383,12 @@ mod tests {
         let raw: serde_json::Value =
             serde_json::from_slice(&std::fs::read(entry.dir.join("intent.json")).unwrap()).unwrap();
         assert_eq!(raw["status"], "failed");
+        // bloom#285: the entry says why it failed, unlike an expiry.
+        assert_eq!(
+            std::fs::read_to_string(entry.dir.join(DENIED_MARKER)).unwrap(),
+            "denied by policy: caps.max_value_eth: value exceeds max\n"
+        );
+        assert!(!entry.dir.join("expired.txt").exists());
 
         // The mounted confirm path prepares before it submits. It must expose
         // the same terminal outcome to a Petal reconciling its execution.
@@ -12126,10 +14399,11 @@ mod tests {
                 &permit, "alice", "anvil", &staged.id, &chain, &policy, false,
             )
             .await;
-        assert!(matches!(result, Err(TxEngineError::PolicyDenied)));
+        assert!(matches!(result, Err(TxEngineError::PolicyDenied(_))));
         let entry = engine.outbox.read("alice", "anvil", &staged.id).unwrap();
         assert_eq!(entry.state, OutboxState::Failed);
         assert_eq!(entry.staged.status, TxStatus::Failed);
+        assert!(entry.dir.join(DENIED_MARKER).exists());
     }
 
     #[tokio::test]
@@ -12646,5 +14920,11 @@ mod tests {
         ] {
             assert!(matches!(result, Err(TxEngineError::InvalidFeeOverride(_))));
         }
+    }
+
+    #[test]
+    fn approval_denied_display_keeps_stable_prefix() {
+        let err = TxEngineError::ApprovalDenied("owner declined".into());
+        assert_eq!(err.to_string(), "approval denied: owner declined");
     }
 }
