@@ -610,6 +610,7 @@ impl SolanaTransferEngine {
             }
             request_ttl_ms.min(blockhash_expires_ms)
         };
+        let approval_attempt = self.outbox.approval_attempt(&entry)?;
         let canonical_plan_facts = serde_jcs::to_vec(&entry.staged)
             .map_err(|e| EngineError::Invalid(format!("canonical plan facts: {e}")))?;
         let plan_facts_digest = Digest32::from_bytes(Sha256::digest(&canonical_plan_facts).into());
@@ -627,6 +628,8 @@ impl SolanaTransferEngine {
                 genesis_hash: &entry.staged.genesis_hash,
                 recent_blockhash: &entry.staged.blockhash,
                 last_valid_block_height: entry.staged.last_valid_block_height,
+                outbox_id: id,
+                approval_attempt,
                 approval_id,
                 issued_at_ms: now_ms.min(u128::from(u64::MAX)) as u64,
                 expires_at_ms: expires_at_ms.min(u128::from(u64::MAX)) as u64,

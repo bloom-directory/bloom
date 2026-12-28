@@ -20,6 +20,8 @@ struct SolanaBrokerFixture {
     child_signing_key: ed25519_dalek::SigningKey,
     child_key_ref: KeyRef,
     prepared_claim: std::sync::Mutex<Option<bloom_broker_api::SystemUseClaim>>,
+    prepared_operations:
+        std::sync::Mutex<std::collections::HashMap<bloom_broker_api::OperationId, Digest32>>,
 }
 
 fn token(s: &str) -> Token {
@@ -49,6 +51,7 @@ impl SolanaBrokerFixture {
             child_signing_key,
             child_key_ref,
             prepared_claim: std::sync::Mutex::new(None),
+            prepared_operations: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -181,6 +184,7 @@ impl MachineBrokerService for SolanaBrokerFixture {
                 }
                 MachineBrokerRequest::SealedApprovalPrepare(ApprovalPrepareRequest {
                     surface_selection: bloom_broker_api::CeremonySurfaceSelection::Default,
+                    operation_id,
                     terms,
                     system_use_claim,
                     ..
@@ -188,10 +192,22 @@ impl MachineBrokerService for SolanaBrokerFixture {
                     assert_eq!(terms.limits.value_limits.len(), 1);
                     assert_eq!(terms.limits.value_limits[0].asset.chain.as_str(), "solana");
                     assert_eq!(terms.limits.value_limits[0].asset.asset, "native");
+                    let approval_id = terms.approval_id().unwrap_or_else(|_| digest(7));
+                    let mut operations = self.prepared_operations.lock().unwrap();
+                    if let Some(previous) = operations.get(&operation_id) {
+                        if previous != &approval_id {
+                            return Err(ProtocolError::new(
+                                ProtocolErrorCode::OperationIdConflict,
+                                "ceremony operation ID was reused with different stable input",
+                            ));
+                        }
+                    } else {
+                        operations.insert(operation_id, approval_id.clone());
+                    }
                     *self.prepared_claim.lock().unwrap() = system_use_claim;
                     Ok(MachineBrokerResponse::SealedApprovalPrepare(
                         SealedApprovalPrepareResponse {
-                            approval_id: terms.approval_id().unwrap_or_else(|_| digest(7)),
+                            approval_id,
                             state: ApprovalPrepareState::AwaitingCeremony,
                             ceremony_url: "http://localhost:18734/ceremony".into(),
                             ceremony_expires_at_ms: terms.expires_at_ms,
@@ -264,6 +280,8 @@ async fn derived_child_signs_transfer_and_signature_verifies() {
             genesis_hash: "test-genesis",
             recent_blockhash: &bs58::encode([0x42; 32]).into_string(),
             last_valid_block_height: 100,
+            outbox_id: "0001-00001",
+            approval_attempt: 0,
             approval_id: Some(digest(7)), // already-approved: sign directly
             issued_at_ms: now,
             expires_at_ms: now + 60_000,
@@ -315,6 +333,8 @@ async fn first_attempt_returns_approval_required() {
             genesis_hash: "test-genesis",
             recent_blockhash: &bs58::encode([0x42; 32]).into_string(),
             last_valid_block_height: 100,
+            outbox_id: "0001-00002",
+            approval_attempt: 0,
             approval_id: None, // no approval yet: prepare the ceremony
             issued_at_ms: 1,
             expires_at_ms: 60_000,
@@ -350,6 +370,8 @@ async fn ceremony_retry_preserves_claim_and_authority_identity() {
             genesis_hash: "test-genesis",
             recent_blockhash: &bs58::encode([0x43; 32]).into_string(),
             last_valid_block_height: 100,
+            outbox_id: "0001-00003",
+            approval_attempt: 0,
             approval_id: None,
             issued_at_ms: 1,
             expires_at_ms: 60_000,
@@ -372,6 +394,8 @@ async fn ceremony_retry_preserves_claim_and_authority_identity() {
             genesis_hash: "test-genesis",
             recent_blockhash: &bs58::encode([0x43; 32]).into_string(),
             last_valid_block_height: 100,
+            outbox_id: "0001-00003",
+            approval_attempt: 0,
             approval_id: Some(approval_id),
             issued_at_ms: 1,
             expires_at_ms: 60_000,
@@ -380,6 +404,140 @@ async fn ceremony_retry_preserves_claim_and_authority_identity() {
         .await
         .unwrap();
     assert!(matches!(second, SolanaSignOutcome::Signed { .. }));
+}
+
+#[tokio::test]
+async fn retrying_same_transfer_with_new_entry_or_lineage_avoids_operation_id_conflict() {
+    let fixture = std::sync::Arc::new(SolanaBrokerFixture::new());
+    let broker = MachineBrokerClient::new(fixture.clone());
+    let signer = SolanaTransferSigner::from_catalog(broker, &catalog()).unwrap();
+    let fee_payer = fixture.child_pubkey();
+    let destination = [0xee; 32];
+    let message = build_transfer_message(&fee_payer, &destination, 75, &[0x44; 32]).unwrap();
+    let destination_b58 = bs58::encode(destination).into_string();
+    let blockhash_b58 = bs58::encode([0x44; 32]).into_string();
+
+    // First attempt on entry 1 (attempt 0) mints ceremony 1.
+    let first = signer
+        .sign_transfer(SignTransferRequest {
+            wallet_id: "wallet",
+            fee_payer: &fee_payer,
+            account_key_ref: None,
+            message_bytes: &message,
+            destination: &destination_b58,
+            lamports: 75,
+            fee_lamports: 5_000,
+            genesis_hash: "test-genesis",
+            recent_blockhash: &blockhash_b58,
+            last_valid_block_height: 100,
+            outbox_id: "0001-00010",
+            approval_attempt: 0,
+            approval_id: None,
+            issued_at_ms: 1_000,
+            expires_at_ms: 61_000,
+            canonical_plan_facts_digest: plan_facts_digest(),
+        })
+        .await
+        .unwrap();
+    let SolanaSignOutcome::ApprovalRequired {
+        approval_id: first_approval,
+        ..
+    } = first
+    else {
+        panic!("expected ApprovalRequired");
+    };
+
+    // Retrying the exact same live attempt with the same terms reuses the same
+    // operation_id and succeeds.
+    let same_attempt = signer
+        .sign_transfer(SignTransferRequest {
+            wallet_id: "wallet",
+            fee_payer: &fee_payer,
+            account_key_ref: None,
+            message_bytes: &message,
+            destination: &destination_b58,
+            lamports: 75,
+            fee_lamports: 5_000,
+            genesis_hash: "test-genesis",
+            recent_blockhash: &blockhash_b58,
+            last_valid_block_height: 100,
+            outbox_id: "0001-00010",
+            approval_attempt: 0,
+            approval_id: None,
+            issued_at_ms: 1_000,
+            expires_at_ms: 61_000,
+            canonical_plan_facts_digest: plan_facts_digest(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        same_attempt,
+        SolanaSignOutcome::ApprovalRequired { approval_id, .. } if approval_id == first_approval
+    ));
+
+    // Bumping approval_attempt on the same entry (e.g. after expiry/rejection)
+    // with a later wall-clock expiry derives a distinct operation_id and
+    // reaches a fresh ceremony instead of hitting OPERATION_ID_CONFLICT.
+    let next_attempt = signer
+        .sign_transfer(SignTransferRequest {
+            wallet_id: "wallet",
+            fee_payer: &fee_payer,
+            account_key_ref: None,
+            message_bytes: &message,
+            destination: &destination_b58,
+            lamports: 75,
+            fee_lamports: 5_000,
+            genesis_hash: "test-genesis",
+            recent_blockhash: &blockhash_b58,
+            last_valid_block_height: 100,
+            outbox_id: "0001-00010",
+            approval_attempt: 1,
+            approval_id: None,
+            issued_at_ms: 2_000,
+            expires_at_ms: 62_000,
+            canonical_plan_facts_digest: plan_facts_digest(),
+        })
+        .await
+        .expect("bumped approval attempt must not hit OPERATION_ID_CONFLICT");
+    let SolanaSignOutcome::ApprovalRequired {
+        approval_id: second_approval,
+        ..
+    } = next_attempt
+    else {
+        panic!("expected ApprovalRequired");
+    };
+    assert_ne!(second_approval, first_approval);
+
+    // Running the same transfer again as a second outbox entry (same message,
+    // later wall-clock expiry) also derives a distinct operation_id and reaches
+    // a fresh ceremony.
+    let second_entry = signer
+        .sign_transfer(SignTransferRequest {
+            wallet_id: "wallet",
+            fee_payer: &fee_payer,
+            account_key_ref: None,
+            message_bytes: &message,
+            destination: &destination_b58,
+            lamports: 75,
+            fee_lamports: 5_000,
+            genesis_hash: "test-genesis",
+            recent_blockhash: &blockhash_b58,
+            last_valid_block_height: 100,
+            outbox_id: "0002-00011",
+            approval_attempt: 0,
+            approval_id: None,
+            issued_at_ms: 3_000,
+            expires_at_ms: 63_000,
+            canonical_plan_facts_digest: plan_facts_digest(),
+        })
+        .await
+        .expect("second outbox entry for same transfer must not hit OPERATION_ID_CONFLICT");
+    assert!(matches!(
+        second_entry,
+        SolanaSignOutcome::ApprovalRequired { approval_id, .. }
+            if approval_id != first_approval && approval_id != second_approval
+    ));
+    assert_eq!(fixture.prepared_operations.lock().unwrap().len(), 3);
 }
 
 #[tokio::test]
