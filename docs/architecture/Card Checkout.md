@@ -37,9 +37,10 @@ retype it at checkout.
 
 If the card passkey is lost, existing saved cards and records cannot be
 recovered or replaced with a new passkey. Stop the login's Triad services and
-run `bloom-signer reset-cards --state-dir <dir> --yes` (`/var/lib/bloom/<login-uid>/signer/`
-on Linux, `/private/var/db/bloom/<login-uid>/signer/` on macOS) to delete only
-`cards.sqlite3*` without touching `signer.db` (wallet keys), then restart.
+delete `cards.sqlite3*` from the Signer state directory
+(`/var/lib/bloom/<login-uid>/signer/` on Linux,
+`/private/var/db/bloom/<login-uid>/signer/` on macOS) without touching
+`signer.db` (wallet keys), then restart.
 
 ## Checkout modes
 

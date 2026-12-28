@@ -36,7 +36,7 @@ pub struct Browser {
     tab: Mutex<Tab>,
     revoked: AtomicBool,
     unusable: AtomicBool,
-    private_traveler_used: AtomicBool,
+    private_data_used: AtomicBool,
     /// True once a human take-over kept cookies/storage, so 1-Click pay buttons
     /// on signed-in shops are guarded against accidental agent clicks.
     signed_in: AtomicBool,
@@ -56,12 +56,12 @@ pub(crate) struct PrivateTab {
 }
 
 impl Browser {
-    pub(crate) fn remember_private_traveler_use(&self) {
-        self.private_traveler_used.store(true, Ordering::SeqCst);
+    pub(crate) fn remember_private_data_use(&self) {
+        self.private_data_used.store(true, Ordering::SeqCst);
     }
 
-    pub(crate) fn has_private_traveler_data(&self) -> bool {
-        self.private_traveler_used.load(Ordering::SeqCst)
+    pub(crate) fn has_private_data(&self) -> bool {
+        self.private_data_used.load(Ordering::SeqCst)
     }
 
     #[cfg(test)]
@@ -149,7 +149,7 @@ impl Browser {
             fixture_payment_hosts,
             revoked: AtomicBool::new(false),
             unusable: AtomicBool::new(false),
-            private_traveler_used: AtomicBool::new(false),
+            private_data_used: AtomicBool::new(false),
             signed_in: AtomicBool::new(false),
         }))
     }
@@ -255,23 +255,16 @@ impl Browser {
     }
 
     /// Form errors the shopping page shows, read before payment is requested.
-    /// Copies the page's contact email and phone into its re-entry fields,
-    /// then reports what the page still asks of the human.
     pub(crate) async fn page_attention(&self) -> Result<Value> {
         let tab = self.tab.lock().await;
-        let evaluate = |expression: &str| {
-            self.cdp.call(
+        let result = self
+            .cdp
+            .call(
                 Some(&tab.session),
                 "Runtime.evaluate",
-                json!({"expression":expression,"returnByValue":true}),
+                json!({"expression":concat!(include_str!("form-attention.js"), ";globalThis.__bloomAttention()"),"returnByValue":true}),
             )
-        };
-        evaluate(include_str!("confirm-contact.js")).await?;
-        let result = evaluate(concat!(
-            include_str!("form-attention.js"),
-            ";globalThis.__bloomAttention()"
-        ))
-        .await?;
+            .await?;
         Ok(result["result"]["value"].clone())
     }
 
@@ -281,7 +274,7 @@ impl Browser {
     }
 
     pub(crate) async fn order_details_for_session(&self, session: &str) -> (Option<String>, Value) {
-        if self.has_private_traveler_data() {
+        if self.has_private_data() {
             return (None, json!([]));
         }
         let fields = crate::discovery::order_fields_session(&self.cdp, session).await;
@@ -307,7 +300,6 @@ impl Browser {
         let mut elements = Vec::new();
         let mut text = String::new();
         let mut url = String::new();
-        let mut checkout_platform: Option<String> = None;
         let mut blocked_reason: Option<String> = None;
         for (position, frame) in contexts.into_iter().enumerate() {
             let parsed = url::Url::parse(&frame.url)?;
@@ -338,16 +330,7 @@ impl Browser {
             let snapshot = &result["result"]["value"];
             if position == 0 {
                 url = snapshot["url"].as_str().unwrap_or("").into();
-                checkout_platform = snapshot["platform"].as_str().map(str::to_string);
                 blocked_reason = snapshot["blocked_reason"].as_str().map(str::to_string);
-            } else if checkout_platform.is_none()
-                && let Some(host) = parsed.host_str()
-            {
-                if host.ends_with(".stripe.com") || host == "js.stripe.com" {
-                    checkout_platform = Some("stripe".into());
-                } else if host.ends_with(".shopifycs.com") || host.ends_with(".shopifyinc.com") {
-                    checkout_platform = Some("shopify".into());
-                }
             }
             let projected = snapshot["elements"]
                 .as_array()
@@ -405,9 +388,6 @@ impl Browser {
             }
         }
         let mut snapshot = json!({"url": url, "text": text, "elements": elements});
-        if let Some(platform) = checkout_platform {
-            snapshot["checkout_platform"] = json!(platform);
-        }
         if let Some(reason) = blocked_reason {
             snapshot["blocked_reason"] = json!(reason);
         }
@@ -704,7 +684,7 @@ impl Browser {
     /// so the person stays signed in to the sites they used. Refused once saved
     /// traveler values were filled: a merchant may store and redisplay them.
     pub(crate) async fn return_control_signed_in(&self) -> Result<()> {
-        if self.has_private_traveler_data() {
+        if self.has_private_data() {
             bail!("Private card or saved details were used here; this session cannot be kept");
         }
         self.reset_shopping(true).await.inspect_err(|_| {
@@ -778,7 +758,7 @@ impl Browser {
         let journey = tab.journey + 1;
         *tab = fresh;
         tab.journey = journey;
-        self.private_traveler_used.store(false, Ordering::SeqCst);
+        self.private_data_used.store(false, Ordering::SeqCst);
         self.signed_in.store(keep_session, Ordering::SeqCst);
         self.revoked.store(false, Ordering::SeqCst);
         Ok(())
@@ -2258,7 +2238,7 @@ mod tests {
         );
         // Never after saved traveler values were filled into the merchant's pages.
         browser.handoff().await.unwrap();
-        browser.remember_private_traveler_use();
+        browser.remember_private_data_use();
         assert!(browser.return_control_signed_in().await.is_err());
         assert!(!browser.needs_restart());
         browser.return_control().await.unwrap();
@@ -2442,11 +2422,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn snapshot_reports_checkout_platform_and_waf_blocks() {
-        let (shopify_url, s1) = crate::discovery::tests::fixture(
-            "<html><head><link rel=\"preconnect\" href=\"https://cdn.shopify.com\"></head><body><h1>Store</h1></body></html>".into(),
-        )
-        .await;
+    async fn snapshot_reports_waf_blocks() {
+        let (shop_url, s1) =
+            crate::discovery::tests::fixture("<html><body><h1>Store</h1></body></html>".into())
+                .await;
         let (cf_url, s2) = crate::discovery::tests::fixture(
             "<html><head><title>Just a moment...</title></head><body><h1>Verify you are human</h1></body></html>".into(),
         )
@@ -2465,12 +2444,11 @@ mod tests {
         .unwrap();
 
         browser
-            .browse(BrowseRequest::Open { url: shopify_url })
+            .browse(BrowseRequest::Open { url: shop_url })
             .await
             .unwrap();
-        let shopify = browser.browse(BrowseRequest::Snapshot).await.unwrap();
-        assert_eq!(shopify["checkout_platform"], "shopify");
-        assert!(shopify.get("blocked_reason").is_none());
+        let shop = browser.browse(BrowseRequest::Snapshot).await.unwrap();
+        assert!(shop.get("blocked_reason").is_none());
 
         browser
             .browse(BrowseRequest::Open { url: cf_url })
@@ -2478,7 +2456,6 @@ mod tests {
             .unwrap();
         let cf = browser.browse(BrowseRequest::Snapshot).await.unwrap();
         assert_eq!(cf["blocked_reason"], "cloudflare_challenge");
-        assert!(cf.get("checkout_platform").is_none());
 
         browser
             .browse(BrowseRequest::Open { url: waf_url })

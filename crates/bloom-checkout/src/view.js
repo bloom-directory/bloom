@@ -10,8 +10,7 @@ const sessionKey = 'bloom.checkout.session';
 let session = '';
 let frameUrl;
 let reconnectFailures = 0;
-// Saved-details controls appear only when the page has matching fields.
-let hasRecords = false;
+// Saved-card controls appear only when the page has card fields.
 let hasCards = false;
 document.getElementById('controls').disabled = true;
 function privateFetch(path, options = {}) {
@@ -91,24 +90,18 @@ document.getElementById('verdict-failed').addEventListener('click',()=>act({acti
 async function savedOptions() {
   const response = await privateFetch('/saved');
   if (!response.ok) return;
-  const records = await response.json();
-  for (const [id, list, key] of [
-    ['saved-traveler', records.records, 'record_id'],
-    ['saved-card', records.cards, 'card_id'],
-  ]) {
-    if (key === 'record_id') hasRecords = list.length > 0;
-    else hasCards = list.length > 0;
-    const select = document.getElementById(id);
-    select.replaceChildren();
-    for (const item of list) {
-      const option = document.createElement('option');
-      option.value = item[key];
-      option.textContent = key === 'card_id' ? `${item.label} · ${item.brand} •••• ${item.last4}` : item.label;
-      select.append(option);
-    }
+  const {cards} = await response.json();
+  hasCards = cards.length > 0;
+  const select = document.getElementById('saved-card');
+  select.replaceChildren();
+  for (const item of cards) {
+    const option = document.createElement('option');
+    option.value = item.card_id;
+    option.textContent = `${item.label} · ${item.brand} •••• ${item.last4}`;
+    select.append(option);
   }
 }
-async function useSaved(action) {
+async function useSaved(card_id) {
   if (closed || approvalBusy || savedRequestBusy) return;
   savedRequestBusy = true;
   approvalBusy = true;
@@ -118,16 +111,15 @@ async function useSaved(action) {
   try {
     await queue;
     const response = await privateFetch('/saved', {method:'POST',
-      headers:{'Content-Type':'application/json'}, body:JSON.stringify(action)});
+      headers:{'Content-Type':'application/json'}, body:JSON.stringify({card_id})});
     if (!response.ok) {
       const reason = (await response.json().catch(() => ({}))).reason;
       throw Error(reason === 'receiving_origin_unreviewed'
-        ? "This page's card fields are not from a known payment provider, so Bloom will not fill a saved card here. You can type the card yourself in this view. Your seller session is still open."
+        ? "This page's card fields are not hosted over HTTPS, so Bloom will not fill a saved card here. You can type the card yourself in this view. Your seller session is still open."
         : 'Check the page and any previous payment before trying again. Your seller session is still open.');
     }
     const result = await response.json();
     showSaved({busy:true, status:result});
-    document.getElementById('unpaid-checked').checked = false;
   } catch (error) {
     approvalBusy = false;
     savedNotice = error.message;
@@ -137,7 +129,7 @@ async function useSaved(action) {
 function showSaved(saved) {
   const link = document.getElementById('saved-approval');
   approvalBusy = savedRequestBusy || !!saved?.busy;
-  for (const id of ['fill-traveler','pay-saved','saved-traveler','saved-card','unpaid-checked']) {
+  for (const id of ['pay-saved','saved-card']) {
     document.getElementById(id).disabled = approvalBusy;
   }
   if (!saved) { link.hidden = true; link.removeAttribute('href'); return; }
@@ -147,25 +139,16 @@ function showSaved(saved) {
   else link.removeAttribute('href');
   document.getElementById('saved-status').textContent = saved.busy
     ? 'Approve or cancel in the review tab. This seller session stays open; page controls are paused.'
-    : savedNotice || (state?.state === 'traveler_filled'
-      ? 'Saved details filled. Check them on the seller page before continuing.'
-      : state?.state === 'failed_before_release'
-        ? 'No saved details were filled. Correct the page or request a new approval.'
-        : 'The result is uncertain. Check the seller before attempting payment again.');
+    : savedNotice || (state?.state === 'failed_before_release'
+      ? 'No saved card was used. Correct the page or request a new approval.'
+      : 'The result is uncertain. Check the seller before attempting payment again.');
 }
-document.getElementById('fill-traveler').addEventListener('click', () => {
-  const record_id = document.getElementById('saved-traveler').value;
-  if (record_id) void useSaved({action:'record', record_id});
-});
 document.getElementById('pay-saved').addEventListener('click', () => {
   const card_id = document.getElementById('saved-card').value;
-  const unpaid_checked = document.getElementById('unpaid-checked').checked;
-  if (card_id && unpaid_checked) void useSaved({action:'pay',card_id,unpaid_checked});
-  else document.getElementById('saved-status').textContent = 'Check that this order is not paid yet.';
+  if (card_id) void useSaved(card_id);
 });
 // What each state means for the person watching, in plain words.
 const describe = state => ({
-  bundle_ready: 'Approved. Waiting for the agent to fill details and submit payment (valid up to 15 minutes).',
   submitted: 'Payment sent once. Waiting for the site to confirm it; do not click Pay again. Finish any bank or email check here.',
   needs_input: 'The site needs attention. A form error does not prove no charge. Check the merchant and your bank before attempting payment again.',
   booked: 'The site confirmed the booking.' + (state.outcome?.order_id ? ` Booking code: ${state.outcome.order_id}.` : ' The booking code is in the confirmation email.'),
@@ -185,26 +168,14 @@ async function refresh() {
     }
     const state=await response.json();status.textContent=describe(state);
     reconnectFailures = 0;
-    if (state.state === 'bundle_ready') {
-      document.getElementById('heading').textContent = 'Waiting for checkout';
-      document.getElementById('purpose').textContent = 'Keep this tab open in case your bank asks for a check. No extra passkey is needed.';
-      document.getElementById('purpose').hidden = false;
-      document.getElementById('task').hidden = true;
-      document.getElementById('controls').hidden = true;
-      document.querySelector('.window').hidden = true;
-      screen.hidden = true;
-      return;
-    }
     document.getElementById('controls').hidden = false;
     document.getElementById('heading').textContent = 'Complete your checkout';
     document.getElementById('purpose').textContent = 'Finish a bank check or complete checkout here. Check the shop and total before paying.';
     document.getElementById('purpose').hidden = false;
     const savedActive = Boolean(state.saved?.busy || state.saved?.status);
-    const showTraveler = hasRecords && (Boolean(state.has_form_fields) || savedActive);
-    const showCard = hasCards && (Boolean(state.has_card_fields) || (savedActive && state.saved?.payment));
-    document.getElementById('traveler-row').hidden = !showTraveler;
+    const showCard = hasCards && (Boolean(state.has_card_fields) || savedActive);
     document.getElementById('card-row').hidden = !showCard;
-    document.getElementById('saved-tools').hidden = !state.can_use_saved || Boolean(state.signing_in) || (!showTraveler && !showCard);
+    document.getElementById('saved-tools').hidden = !state.can_use_saved || Boolean(state.signing_in) || !showCard;
     const canStay = Boolean(state.can_stay_signed_in) && !['submitted','booked','paid'].includes(state.state);
     staySignedIn = canStay && Boolean(state.stay_signed_in);
     document.getElementById('stay-row').hidden = !canStay;

@@ -8,8 +8,8 @@ use anyhow::{Context, Result, bail};
 use bloom_checkout_api::BrowseRequest;
 use bloom_checkout_api::PreparationReason;
 use bloom_signer_api::{
-    CardOperationState, CardOperationStatus, CheckoutFacts, CustodyOutputHpkeAad, CustodyResult,
-    OperationId, RenewalPeriod, Token,
+    CardOperationState, CardOperationStatus, CustodyOutputHpkeAad, CustodyResult, OperationId,
+    Token,
 };
 use parking_lot::Mutex;
 use rusqlite::{Connection, params};
@@ -30,7 +30,7 @@ use tokio::{
 pub use bloom_checkout_api::{HistoryEntry, Request, Status};
 mod record;
 mod saved;
-pub use saved::SavedAction;
+pub use saved::PaySavedCard;
 
 /// Marks a pre-submit page Checkout could not read.
 const UNREADABLE: &str = "\u{0}";
@@ -76,19 +76,6 @@ const APPROVAL_RESULT_WAIT: Duration = Duration::from_secs(15 * 60 + 30);
 use bloom_checkout_api::Refusal;
 
 struct Store(Mutex<Connection>);
-/// The ongoing price, period and start date to keep for a subscription. A
-/// price without a period is not a subscription Bloom can describe, so it
-/// keeps nothing rather than half of it.
-fn renewal_terms(facts: &CheckoutFacts) -> Option<(u64, &str, Option<&str>)> {
-    let minor = facts.renewal_minor?;
-    let period = match facts.renewal_period? {
-        RenewalPeriod::Day => "day",
-        RenewalPeriod::Week => "week",
-        RenewalPeriod::Month => "month",
-        RenewalPeriod::Year => "year",
-    };
-    Some((minor, period, facts.renewal_starts_on.as_deref()))
-}
 
 impl Store {
     fn open(path: &Path) -> Result<Self> {
@@ -109,17 +96,7 @@ impl Store {
                 .open(path)?;
         }
         let conn = Connection::open(path)?;
-        conn.execute_batch("PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS operations(id TEXT PRIMARY KEY,state TEXT NOT NULL,status TEXT NOT NULL,created INTEGER NOT NULL,kind TEXT NOT NULL,description TEXT NOT NULL,shop TEXT,total_minor INTEGER,currency TEXT,renewal_minor INTEGER,renewal_period TEXT,renewal_starts_on TEXT);")?;
-        // A store written before renewal terms were recorded has the earlier
-        // columns. Adding them keeps its history readable; the rows stay null,
-        // which reads the same as a purchase that did not recur.
-        for column in [
-            "renewal_minor INTEGER",
-            "renewal_period TEXT",
-            "renewal_starts_on TEXT",
-        ] {
-            let _ = conn.execute(&format!("ALTER TABLE operations ADD COLUMN {column}"), []);
-        }
+        conn.execute_batch("PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS operations(id TEXT PRIMARY KEY,state TEXT NOT NULL,status TEXT NOT NULL,created INTEGER NOT NULL,kind TEXT NOT NULL,description TEXT NOT NULL,shop TEXT);")?;
         // The restart migrations below commit together or not at all.
         conn.execute_batch("BEGIN IMMEDIATE")?;
         // A lost recipient cannot be reconstructed. Interrupted disclosure is never retried.
@@ -127,7 +104,7 @@ impl Store {
         // converted them to not_submitted; neither state proves no charge.
         // The person may have paid in the private view even when no saved
         // card was released. Restarting cannot turn that into proof of no charge.
-        conn.execute("UPDATE operations SET state='uncertain',status=json_set(status,'$.state','uncertain','$.ceremony_url',NULL) WHERE state IN ('submitted','needs_input','not_submitted','declined','manual_required','human_control') AND kind NOT IN ('login','record')",[])?;
+        conn.execute("UPDATE operations SET state='uncertain',status=json_set(status,'$.state','uncertain','$.ceremony_url',NULL) WHERE state IN ('submitted','needs_input','not_submitted','declined','manual_required','human_control') AND kind <> 'record'",[])?;
         conn.execute("UPDATE operations SET state='disclosure_unknown',status=json_set(status,'$.state','disclosure_unknown','$.ceremony_url',NULL) WHERE state IN ('release_started','filled','partially_filled')",[])?;
         // A request may have reached Broker before awaiting_approval was committed.
         // Reconcile requested and preparing rows with Broker on startup as well.
@@ -230,31 +207,17 @@ impl Store {
     /// `renewal` is the ongoing price, its period and the date it starts, as
     /// the human approved them. It is what makes a subscription findable later,
     /// since the shop never tells Bloom about a renewal it charges.
-    fn record_order(
-        &self,
-        id: &str,
-        shop: Option<&str>,
-        total: Option<(u64, &str)>,
-        renewal: Option<(u64, &str, Option<&str>)>,
-    ) -> Result<()> {
+    fn record_shop(&self, id: &str, shop: Option<&str>) -> Result<()> {
         self.0.lock().execute(
-            "UPDATE operations SET shop=?2,total_minor=?3,currency=?4,renewal_minor=?5,renewal_period=?6,renewal_starts_on=?7 WHERE id=?1",
-            params![
-                id,
-                shop,
-                total.map(|t| t.0),
-                total.map(|t| t.1),
-                renewal.map(|r| r.0),
-                renewal.map(|r| r.1),
-                renewal.and_then(|r| r.2)
-            ],
+            "UPDATE operations SET shop=?2 WHERE id=?1",
+            params![id, shop],
         )?;
         Ok(())
     }
     fn history(&self) -> Result<Vec<HistoryEntry>> {
         let conn = self.0.lock();
         let mut query = conn.prepare(
-            "SELECT created,kind,description,shop,total_minor,currency,renewal_minor,renewal_period,renewal_starts_on,status FROM operations ORDER BY created DESC,rowid DESC LIMIT 50",
+            "SELECT created,kind,description,shop,status FROM operations ORDER BY created DESC,rowid DESC LIMIT 50",
         )?;
         let rows = query.query_map([], |r| {
             Ok((
@@ -262,27 +225,11 @@ impl Store {
                 r.get(1)?,
                 r.get(2)?,
                 r.get(3)?,
-                r.get(4)?,
-                r.get(5)?,
-                r.get(6)?,
-                r.get(7)?,
-                r.get(8)?,
-                r.get::<_, String>(9)?,
+                r.get::<_, String>(4)?,
             ))
         })?;
         rows.map(|row| {
-            let (
-                created,
-                kind,
-                description,
-                shop,
-                total_minor,
-                currency,
-                renewal_minor,
-                renewal_period,
-                renewal_starts_on,
-                status,
-            ) = row?;
+            let (created, kind, description, shop, status) = row?;
             let mut status: Status = serde_json::from_str(&status)?;
             status.shop_text = None;
             Ok(HistoryEntry {
@@ -290,11 +237,6 @@ impl Store {
                 kind,
                 description,
                 shop,
-                total_minor,
-                currency,
-                renewal_minor,
-                renewal_period,
-                renewal_starts_on,
                 status,
             })
         })
@@ -431,7 +373,7 @@ impl CheckoutService {
     /// Hands back a checkout that released nothing: no approval, so no card
     /// or saved details reached the page. The person stays signed in.
     async fn return_unreleased(&self) -> Result<()> {
-        if self.browser.has_private_traveler_data() {
+        if self.browser.has_private_data() {
             return self.return_control().await;
         }
         self.prune_expired_kept();
@@ -514,11 +456,7 @@ impl CheckoutService {
                     .map(|status| status.state)
                 {
                     // A fill released before the restart was never written.
-                    Some(CardOperationState::Succeeded)
-                        if matches!(kind.as_str(), "traveler" | "record" | "login" | "bundle") =>
-                    {
-                        Some("expired")
-                    }
+                    Some(CardOperationState::Succeeded) if kind == "record" => Some("expired"),
                     Some(
                         CardOperationState::Succeeded
                         | CardOperationState::Cancelled
@@ -708,8 +646,7 @@ impl CheckoutService {
                     status.ceremony_url = Some(view_link.clone());
                     status.view_url = Some(view_link);
                     self.store.update(&status)?;
-                    self.store
-                        .record_order(&operation_id, shop.as_deref(), None, None)?;
+                    self.store.record_shop(&operation_id, shop.as_deref())?;
                     let value = serde_json::to_value(&status)?;
                     *private = Some(PrivateCheckout {
                         operation_id: operation_id.clone(),
@@ -725,7 +662,7 @@ impl CheckoutService {
                         approved: true,
                         manual_submission: false,
                         submitted: false,
-                        stay_signed_in: !self.browser.has_private_traveler_data(),
+                        stay_signed_in: !self.browser.has_private_data(),
                     });
                     let service = self.clone();
                     let op_id = operation_id.clone();
@@ -782,17 +719,9 @@ impl CheckoutService {
                     } else {
                         None
                     };
-                    self.store.insert(&status, kind, &agent_description)?;
                     status.state = "preparing".into();
-                    self.store.update(&status)?;
-                    self.store.record_order(
-                        &operation_id,
-                        shop.as_deref(),
-                        discovery.as_ref().and_then(|d| {
-                            Some((d.facts.total_minor?, d.facts.currency.as_deref()?))
-                        }),
-                        discovery.as_ref().and_then(|d| renewal_terms(&d.facts)),
-                    )?;
+                    self.store.insert(&status, kind, &agent_description)?;
+                    self.store.record_shop(&operation_id, shop.as_deref())?;
                     let recipient =
                         (mode == Mode::Card && discovery.is_some()).then(Recipient::generate);
                     let capability = new_view_token();
@@ -828,9 +757,38 @@ impl CheckoutService {
                             "order_fields":order_fields,
                             "recent_attempt_warning":recent_attempt_warning})
                         }
-                        _ => {
-                            json!({"method":"manual","operation_id":operation_id,"card_id":card_id,
-                            "agent_description":agent_description,"challenge_url":challenge_url})
+                        (None, _) => {
+                            status.state = if mode == Mode::TakeOver {
+                                "human_control".into()
+                            } else {
+                                "manual_required".into()
+                            };
+                            status.view_url = Some(challenge_url);
+                            self.store.update(&status)?;
+                            let value = serde_json::to_value(&status)?;
+                            *private = Some(PrivateCheckout {
+                                operation_id: operation_id.clone(),
+                                mode,
+                                view_target: tab.target.clone(),
+                                view_session: tab.session.clone(),
+                                seen_pages: std::collections::HashSet::from([tab.target.clone()]),
+                                tab,
+                                discovery: None,
+                                recipient: None,
+                                capability,
+                                session: None,
+                                approved: true,
+                                manual_submission: false,
+                                submitted: false,
+                                // Only the person keeps a session, by ticking the box.
+                                stay_signed_in: false,
+                            });
+                            let service = self.clone();
+                            let operation_id = operation_id.clone();
+                            tokio::spawn(async move {
+                                service.watch_outcome(operation_id).await;
+                            });
+                            return Ok((value, true));
                         }
                     };
                     match self.intake(request).await {
@@ -854,7 +812,7 @@ impl CheckoutService {
                                 approved: false,
                                 manual_submission: false,
                                 submitted: false,
-                                stay_signed_in: !self.browser.has_private_traveler_data(),
+                                stay_signed_in: !self.browser.has_private_data(),
                             });
                             let service = self.clone();
                             let operation_id = operation_id.clone();
@@ -912,10 +870,7 @@ impl CheckoutService {
                 }
             }
             Request::Cancel { operation_id } => {
-                if matches!(
-                    self.store.kind(&operation_id).as_deref(),
-                    Ok("record" | "login")
-                ) {
+                if matches!(self.store.kind(&operation_id).as_deref(), Ok("record")) {
                     return self.cancel_record(&operation_id).await;
                 }
                 let _gate = self.action_gate.lock().await;
@@ -1179,7 +1134,7 @@ impl CheckoutService {
             status.state = if error.downcast_ref::<BeforeFill>().is_some() {
                 "failed_before_release"
             } else {
-                self.browser.remember_private_traveler_use();
+                self.browser.remember_private_data_use();
                 if status.filled_fields.is_empty() {
                     "disclosure_unknown"
                 } else {
@@ -1190,7 +1145,7 @@ impl CheckoutService {
             self.store.update(status)?;
             return Ok(());
         }
-        self.browser.remember_private_traveler_use();
+        self.browser.remember_private_data_use();
         drop(card);
         status.state = "filled".into();
         self.store.update(status)?;
@@ -1616,7 +1571,6 @@ impl CheckoutService {
 
     async fn watch_outcome(&self, id: String) {
         let mut started = tokio::time::Instant::now();
-        let mut copied_contact = false;
         let mut shown_problem = false;
         let mut last_success = None;
         loop {
@@ -1718,16 +1672,6 @@ impl CheckoutService {
                     };
                     let outcome = result["result"]["value"].clone();
                     let is_top = context.parent_id.is_none();
-                    if outcome["reason"] == "confirm_contact" && !copied_contact {
-                        // Copy the contact email and phone already on the page into
-                        // the re-entry fields; the human checks them and confirms.
-                        copied_contact = true;
-                        let _ = tokio::time::timeout(
-                            Duration::from_secs(2),
-                            tab.cdp.call(Some(&context.session),"Runtime.evaluate",
-                                json!({"contextId":context.world,"expression":include_str!("confirm-contact.js"),"returnByValue":true})),
-                        ).await;
-                    }
                     if outcome["state"] == "needs_input" && !shown_problem {
                         // The person sees one screen of the page: bring the
                         // first marked field onto it, once.
@@ -1770,7 +1714,7 @@ impl CheckoutService {
                     .map(|(_, before)| before.clone());
                 if matches!(mode, Mode::Card | Mode::Site)
                     && bloom_paid
-                    && !self.browser.has_private_traveler_data()
+                    && !self.browser.has_private_data()
                     && let Some((text, url)) = top_page
                 {
                     let combined = if child_texts.is_empty() {
@@ -2114,7 +2058,7 @@ impl CheckoutService {
                 private.as_ref().is_some_and(|c| c.stay_signed_in),
             )
         };
-        let can_stay_signed_in = !self.browser.has_private_traveler_data();
+        let can_stay_signed_in = !self.browser.has_private_data();
         let stay_signed_in = can_stay_signed_in && stay_signed_in;
         let signing_in = {
             let sign_in = self.sign_in.lock();
@@ -2545,7 +2489,7 @@ impl CheckoutService {
                 let mut private = self.private.lock().await;
                 let checkout = private.as_mut().context("No active private checkout")?;
                 authorize_view(checkout, token)?;
-                if stay_signed_in && self.browser.has_private_traveler_data() {
+                if stay_signed_in && self.browser.has_private_data() {
                     bail!(
                         "Private card or saved details were used here; this session cannot be kept"
                     );
@@ -2565,7 +2509,7 @@ impl CheckoutService {
                 };
                 // Refuse before any change: the view hides this choice, but a
                 // direct request must not keep pages that held card or saved values.
-                if stay_signed_in && self.browser.has_private_traveler_data() {
+                if stay_signed_in && self.browser.has_private_data() {
                     bail!(
                         "Private card or saved details were used here; this session cannot be kept"
                     );
@@ -2788,56 +2732,6 @@ mod tests {
         // Any other error may carry page text: the agent gets fixed words.
         let masked = browse_error(&anyhow::anyhow!("Unexpected: card 4242"));
         assert!(!masked.to_string().contains("4242"), "{masked}");
-    }
-
-    fn facts() -> CheckoutFacts {
-        CheckoutFacts {
-            origin: "https://shop.example".into(),
-            payment_frame_origins: Vec::new(),
-            total_minor: Some(100),
-            currency: Some("USD".into()),
-            installments: Some(1),
-            recurring: true,
-            renewal_minor: None,
-            renewal_period: None,
-            renewal_starts_on: None,
-        }
-    }
-
-    #[test]
-    fn every_renewal_period_is_recorded_and_a_price_alone_is_not() {
-        for (period, name) in [
-            (RenewalPeriod::Day, "day"),
-            (RenewalPeriod::Week, "week"),
-            (RenewalPeriod::Month, "month"),
-            (RenewalPeriod::Year, "year"),
-        ] {
-            let subscription = CheckoutFacts {
-                renewal_minor: Some(1299),
-                renewal_period: Some(period),
-                renewal_starts_on: Some("2026-11-25".into()),
-                ..facts()
-            };
-            assert_eq!(
-                renewal_terms(&subscription),
-                Some((1299, name, Some("2026-11-25")))
-            );
-        }
-        // A renewal with no stated start date is still worth keeping: the
-        // price and the period are what tell a person what they signed up for.
-        let undated = CheckoutFacts {
-            renewal_minor: Some(1299),
-            renewal_period: Some(RenewalPeriod::Month),
-            ..facts()
-        };
-        assert_eq!(renewal_terms(&undated), Some((1299, "month", None)));
-        // Half a renewal describes nothing, and a plain purchase has none.
-        let half = CheckoutFacts {
-            renewal_minor: Some(1299),
-            ..facts()
-        };
-        assert_eq!(renewal_terms(&half), None);
-        assert_eq!(renewal_terms(&facts()), None);
     }
 
     /// A claimed private card checkout on `html` in `state`, ready to watch.
@@ -3307,7 +3201,7 @@ mod tests {
                 })
                 .await
                 .unwrap_err();
-            assert!(error.to_string().contains("short labels"), "{error}");
+            assert!(error.to_string().contains("short label"), "{error}");
         }
         server.abort();
     }
@@ -3381,7 +3275,7 @@ mod tests {
                 stay_signed_in: false,
             });
             if traveler {
-                browser.remember_private_traveler_use();
+                browser.remember_private_data_use();
             }
             let state = service.private_state(&token).await.unwrap();
             assert_eq!(state["can_stay_signed_in"], !traveler);
@@ -3510,7 +3404,7 @@ mod tests {
                 values: None,
             };
             store.insert(&status, kind, "Fixture").unwrap();
-            store.record_order(id, Some(shop), None, None).unwrap();
+            store.record_shop(id, Some(shop)).unwrap();
             let blocked = store.unresolved(shop).unwrap();
             assert_eq!(blocked.as_deref(), (kind == "card").then_some(id), "{kind}");
         }
@@ -3968,7 +3862,7 @@ mod tests {
     /// A quoted pay button label is pressed once after approval.
     #[tokio::test]
     async fn a_quoted_pay_button_is_pressed_once() {
-        let (service, browser, _, server) = shopping_service(
+        let (service, browser, url, server) = shopping_service(
             "<html lang='ja'><div>合計</div><div>¥1,200</div><button onclick='window.paid=(window.paid||0)+1'>注文を確定する</button></html>",
         )
         .await;
@@ -3977,7 +3871,13 @@ mod tests {
             pay_label: Some("注文を確定する".into()),
         };
         let discovery = Discovery::read_with(&tab, true, &words).await.unwrap();
-        assert_eq!(discovery.facts.total_minor, None);
+        assert_eq!(
+            discovery.facts.origin,
+            url::Url::parse(&url)
+                .unwrap()
+                .origin()
+                .ascii_serialization()
+        );
         let status = Status {
             operation_id: "quoted".into(),
             state: "awaiting_approval".into(),
@@ -4045,7 +3945,7 @@ mod tests {
         service.store.insert(&status, "card", "Fixture").unwrap();
         service
             .store
-            .record_order(&status.operation_id, Some(&origin), None, None)
+            .record_shop(&status.operation_id, Some(&origin))
             .unwrap();
         *service.private.lock().await = Some(PrivateCheckout {
             operation_id: status.operation_id.clone(),
@@ -4135,7 +4035,7 @@ mod tests {
         service.store.insert(&status, "card", "Fixture").unwrap();
         service
             .store
-            .record_order(&status.operation_id, Some(&origin), None, None)
+            .record_shop(&status.operation_id, Some(&origin))
             .unwrap();
         service
             .remember_before_submit(&status.operation_id, &tab)
@@ -4503,13 +4403,13 @@ mod tests {
         let tab = browser.handoff().await.unwrap();
         let (_, fields) = service.approval_order_details(&tab).await;
         assert!(fields.to_string().contains("Alice Example"));
-        browser.remember_private_traveler_use();
+        browser.remember_private_data_use();
         let (preview, fields) = service.approval_order_details(&tab).await;
         assert!(preview.is_none());
         assert_eq!(fields, json!([]));
         // Handback discards the pages that held the values.
         browser.return_control().await.unwrap();
-        assert!(!browser.has_private_traveler_data());
+        assert!(!browser.has_private_data());
         server.abort();
     }
 
@@ -4577,10 +4477,7 @@ mod tests {
             values: None,
         };
         service.store.insert(&status, "card", "Fixture").unwrap();
-        service
-            .store
-            .record_order(&prior, Some(&origin), None, None)
-            .unwrap();
+        service.store.record_shop(&prior, Some(&origin)).unwrap();
         let directory = tempfile::tempdir().unwrap();
         std::fs::set_permissions(
             directory.path(),
@@ -4623,15 +4520,16 @@ mod tests {
             .unwrap();
         let result: Value = serde_json::from_str(&response).unwrap();
         // An unresolved prior attempt no longer blocks a new checkout on the
-        // shop; instead Checkout prepares a new approval with a warning banner.
-        assert_eq!(result["state"], "failed_before_release");
+        // shop; when discovery finds no pay button, Checkout opens manual_required.
+        assert_eq!(result["state"], "manual_required");
         api.abort();
         server.abort();
     }
 
     #[tokio::test]
     async fn a_store_failure_after_prepare_cancels_the_approval_and_returns_shopping() {
-        let (_, browser, url, server) = shopping_service("<h1>Account</h1>").await;
+        let (_, browser, url, server) =
+            shopping_service("<h1>Checkout</h1><p>Total USD 3.99</p><button>Pay</button>").await;
         let root = tempfile::tempdir().unwrap();
         let socket = root.path().join("broker.sock");
         let service = CheckoutService::new(
@@ -4680,7 +4578,7 @@ mod tests {
         let error = service
             .request(Request::Checkout {
                 operation_id: id.clone(),
-                card_id: Some("fixture-card".into()),
+                card_id: None,
                 record_id: None,
                 words: Default::default(),
                 agent_description: "Fixture".into(),
@@ -4689,7 +4587,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(format!("{error:#}").contains("injected"), "{error:#}");
-        assert_eq!(*methods.lock(), ["manual", "cancel"]);
+        assert_eq!(*methods.lock(), ["site", "cancel"]);
         assert_eq!(
             service.store.get(&id).unwrap().state,
             "failed_before_release"
@@ -5309,7 +5207,7 @@ mod tests {
                 .insert(&status, "card", "Human may have paid privately")
                 .unwrap();
             store
-                .record_order(state, Some(&format!("https://{state}.example")), None, None)
+                .record_shop(state, Some(&format!("https://{state}.example")))
                 .unwrap();
         }
         drop(store);
@@ -5347,12 +5245,7 @@ mod tests {
         };
         store.insert(&status, "card", "Two socks").unwrap();
         store
-            .record_order(
-                "synthetic-operation",
-                Some("https://shop.example"),
-                Some((1250, "EUR")),
-                Some((1299, "month", Some("2026-11-25"))),
-            )
+            .record_shop("synthetic-operation", Some("https://shop.example"))
             .unwrap();
         let workers = (0..8)
             .map(|_| {
@@ -5386,21 +5279,6 @@ mod tests {
                 entry.shop.as_deref()
             ),
             ("card", "Two socks", Some("https://shop.example"))
-        );
-        assert_eq!(
-            (entry.total_minor, entry.currency.as_deref()),
-            (Some(1250), Some("EUR"))
-        );
-        // What the shop charges later is the only record of it: the shop never
-        // tells Bloom about a renewal, so a history that forgets the terms
-        // cannot answer "what am I still paying for".
-        assert_eq!(
-            (
-                entry.renewal_minor,
-                entry.renewal_period.as_deref(),
-                entry.renewal_starts_on.as_deref()
-            ),
-            (Some(1299), Some("month"), Some("2026-11-25"))
         );
         assert_eq!(entry.status.state, "disclosure_unknown");
         let submitted = Status {
@@ -5501,7 +5379,7 @@ mod tests {
             .insert(&make_status("op-merchant"), "card", "Order")
             .unwrap();
         store
-            .record_order("op-merchant", Some("https://shop.example"), None, None)
+            .record_shop("op-merchant", Some("https://shop.example"))
             .unwrap();
         assert_eq!(
             store
@@ -5516,12 +5394,7 @@ mod tests {
             .insert(&make_status("op-shopify"), "card", "Shopify A")
             .unwrap();
         store
-            .record_order(
-                "op-shopify",
-                Some("https://store-a.myshopify.com"),
-                None,
-                None,
-            )
+            .record_shop("op-shopify", Some("https://store-a.myshopify.com"))
             .unwrap();
         assert_eq!(
             store.unresolved("https://store-b.myshopify.com").unwrap(),
@@ -5532,7 +5405,7 @@ mod tests {
             .insert(&make_status("op-ec"), "card", "Order EC")
             .unwrap();
         store
-            .record_order("op-ec", Some("https://tienda-a.com.ec"), None, None)
+            .record_shop("op-ec", Some("https://tienda-a.com.ec"))
             .unwrap();
         assert_eq!(store.unresolved("https://tienda-b.com.ec").unwrap(), None);
 
@@ -5542,12 +5415,7 @@ mod tests {
             .insert(&make_status("op-stripe"), "card", "Stripe A")
             .unwrap();
         store
-            .record_order(
-                "op-stripe",
-                Some("https://buy.stripe.com/test_merchant_a"),
-                None,
-                None,
-            )
+            .record_shop("op-stripe", Some("https://buy.stripe.com/test_merchant_a"))
             .unwrap();
         assert_eq!(
             store
@@ -5570,11 +5438,9 @@ mod tests {
             .insert(&make_status("op-stripe-sess"), "card", "Stripe Session A")
             .unwrap();
         store
-            .record_order(
+            .record_shop(
                 "op-stripe-sess",
                 Some("https://checkout.stripe.com/c/pay/cs_live_a"),
-                None,
-                None,
             )
             .unwrap();
         assert_eq!(
@@ -5583,26 +5449,6 @@ mod tests {
                 .unwrap()
                 .as_deref(),
             Some("op-stripe-sess")
-        );
-
-        // A bundle that submitted nothing never blocks the shop.
-        let bundle = Status {
-            operation_id: "bundle-expired".into(),
-            state: "disclosure_unknown".into(),
-            ..make_status("bundle-expired")
-        };
-        store.insert(&bundle, "bundle", "bundle").unwrap();
-        store
-            .record_order(
-                "bundle-expired",
-                Some("https://clean-shop.example"),
-                None,
-                None,
-            )
-            .unwrap();
-        assert_eq!(
-            store.unresolved("https://clean-shop.example").unwrap(),
-            None
         );
     }
 }

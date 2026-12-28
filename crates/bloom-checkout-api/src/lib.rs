@@ -62,24 +62,11 @@ pub enum Request {
 pub struct HistoryEntry {
     /// Unix seconds when the agent asked.
     pub created: u64,
-    /// `card`, `site`, `take_over`, `record` (saved details) or `login`.
+    /// `card`, `site`, `take_over`, or `record` (saved details).
     pub kind: String,
     pub description: String,
     /// The shop's origin, when Bloom could read the page.
     pub shop: Option<String>,
-    /// The total read during preparation; status must be checked separately
-    /// for approval and payment. Failed requests can also carry a total.
-    pub total_minor: Option<u64>,
-    pub currency: Option<String>,
-    /// What the shop charges once any trial or intro price ends, and how
-    /// often, when the page stated it during preparation.
-    /// Bloom cannot cap what the shop takes later; cancelling is done with
-    /// the shop.
-    pub renewal_minor: Option<u64>,
-    /// `day`, `week`, `month` or `year`.
-    pub renewal_period: Option<String>,
-    /// The first date that price applies, `YYYY-MM-DD`.
-    pub renewal_starts_on: Option<String>,
     pub status: Status,
 }
 
@@ -127,9 +114,6 @@ pub enum PreparationReason {
     /// More than one distinct payment action remains. Choose privately;
     /// trying buttons is not a safe discovery method.
     PaymentActionAmbiguous,
-    /// Installment choices, or a subscription's later price, period or first
-    /// charge date, do not identify one clear charge schedule.
-    ChargeTermsUnreadable,
     /// The card fields are missing, duplicated or in an unexpected shape.
     FieldsUnsupported,
     /// A frame that would receive the card is not hosted over HTTPS.
@@ -145,7 +129,6 @@ impl std::fmt::Display for PreparationReason {
         f.write_str(match self {
             Self::FactsUnreadable => "facts_unreadable",
             Self::PaymentActionAmbiguous => "payment_action_ambiguous",
-            Self::ChargeTermsUnreadable => "charge_terms_unreadable",
             Self::FieldsUnsupported => "fields_unsupported",
             Self::ReceivingOriginUnreviewed => "receiving_origin_unreviewed",
             Self::ShopRefused => "shop_refused",
@@ -176,7 +159,7 @@ pub enum Refusal {
     InvalidRecordId,
     /// The named saved record does not exist or could not be fetched.
     RecordUnavailable,
-    /// `total_label` or `pay_label` is too long or lacks letters.
+    /// `pay_label` is too long or lacks letters.
     InvalidPageLabels,
     /// Broker rejected or could not prepare the approval request.
     ApprovalUnavailable,
@@ -203,9 +186,7 @@ impl std::fmt::Display for Refusal {
             Self::RecordUnavailable => {
                 f.write_str("Saved record unavailable; read saved/index.json")
             }
-            Self::InvalidPageLabels => {
-                f.write_str("\"total_label\" and \"pay_label\" are the page's own short labels")
-            }
+            Self::InvalidPageLabels => f.write_str("\"pay_label\" is the page's own short label"),
             Self::ApprovalUnavailable => f.write_str("Approval unavailable; the page is unchanged"),
             Self::NotAwaitingApproval => {
                 f.write_str("This request is no longer waiting for approval; read its status")
@@ -254,9 +235,6 @@ pub struct Snapshot {
     /// Text, element details or trailing elements were left out to fit the reply.
     #[serde(default, skip_serializing_if = "skip_false")]
     pub truncated: bool,
-    /// Detected storefront platform (e.g. `shopify`, `stripe`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub checkout_platform: Option<String>,
     /// Detected bot/WAF block (e.g. `cloudflare_challenge`, `waf_blocked`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocked_reason: Option<String>,
@@ -305,7 +283,6 @@ mod tests {
         for code in [
             "facts_unreadable",
             "payment_action_ambiguous",
-            "charge_terms_unreadable",
             "fields_unsupported",
             "receiving_origin_unreviewed",
         ] {
@@ -313,7 +290,7 @@ mod tests {
             let parsed: Status = serde_json::from_value(status.clone()).unwrap();
             assert_eq!(parsed.reason.unwrap().to_string(), code);
             assert_eq!(serde_json::to_value(parsed).unwrap(), status);
-            let entry = json!({"created":0, "kind":"card", "description":"Fixture", "shop":null, "total_minor":null, "currency":null, "renewal_minor":null, "renewal_period":null, "renewal_starts_on":null, "status":status});
+            let entry = json!({"created":0, "kind":"card", "description":"Fixture", "shop":null, "status":status});
             let parsed: HistoryEntry = serde_json::from_value(entry.clone()).unwrap();
             assert_eq!(serde_json::to_value(parsed).unwrap(), entry);
         }
@@ -321,12 +298,11 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_accepts_checkout_platform_and_blocked_reason() {
+    fn snapshot_accepts_blocked_reason() {
         let raw = json!({
             "url": "https://shop.example/checkouts/cn/123",
             "text": "Shop",
             "elements": [],
-            "checkout_platform": "shopify",
             "blocked_reason": "cloudflare_challenge"
         });
         let parsed: BrowseResponse = serde_json::from_value(raw.clone()).unwrap();

@@ -145,17 +145,7 @@
     href: e.tagName === 'A' && /^https?:$/.test(e.protocol) ? e.origin + e.pathname : undefined,
     options: e.tagName === 'SELECT' ? [...e.options].map(o => ({value: o.value, label: o.text})) : undefined
   }));
-  // Detect well-known smooth checkout platforms and obvious WAF/CAPTCHA blocks
-  // so agents can proceed smoothly or hand off early without looping.
-  const srcs = [...document.querySelectorAll('script[src],link[href]')].map(n => n.src || n.href || '');
-  const host = location.hostname.toLowerCase();
-  const platform = (globalThis.Shopify || host.endsWith('.myshopify.com') || srcs.some(u => u.includes('cdn.shopify.com')))
-    ? 'shopify'
-    : (host === 'checkout.stripe.com' || srcs.some(u => u.includes('js.stripe.com') || u.includes('checkout.stripe.com')))
-      ? 'stripe'
-      : (srcs.some(u => u.includes('woocommerce')))
-        ? 'woocommerce'
-        : null;
+  // Detect obvious WAF/CAPTCHA blocks so agents can hand off early.
   const title = (document.title || '').trim();
   const bodyHead = (document.body?.innerText || '').slice(0, 1200);
   let cookie = '';
@@ -172,5 +162,5 @@
         : null;
   // Child frames are observed separately; their contents are never merged here.
   return {url: location.href === 'about:blank' ? 'about:blank' : location.origin + location.pathname,
-    elements, large_page: document.body.innerText.length > 30000, platform, blocked_reason};
+    elements, large_page: document.body.innerText.length > 30000, blocked_reason};
 })()

@@ -3,7 +3,7 @@
 //! fields in RAM for 8 hours so the agent can fill any form directly with normal
 //! `type` and `select` actions. Plaintext values are never persisted to SQLite.
 use super::*;
-use bloom_signer_api::{Digest32, FillScope, RecordField, RecordKind};
+use bloom_signer_api::{Digest32, FillScope, RecordField};
 use std::collections::BTreeMap;
 
 /// One passkey unlocks a saved profile in memory for the shopping session.
@@ -34,12 +34,7 @@ fn agent_safe_fields(fields: &[RecordField]) -> Vec<RecordField> {
     fields
         .iter()
         .copied()
-        .filter(|f| {
-            !matches!(
-                f,
-                RecordField::DocumentNumber | RecordField::Username | RecordField::Password
-            )
-        })
+        .filter(|f| *f != RecordField::DocumentNumber)
         .collect()
 }
 
@@ -48,7 +43,7 @@ fn public_values(
 ) -> BTreeMap<String, String> {
     values
         .iter()
-        .filter(|(k, _)| !matches!(k.as_str(), "document_number" | "username" | "password"))
+        .filter(|(k, _)| k.as_str() != "document_number")
         .map(|(k, v)| (k.clone(), v.as_str().to_owned()))
         .collect()
 }
@@ -79,11 +74,6 @@ impl CheckoutService {
             }
             _ => return Err(Refusal::RecordUnavailable.into()),
         };
-        if record.kind == RecordKind::Login {
-            return Err(refused(
-                "Saved logins are handled in a take-over so 2FA and cookies stay intact",
-            ));
-        }
         let safe_fields = agent_safe_fields(&record.fields);
         if safe_fields.is_empty() {
             return Err(refused(

@@ -1,12 +1,9 @@
 (index, kind, value, guardPay) => {
   const e = globalThis.__bloomRefs?.[index];
   if (!e || !e.isConnected || e.disabled || e.getAttribute('aria-disabled') === 'true' || !e.getClientRects().length) throw Error('stale');
-  // Order and payment verbs beyond the pay-control list. Labels are a
-  // heuristic: other wording can still order with a shop-saved method.
-  const ORDER_WORDS = /^((place|submit|confirm|complete|finish|finali[sz]e)( (my|your|the))? (order|purchase|booking|reservation|payment)|order now|make (a )?payment|send payment|proceed to pay(ment)?|confirm (and|&) (book|buy|order)|(1|one)-click|donate|(jetzt )?bestellen|bestellung (abschicken|absenden)|yes, charge)(?![\p{L}\p{N}])/iu;
   const ordering = label => {
     const words = (label || '').replace(/\s+/g, ' ').trim().replace(/^[^\p{L}\p{N}]+/u, '');
-    return BLOOM_PAY_WORDS.test(words) || ORDER_WORDS.test(words);
+    return BLOOM_PAY_WORDS.test(words);
   };
   const guardTarget = target => {
     if (!target || target.disabled || target.getAttribute?.('aria-disabled') === 'true') throw Error('stale');
