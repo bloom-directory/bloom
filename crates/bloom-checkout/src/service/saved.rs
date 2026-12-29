@@ -1,6 +1,5 @@
 use super::*;
 use crate::travelers::TravelerDiscovery;
-use bloom_signer_api::RecordKind;
 use zeroize::Zeroize;
 #[cfg(test)]
 pub(super) mod tests;
@@ -76,9 +75,9 @@ impl CheckoutService {
             authorize_view(private.as_ref().context("Private view unavailable")?, token)?;
         }
         match self.intake(json!({"method":"saved"})).await? {
-            // The private view fills people; a login signs in only by request.
-            IntakeResponse::Saved { cards, records } => Ok(json!({"cards":cards,
-                "records":records.into_iter().filter(|r| r.kind == RecordKind::Person).collect::<Vec<_>>()})),
+            IntakeResponse::Saved { cards, records } => {
+                Ok(json!({"cards":cards,"records":records}))
+            }
             _ => bail!("Saved details unavailable"),
         }
     }
@@ -121,18 +120,15 @@ impl CheckoutService {
                     .intake(json!({"method":"record_info","record_id":record_id}))
                     .await?
                 {
-                    IntakeResponse::Record { record }
-                        if record.record_id.as_str() == record_id
-                            && record.kind == RecordKind::Person =>
-                    {
+                    IntakeResponse::Record { record } if record.record_id.as_str() == record_id => {
                         record
                     }
                     _ => bail!("Traveler unavailable"),
                 };
                 let discovery = TravelerDiscovery::read(&tab, &metadata.fields).await?;
-                let origin = discovery.scope.origin.clone();
+                let origin = discovery.origin.clone();
                 let request = json!({"method":"record","operation_id":operation,"record_id":record_id,
-                    "scope":discovery.scope,"recipient_key":recipient.public,"challenge_url":challenge});
+                    "fields":discovery.fields,"recipient_key":recipient.public,"challenge_url":challenge});
                 (
                     Release::Traveler(discovery, recipient),
                     request,

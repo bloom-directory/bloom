@@ -113,7 +113,7 @@ in one of three ways. The approval page states which.
 
 | Released as | Fields | After the fill |
 |---|---|---|
-| Visible (`agent_visible`) | name, contact, birth date, address | The page is kept. Machine continues on it and can read the values. |
+| Visible | name, contact, birth date, address | The page is kept. Machine continues on it and can read the values. |
 | Hidden, submitted | login | Checkout types both fields and submits, then closes every page and keeps the cookies. Machine never sees the password and reopens the shop signed in. |
 | Hidden, private view | any person field, documents included | Person-started in the private view; the page is discarded on handback. |
 

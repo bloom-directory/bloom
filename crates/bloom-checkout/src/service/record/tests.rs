@@ -91,7 +91,7 @@ async fn fixture(
             let response = match method.as_str() {
                 "record_info" => json!({"kind":"record","record":rec.lock().clone()}),
                 "record" => {
-                    let fields = request["scope"]["fields"]
+                    let fields = request["fields"]
                         .as_array()
                         .unwrap()
                         .iter()
@@ -102,7 +102,7 @@ async fn fixture(
                     json!({"kind":"prepared","ceremony_url":"http://localhost:28735/review"})
                 }
                 "result" if signal.load(Ordering::SeqCst) == 1 => {
-                    let allowed: std::collections::HashSet<&str> = prepared["scope"]["fields"]
+                    let allowed: std::collections::HashSet<&str> = prepared["fields"]
                         .as_array()
                         .unwrap()
                         .iter()
@@ -142,7 +142,7 @@ async fn fixture(
 }
 
 fn person(_: &str) -> Value {
-    json!({"record_id":"me","kind":"person","label":"Me",
+    json!({"record_id":"me","label":"Me",
         "fields":["given_name","family_name","address_line1","postal_code","country","document_number","document_kind"]})
 }
 

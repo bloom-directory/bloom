@@ -164,7 +164,7 @@ impl CheckoutService {
                 let fixture = tab.fixture_payment_hosts;
                 #[cfg(not(test))]
                 let fixture = false;
-                let frame = &discovery.scope.frame_origins[0];
+                let frame = &discovery.frame_origins[0];
                 if !crate::discovery::frame_chain_reviewed(
                     frame,
                     &discovery.ancestors,
@@ -181,23 +181,20 @@ impl CheckoutService {
                 return Ok(Some(Prepared::Kept(discovery, values)));
             }
             let target = Use::Details(Box::new(discovery), record_id.clone(), record.revision);
-            let Use::Details(discovery, _, _) = &target;
             // Ask for every field the agent may see, not only the
             // ones on this form: the release covers the shop visit.
-            let mut scope = discovery.scope.clone();
-            scope.fields = record
+            let fields: Vec<RecordField> = record
                 .fields
                 .iter()
                 .filter(|f| !f.is_document() || **f == RecordField::DocumentNumber)
                 .cloned()
                 .collect();
-            let agent_visible = true;
             let recipient = Recipient::generate();
             let challenge = format!("http://127.0.0.1:{}/view", self.view_port);
             let response = self
                 .intake(
                     json!({"method":"record","operation_id":operation_id,"record_id":record_id,
-                    "scope":scope,"recipient_key":recipient.public,"agent_visible":agent_visible,
+                    "fields":fields,"recipient_key":recipient.public,
                     "agent_description":agent_description,"challenge_url":challenge}),
                 )
                 .await;
@@ -362,9 +359,8 @@ impl CheckoutService {
             .find(|k| {
                 k.record_id == record_id
                     && k.revision == revision
-                    && k.origin == discovery.scope.origin
+                    && k.origin == discovery.origin
                     && discovery
-                        .scope
                         .frame_origins
                         .iter()
                         .all(|frame| k.frames.contains(frame))
@@ -418,14 +414,14 @@ impl CheckoutService {
         kept.retain(|k| {
             k.until > tokio::time::Instant::now()
                 && (k.record_id != record_id
-                    || k.origin != discovery.scope.origin
-                    || k.frames != discovery.scope.frame_origins)
+                    || k.origin != discovery.origin
+                    || k.frames != discovery.frame_origins)
         });
         kept.push(Kept {
             record_id,
             revision,
-            origin: discovery.scope.origin.clone(),
-            frames: discovery.scope.frame_origins.clone(),
+            origin: discovery.origin.clone(),
+            frames: discovery.frame_origins.clone(),
             values,
             until: tokio::time::Instant::now() + SHOP_VISIT,
         });

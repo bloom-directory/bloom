@@ -1,13 +1,16 @@
 use crate::browser::PrivateTab;
 use anyhow::{Context, Result, bail};
-use bloom_signer_api::{Digest32, FillScope, RecordField};
+use bloom_signer_api::{Digest32, RecordField, is_https_origin};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use zeroize::Zeroizing;
 
 pub(crate) struct TravelerDiscovery {
-    pub scope: FillScope,
+    pub origin: String,
+    pub frame_origins: Vec<String>,
+    document_binding: Digest32,
+    pub fields: Vec<RecordField>,
     /// The origin of the document that holds the fields: the page, or a frame.
     document_origin: String,
     /// The origins of the frames around a framed document, nearest first.
@@ -128,13 +131,25 @@ async fn evaluate(
     Ok(response["result"]["value"].clone())
 }
 
+fn validate_binding(origin: &str, frame_origins: &[String], fields: &[RecordField]) -> bool {
+    let unique_fields: std::collections::BTreeSet<_> = fields.iter().collect();
+    let unique_frames: std::collections::BTreeSet<_> = frame_origins.iter().collect();
+    is_https_origin(origin)
+        && !frame_origins.is_empty()
+        && frame_origins.len() <= 8
+        && unique_frames.len() == frame_origins.len()
+        && frame_origins.iter().all(|s| is_https_origin(s))
+        && !fields.is_empty()
+        && fields.len() <= 17
+        && unique_fields.len() == fields.len()
+}
+
 /// The fields the page asks for that the saved traveler has, bound to the
 /// document the discovery script marked with `binding`.
 fn scope_of(
     result: &Value,
     available: &[RecordField],
-    binding: Digest32,
-) -> Result<(FillScope, Value)> {
+) -> Result<(String, Vec<RecordField>, Value)> {
     let origin = result["origin"]
         .as_str()
         .context("Traveler origin unavailable")?
@@ -160,16 +175,10 @@ fn scope_of(
             fields.push(m.field);
         }
     }
-    let scope = FillScope {
-        origin: origin.clone(),
-        frame_origins: vec![origin],
-        document_binding: binding,
-        fields,
-    };
-    scope
-        .validate()
-        .map_err(|_| anyhow::anyhow!("No supported traveler fields on a secure booking page"))?;
-    Ok((scope, json!(mapped)))
+    if !validate_binding(&origin, std::slice::from_ref(&origin), &fields) {
+        bail!("No supported traveler fields on a secure booking page");
+    }
+    Ok((origin, fields, json!(mapped)))
 }
 
 impl TravelerDiscovery {
@@ -190,11 +199,14 @@ impl TravelerDiscovery {
             include_str!("traveler-discover.js")
         );
         let result = evaluate(tab, &root.session, root.world, expression).await?;
-        let (scope, mapped) = scope_of(&result, available, binding)?;
+        let (origin, fields, mapped) = scope_of(&result, available)?;
         Ok(Self {
-            document_origin: scope.origin.clone(),
+            document_origin: origin.clone(),
+            frame_origins: vec![origin.clone()],
+            origin,
+            document_binding: binding,
+            fields,
             ancestors: vec![],
-            scope,
             session: root.session.clone(),
             world: root.world,
             mapped,
@@ -229,17 +241,16 @@ impl TravelerDiscovery {
             }
             .into());
         }
-        let (mut scope, mapped) = scope_of(&result, available, binding)?;
-        let document_origin = scope.origin.clone();
-        // The approval names the page the person sees and the frame that
-        // receives the values.
-        if let Some(page) = page_origin {
-            scope.origin = page.to_owned();
-            scope.frame_origins = vec![document_origin.clone()];
-            scope
-                .validate()
-                .map_err(|_| anyhow::anyhow!("The page is not a secure site"))?;
-        }
+        let (document_origin, fields, mapped) = scope_of(&result, available)?;
+        let (origin, frame_origins) = if let Some(page) = page_origin {
+            let frames = vec![document_origin.clone()];
+            if !validate_binding(page, &frames, &fields) {
+                bail!("The page is not a secure site");
+            }
+            (page.to_owned(), frames)
+        } else {
+            (document_origin.clone(), vec![document_origin.clone()])
+        };
         let ancestors = result["ancestors"]
             .as_array()
             .into_iter()
@@ -247,7 +258,10 @@ impl TravelerDiscovery {
             .filter_map(|a| a.as_str().map(str::to_owned))
             .collect();
         Ok(Self {
-            scope,
+            origin,
+            frame_origins,
+            document_binding: binding,
+            fields,
             document_origin,
             ancestors,
             session: session.to_owned(),
@@ -256,8 +270,7 @@ impl TravelerDiscovery {
         })
     }
     pub fn field_names(&self) -> Vec<String> {
-        self.scope
-            .fields
+        self.fields
             .iter()
             .map(|f| {
                 serde_json::to_value(f)
@@ -300,7 +313,7 @@ impl TravelerDiscovery {
         }
         let expression = format!(
             "(()=>{{const nonce={},origin={},mapped={},values={};return {};}})()",
-            serde_json::to_string(self.scope.document_binding.as_str())?,
+            serde_json::to_string(self.document_binding.as_str())?,
             serde_json::to_string(&self.document_origin)?,
             self.mapped,
             serde_json::to_string(&values)?,
@@ -396,7 +409,7 @@ mod tests {
             RecordField::Email,
         ];
         let discovery = TravelerDiscovery::read(&tab, &fields).await.unwrap();
-        assert_eq!(discovery.scope.fields.len(), 6);
+        assert_eq!(discovery.fields.len(), 6);
         let values: BTreeMap<String, Zeroizing<String>> = [
             ("given_name", "SyntheticPrivateName"),
             ("family_name", "FixtureFamily"),
@@ -449,7 +462,7 @@ mod tests {
         let tab = browser.handoff().await.unwrap();
         let fields = [RecordField::GivenName, RecordField::FamilyName];
         let discovery = TravelerDiscovery::read(&tab, &fields).await.unwrap();
-        assert_eq!(discovery.scope.fields.len(), 2);
+        assert_eq!(discovery.fields.len(), 2);
         let values = [
             ("given_name".into(), Zeroizing::new("SyntheticName".into())),
             ("family_name".into(), Zeroizing::new("Fixture".into())),
@@ -638,7 +651,7 @@ mod tests {
         let tab = browser.handoff().await.unwrap();
         let fields = [RecordField::GivenName, RecordField::Gender];
         let discovery = TravelerDiscovery::read(&tab, &fields).await.unwrap();
-        assert_eq!(discovery.scope.fields, fields);
+        assert_eq!(discovery.fields, fields);
         let values = [
             ("given_name".into(), Zeroizing::new("SyntheticName".into())),
             ("gender".into(), Zeroizing::new("female".into())),
@@ -1047,7 +1060,7 @@ mod tests {
             RecordField::Phone,
         ];
         let discovery = TravelerDiscovery::read(&tab, &fields).await.unwrap();
-        assert_eq!(discovery.scope.fields, fields);
+        assert_eq!(discovery.fields, fields);
         let values = [
             ("given_name", "Synthetic"),
             ("family_name", "Fixture"),
@@ -1095,7 +1108,7 @@ mod tests {
         );
         // The contact email is filled; the card holder's is not.
         assert_eq!(
-            discovery.scope.fields,
+            discovery.fields,
             [RecordField::GivenName, RecordField::Email]
         );
         assert_eq!(discovery.field_names().len(), 2);

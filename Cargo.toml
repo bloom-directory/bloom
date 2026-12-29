@@ -138,8 +138,8 @@ bloom-petals   = { path = "crates/bloom-petals" }
 bloom-petal-contract = { git = "https://github.com/bloom-directory/petal", rev = "7dd2722db5de305dd63ca4ed03591f3ab82fa40b" }
 bloom-daemon   = { path = "crates/bloom-daemon" }
 bloom-update   = { path = "crates/bloom-update" }
-bloom-broker-api = { git = "https://github.com/bloom-directory/bloom-broker.git", rev = "705a5c3983085df9a776a2605d5e86905b143180" }
-bloom-signer-api = { git = "https://github.com/bloom-directory/bloom-signer.git", rev = "25cecbecb72e63d95f985b21633a348c910fcb90" }
+bloom-broker-api = { git = "https://github.com/bloom-directory/bloom-broker.git", rev = "bff2736485614f721d55b13e050aee0ba69ba412" }
+bloom-signer-api = { git = "https://github.com/bloom-directory/bloom-signer.git", rev = "328f49eb236a7454cac0d86efc5fe609618ac732" }
 bloom-rpc-wire = { git = "https://github.com/bloom-directory/bloom-service-runtime.git", rev = "49fbea461b9a58889b8b08be0c0c851f31fdafd2" }
 bloom-triad-local-transport = { git = "https://github.com/bloom-directory/bloom-service-runtime.git", rev = "49fbea461b9a58889b8b08be0c0c851f31fdafd2" }
 bloom-service-activation = { git = "https://github.com/bloom-directory/bloom-service-runtime.git", rev = "49fbea461b9a58889b8b08be0c0c851f31fdafd2" }
