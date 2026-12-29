@@ -256,7 +256,7 @@ describe("Bloom agent setup guidance", () => {
     const description = entrypoint.match(/^description: "([^"]+)"$/m)[1];
     expect(description.split(".")[0].length).toBeLessThanOrEqual(60);
     expect(description).toMatch(/^Bloom financial harness/);
-    expect(entrypoint).toContain("EVM chains or Solana");
+    expect(entrypoint).toContain("EVM chains, Solana, or Bitcoin");
     expect(entrypoint.indexOf("## Connect")).toBeLessThan(entrypoint.indexOf("## Rules"));
     // The CLI fails fast; a stale hard NFS mount can hang a read.
     expect(entrypoint).toContain(

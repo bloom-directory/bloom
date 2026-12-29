@@ -1128,6 +1128,20 @@ impl MachineBrokerClient {
         request: ExactPayloadBatchSignRequest,
         recover: bool,
     ) -> Result<ExactPayloadSignOutcome, ProtocolError> {
+        if request.petal_use_claim.is_some() && request.system_use_claim.is_some() {
+            return Err(ProtocolError::new(
+                ProtocolErrorCode::MalformedFrame,
+                "exact batch signing accepts either PetalUseClaim or SystemUseClaim, not both",
+            ));
+        }
+        if request.system_use_claim.is_some()
+            && (request.preimages.is_empty() || request.preimages.len() > 32)
+        {
+            return Err(ProtocolError::new(
+                ProtocolErrorCode::MalformedFrame,
+                "system batch requires 1..=32 payloads",
+            ));
+        }
         request.validate(false)?;
         let wallet = self.wallet(request.wallet_id.clone()).await?;
         let ordered_payload_digests = request
@@ -1146,50 +1160,67 @@ impl MachineBrokerClient {
                 "exact batch payload hashes do not match the selected CryptoSuite",
             ));
         }
-        let (petal_use_claim_digest, claim_assurance_digest) = match &request.petal_use_claim {
-            Some(claim) => {
-                let ProvenanceSubject::Petal {
-                    package_hash,
-                    route,
-                } = &request.provenance
-                else {
-                    return Err(ProtocolError::new(
-                        ProtocolErrorCode::ProvenanceMismatch,
-                        "PetalUseClaim requires trusted Petal provenance",
-                    ));
-                };
-                if &claim.package_hash != package_hash
-                    || &claim.route != route
-                    || claim.crypto_suite != request.crypto_suite
-                    || claim.payload_digest != petal_batch_payload_digest(&request.preimages)
-                    || claim.ordered_hashes != ordered_hashes
-                {
-                    return Err(ProtocolError::new(
-                        ProtocolErrorCode::ProvenanceMismatch,
-                        "exact Petal batch claim does not match trusted provenance or payloads",
-                    ));
+        let is_system_claim = request.system_use_claim.is_some();
+        let (petal_use_claim_digest, claim_assurance_digest) =
+            match (&request.petal_use_claim, &request.system_use_claim) {
+                (Some(claim), None) => {
+                    let ProvenanceSubject::Petal {
+                        package_hash,
+                        route,
+                    } = &request.provenance
+                    else {
+                        return Err(ProtocolError::new(
+                            ProtocolErrorCode::ProvenanceMismatch,
+                            "PetalUseClaim requires trusted Petal provenance",
+                        ));
+                    };
+                    if &claim.package_hash != package_hash
+                        || &claim.route != route
+                        || claim.crypto_suite != request.crypto_suite
+                        || claim.payload_digest != petal_batch_payload_digest(&request.preimages)
+                        || claim.ordered_hashes != ordered_hashes
+                    {
+                        return Err(ProtocolError::new(
+                            ProtocolErrorCode::ProvenanceMismatch,
+                            "exact Petal batch claim does not match trusted provenance or payloads",
+                        ));
+                    }
+                    (
+                        Some(jcs_digest(claim)?),
+                        Some(jcs_digest(&claim.claim_assurance)?),
+                    )
                 }
-                (
-                    Some(jcs_digest(claim)?),
-                    Some(jcs_digest(&claim.claim_assurance)?),
-                )
-            }
-            None => {
-                if matches!(request.provenance, ProvenanceSubject::Petal { .. }) {
-                    return Err(ProtocolError::new(
-                        ProtocolErrorCode::ProvenanceMismatch,
-                        "trusted Petal exact batch signing requires a PetalUseClaim",
-                    ));
+                (None, Some(claim)) => {
+                    if claim.ordered_hashes != ordered_hashes
+                        || claim.crypto_suite != request.crypto_suite
+                    {
+                        return Err(ProtocolError::new(
+                            ProtocolErrorCode::SelectorMismatch,
+                            "system batch payload hashes do not match claim or CryptoSuite",
+                        ));
+                    }
+                    (
+                        Some(jcs_digest(claim)?),
+                        Some(jcs_digest(&claim.claim_assurance)?),
+                    )
                 }
-                if request.claim_assurance_evidence.is_some() {
-                    return Err(ProtocolError::new(
-                        ProtocolErrorCode::MalformedFrame,
-                        "claim assurance evidence requires a PetalUseClaim",
-                    ));
+                (None, None) => {
+                    if matches!(request.provenance, ProvenanceSubject::Petal { .. }) {
+                        return Err(ProtocolError::new(
+                            ProtocolErrorCode::ProvenanceMismatch,
+                            "trusted Petal exact batch signing requires a PetalUseClaim",
+                        ));
+                    }
+                    if request.claim_assurance_evidence.is_some() {
+                        return Err(ProtocolError::new(
+                            ProtocolErrorCode::MalformedFrame,
+                            "claim assurance evidence requires a use claim",
+                        ));
+                    }
+                    (None, None)
                 }
-                (None, None)
-            }
-        };
+                (Some(_), Some(_)) => unreachable!("mutual exclusion checked above"),
+            };
         let key_ref = self
             .verified_signing_key(
                 &wallet,
@@ -1216,6 +1247,19 @@ impl MachineBrokerClient {
                 policy_digest: wallet.policy_digest,
             }
             .digest()?;
+            let payloads = if is_system_claim && request.preimages.len() == 1 {
+                SigningPayloads::Single {
+                    payload: Base64UrlBytes::from_bytes(&request.preimages[0]),
+                }
+            } else {
+                SigningPayloads::Batch {
+                    children: request
+                        .preimages
+                        .iter()
+                        .map(|payload| Base64UrlBytes::from_bytes(payload))
+                        .collect(),
+                }
+            };
             return self
                 .sign_recovering_result(
                     recover,
@@ -1225,15 +1269,9 @@ impl MachineBrokerClient {
                         approval_id,
                         key_ref,
                         crypto_suite: request.crypto_suite,
-                        payloads: SigningPayloads::Batch {
-                            children: request
-                                .preimages
-                                .iter()
-                                .map(|payload| Base64UrlBytes::from_bytes(payload))
-                                .collect(),
-                        },
+                        payloads,
                         petal_use_claim: request.petal_use_claim,
-                        system_use_claim: None,
+                        system_use_claim: request.system_use_claim,
                         claim_assurance_evidence: request
                             .claim_assurance_evidence
                             .as_deref()
@@ -1265,7 +1303,10 @@ impl MachineBrokerClient {
                 max_signatures: DecimalU64::new(signature_count),
                 operation_rate_limits: Vec::new(),
                 signature_rate_limits: Vec::new(),
-                value_limits: Self::petal_claim_value_limits(request.petal_use_claim.as_ref())?,
+                value_limits: match request.petal_use_claim.as_ref() {
+                    Some(claim) => Self::petal_claim_value_limits(Some(claim))?,
+                    None => request.approval_value_limits,
+                },
             },
             activation_mode,
             wallet_revocation_epoch: wallet.wallet_revocation_epoch,
@@ -1282,7 +1323,7 @@ impl MachineBrokerClient {
         self.prepare_approval(ApprovalPrepareRequest {
             evm_reported_token: None,
             surface_selection: bloom_broker_api::CeremonySurfaceSelection::Default,
-            evm_review_payloads: if native_evm_review(&request.provenance) {
+            evm_review_payloads: if !is_system_claim && native_evm_review(&request.provenance) {
                 request
                     .preimages
                     .iter()
@@ -1292,16 +1333,20 @@ impl MachineBrokerClient {
                 Vec::new()
             },
             safe_review_payloads: Vec::new(),
-            message_review_payloads: request
-                .message_review_payload
-                .as_ref()
-                .map(|bytes| vec![Base64UrlBytes::from_bytes(bytes)])
-                .unwrap_or_default(),
+            message_review_payloads: if is_system_claim {
+                Vec::new()
+            } else {
+                request
+                    .message_review_payload
+                    .as_ref()
+                    .map(|bytes| vec![Base64UrlBytes::from_bytes(bytes)])
+                    .unwrap_or_default()
+            },
             operation_id: request.approval_operation_id,
             terms,
             canonical_plan_facts_digest: request.canonical_plan_facts_digest,
             petal_use_claim: request.petal_use_claim,
-            system_use_claim: None,
+            system_use_claim: request.system_use_claim,
         })
         .await
         .map(ExactPayloadSignOutcome::ApprovalRequired)
@@ -1897,6 +1942,7 @@ impl MachineBrokerClient {
                     .filter(|account| {
                         account.lifecycle == bloom_broker_api::AccountLifecycleState::Active
                             && account.key_ref.key_spec == suite.key_spec()
+                            && account.supported_crypto_suites.contains(&suite)
                     })
                     .collect();
                 match selected {
@@ -1930,30 +1976,40 @@ impl MachineBrokerClient {
                             })?;
                         (chosen.key_ref.clone(), KeyRole::Derived)
                     }
-                    None => match matching.as_slice() {
-                        [account] => (account.key_ref.clone(), KeyRole::Derived),
-                        [] => {
-                            return Err(ProtocolError::new(
-                                ProtocolErrorCode::KeyrefMismatch,
-                                "BIP-39 wallet has no active derived child for the requested CryptoSuite",
-                            ));
+                    None => {
+                        let implicit: Vec<&DerivedAccountPublic> = matching
+                            .iter()
+                            .copied()
+                            .filter(|account| {
+                                account.derivation_profile
+                                    != bloom_broker_api::DerivationProfile::Bip84BitcoinSecp256k1V1
+                            })
+                            .collect();
+                        match implicit.as_slice() {
+                            [account] => (account.key_ref.clone(), KeyRole::Derived),
+                            [] => {
+                                return Err(ProtocolError::new(
+                                    ProtocolErrorCode::KeyrefMismatch,
+                                    "BIP-39 wallet has no active derived child for the requested CryptoSuite",
+                                ));
+                            }
+                            // Never fall back to the first match. The candidates
+                            // are named so the caller can pick one, because an
+                            // error that only says "ambiguous" leaves no way
+                            // forward.
+                            candidates => {
+                                return Err(ProtocolError::new(
+                                    ProtocolErrorCode::KeyrefMismatch,
+                                    format!(
+                                        "BIP-39 wallet has {} active derived children for the \
+                                         requested CryptoSuite; select one by account fingerprint: {}",
+                                        candidates.len(),
+                                        describe_accounts(candidates),
+                                    ),
+                                ));
+                            }
                         }
-                        // Never fall back to the first match. The candidates
-                        // are named so the caller can pick one, because an
-                        // error that only says "ambiguous" leaves no way
-                        // forward.
-                        candidates => {
-                            return Err(ProtocolError::new(
-                                ProtocolErrorCode::KeyrefMismatch,
-                                format!(
-                                    "BIP-39 wallet has {} active derived children for the \
-                                     requested CryptoSuite; select one by account fingerprint: {}",
-                                    candidates.len(),
-                                    describe_accounts(candidates),
-                                ),
-                            ));
-                        }
-                    },
+                    }
                 }
             }
         };
@@ -2263,7 +2319,9 @@ pub struct ExactPayloadBatchSignRequest {
     pub canonical_plan_facts_digest: Digest32,
     pub approval_id: Option<Digest32>,
     pub petal_use_claim: Option<PetalUseClaim>,
+    pub system_use_claim: Option<SystemUseClaim>,
     pub claim_assurance_evidence: Option<Vec<u8>>,
+    pub approval_value_limits: Vec<ValueLimit>,
     /// The exact derived account to sign with. Required when the wallet is
     /// BIP-39 and holds more than one child for `crypto_suite`; `None` keeps
     /// the single-account and legacy-root behaviour.
@@ -4620,7 +4678,9 @@ mod tests {
             canonical_plan_facts_digest: digest(68),
             approval_id,
             petal_use_claim: None,
+            system_use_claim: None,
             claim_assurance_evidence: None,
+            approval_value_limits: Vec::new(),
             account_key_ref: None,
         }
     }

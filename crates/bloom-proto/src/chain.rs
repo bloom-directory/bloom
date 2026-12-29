@@ -233,6 +233,18 @@ pub struct SolanaSpec {
 /// runtime identity checks.
 pub const SOLANA_MAINNET_BETA_GENESIS_HASH: &str = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d";
 
+/// Operator configuration for Bitcoin mainnet Esplora endpoints.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BitcoinConfig {
+    /// Configured Esplora HTTP API endpoints, in preference order.
+    #[serde(default)]
+    pub endpoints: Vec<EndpointSpec>,
+}
+
+/// Bitcoin mainnet's immutable genesis block hash.
+pub const BITCOIN_MAINNET_GENESIS_HASH: &str =
+    "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f";
+
 #[cfg(test)]
 mod tests {
     use super::*;

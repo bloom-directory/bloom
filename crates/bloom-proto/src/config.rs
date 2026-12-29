@@ -6,6 +6,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::chain::BitcoinConfig;
 use crate::chain::ChainSpec;
 use crate::chain::SolanaSpec;
 
@@ -53,6 +54,9 @@ pub struct Config {
     /// Map of Solana chain name -> spec.
     #[serde(default)]
     pub solana_chains: BTreeMap<String, SolanaSpec>,
+    /// Bitcoin mainnet Esplora configuration.
+    #[serde(default)]
+    pub bitcoin: BitcoinConfig,
     #[serde(default)]
     pub etherscan: Option<EtherscanConfig>,
     /// Trusted, daemon-owned runtime settings for installed Petals.
@@ -735,6 +739,15 @@ impl Config {
                     ),
                 },
             )]),
+            bitcoin: BitcoinConfig {
+                endpoints: vec![crate::chain::EndpointSpec {
+                    url: "https://mempool.space/api".into(),
+                    weight: 100,
+                    cu_per_sec: None,
+                    max_rps: None,
+                    http_only: true,
+                }],
+            },
             etherscan: None,
             petals: PetalsConfig::default(),
             setup: SetupConfig::default(),
@@ -891,6 +904,12 @@ impl Config {
                 defaults.solana_chains.remove("solana-mainnet").unwrap(),
             );
         }
+        if self.bitcoin.endpoints.is_empty()
+            && !self.chains.contains_key("bitcoin")
+            && !self.solana_chains.contains_key("bitcoin")
+        {
+            self.bitcoin = defaults.bitcoin;
+        }
         for spec in self.chains.values_mut() {
             spec.infer_op_stack();
             match spec.chain_id {
@@ -952,6 +971,32 @@ impl Config {
                 return Err(ConfigError::Invalid(format!(
                     "chain name '{name}' is configured in both chains and solana_chains"
                 )));
+            }
+        }
+        if !self.bitcoin.endpoints.is_empty() {
+            if self.chains.contains_key("bitcoin") {
+                return Err(ConfigError::Invalid(
+                    "chain name 'bitcoin' is configured in both chains and bitcoin".into(),
+                ));
+            }
+            if self.solana_chains.contains_key("bitcoin") {
+                return Err(ConfigError::Invalid(
+                    "chain name 'bitcoin' is configured in both solana_chains and bitcoin".into(),
+                ));
+            }
+            for endpoint in &self.bitcoin.endpoints {
+                let Some((scheme, _)) = endpoint.url.split_once("://") else {
+                    return Err(ConfigError::Invalid(format!(
+                        "bitcoin endpoint '{}' has no URL scheme",
+                        endpoint.url
+                    )));
+                };
+                if !matches!(scheme, "http" | "https") {
+                    return Err(ConfigError::Invalid(format!(
+                        "bitcoin endpoint '{}' must use http:// or https://",
+                        endpoint.url
+                    )));
+                }
             }
         }
         // The Solana read registry, transfer engines, and outbox entries all

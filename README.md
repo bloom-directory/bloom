@@ -21,7 +21,7 @@
   <a href="https://bloom.directory/SKILL.md"><strong>Agent setup skill</strong></a>
 </p>
 
-Bloom is an **agentic EVM and Solana wallet mounted as a virtual filesystem**.
+Bloom is an **agentic EVM, Solana, and Bitcoin wallet mounted as a virtual filesystem**.
 Reads are blockchain queries, writes are transaction intents, and the
 primary interface is an ordinary directory your agent can inspect with
 normal filesystem tools (`ls`, `cat`, `echo`). Depending on OS and
@@ -60,7 +60,7 @@ Bloom gives an agent a safe wallet workspace:
   methods, storage, events, NFTs, ENS, prices, and address history;
 - create/import encrypted wallets without exposing private keys through
   the filesystem;
-- derive EVM and Solana accounts from one BIP-39 mnemonic root, with
+- derive EVM, Solana, and Bitcoin accounts from one BIP-39 mnemonic root, with
   secp256k1 BIP-44 and hardened Ed25519 SLIP-10 paths;
 - stage native ETH, ERC-20, NFT, contract-call, signing, and installed-Petal
   DeFi intents by writing plain-language or structured files;
@@ -79,7 +79,7 @@ Broadcasting is available on every configured chain.
 Public reads, simulations, and planning work without adding API keys;
 local devnet sends require a running Anvil node.
 
-Every new BIP-39 wallet creates its canonical EVM and Solana accounts in the
+Every new BIP-39 wallet creates its canonical EVM, Solana, and Bitcoin accounts in the
 registration ceremony. The legacy raw secp256k1 scalar import profile remains
 available only when selected explicitly:
 
