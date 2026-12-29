@@ -7,22 +7,22 @@ on:
         description: Public bloom-broker ref
         required: false
         type: string
-        default: 59918264387ab70bad72f0b7fc020524576c5799
+        default: ab61aff58eec2cd074524fc7f9ec4bf3e7df29a2
       signer_ref:
         description: Public bloom-signer ref
         required: false
         type: string
-        default: abbc74756f406c04a4adecb90ea8f2b2a26fc963
+        default: 10add8591936bbfee1af88a4d765cf7b6f81965e
   workflow_dispatch:
     inputs:
       broker_ref:
         description: Public bloom-broker ref
         required: true
-        default: 59918264387ab70bad72f0b7fc020524576c5799
+        default: ab61aff58eec2cd074524fc7f9ec4bf3e7df29a2
       signer_ref:
         description: Public bloom-signer ref
         required: true
-        default: abbc74756f406c04a4adecb90ea8f2b2a26fc963
+        default: 10add8591936bbfee1af88a4d765cf7b6f81965e
 
 permissions:
   contents: read
@@ -42,8 +42,8 @@ jobs:
       - name: Reject mutable sibling refs
         shell: bash
         env:
-          BROKER_REF: ${{ inputs.broker_ref || '59918264387ab70bad72f0b7fc020524576c5799' }}
-          SIGNER_REF: ${{ inputs.signer_ref || 'abbc74756f406c04a4adecb90ea8f2b2a26fc963' }}
+          BROKER_REF: ${{ inputs.broker_ref || 'ab61aff58eec2cd074524fc7f9ec4bf3e7df29a2' }}
+          SIGNER_REF: ${{ inputs.signer_ref || '10add8591936bbfee1af88a4d765cf7b6f81965e' }}
         run: |
           [[ "$BROKER_REF" =~ ^[0-9a-f]{40}$ ]]
           [[ "$SIGNER_REF" =~ ^[0-9a-f]{40}$ ]]
@@ -51,13 +51,13 @@ jobs:
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
           repository: bloom-directory/bloom-broker
-          ref: ${{ inputs.broker_ref || '59918264387ab70bad72f0b7fc020524576c5799' }}
+          ref: ${{ inputs.broker_ref || 'ab61aff58eec2cd074524fc7f9ec4bf3e7df29a2' }}
           path: bloom-broker
       - name: Check out Signer
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
           repository: bloom-directory/bloom-signer
-          ref: ${{ inputs.signer_ref || 'abbc74756f406c04a4adecb90ea8f2b2a26fc963' }}
+          ref: ${{ inputs.signer_ref || '10add8591936bbfee1af88a4d765cf7b6f81965e' }}
           path: bloom-signer
       - name: Install Rust toolchain
         run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
@@ -155,8 +155,8 @@ jobs:
       - name: Reject mutable sibling refs
         shell: bash
         env:
-          BROKER_REF: ${{ inputs.broker_ref || '59918264387ab70bad72f0b7fc020524576c5799' }}
-          SIGNER_REF: ${{ inputs.signer_ref || 'abbc74756f406c04a4adecb90ea8f2b2a26fc963' }}
+          BROKER_REF: ${{ inputs.broker_ref || 'ab61aff58eec2cd074524fc7f9ec4bf3e7df29a2' }}
+          SIGNER_REF: ${{ inputs.signer_ref || '10add8591936bbfee1af88a4d765cf7b6f81965e' }}
         run: |
           [[ "$BROKER_REF" =~ ^[0-9a-f]{40}$ ]]
           [[ "$SIGNER_REF" =~ ^[0-9a-f]{40}$ ]]
@@ -164,13 +164,13 @@ jobs:
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
           repository: bloom-directory/bloom-broker
-          ref: ${{ inputs.broker_ref || '59918264387ab70bad72f0b7fc020524576c5799' }}
+          ref: ${{ inputs.broker_ref || 'ab61aff58eec2cd074524fc7f9ec4bf3e7df29a2' }}
           path: bloom-broker
       - name: Check out Signer
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
           repository: bloom-directory/bloom-signer
-          ref: ${{ inputs.signer_ref || 'abbc74756f406c04a4adecb90ea8f2b2a26fc963' }}
+          ref: ${{ inputs.signer_ref || '10add8591936bbfee1af88a4d765cf7b6f81965e' }}
           path: bloom-signer
       - name: Install Rust toolchain
         run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal

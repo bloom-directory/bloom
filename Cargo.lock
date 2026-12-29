@@ -2321,6 +2321,7 @@ dependencies = [
  "blake3",
  "bloom-broker-api",
  "bloom-daemon",
+ "bloom-evm",
  "bloom-machine-client",
  "bloom-mcp",
  "bloom-mount",
@@ -2330,6 +2331,7 @@ dependencies = [
  "bloom-service-observability",
  "bloom-solana-tx",
  "bloom-triad-local-transport",
+ "bloom-tx",
  "bloom-update",
  "bloom-vfs",
  "clap",
@@ -2376,7 +2378,7 @@ dependencies = [
 [[package]]
 name = "bloom-broker-api"
 version = "0.1.0"
-source = "git+https://github.com/bloom-directory/bloom-broker.git?rev=59918264387ab70bad72f0b7fc020524576c5799#59918264387ab70bad72f0b7fc020524576c5799"
+source = "git+https://github.com/bloom-directory/bloom-broker.git?rev=ab61aff58eec2cd074524fc7f9ec4bf3e7df29a2#ab61aff58eec2cd074524fc7f9ec4bf3e7df29a2"
 dependencies = [
  "bech32",
  "bloom-rpc-wire",
@@ -2432,6 +2434,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "toml 0.8.23",
  "tracing",
  "tracing-subscriber 0.3.23",
  "url",
@@ -2575,6 +2578,7 @@ dependencies = [
  "bloom-proto",
  "bloom-vfs",
  "percent-encoding",
+ "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
@@ -2660,6 +2664,7 @@ dependencies = [
  "alloy 2.4.2",
  "alloy-dyn-abi",
  "async-trait",
+ "base64 0.22.1",
  "bloom-paid-http",
  "reqwest 0.12.28",
  "serde_json",
@@ -2781,6 +2786,7 @@ dependencies = [
  "bloom-rpc-common",
  "futures",
  "parking_lot",
+ "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
@@ -2838,7 +2844,7 @@ dependencies = [
 [[package]]
 name = "bloom-signer-api"
 version = "0.1.0"
-source = "git+https://github.com/bloom-directory/bloom-signer.git?rev=abbc74756f406c04a4adecb90ea8f2b2a26fc963#abbc74756f406c04a4adecb90ea8f2b2a26fc963"
+source = "git+https://github.com/bloom-directory/bloom-signer.git?rev=10add8591936bbfee1af88a4d765cf7b6f81965e#10add8591936bbfee1af88a4d765cf7b6f81965e"
 dependencies = [
  "bloom-rpc-wire",
  "ed25519-dalek",
@@ -2853,7 +2859,7 @@ dependencies = [
 [[package]]
 name = "bloom-signer-derive"
 version = "0.1.0"
-source = "git+https://github.com/bloom-directory/bloom-signer.git?rev=abbc74756f406c04a4adecb90ea8f2b2a26fc963#abbc74756f406c04a4adecb90ea8f2b2a26fc963"
+source = "git+https://github.com/bloom-directory/bloom-signer.git?rev=10add8591936bbfee1af88a4d765cf7b6f81965e#10add8591936bbfee1af88a4d765cf7b6f81965e"
 dependencies = [
  "bip39",
  "ed25519-dalek",
@@ -3030,7 +3036,6 @@ dependencies = [
  "bloom-watch",
  "bs58",
  "ed25519-dalek",
- "flate2",
  "fs2",
  "futures",
  "hex",

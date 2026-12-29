@@ -196,11 +196,10 @@ impl AddressHistorySource for EtherscanClient {
         page_size: u32,
         sort: Sort,
     ) -> Result<Vec<TxRecord>, DataSourceError> {
-        self.account_history(
+        EtherscanClient::get_tx_list(
+            self,
             chain_id,
-            "txlist",
             addr,
-            None,
             start_block,
             end_block,
             page,
@@ -221,11 +220,10 @@ impl AddressHistorySource for EtherscanClient {
         page_size: u32,
         sort: Sort,
     ) -> Result<Vec<TxRecord>, DataSourceError> {
-        self.account_history(
+        EtherscanClient::get_internal_tx_list(
+            self,
             chain_id,
-            "txlistinternal",
             addr,
-            None,
             start_block,
             end_block,
             page,
@@ -247,9 +245,9 @@ impl AddressHistorySource for EtherscanClient {
         page_size: u32,
         sort: Sort,
     ) -> Result<Vec<TokenTransfer>, DataSourceError> {
-        self.account_history(
+        EtherscanClient::get_token_tx(
+            self,
             chain_id,
-            "tokentx",
             addr,
             contract_addr_filter,
             start_block,
@@ -273,9 +271,9 @@ impl AddressHistorySource for EtherscanClient {
         page_size: u32,
         sort: Sort,
     ) -> Result<Vec<TokenTransfer>, DataSourceError> {
-        self.account_history(
+        EtherscanClient::get_nft_tx(
+            self,
             chain_id,
-            "tokennfttx",
             addr,
             contract_addr_filter,
             start_block,
@@ -299,9 +297,9 @@ impl AddressHistorySource for EtherscanClient {
         page_size: u32,
         sort: Sort,
     ) -> Result<Vec<TokenTransfer>, DataSourceError> {
-        self.account_history(
+        EtherscanClient::get_nft1155_tx(
+            self,
             chain_id,
-            "token1155tx",
             addr,
             contract_addr_filter,
             start_block,
