@@ -2830,15 +2830,6 @@ mod tests {
                     {
                         Ok(br#"{"signature":"sig-1","status":"finalized"}"#.to_vec())
                     }
-                    // Staged on devnet.
-                    "/w/0/chains/solana/outbox/sent/tx-1/intent.json"
-                        if self.sent.load(Ordering::SeqCst) =>
-                    {
-                        Ok(serde_json::to_vec(&serde_json::json!({
-                            "genesis_hash": bloom_proto::chain::SOLANA_DEVNET_GENESIS_HASH,
-                        }))
-                        .unwrap())
-                    }
                     other => Err(HandlerError::not_found(other)),
                 }
             }

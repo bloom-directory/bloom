@@ -153,9 +153,7 @@ longer land, and the operator stages a new transfer; the old entry stays in
 ## Out of scope / deferred
 
 - Auto-approve, and restaging an entry once its owner has been asked: a new
-  message needs a new signature, so it needs a new approval. The one
-  automatic restage is the `confirm` of an entry that expired before any
-  ceremony, described above, and it asks the owner for the replacement.
+  message needs a new signature, so it needs a new approval.
 - Durable nonce accounts / offline signing (the v1 message is legacy,
   single-signer, System Program transfer).
 - Estimating compute units for the transfer beyond the verifier-pinned shape.

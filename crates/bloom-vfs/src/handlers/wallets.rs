@@ -3714,12 +3714,7 @@ fn format_utc_rfc3339_ms(ms: u64) -> String {
 /// transfer identical to one already dispatched, which waiting out the
 /// blockhash would let Bloom pay a second time, so it is never retried as is.
 fn solana_stage_err(error: bloom_solana_tx::engine::EngineError) -> HandlerError {
-    solana_stage_err_in("", error)
-}
-
-/// [`solana_stage_err`], its message after `context`.
-fn solana_stage_err_in(context: &str, error: bloom_solana_tx::engine::EngineError) -> HandlerError {
-    let why = format!("{context}{error}");
+    let why = error.to_string();
     use bloom_solana_tx::engine::EngineError;
     match error {
         EngineError::Invalid(_) => HandlerError::invalid(why),
@@ -4083,11 +4078,9 @@ impl Drop for SolanaWatchRegistration {
 
 /// What one Solana `confirm` achieved.
 enum SolanaConfirm {
-    /// The owner's ceremony was prepared and the challenge written beside
-    /// entry `id`; Bloom finishes the confirm itself once the approval is
-    /// active. `id` is the replacement's when the confirmed entry had expired
-    /// unsigned and was staged again.
-    ApprovalRequired { id: String },
+    /// The owner's ceremony was prepared and the challenge written; Bloom
+    /// finishes the confirm itself once the approval is active.
+    ApprovalRequired,
     /// The ceremony prepared earlier is still waiting for the owner.
     AwaitingApproval,
     /// Signed and submitted; the entry is in `sent/`.
@@ -5208,14 +5201,12 @@ impl WalletsHandler {
                     .confirm_solana_entry(wallet, chain, account, engine, entry)
                     .await?
                 {
-                    SolanaConfirm::ApprovalRequired { id } => Err(approval_pending(
-                        &format!("wallets/{wallet}/{account}/chains/{chain}/outbox"),
-                        &id,
-                    )),
-                    SolanaConfirm::AwaitingApproval => Err(approval_pending(
-                        &format!("wallets/{wallet}/{account}/chains/{chain}/outbox"),
-                        id,
-                    )),
+                    SolanaConfirm::ApprovalRequired | SolanaConfirm::AwaitingApproval => {
+                        Err(approval_pending(
+                            &format!("wallets/{wallet}/{account}/chains/{chain}/outbox"),
+                            id,
+                        ))
+                    }
                     SolanaConfirm::Sent => Ok(()),
                 }
             }
@@ -5306,9 +5297,9 @@ impl WalletsHandler {
                         expired.staged.last_valid_block_height
                     )));
                 }
-                // A chain re-pinned to another cluster is refused before the
-                // policy, so the caller is told the cluster changed rather
-                // than to ask the owner for a policy change.
+                // A restage replaces the entry only on the cluster it was
+                // staged on: a chain that now answers as another cluster
+                // (its pin changed) is refused before anything is staged.
                 engine
                     .require_cluster(&expired.staged)
                     .await
@@ -5887,7 +5878,7 @@ impl WalletsHandler {
                     approval_id.as_str(),
                     ceremony_expires_at_ms,
                 );
-                Ok(SolanaConfirm::ApprovalRequired { id: id.to_owned() })
+                Ok(SolanaConfirm::ApprovalRequired)
             }
             bloom_solana_tx::signing::SolanaSignOutcome::Signed { .. } => {
                 match engine.broadcast(wallet, id, now).await {
@@ -7138,12 +7129,7 @@ mod tests {
             wallet_id: wallet_id.clone(),
             maximum_approval_lifetime_ms: 300_000,
             allowed_petal_packages: Vec::new(),
-            // The Solana destination the staging tests pay. Machine refuses
-            // any other before staging, as Broker would at signing.
-            allowed_destinations: vec![bloom_broker_api::PolicyDestination {
-                chain: token("solana"),
-                destination: bs58::encode([0xbbu8; 32]).into_string(),
-            }],
+            allowed_destinations: Vec::new(),
             required_verifiers: Vec::new(),
         })
         .unwrap();
