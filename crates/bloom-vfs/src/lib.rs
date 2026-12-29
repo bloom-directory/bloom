@@ -22,6 +22,7 @@ pub mod exact_signing;
 pub mod handler;
 pub mod handlers;
 pub mod operation_index;
+pub mod owner_wait;
 pub mod paginate;
 pub mod path;
 pub mod planning;
@@ -30,7 +31,9 @@ pub mod router;
 pub(crate) mod test_support;
 
 pub use cache::PathCache;
-pub use exact_signing::{BrokerExactPayloadSigner, ExactPayloadBatchOutcome, ExactPayloadOutcome};
+pub use exact_signing::{
+    BrokerExactPayloadSigner, ExactPayloadBatchOutcome, ExactPayloadOutcome, ExactSigningError,
+};
 pub use handler::{
     Entry, EntryKind, Handler, HandlerError, entry_for_fs_path, entry_from_fs_dir_entry,
     entry_from_fs_metadata, fs_path_modified,
@@ -40,4 +43,4 @@ pub use operation_index::{FileOperationIndex, OperationIndex};
 pub use paginate::{PAGE_SIZE, Projection, page_indices, page_name, page_slice, parse_page_name};
 pub use path::{PercentDecodeError, VfsPath, percent_decode_segment};
 pub use planning::{advisory_evm_policy, advisory_exact_evm_policy, advisory_paid_http_policy};
-pub use router::Vfs;
+pub use router::{Vfs, WeakVfs};

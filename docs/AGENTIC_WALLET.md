@@ -20,7 +20,7 @@ The happy path for a new user is:
 Tell your agent: "Read https://bloom.directory/SKILL.md and set up Bloom."
 ```
 
-That skill instructs the agent to install or build `bloom`, run `bloom init`, inspect `/docs`, and prefer `bloom vfs` or the mounted `/bloom` filesystem over custom Web3 code.
+That [skill](../plugins/bloom/skills/bloom/SKILL.md) connects to an existing Bloom first. Only when asked to install does it follow the [install guide](../install/install.md), which stages the signed release and hand the one privileged step to the user's operating system. It then follows the mounted `AGENTS.md` and prefers the filesystem over custom Web3 code.
 
 ## What the wallet enables
 
@@ -36,37 +36,10 @@ An agent using Bloom can:
 - make free or paid HTTP requests through `/requests`, with paid HTTP 402
   challenges staged for review before any x402 or Tempo MPP credential is
   signed;
-- enforce wallet policy: spend caps, allow/deny lists, contract-call gates, private orderflow preferences, and audit logging;
-- use thirteen read-ready public EVM networks immediately after `bloom init`: Ethereum, Base, Tempo, Robinhood Chain, Arbitrum, Optimism, Polygon, BNB Smart Chain, Avalanche, Gnosis, Linea, HyperEVM, and Arc, plus local Anvil.
+- enforce wallet policy: destination and Petal allow lists, spending limits on signed approvals, and audit logging;
+- use thirteen read-ready public EVM networks immediately after setup: Ethereum, Base, Tempo, Robinhood Chain, Arbitrum, Optimism, Polygon, BNB Smart Chain, Avalanche, Gnosis, Linea, HyperEVM, and Arc, plus local Anvil.
 
-Mainnet and L2 broadcast routing is enabled by default. Live sends still require the applicable signing, policy, confirmation, and Sealed Approval gates.
-
-## First five minutes
-
-```sh
-# 1. Install/build Bloom, then initialize the default home.
-bloom init
-
-# 2. See what the agent can read.
-bloom vfs ls /
-bloom vfs cat /docs/README.md
-bloom vfs cat /chains/ethereum/head/number
-bloom vfs cat /prices/spot/eth.usd
-
-# 3. Create a demo wallet. Passkey is the default — Broker launches a WebAuthn
-# ceremony in the browser and Signer retains all private key material.
-bloom wallet new alice
-bloom wallet list
-
-# 4. Stage a devnet transaction when Anvil is running.
-bloom vfs write \
-  /wallets/alice/0/chains/anvil/outbox/new.tx \
-  --data 'send 0.01 eth to 0x70997970C51812dc3A010C7d01b50e0d17dc79C8 on anvil'
-
-# 5. Review the generated plan before confirming.
-bloom vfs ls /wallets/alice/0/chains/anvil/outbox/pending
-bloom vfs cat /wallets/alice/0/chains/anvil/outbox/pending/<id>/plan.md
-```
+Mainnet and L2 broadcast routing is enabled by default. Live sends still require the applicable signing, policy, confirmation, and Sealed Approval gates. After setup, the mounted `AGENTS.md` and `docs/` describe discovery, wallet creation, and the transaction loop for the installed version.
 
 ## Paid HTTP requests
 
@@ -150,22 +123,6 @@ content-type: application/json
 These examples produce pre-trade risk checks, venue-specific wallet
 intelligence, or onchain data routes that can affect a wallet action.
 
-Paid requests are denied by default. Change them only through the paying
-wallet's canonical `policy.json` custody flow, and keep both global and
-request-local caps tight. Start from the current complete document rather than
-constructing a partial policy:
-
-```sh
-cat /bloom/wallets/research/policy.json > proposed-policy.json
-# Edit the payments fields in proposed-policy.json while preserving the full
-# canonical policy document, then stage the exact bytes through Broker.
-cp proposed-policy.json /bloom/wallets/research/policy.json
-cat /bloom/wallets/research/policy-updates/latest/status.json
-cat /bloom/wallets/research/policy-updates/latest/approval_challenge.json
-# Complete the projected policy_update ceremony, then retry identical bytes.
-cp proposed-policy.json /bloom/wallets/research/policy.json
-```
-
 The confirm path re-checks the current wallet policy. Hard denials block the
 request; warnings require the wallet policy's override sentinel instead of a
 plain `confirm` write. Request artifacts redact sensitive headers such as
@@ -177,14 +134,14 @@ its authority sections are explicitly superseded by the triad architecture.
 
 ## Wallet policy and passkey review
 
-Each wallet has one canonical `policy.json`. Different sections cover different
-surfaces:
+Each wallet has one canonical `policy.json` enforced by Broker:
 
-- `[approval]` decides whether Bloom must ask before each money-moving action or may act later inside signed rules.
-- `[limits]` provides cross-surface USD budgets for autonomous execution.
-- `[caps]` applies broad EVM transaction caps.
-- `[defi]`, `[polymarket]`, and `[payments]` add surface-specific limits. Petal
-  authority is additionally bound to installer-pinned package and route scope.
+- `allowed_destinations` lists the per-chain destination addresses the wallet may send to.
+- `allowed_petal_packages` pins the installer-verified Petal package digests allowed to act on the wallet.
+- `maximum_approval_lifetime_ms` bounds how long a signed Sealed Approval may remain active.
+- `required_verifiers` names any external verifiers required before signing.
+
+Spending and rate limits live on signed Sealed Approvals (`limits` on the approval grant) and inside individual Petals rather than in `policy.json`.
 
 Writing `policy.json` first calls Broker `policy.validate_update`. Broker builds
 the exact review and originates a `policy_update` custody ceremony; Signer

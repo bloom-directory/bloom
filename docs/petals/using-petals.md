@@ -72,9 +72,9 @@ bloom vfs write /petals/polymarket/FEATURE/alice/0/PATH --data 'DOCUMENTED_BODY'
 ```
 
 The exact paths, accepted write bodies, and staged-confirm workflows belong to
-the package. Read the package's required `AGENTS.md` from its source checkout or
-package directory before operating it. The host exposes `README.md` and
-`AGENTS.md` directly beneath `/petals/<name>/`. Select an existing wallet and
+the package. Read the package's `README.md` directly beneath `/petals/<name>/`
+before operating it (package `AGENTS.md` is not exposed through VFS so agents
+read only one document per Petal). Select an existing wallet and
 account number in the package-defined feature path before using operation routes.
 Replace `FEATURE` and `PATH` in the example with a documented operation route.
 Every wallet/account pair, including account 0, has separate account settings.
@@ -95,7 +95,13 @@ and host interfaces are not restored by selecting account 0.
 Petal writes execute synchronously in this iteration. A filesystem write or
 `bloom vfs write` call waits for the route component to finish. If the route
 returns an error, Bloom returns that error to the caller instead of reporting
-success while work continues in a detached task.
+success while work continues in a detached task. A mount reports only an
+errno, so Bloom also keeps the route's message at
+`petals/<name>/last_error.json` until that same path's write succeeds. The
+record carries the failing `path` and an `at_ms` stamp, because a write the
+mount rejects before the route runs leaves no record at all; a reader compares
+both against its own attempt. `last_error.json` is served by Bloom, so a Petal
+cannot ship a route or file of that name at its root.
 
 Synchronous completion describes the route invocation, not every workflow the
 route may initiate. For example, a successful route may have staged a
@@ -112,7 +118,7 @@ remains synchronous.
 
 An agent should:
 
-1. read the Petal's `AGENTS.md` when it is available and list the relevant
+1. read the Petal's `README.md` when it is available and list the relevant
    directory;
 2. read current state and any package-specific prerequisites;
 3. perform the narrow write requested by the user;

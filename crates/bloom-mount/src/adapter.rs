@@ -24,9 +24,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use bytes::Bytes;
 use embednfs::{
-    AccessMask, Attrs, CommitSupport, CreateKind, CreateRequest, CreateResult, DirEntry, DirPage,
-    FileSystem, FsError, FsResult, FsStats, ObjectType, OpenRequest, OpenSupport, ReadResult,
-    RequestContext, SetAttrs, Symlinks, Timestamp, WriteResult, WriteStability,
+    AccessMask, Attrs, CloseSupport, CommitSupport, CreateKind, CreateRequest, CreateResult,
+    DirEntry, DirPage, FileSystem, FsError, FsResult, FsStats, ObjectType, OpenRequest,
+    OpenSupport, ReadResult, RequestContext, SetAttrs, Symlinks, Timestamp, WriteResult,
+    WriteStability,
 };
 use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
@@ -35,6 +36,7 @@ use parking_lot::Mutex;
 use tokio::time::Instant;
 use tracing::{debug, trace, warn};
 
+use bloom_vfs::owner_wait::WriteError;
 use bloom_vfs::{Entry, EntryKind, Handler, HandlerError, Vfs, VfsPath, percent_decode_segment};
 
 /// Maximum bytes we'll buffer for a single open file before forcing a
@@ -42,6 +44,25 @@ use bloom_vfs::{Entry, EntryKind, Handler, HandlerError, Vfs, VfsPath, percent_d
 /// spec hint and is large enough for any plausible JSON/TOML/EIP-712
 /// body the daemon expects through the mount surface.
 pub(crate) const MAX_WRITE_BUFFER_BYTES: usize = 8 * 1024 * 1024;
+
+/// Largest payload a client hands us in one WRITE: the `wsize` the mount asks
+/// for (`build_mount_opts` in `lib.rs`), which this must track. A WRITE this
+/// long means the client filled its transfer buffer, so the payload probably
+/// continues in the next WRITE. NFS WRITE carries no EOF marker and the mount
+/// is `sync`, so this is the only signal that an offset-zero contiguous buffer
+/// is not yet the whole command. A client that mounts with a larger `wsize`
+/// loses nothing but the early error: its payload is dispatched at CLOSE.
+pub(crate) const MAX_WRITE_CHUNK_BYTES: usize = 64 * 1024;
+
+/// How long a failed command write stays on record so the client's close-time
+/// re-send of the same bytes is answered instead of dispatched again. Kept
+/// short, and consumed by the first repeat, so a deliberate retry of the same
+/// body still reaches the handler.
+pub(crate) const FAILED_WRITE_REPLAY_WINDOW: Duration = Duration::from_secs(1);
+
+/// Paths kept in the failed-write record. One entry per file being written;
+/// bounded so a client writing to many paths cannot grow it without end.
+pub(crate) const FAILED_WRITE_CAPACITY: usize = 64;
 
 /// TTL for the mount-side render cache that bridges GETATTR and the
 /// imminent READ. Long enough to cover the kernel's
@@ -59,6 +80,13 @@ pub(crate) const RENDER_CACHE_CAPACITY: usize = 1024;
 /// `FsError::Io` so the client surface is EIO with a logged reason
 /// rather than hanging past the kernel's retry threshold.
 pub(crate) const RENDER_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long a repeated confirm on a mount waits for the owner. Shorter than
+/// the 50 s `bloom vfs` waits: the write holds an NFS request slot meanwhile.
+pub(crate) const OWNER_WAIT: Duration = Duration::from_secs(30);
+/// How many writes may wait for the owner at once, of the connection's 64
+/// request slots.
+pub(crate) const OWNER_WAITERS: usize = 8;
 
 /// Directory snapshots bridge the GETATTR used to compute NFS's cookie
 /// verifier with every READDIR page in the same enumeration.
@@ -202,8 +230,10 @@ fn map_err(e: HandlerError) -> FsError {
         HandlerError::NotFound(_) => FsError::NotFound,
         HandlerError::NotADir(_) => FsError::NotDirectory,
         HandlerError::NotAFile(_) => FsError::IsDirectory,
-        HandlerError::PermissionDenied => FsError::AccessDenied,
-        HandlerError::OperationNotPermitted => FsError::PermissionDenied,
+        HandlerError::PermissionDenied
+        | HandlerError::Denied(_)
+        | HandlerError::ApprovalPending(_) => FsError::AccessDenied,
+        HandlerError::OperationNotPermitted | HandlerError::Refused(_) => FsError::PermissionDenied,
         HandlerError::Invalid(_) => FsError::InvalidInput,
         HandlerError::Unsupported(_) => FsError::Unsupported,
         HandlerError::Backend(_) => FsError::Io,
@@ -505,9 +535,25 @@ impl MountRenderCache {
 /// cold expensive leaf (e.g. `chains/<c>/tx/<h>/error.json`) cannot
 /// stampede when NFS clients retry slow ops.
 ///
-/// `FsError` is cloneable, so native and Petal `HandlerError` values can be
+/// Distinguishes a lookup failure (path disappeared after LOOKUP) from a
+/// read failure on a path whose fresh lookup still succeeded.
+#[derive(Clone, Debug)]
+enum RenderError {
+    Lookup(FsError),
+    Read { entry: Entry, error: FsError },
+}
+
+impl RenderError {
+    fn fs_error(&self) -> FsError {
+        match self {
+            Self::Lookup(error) | Self::Read { error, .. } => *error,
+        }
+    }
+}
+
+/// `RenderError` is cloneable, so native and Petal `HandlerError` values can be
 /// mapped through Bloom's existing NFS semantics before the future is shared.
-type RenderFuture = Shared<BoxFuture<'static, Result<RenderedFile, FsError>>>;
+type RenderFuture = Shared<BoxFuture<'static, Result<RenderedFile, RenderError>>>;
 
 /// One stable, ordered directory view used by GETATTR and every READDIR page.
 struct DirectorySnapshot {
@@ -805,6 +851,24 @@ pub struct BloomFs {
     /// check (`rsync`, `find -newer`) — but saner-looking than the
     /// epoch fallback used for entries with no known artifact time.
     mounted_at: SystemTime,
+    /// The last failed command write per path. A write that fails leaves the
+    /// client's page dirty, and some writers (`cat`) flush it again when the
+    /// file is closed; that re-send is a fresh WRITE, not a retransmission, so
+    /// the replay cache in the NFS layer does not cover it. Answering it from
+    /// here keeps one refused command from running twice.
+    failed_writes: Arc<Mutex<LruCache<VfsPath, FailedWrite>>>,
+    /// Bounds how many writes wait for the owner at once.
+    owner_waiters: Arc<tokio::sync::Semaphore>,
+}
+
+/// A command write that the handler refused, kept for
+/// [`FAILED_WRITE_REPLAY_WINDOW`].
+struct FailedWrite {
+    /// Hash of the exact bytes that failed. Only an identical body is a
+    /// re-send; different bytes are a different command.
+    payload: u64,
+    at: Instant,
+    error: FsError,
 }
 
 impl BloomFs {
@@ -817,7 +881,47 @@ impl BloomFs {
             directory_cache: Arc::new(MountDirectoryCache::new(DIRECTORY_CACHE_CAPACITY)),
             directory_in_flight: Arc::new(Mutex::new(HashMap::new())),
             mounted_at: SystemTime::now(),
+            failed_writes: Arc::new(Mutex::new(LruCache::new(
+                NonZeroUsize::new(FAILED_WRITE_CAPACITY).expect("capacity > 0"),
+            ))),
+            owner_waiters: Arc::new(tokio::sync::Semaphore::new(OWNER_WAITERS)),
         }
+    }
+
+    /// Hash of a payload, for recognising a re-send of the same body.
+    fn payload_digest(payload: &[u8]) -> u64 {
+        use std::hash::{Hash as _, Hasher as _};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        payload.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    /// If `payload` is the same body that just failed for `path`, return that
+    /// error without dispatching. Consumes the record, so only the first
+    /// repeat is answered this way.
+    fn replay_failed_write(&self, path: &VfsPath, payload: &[u8]) -> Option<FsError> {
+        let digest = Self::payload_digest(payload);
+        let mut failed = self.failed_writes.lock();
+        let fresh = failed.peek(path).is_some_and(|recorded| {
+            recorded.payload == digest && recorded.at.elapsed() < FAILED_WRITE_REPLAY_WINDOW
+        });
+        if !fresh {
+            // Any other body for this path supersedes the record.
+            failed.pop(path);
+            return None;
+        }
+        failed.pop(path).map(|recorded| recorded.error)
+    }
+
+    fn record_failed_write(&self, path: &VfsPath, payload: &[u8], error: FsError) {
+        self.failed_writes.lock().put(
+            path.clone(),
+            FailedWrite {
+                payload: Self::payload_digest(payload),
+                at: Instant::now(),
+                error,
+            },
+        );
     }
 
     /// Decompose a handle into the [`VfsPath`] it represents.
@@ -951,6 +1055,33 @@ impl BloomFs {
         }
     }
 
+    /// Write through the layer `bloom vfs` and MCP use, so a repeated confirm
+    /// waits for the owner here too. A waiting write holds one of the
+    /// connection's request slots (64 by default), so only
+    /// [`OWNER_WAITERS`] may wait at once; any further one is answered at
+    /// once, as every one was before. Only a write that can wait takes one.
+    /// NFS does not say when a caller gave up, so a wait runs to its end: an
+    /// approval given within it sends even if the caller has gone.
+    async fn write_for_owner(&self, path: &VfsPath, bytes: &[u8]) -> FsResult<()> {
+        // A command the mount dispatches off the request path (a policy
+        // write) is never waited for here; its status file reports it.
+        let permit = (bloom_vfs::owner_wait::may_wait(path)
+            && !self.vfs.is_async_write_command(path))
+        .then(|| self.owner_waiters.clone().try_acquire_owned().ok())
+        .flatten();
+        let wait = if permit.is_some() {
+            OWNER_WAIT
+        } else {
+            Duration::ZERO
+        };
+        match bloom_vfs::owner_wait::write(&self.vfs, path, bytes, wait, &|| false, false).await {
+            Ok(_) => Ok(()),
+            Err(WriteError::Handler(error)) => Err(map_err(error)),
+            // The link is in the entry's `plan.md`; a mount returns a code.
+            Err(WriteError::Approval(_)) => Err(FsError::AccessDenied),
+        }
+    }
+
     /// Flush any buffered writes for `path` through to the VFS. No-op
     /// if the buffer is empty or non-contiguous; incomplete buffers can
     /// only be completed by a follow-up WRITE or discarded by
@@ -961,7 +1092,7 @@ impl BloomFs {
                 return Err(FsError::PermissionDenied);
             }
             trace!(path = %path.to_string_path(), bytes = bytes.len(), "mount.adapter.flush");
-            self.vfs.write(path, &bytes).await.map_err(map_err)?;
+            self.write_for_owner(path, &bytes).await?;
             // The rendered view is now stale; drop it so the next read re-renders.
             self.invalidate_after_write(path);
         } else {
@@ -989,11 +1120,14 @@ impl BloomFs {
     /// Whether it is safe to render `path` at GETATTR time so we can
     /// return the real `st_size`.
     ///
-    /// Single gate: `is_read_side_effecting`. Defaults false; handlers
+    /// Gate: `is_read_side_effecting`. Defaults false; handlers
     /// override and return true for paths whose read triggers signing,
     /// broadcast, or other externally-visible action (canonical case:
     /// `wallets/<w>/sign/*`). Stat'ing those must not fire the side
-    /// effect, so we report `size = 0` for them.
+    /// effect, so we report `size = 0` for them. A write sink whose read
+    /// only explains it (`is_write_sink`) also reports `size = 0`: an
+    /// append writes at the file size, and an incomplete synchronous
+    /// write is refused.
     ///
     /// Mode bits are *not* a useful gate here. Many writable files
     /// (mode 0o644) are also legitimately readable — addressbook
@@ -1010,16 +1144,13 @@ impl BloomFs {
         if e.kind != EntryKind::File {
             return false;
         }
-        if self.vfs.is_read_side_effecting(path) {
-            return false;
-        }
-        true
+        !self.vfs.is_read_side_effecting(path) && !self.vfs.is_write_sink(path)
     }
 
     /// Render `path` with in-flight dedup and a hard timeout. Reuses
     /// an existing render future for the same path if one is already
     /// running.
-    async fn render_with_dedup(&self, path: &VfsPath) -> Result<RenderedFile, FsError> {
+    async fn render_with_dedup(&self, path: &VfsPath) -> Result<RenderedFile, RenderError> {
         let fut: RenderFuture = {
             let mut map = self.in_flight.lock();
             if let Some(existing) = map.get(path) {
@@ -1043,11 +1174,17 @@ impl BloomFs {
                                     entry,
                                     bytes: Bytes::from(b),
                                 }),
-                                Ok(Err(e)) => Err(map_err(e)),
-                                Err(_) => Err(FsError::Io),
+                                Ok(Err(e)) => Err(RenderError::Read {
+                                    entry,
+                                    error: map_err(e),
+                                }),
+                                Err(_) => Err(RenderError::Read {
+                                    entry,
+                                    error: FsError::Io,
+                                }),
                             }
                         }
-                        Err(error) => Err(map_err(error)),
+                        Err(error) => Err(RenderError::Lookup(map_err(error))),
                     };
                     // Remove ourselves from the in-flight map so the
                     // next request after this resolves can start a
@@ -1122,34 +1259,58 @@ impl FileSystem for BloomFs {
                                 self.render_cache.put(path, rendered, RENDER_CACHE_TTL);
                                 len
                             }
-                            Err(FsError::IsDirectory) => {
-                                // Lookup already proved this is a file. Bloom's
-                                // existing NotAFile -> IsDirectory mapping
-                                // therefore identifies a deliberate unreadable
-                                // command sink rather than a failed data read.
-                                self.render_cache.put_error(
-                                    path,
-                                    FsError::IsDirectory,
-                                    RENDER_CACHE_TTL,
-                                );
-                                debug!(path = %path, "mount.adapter.getattr.unreadable_file_sink");
-                                e.size
-                            }
-                            Err(error) => {
-                                if e.size > 0 && matches!(error, FsError::Io) {
-                                    // The handler supplied a trustworthy local
-                                    // size hint. Keep filesystem metadata
-                                    // usable when rendering dynamic content
-                                    // fails, and leave the error uncached so
-                                    // an explicit READ can retry the backend.
-                                    warn!(path = %path, ?error, "mount.adapter.getattr.using_size_hint_after_render_failure");
-                                    e.size
-                                } else {
-                                    self.render_cache.put_error(path, error, RENDER_CACHE_TTL);
-                                    warn!(path = %path, ?error, "mount.adapter.getattr.render_failed");
-                                    return Err(error);
+                            Err(render_error) => match render_error {
+                                RenderError::Read {
+                                    error: FsError::IsDirectory,
+                                    ..
                                 }
-                            }
+                                | RenderError::Lookup(FsError::IsDirectory) => {
+                                    // Lookup already proved this is a file. Bloom's
+                                    // existing NotAFile -> IsDirectory mapping
+                                    // therefore identifies a deliberate unreadable
+                                    // command sink rather than a failed data read.
+                                    self.render_cache.put_error(
+                                        path,
+                                        FsError::IsDirectory,
+                                        RENDER_CACHE_TTL,
+                                    );
+                                    debug!(path = %path, "mount.adapter.getattr.unreadable_file_sink");
+                                    e.size
+                                }
+                                RenderError::Read {
+                                    entry: fresh_entry,
+                                    error: FsError::NotFound,
+                                } if fresh_entry.mode & 0o200 != 0 => {
+                                    // A writable file whose fresh LOOKUP still
+                                    // succeeds but whose record does not exist
+                                    // yet, e.g. a Petal record whose
+                                    // parameterized route LOOKUP matches before
+                                    // the first WRITE. Report the entry's size
+                                    // only for read-time NotFound (not when
+                                    // LOOKUP itself failed after deletion) and
+                                    // leave the error uncached so READ still
+                                    // surfaces it.
+                                    debug!(path = %path, "mount.adapter.getattr.writable_render_not_found");
+                                    attrs_entry = fresh_entry.clone();
+                                    fresh_entry.size
+                                }
+                                other => {
+                                    let error = other.fs_error();
+                                    if e.size > 0 && matches!(error, FsError::Io) {
+                                        // The handler supplied a trustworthy local
+                                        // size hint. Keep filesystem metadata
+                                        // usable when rendering dynamic content
+                                        // fails, and leave the error uncached so
+                                        // an explicit READ can retry the backend.
+                                        warn!(path = %path, ?error, "mount.adapter.getattr.using_size_hint_after_render_failure");
+                                        e.size
+                                    } else {
+                                        self.render_cache.put_error(path, error, RENDER_CACHE_TTL);
+                                        warn!(path = %path, ?error, "mount.adapter.getattr.render_failed");
+                                        return Err(error);
+                                    }
+                                }
+                            },
                         },
                     }
                 } else {
@@ -1214,7 +1375,22 @@ impl FileSystem for BloomFs {
         })?;
         let parent_path = Self::path_of(parent);
         let child = parent_path.join(&decoded);
-        let e = self.vfs.lookup(&child).await.map_err(map_err)?;
+        let e = match self.vfs.lookup(&child).await {
+            // A receipt that is due is waited for, which holds a request
+            // slot: past [`OWNER_WAITERS`] such waits it is answered at once.
+            Err(absent)
+                if bloom_vfs::owner_wait::receipt_is_due(&self.vfs, &child, &absent).await =>
+            {
+                match self.owner_waiters.clone().try_acquire_owned() {
+                    Ok(_permit) => {
+                        bloom_vfs::owner_wait::await_receipt(&self.vfs, &child, absent).await
+                    }
+                    Err(_) => Err(absent),
+                }
+            }
+            found => found,
+        }
+        .map_err(map_err)?;
         Ok(BloomHandle::Path {
             entry: e,
             path: child,
@@ -1418,8 +1594,13 @@ impl FileSystem for BloomFs {
         // advertise UNSTABLE for every reply.
         //
         // Strategy:
-        // - Flush eagerly when the request is sync-stable and the buffer is
-        //   contiguous. For a narrowly-classified asynchronous command sink,
+        // - Flush eagerly when the request is sync-stable, the buffer is
+        //   contiguous, and this WRITE did not fill the client's transfer
+        //   buffer. A full-length WRITE means the payload probably continues,
+        //   and a contiguous prefix is indistinguishable from a whole body —
+        //   dispatching it would run a truncated command and then fail the
+        //   rest of it, so it waits for the short final chunk (or CLOSE).
+        //   For a narrowly-classified asynchronous command sink,
         //   accept a complete offset-zero write and dispatch it away from the
         //   NFS request path. Stability for these virtual files means Bloom
         //   accepted the command; completion is represented by the command's
@@ -1433,7 +1614,10 @@ impl FileSystem for BloomFs {
         // - UNSTABLE requested: buffer and reply UNSTABLE; a later
         //   COMMIT or read will trigger `flush_path`.
         let async_command = self.vfs.is_async_write_command(&path);
-        let (complete_payload, accepted) = {
+        // A WRITE that fills the transfer buffer is probably one chunk of a
+        // longer payload; hold it, whatever stability was asked for.
+        let may_continue = len >= MAX_WRITE_CHUNK_BYTES;
+        let (complete_payload, held, accepted) = {
             let mut map = self.write_buffers.lock();
             let buf = map.entry(path.clone()).or_insert_with(WriteBuffer::new);
             // FBIG check before mutating: fail fast so the client gets
@@ -1444,17 +1628,20 @@ impl FileSystem for BloomFs {
                 return Err(FsError::FileTooLarge);
             }
             buf.apply(offset, &data)?;
-            let payload = if buf.should_flush_after_write(requested)
-                || (offset == 0 && async_command && buf.is_complete())
+            let complete = buf.is_complete();
+            let payload = if !may_continue
+                && (buf.should_flush_after_write(requested)
+                    || (offset == 0 && async_command && complete))
             {
                 Some(map.remove(&path).expect("just observed").bytes)
             } else {
                 None
             };
-            (payload, len)
+            (payload, may_continue && complete, len)
         };
 
         if complete_payload.is_none()
+            && !held
             && matches!(
                 requested,
                 WriteStability::DataSync | WriteStability::FileSync
@@ -1464,11 +1651,14 @@ impl FileSystem for BloomFs {
             return Err(FsError::Unsupported);
         }
 
-        let actual_stability = if complete_payload.is_some() {
+        let actual_stability = if complete_payload.is_some() || held {
             // A normal write is persisted below before this result returns. An
             // asynchronous command is accepted for dispatch; its virtual file
             // never represents persisted content, and its outcome is projected
-            // separately by the command handler.
+            // separately by the command handler. A held chunk is answered at
+            // the stability asked for because embednfs rejects a downgrade;
+            // the payload it belongs to is dispatched by its final chunk, or
+            // by CLOSE if the client sends no shorter one.
             requested
         } else {
             // Still buffering: only safe to advertise UNSTABLE so the
@@ -1479,6 +1669,14 @@ impl FileSystem for BloomFs {
         if let Some(payload) = complete_payload {
             if mount_write_path_uses_wallet_signer(&path) {
                 return Err(FsError::PermissionDenied);
+            }
+            if let Some(error) = self.replay_failed_write(&path, &payload) {
+                debug!(
+                    path = %path.to_string_path(),
+                    bytes = payload.len(),
+                    "mount.adapter.write.replayed_failure"
+                );
+                return Err(error);
             }
             if async_command {
                 let vfs = self.vfs.clone();
@@ -1499,12 +1697,15 @@ impl FileSystem for BloomFs {
                 // or the command's published outcome.
                 self.invalidate_after_write(&path);
             } else {
-                match self.vfs.write(&path, &payload).await {
+                match self.write_for_owner(&path, &payload).await {
                     Ok(()) => {
                         // Persisted new bytes — invalidate stale rendered views.
                         self.invalidate_after_write(&path);
                     }
-                    Err(error) => return Err(map_err(error)),
+                    Err(error) => {
+                        self.record_failed_write(&path, &payload, error);
+                        return Err(error);
+                    }
                 }
             }
         }
@@ -1602,6 +1803,14 @@ impl FileSystem for BloomFs {
         Some(self)
     }
 
+    fn close_support(&self) -> Option<&dyn CloseSupport<BloomHandle>> {
+        // A payload whose last chunk filled the client's transfer buffer is
+        // still held when the client stops writing — nothing shorter follows,
+        // and a `sync` mount sends no COMMIT. CLOSE is the end-of-payload
+        // signal NFS WRITE lacks.
+        Some(self)
+    }
+
     fn symlinks(&self) -> Option<&dyn Symlinks<BloomHandle>> {
         Some(self)
     }
@@ -1662,6 +1871,24 @@ impl Symlinks<BloomHandle> for BloomFs {
 }
 
 #[async_trait]
+impl CloseSupport<BloomHandle> for BloomFs {
+    async fn close(&self, _ctx: &RequestContext, handle: &BloomHandle) -> FsResult<()> {
+        let path = match handle {
+            BloomHandle::Root => return Ok(()),
+            BloomHandle::Path { path, .. } => path.clone(),
+        };
+        // Whole-file semantics, same as COMMIT: dispatch whatever complete
+        // payload is still held. An incomplete buffer is left for the idle
+        // reaper — a partial command must never run.
+        let flushed = self.flush_path(&path).await;
+        // A re-flush of a refused write comes before its file is closed, so
+        // the same bytes written after this are the caller's own repeat.
+        self.failed_writes.lock().pop(&path);
+        flushed
+    }
+}
+
+#[async_trait]
 impl CommitSupport<BloomHandle> for BloomFs {
     async fn commit(
         &self,
@@ -1690,6 +1917,16 @@ mod tests {
     use std::sync::Arc;
 
     use bloom_vfs::handler::{Entry, Handler, HandlerError};
+
+    /// A refusal that names its rule is still `Operation not permitted` on a
+    /// mount, as AGENTS.md says, never an I/O error.
+    #[test]
+    fn a_named_refusal_is_operation_not_permitted() {
+        assert!(matches!(
+            map_err(HandlerError::Refused("policy denied: x".into())),
+            FsError::PermissionDenied
+        ));
+    }
 
     struct StaticHandler;
 
@@ -2071,6 +2308,229 @@ mod tests {
             1,
             "open should stage the approval challenge exactly once"
         );
+    }
+
+    /// One pending outbox entry: a confirm is refused until the owner's
+    /// approval is active, and the challenge beside it reports that state.
+    struct OwnerApproval {
+        active: std::sync::atomic::AtomicBool,
+        challenged: std::sync::atomic::AtomicBool,
+        sent: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl Handler for OwnerApproval {
+        async fn lookup(&self, p: &VfsPath) -> Result<Entry, HandlerError> {
+            Ok(Entry::writable_file(p.segments().last().unwrap()))
+        }
+        async fn read(&self, p: &VfsPath) -> Result<Vec<u8>, HandlerError> {
+            if !self.challenged.load(Ordering::SeqCst) || self.sent.load(Ordering::SeqCst) > 0 {
+                return Err(HandlerError::NotFound(p.to_string_path()));
+            }
+            let state = if self.active.load(Ordering::SeqCst) {
+                "active"
+            } else {
+                "awaiting_ceremony"
+            };
+            Ok(format!(
+                r#"{{"approval_id":"a1","state":"{state}","ceremony_url":"http://localhost/c"}}"#
+            )
+            .into_bytes())
+        }
+        async fn write(&self, p: &VfsPath, _data: &[u8]) -> Result<(), HandlerError> {
+            self.challenged.store(true, Ordering::SeqCst);
+            if !self.active.load(Ordering::SeqCst) {
+                return Err(HandlerError::ApprovalPending(p.to_string_path()));
+            }
+            self.sent.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    /// A mount behaves as `bloom vfs` does: the first confirm is refused at
+    /// once, and a repeat waits for the owner, then sends.
+    #[tokio::test(start_paused = true)]
+    async fn a_repeated_confirm_waits_for_the_owner() {
+        let entry = Arc::new(OwnerApproval {
+            active: false.into(),
+            challenged: false.into(),
+            sent: 0.into(),
+        });
+        let fs = BloomFs::new(Vfs::builder().mount("wallets", entry.clone()).build());
+        let ctx = fake_ctx();
+        let confirm = BloomHandle::Path {
+            entry: Entry::writable_file("confirm"),
+            path: VfsPath::parse("/wallets/w/0/chains/base/outbox/pending/tx-1/confirm").unwrap(),
+        };
+        let write = || {
+            fs.write(
+                &ctx,
+                &confirm,
+                0,
+                Bytes::from_static(b"y"),
+                WriteStability::FileSync,
+            )
+        };
+
+        let started = Instant::now();
+        assert_eq!(write().await.unwrap_err(), FsError::AccessDenied);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "the first is answered at once"
+        );
+
+        // Past the window in which an identical re-send is a kernel re-flush.
+        tokio::time::sleep(FAILED_WRITE_REPLAY_WINDOW * 2).await;
+        let owner = entry.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            owner.active.store(true, Ordering::SeqCst);
+        });
+        let started = Instant::now();
+        write().await.unwrap();
+        assert!(started.elapsed() >= Duration::from_secs(5));
+        assert_eq!(entry.sent.load(Ordering::SeqCst), 1);
+    }
+
+    /// Closing the file ends the window in which the same bytes are taken
+    /// for the kernel's re-flush: a repeat made straight after waits.
+    #[tokio::test(start_paused = true)]
+    async fn a_repeat_after_close_is_not_taken_for_a_reflush() {
+        let entry = Arc::new(OwnerApproval {
+            active: false.into(),
+            challenged: false.into(),
+            sent: 0.into(),
+        });
+        let fs = BloomFs::new(Vfs::builder().mount("wallets", entry.clone()).build());
+        let ctx = fake_ctx();
+        let confirm = BloomHandle::Path {
+            entry: Entry::writable_file("confirm"),
+            path: VfsPath::parse("/wallets/w/0/chains/base/outbox/pending/tx-1/confirm").unwrap(),
+        };
+        let write = || {
+            fs.write(
+                &ctx,
+                &confirm,
+                0,
+                Bytes::from_static(b"y"),
+                WriteStability::FileSync,
+            )
+        };
+        assert_eq!(write().await.unwrap_err(), FsError::AccessDenied);
+        let closer = fs.close_support().expect("BloomFs must advertise CLOSE");
+        closer.close(&ctx, &confirm).await.unwrap();
+
+        let owner = entry.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            owner.active.store(true, Ordering::SeqCst);
+        });
+        let started = Instant::now();
+        write().await.unwrap();
+        assert!(started.elapsed() >= Duration::from_secs(5));
+        assert_eq!(entry.sent.load(Ordering::SeqCst), 1);
+    }
+
+    /// Answers every lookup and write after ten seconds.
+    struct Slow;
+
+    #[async_trait]
+    impl Handler for Slow {
+        async fn lookup(&self, p: &VfsPath) -> Result<Entry, HandlerError> {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            Ok(Entry::writable_file(p.segments().last().unwrap()))
+        }
+        async fn write(&self, _p: &VfsPath, _data: &[u8]) -> Result<(), HandlerError> {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            Ok(())
+        }
+    }
+
+    /// Lookups and writes that cannot wait for the owner take no waiting
+    /// slot, however many are in flight, so they never cost a confirm its wait.
+    #[tokio::test(start_paused = true)]
+    async fn ordinary_requests_take_no_waiting_slot() {
+        let fs = Arc::new(BloomFs::new(
+            Vfs::builder().mount("wallets", Arc::new(Slow)).build(),
+        ));
+        let outbox = VfsPath::parse("/wallets/w/0/chains/base/outbox").unwrap();
+        let mut in_flight = Vec::new();
+        for n in 0..OWNER_WAITERS + 1 {
+            let (fs, dir) = (fs.clone(), outbox.clone());
+            in_flight.push(tokio::spawn(async move {
+                let ctx = fake_ctx();
+                let parent = BloomHandle::Path {
+                    entry: Entry::dir("outbox"),
+                    path: dir.clone(),
+                };
+                let stage = BloomHandle::Path {
+                    entry: Entry::writable_file("new.tx"),
+                    path: dir.join("new.tx"),
+                };
+                let body = Bytes::from(format!("send {n} ETH to 0x01"));
+                let _ = tokio::join!(
+                    fs.lookup(&ctx, &parent, "plan.md"),
+                    fs.write(&ctx, &stage, 0, body, WriteStability::FileSync),
+                );
+            }));
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(fs.owner_waiters.available_permits(), OWNER_WAITERS);
+        for task in in_flight {
+            task.await.unwrap();
+        }
+    }
+
+    /// The owner never answers: the repeat gives up after [`OWNER_WAIT`], and
+    /// with every waiting slot taken a confirm is answered at once.
+    #[tokio::test(start_paused = true)]
+    async fn the_owner_wait_is_bounded() {
+        let entry = Arc::new(OwnerApproval {
+            active: false.into(),
+            challenged: true.into(),
+            sent: 0.into(),
+        });
+        let fs = BloomFs::new(Vfs::builder().mount("wallets", entry.clone()).build());
+        let ctx = fake_ctx();
+        let confirm = BloomHandle::Path {
+            entry: Entry::writable_file("confirm"),
+            path: VfsPath::parse("/wallets/w/0/chains/base/outbox/pending/tx-1/confirm").unwrap(),
+        };
+        let started = Instant::now();
+        let refused = fs
+            .write(
+                &ctx,
+                &confirm,
+                0,
+                Bytes::from_static(b"y"),
+                WriteStability::FileSync,
+            )
+            .await;
+        assert_eq!(refused.unwrap_err(), FsError::AccessDenied);
+        let waited = started.elapsed();
+        assert!(
+            waited >= OWNER_WAIT && waited < OWNER_WAIT + Duration::from_secs(2),
+            "{waited:?}"
+        );
+
+        tokio::time::sleep(FAILED_WRITE_REPLAY_WINDOW * 2).await;
+        let _held = fs
+            .owner_waiters
+            .clone()
+            .try_acquire_many_owned(OWNER_WAITERS as u32)
+            .unwrap();
+        let started = Instant::now();
+        let refused = fs
+            .write(
+                &ctx,
+                &confirm,
+                0,
+                Bytes::from_static(b"y"),
+                WriteStability::FileSync,
+            )
+            .await;
+        assert_eq!(refused.unwrap_err(), FsError::AccessDenied);
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     #[test]
@@ -2602,6 +3062,105 @@ mod tests {
 
         assert_eq!(err, FsError::Unsupported);
         assert_eq!(recorder.write_count(), 0);
+    }
+
+    /// A `sync` mount sends one FILE_SYNC WRITE per `wsize` chunk, and NFS
+    /// WRITE carries no EOF marker. The first chunk is a contiguous prefix
+    /// from offset 0 — it must not be dispatched as a whole command, or the
+    /// handler runs on a body nobody wrote and the rest of it fails.
+    #[tokio::test]
+    async fn split_sync_payload_dispatches_once_with_the_whole_body() {
+        let recorder = RecordingHandler::new();
+        let vfs = Vfs::builder().mount("box", recorder.clone()).build();
+        let fs = BloomFs::new(vfs);
+        let ctx = fake_ctx();
+        let dir = fs.lookup(&ctx, &BloomHandle::Root, "box").await.unwrap();
+        let inbox = fs.lookup(&ctx, &dir, "inbox").await.unwrap();
+        let body = vec![b'j'; 100_000];
+
+        for offset in [0, MAX_WRITE_CHUNK_BYTES] {
+            let end = (offset + MAX_WRITE_CHUNK_BYTES).min(body.len());
+            let result = fs
+                .write(
+                    &ctx,
+                    &inbox,
+                    offset as u64,
+                    Bytes::copy_from_slice(&body[offset..end]),
+                    WriteStability::FileSync,
+                )
+                .await
+                .expect("every chunk of one payload is accepted");
+            assert_eq!(result.stability, WriteStability::FileSync);
+        }
+
+        assert_eq!(recorder.write_count(), 1);
+        assert_eq!(recorder.last_write().unwrap(), body);
+    }
+
+    /// The final chunk of a payload whose length is an exact multiple of the
+    /// transfer size is full-length too, so nothing shorter ever arrives to
+    /// release it. CLOSE is the end-of-payload signal that releases it.
+    #[tokio::test]
+    async fn chunk_aligned_sync_payload_dispatches_at_close() {
+        let recorder = RecordingHandler::new();
+        let vfs = Vfs::builder().mount("box", recorder.clone()).build();
+        let fs = BloomFs::new(vfs);
+        let ctx = fake_ctx();
+        let dir = fs.lookup(&ctx, &BloomHandle::Root, "box").await.unwrap();
+        let inbox = fs.lookup(&ctx, &dir, "inbox").await.unwrap();
+        let body = vec![b'j'; MAX_WRITE_CHUNK_BYTES];
+
+        fs.write(
+            &ctx,
+            &inbox,
+            0,
+            Bytes::copy_from_slice(&body),
+            WriteStability::FileSync,
+        )
+        .await
+        .unwrap();
+        assert_eq!(recorder.write_count(), 0, "held, not dispatched truncated");
+
+        fs.close_support()
+            .expect("BloomFs must advertise CLOSE")
+            .close(&ctx, &inbox)
+            .await
+            .unwrap();
+        assert_eq!(recorder.write_count(), 1);
+        assert_eq!(recorder.last_write().unwrap(), body);
+    }
+
+    /// A refused write leaves the client's page dirty and some writers flush
+    /// it again when the file is closed. That re-send must not run the
+    /// command a second time; the record is consumed by the first repeat, so
+    /// a deliberate retry still reaches the handler.
+    #[tokio::test]
+    async fn the_close_time_resend_of_a_refused_write_runs_once() {
+        let handler = ChallengeStagingHandler::new();
+        let vfs = Vfs::builder().mount("stage", handler.clone()).build();
+        let fs = BloomFs::new(vfs);
+        let ctx = fake_ctx();
+        let dir = fs.lookup(&ctx, &BloomHandle::Root, "stage").await.unwrap();
+        let challenge = fs.lookup(&ctx, &dir, "challenge").await.unwrap();
+        let body = b"{\"confirm\":true}";
+        let write = || {
+            fs.write(
+                &ctx,
+                &challenge,
+                0,
+                Bytes::copy_from_slice(body),
+                WriteStability::FileSync,
+            )
+        };
+
+        assert_eq!(write().await.unwrap_err(), FsError::AccessDenied);
+        assert_eq!(handler.staged_count(), 1);
+        // The re-send: same path, same bytes, answered from the record.
+        assert_eq!(write().await.unwrap_err(), FsError::AccessDenied);
+        assert_eq!(handler.staged_count(), 1, "one command, one invocation");
+        // The record is spent, so the next attempt is dispatched again.
+        assert_eq!(write().await.unwrap_err(), FsError::AccessDenied);
+        assert_eq!(handler.staged_count(), 2);
     }
 
     /// Bug #4 acceptance: a write that would push the per-handle
@@ -3583,6 +4142,62 @@ mod tests {
         assert_eq!(attrs.mode & 0o777, 0o644);
     }
 
+    /// A command sink whose read explains what to write.
+    #[derive(Default)]
+    struct HelpSinkHandler(parking_lot::Mutex<Vec<Vec<u8>>>);
+    #[async_trait]
+    impl Handler for HelpSinkHandler {
+        async fn lookup(&self, p: &VfsPath) -> Result<Entry, HandlerError> {
+            match p.segments() {
+                [] => Ok(Entry::dir("")),
+                [s] if s == "send.tx" => Ok(Entry::writable_file("send.tx")),
+                _ => Err(HandlerError::NotFound(p.to_string_path())),
+            }
+        }
+        async fn read(&self, _: &VfsPath) -> Result<Vec<u8>, HandlerError> {
+            Ok(b"Write a body to `send.tx`.\n".to_vec())
+        }
+        async fn write(&self, _: &VfsPath, data: &[u8]) -> Result<(), HandlerError> {
+            self.0.lock().push(data.to_vec());
+            Ok(())
+        }
+        async fn list(&self, _: &VfsPath) -> Result<Vec<Entry>, HandlerError> {
+            Ok(vec![Entry::writable_file("send.tx")])
+        }
+        fn is_write_sink(&self, p: &VfsPath) -> bool {
+            matches!(p.segments(), [s] if s == "send.tx")
+        }
+    }
+
+    /// An append writes at the size GETATTR reports. A sink that reads as
+    /// help must report 0, or the append lands after the help and the
+    /// synchronous write is refused as incomplete.
+    #[tokio::test]
+    async fn help_sink_reports_size_zero_so_an_append_dispatches() {
+        let sink = Arc::new(HelpSinkHandler::default());
+        let vfs = Vfs::builder().mount("box", sink.clone()).build();
+        let fs = BloomFs::new(vfs.clone());
+        let ctx = fake_ctx();
+        let dir = fs.lookup(&ctx, &BloomHandle::Root, "box").await.unwrap();
+        let send = fs.lookup(&ctx, &dir, "send.tx").await.unwrap();
+        let path = VfsPath::parse("/box/send.tx").unwrap();
+        assert!(!vfs.read(&path).await.unwrap().is_empty());
+
+        let size = fs.getattr(&ctx, &send).await.unwrap().size;
+        assert_eq!(size, 0);
+        let body = b"send 1 ETH to 0x0000000000000000000000000000000000000001\n";
+        fs.write(
+            &ctx,
+            &send,
+            size,
+            Bytes::copy_from_slice(body),
+            WriteStability::FileSync,
+        )
+        .await
+        .unwrap();
+        assert_eq!(*sink.0.lock(), vec![body.to_vec()]);
+    }
+
     #[tokio::test]
     async fn write_only_sink_followup_read_preserves_not_a_file_mapping() {
         let vfs = Vfs::builder()
@@ -3597,6 +4212,202 @@ mod tests {
         assert_eq!(attrs.size, 0);
         let err = fs.read(&ctx, &confirm, 0, 1024).await.unwrap_err();
         assert_eq!(err, FsError::IsDirectory);
+    }
+
+    /// Models a Petal parameterized writable route such as
+    /// `deployments/<wallet>/<index>/<id>.json`: LOOKUP reports every name
+    /// as an existing writable file (the route matches it), but READ fails
+    /// with NotFound until a WRITE has created the record.
+    #[derive(Default)]
+    struct UnwrittenRecordHandler {
+        records: parking_lot::Mutex<std::collections::HashMap<String, Vec<u8>>>,
+    }
+    #[async_trait]
+    impl Handler for UnwrittenRecordHandler {
+        async fn lookup(&self, p: &VfsPath) -> Result<Entry, HandlerError> {
+            match p.segments() {
+                [] => Ok(Entry::dir("")),
+                [name] => Ok(Entry::writable_file(name)),
+                _ => Err(HandlerError::NotFound(p.to_string_path())),
+            }
+        }
+        async fn read(&self, p: &VfsPath) -> Result<Vec<u8>, HandlerError> {
+            self.records
+                .lock()
+                .get(&p.to_string_path())
+                .cloned()
+                .ok_or_else(|| HandlerError::NotFound(p.to_string_path()))
+        }
+        async fn write(&self, p: &VfsPath, data: &[u8]) -> Result<(), HandlerError> {
+            self.records
+                .lock()
+                .insert(p.to_string_path(), data.to_vec());
+            Ok(())
+        }
+        async fn list(&self, p: &VfsPath) -> Result<Vec<Entry>, HandlerError> {
+            if p.is_root() {
+                Ok(Vec::new())
+            } else {
+                Err(HandlerError::NotADir(p.to_string_path()))
+            }
+        }
+    }
+
+    /// Regression: `printf '{...}' > <petal>/deployments/<w>/<i>/<id>.json`
+    /// failed with EIO. NFS OPEN(create) finds the name via LOOKUP, so it
+    /// never calls CREATE; it then fetches the opened file's attributes, and
+    /// GETATTR rendered the not-yet-written record, got a backend error and
+    /// failed the OPEN with NFS4ERR_IO. A writable file whose render fails
+    /// must still report attributes so the client can write it.
+    #[tokio::test]
+    async fn open_for_write_of_unwritten_writable_record_does_not_eio() {
+        let handler = Arc::new(UnwrittenRecordHandler::default());
+        let vfs = Vfs::builder().mount("box", handler.clone()).build();
+        let fs = BloomFs::new(vfs);
+        let ctx = fake_ctx();
+        let dir = fs.lookup(&ctx, &BloomHandle::Root, "box").await.unwrap();
+        let record = fs.lookup(&ctx, &dir, "new.json").await.unwrap();
+
+        // OPEN's post-lookup attribute fetch.
+        let attrs = fs.getattr(&ctx, &record).await.unwrap();
+        assert_eq!(attrs.size, 0);
+        assert_eq!(attrs.mode & 0o777, 0o644);
+        // O_TRUNC arrives as SETATTR(size = 0), which also reports attrs.
+        let attrs = fs
+            .setattr(&ctx, &record, &SetAttrs::default())
+            .await
+            .unwrap();
+        assert_eq!(attrs.size, 0);
+
+        let body = br#"{"chain":"anvil"}"#;
+        fs.write(
+            &ctx,
+            &record,
+            0,
+            Bytes::copy_from_slice(body),
+            WriteStability::FileSync,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            handler.records.lock().get("/new.json").map(Vec::as_slice),
+            Some(&body[..])
+        );
+        // The render error was not cached: the written record is visible.
+        assert_eq!(
+            fs.getattr(&ctx, &record).await.unwrap().size,
+            body.len() as u64
+        );
+        assert_eq!(
+            &fs.read(&ctx, &record, 0, 4096).await.unwrap().data[..],
+            body
+        );
+    }
+
+    /// A READ of an unwritten writable record still surfaces NotFound; only
+    /// GETATTR falls back to the entry's size.
+    #[tokio::test]
+    async fn unwritten_writable_record_read_still_reports_render_error() {
+        let vfs = Vfs::builder()
+            .mount("box", Arc::new(UnwrittenRecordHandler::default()))
+            .build();
+        let fs = BloomFs::new(vfs);
+        let ctx = fake_ctx();
+        let dir = fs.lookup(&ctx, &BloomHandle::Root, "box").await.unwrap();
+        let record = fs.lookup(&ctx, &dir, "new.json").await.unwrap();
+        assert_eq!(fs.getattr(&ctx, &record).await.unwrap().size, 0);
+        let error = fs.read(&ctx, &record, 0, 4096).await.unwrap_err();
+        assert_eq!(error, FsError::NotFound);
+    }
+
+    /// A transient backend/RPC error on a writable file must still fail
+    /// GETATTR instead of being swallowed as size = 0.
+    #[tokio::test]
+    async fn writable_file_backend_render_error_still_fails_getattr() {
+        struct FailingWritableHandler;
+        #[async_trait]
+        impl Handler for FailingWritableHandler {
+            async fn lookup(&self, p: &VfsPath) -> Result<Entry, HandlerError> {
+                match p.segments() {
+                    [] => Ok(Entry::dir("")),
+                    [name] => Ok(Entry::writable_file(name)),
+                    _ => Err(HandlerError::NotFound(p.to_string_path())),
+                }
+            }
+            async fn read(&self, _p: &VfsPath) -> Result<Vec<u8>, HandlerError> {
+                Err(HandlerError::Backend("rpc timeout".into()))
+            }
+            async fn list(&self, p: &VfsPath) -> Result<Vec<Entry>, HandlerError> {
+                if p.is_root() {
+                    Ok(Vec::new())
+                } else {
+                    Err(HandlerError::NotADir(p.to_string_path()))
+                }
+            }
+        }
+
+        let vfs = Vfs::builder()
+            .mount("box", Arc::new(FailingWritableHandler))
+            .build();
+        let fs = BloomFs::new(vfs);
+        let ctx = fake_ctx();
+        let dir = fs.lookup(&ctx, &BloomHandle::Root, "box").await.unwrap();
+        let record = fs.lookup(&ctx, &dir, "state.json").await.unwrap();
+        let error = fs.getattr(&ctx, &record).await.unwrap_err();
+        assert_eq!(error, FsError::Io);
+    }
+
+    /// A writable file that existed at LOOKUP time but was deleted before
+    /// GETATTR (so fresh `vfs.lookup` returns NotFound) must fail GETATTR
+    /// with NotFound instead of reporting stale size 0.
+    #[tokio::test]
+    async fn deleted_writable_file_returns_not_found_on_getattr() {
+        struct EphemeralWritableHandler {
+            present: std::sync::atomic::AtomicBool,
+        }
+        #[async_trait]
+        impl Handler for EphemeralWritableHandler {
+            async fn lookup(&self, p: &VfsPath) -> Result<Entry, HandlerError> {
+                match p.segments() {
+                    [] => Ok(Entry::dir("")),
+                    [s] if s == "override.json"
+                        && self.present.load(std::sync::atomic::Ordering::SeqCst) =>
+                    {
+                        Ok(Entry::writable_file("override.json"))
+                    }
+                    _ => Err(HandlerError::NotFound(p.to_string_path())),
+                }
+            }
+            async fn read(&self, p: &VfsPath) -> Result<Vec<u8>, HandlerError> {
+                if self.present.load(std::sync::atomic::Ordering::SeqCst) {
+                    Ok(b"{}".to_vec())
+                } else {
+                    Err(HandlerError::NotFound(p.to_string_path()))
+                }
+            }
+            async fn list(&self, p: &VfsPath) -> Result<Vec<Entry>, HandlerError> {
+                if p.is_root() {
+                    Ok(Vec::new())
+                } else {
+                    Err(HandlerError::NotADir(p.to_string_path()))
+                }
+            }
+        }
+
+        let handler = Arc::new(EphemeralWritableHandler {
+            present: std::sync::atomic::AtomicBool::new(true),
+        });
+        let vfs = Vfs::builder().mount("box", handler.clone()).build();
+        let fs = BloomFs::new(vfs);
+        let ctx = fake_ctx();
+        let dir = fs.lookup(&ctx, &BloomHandle::Root, "box").await.unwrap();
+        let record = fs.lookup(&ctx, &dir, "override.json").await.unwrap();
+
+        handler
+            .present
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let error = fs.getattr(&ctx, &record).await.unwrap_err();
+        assert_eq!(error, FsError::NotFound);
     }
 
     /// Handler that exposes a read-only file whose `read` actually

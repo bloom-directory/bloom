@@ -11,6 +11,10 @@ pub mod ipc;
 mod ens_resolver;
 mod price_oracle;
 
+#[cfg(all(test, feature = "triad-dev-harness"))]
+#[path = "tests/polymarket_authorization.rs"]
+mod polymarket_authorization;
+
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -20,7 +24,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use alloy::network::TransactionBuilder;
 use alloy::primitives::{Address, Bytes, U256};
 use alloy::rpc::types::eth::TransactionRequest;
-use bloom_evm::{ChainClient, ChainRegistry};
+use alloy::sol_types::SolCall;
+use bloom_evm::{ChainClient, ChainRegistry, IERC20};
 
 use bloom_ens::EnsClient;
 use bloom_etherscan::EtherscanClient;
@@ -55,6 +60,7 @@ use bloom_tx::outbox::{CentralActionIdentity, CentralOutboxProjection, Outbox, O
 use bloom_tx::tx_engine::{
     ConfirmBatchResult, ConfirmBatchTarget, Eip1559FeeOverrides, TxEngine, TxEngineError,
 };
+use bloom_vfs::handler::{EntryKind, Handler, HandlerError};
 use bloom_vfs::handlers::outbox::StagedPetalIdentity;
 use bloom_vfs::handlers::status::{MempoolBackendStatus, PrivateRpcBackendStatus};
 use bloom_vfs::handlers::wallets::{AccountPetalContext, AccountPetalMount, AccountSessionEntry};
@@ -62,7 +68,7 @@ use bloom_vfs::handlers::{
     AddressBookHandler, CentralOutbox, ChainsHandler, DocsHandler, EnsHandler, OutboxHandler,
     PETAL_SIGNING_STATE_SCHEMA, PetalKeyRequestsHandler, PetalSigningRequestProjection,
     PetalSigningRequestsHandler, PricesHandler, RequestsHandler, SimulateHandler, StatusHandler,
-    ToolsHandler, WalletsHandler, WatchHandler,
+    ToolsHandler, ViewsHandler, WalletsHandler, WatchHandler,
 };
 use bloom_vfs::{
     BrokerExactPayloadSigner, FileOperationIndex, OperationIndex, PathCache, Vfs, VfsPath,
@@ -116,6 +122,72 @@ pub const BACKGROUND_EFFECT_AUDIT_MATRIX: &[(&str, &str)] = &[
         "advisory release metadata only; never installs or executes updates",
     ),
 ];
+
+/// Development builds only: `BLOOM_DEV_PETAL_ENDPOINTS="api.example.com=http://127.0.0.1:18080,..."`
+/// sends a Petal's HTTPS request for that host to a local stand-in server, with the venue's
+/// host in the `Host` header. Network policy and the audit log still see the venue's own URL.
+/// Benchmarks use it to run Petals against simulated venues; release builds ignore it.
+#[cfg(feature = "triad-dev-harness")]
+fn dev_petal_endpoint(url: &str) -> Option<(String, String)> {
+    static MAP: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
+    let map = MAP.get_or_init(|| {
+        parse_dev_petal_endpoints(&std::env::var("BLOOM_DEV_PETAL_ENDPOINTS").unwrap_or_default())
+    });
+    rewrite_dev_petal_endpoint(map, url)
+}
+
+#[cfg(not(feature = "triad-dev-harness"))]
+fn dev_petal_endpoint(_url: &str) -> Option<(String, String)> {
+    None
+}
+
+#[cfg(any(test, feature = "triad-dev-harness"))]
+fn parse_dev_petal_endpoints(value: &str) -> Vec<(String, String)> {
+    value
+        .split(',')
+        .filter_map(|pair| pair.trim().split_once('='))
+        .filter(|(_, origin)| origin.starts_with("http://127.0.0.1:"))
+        .map(|(host, origin)| {
+            (
+                host.trim().to_ascii_lowercase(),
+                origin.trim_end_matches('/').to_string(),
+            )
+        })
+        .collect()
+}
+
+#[cfg(any(test, feature = "triad-dev-harness"))]
+fn rewrite_dev_petal_endpoint(map: &[(String, String)], url: &str) -> Option<(String, String)> {
+    let parsed = url::Url::parse(url).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let (_, origin) = map.iter().find(|(name, _)| *name == host)?;
+    let query = parsed.query().map(|q| format!("?{q}")).unwrap_or_default();
+    Some((format!("{origin}{}{query}", parsed.path()), host))
+}
+
+#[cfg(test)]
+mod dev_petal_endpoint_tests {
+    use super::*;
+
+    #[test]
+    fn a_mapped_venue_goes_to_its_local_stand_in_with_its_own_host() {
+        let map = parse_dev_petal_endpoints(
+            "api.hyperliquid.xyz=http://127.0.0.1:18080/, evil.example=https://attacker.example",
+        );
+        assert_eq!(map.len(), 1, "only loopback http origins are accepted");
+        assert_eq!(
+            rewrite_dev_petal_endpoint(&map, "https://API.hyperliquid.xyz/info?x=1"),
+            Some((
+                "http://127.0.0.1:18080/info?x=1".into(),
+                "api.hyperliquid.xyz".into()
+            ))
+        );
+        assert_eq!(
+            rewrite_dev_petal_endpoint(&map, "https://clob.polymarket.com/book"),
+            None
+        );
+    }
+}
 
 const PETAL_HTTP_MAX_REDIRECTS: usize = 5;
 
@@ -340,6 +412,41 @@ struct PetalTxOutbox {
     wallet_projections: Arc<dyn WalletProjectionReader>,
     address_book: Arc<AddressBook>,
     write_permit: Option<Arc<HomeWritePermit>>,
+}
+
+fn petal_review_payload<'a>(
+    operation_class: &str,
+    claimed_class: &str,
+    action: Option<&'a [u8]>,
+    crypto_suite: bloom_broker_api::CryptoSuite,
+    preimage: &[u8],
+) -> Result<Option<&'a [u8]>, HostError> {
+    if operation_class != claimed_class {
+        return Err(HostError::Invalid(
+            "Petal operation class does not match its claim".into(),
+        ));
+    }
+    if operation_class == bloom_broker_api::SAFE_CONFIRM_OPERATION_CLASS {
+        action.map(Some).ok_or_else(|| {
+            HostError::Invalid("Safe confirmation requires a review envelope".into())
+        })
+    } else {
+        let message = action.filter(|bytes| {
+            serde_json::from_slice::<serde_json::Value>(bytes)
+                .ok()
+                .is_some_and(|value| value["schema"] == "bloom.message.review.v1")
+        });
+        let signed_message = bloom_machine_client::is_signed_message(crypto_suite, preimage);
+        if (bloom_broker_api::MESSAGE_REVIEW_OPERATION_CLASSES.contains(&operation_class)
+            || signed_message)
+            && message.is_none()
+        {
+            return Err(HostError::Invalid(
+                "This signing operation requires a message review envelope".into(),
+            ));
+        }
+        Ok(message)
+    }
 }
 
 impl DaemonPetalHost {
@@ -617,16 +724,10 @@ impl DaemonPetalHost {
         let Some(wallets) = self.wallets.as_ref() else {
             return Ok(None);
         };
-        match wallets
-            .ensure_petal_eligibility(wallet, package_hash)
-            .await
-            .map_err(|error| HostError::Denied(error.to_string()))?
-        {
-            bloom_machine_client::PetalEligibility::Allowed(_) => Ok(None),
-            bloom_machine_client::PetalEligibility::AwaitingPolicyApproval(pending) => {
-                Ok(Some(pending))
-            }
-        }
+        petal_eligibility_outcome(
+            wallet,
+            wallets.ensure_petal_eligibility(wallet, package_hash).await,
+        )
     }
 
     fn with_provenance_catalog(
@@ -967,8 +1068,11 @@ impl DaemonPetalHost {
             .map_err(|error| HostError::Invalid(error.to_string()))?;
         let prepared = broker
             .prepare_approval(bloom_broker_api::ApprovalPrepareRequest {
+                evm_reported_token: None,
                 surface_selection: bloom_broker_api::CeremonySurfaceSelection::Default,
                 evm_review_payloads: Vec::new(),
+                safe_review_payloads: Vec::new(),
+                message_review_payloads: Vec::new(),
                 operation_id,
                 terms,
                 canonical_plan_facts_digest: plan_digest,
@@ -977,7 +1081,6 @@ impl DaemonPetalHost {
                 // belongs to the native Solana transfer path.
                 petal_use_claim: None,
                 system_use_claim: None,
-                requested_review_mode: None,
             })
             .await
             .map_err(|error| {
@@ -1082,6 +1185,7 @@ impl DaemonPetalHost {
         operation_class: &str,
         signature_count: usize,
         account_key: Option<&bloom_broker_api::KeyRef>,
+        review_binding: Option<&bloom_broker_api::Digest32>,
     ) -> Result<(String, PathBuf, PathBuf), HostError> {
         let root = self
             .petal_signing_state_root
@@ -1102,6 +1206,10 @@ impl DaemonPetalHost {
         ] {
             identity.update(&(part.len() as u64).to_be_bytes());
             identity.update(part);
+        }
+        if let Some(binding) = review_binding {
+            identity.update(b"solana-message-review/v1\0");
+            identity.update(binding.as_str().as_bytes());
         }
         let request_id = identity.finalize().to_hex().to_string();
         Ok((
@@ -1778,12 +1886,19 @@ impl PetalHost for DaemonPetalHost {
                 let err = HostError::Invalid(format!("http method: {e}"));
                 self.audited_http_error(&correlation_id, &method, &url, "error", None, None, err)
             })?;
-            let mut builder = self.http.request(reqwest_method, &url);
+            let mut builder = match dev_petal_endpoint(&url) {
+                // Policy and audit above saw the venue's own URL; only the socket differs.
+                Some((local, host)) => self
+                    .http
+                    .request(reqwest_method, local)
+                    .header(reqwest::header::HOST, host),
+                None => self.http.request(reqwest_method, &url),
+            };
             for (name, value) in &headers {
                 builder = builder.header(name.as_str(), value.as_str());
             }
             let resp = builder.body(body.clone()).send().await.map_err(|e| {
-                let err = HostError::Backend(format!("http_fetch send: {e}"));
+                let err = petal_http_transport_error("send", &method, &url, e);
                 self.audited_http_error(&correlation_id, &method, &url, "error", None, None, err)
             })?;
             let status = resp.status().as_u16();
@@ -1899,7 +2014,7 @@ impl PetalHost for DaemonPetalHost {
             let mut stream = resp.bytes_stream();
             while let Some(chunk) = stream.next().await {
                 let chunk = chunk.map_err(|e| {
-                    let err = HostError::Backend(format!("http_fetch body: {e}"));
+                    let err = petal_http_transport_error("body", &method, &url, e);
                     self.audited_http_error(
                         &correlation_id,
                         &method,
@@ -1988,6 +2103,13 @@ impl PetalHost for DaemonPetalHost {
                 "PetalUseClaim must use exact RFC 8785 canonical JSON".into(),
             ));
         }
+        let review_payload = petal_review_payload(
+            &req.operation_class,
+            claim.operation_class.as_str(),
+            req.action.as_deref(),
+            crypto_suite,
+            &req.preimage,
+        )?;
         let trusted_package_hash = bloom_broker_api::Digest32::new(context.package_hash.clone())
             .map_err(|error| HostError::Invalid(error.to_string()))?;
         if let Some(pending) = self
@@ -2087,6 +2209,7 @@ impl PetalHost for DaemonPetalHost {
                     &trusted_subject,
                     &claim,
                     req.claim_assurance_evidence.as_deref(),
+                    review_payload,
                 )
                 .await
                 .map_err(|reason| {
@@ -2105,7 +2228,7 @@ impl PetalHost for DaemonPetalHost {
                         reason = %reason,
                         "petal.sign_payload_denied"
                     );
-                    HostError::Denied(reason)
+                    exact_signing_host_error(reason)
                 })?;
             return match outcome {
                 bloom_vfs::ExactPayloadOutcome::ApprovalRequired {
@@ -2200,7 +2323,7 @@ impl PetalHost for DaemonPetalHost {
                 protocol_error_code = error.code.as_str(),
                 "petal.sign_payload_denied"
             );
-            HostError::Denied(format!("{}: {}", error.code.as_str(), error.message))
+            exact_signing_host_error(bloom_vfs::ExactSigningError::from_broker(error, true))
         })?;
         let [signature] = result.signatures.as_slice() else {
             return Err(HostError::Backend(
@@ -2222,13 +2345,39 @@ impl PetalHost for DaemonPetalHost {
 
     async fn sign_payload_batch_outcome(
         &self,
-        req: PayloadBatchSignRequest,
+        mut req: PayloadBatchSignRequest,
     ) -> Result<PayloadBatchSignOutcome, HostError> {
         if req.key_ref.is_some() {
             return Err(HostError::Denied(
                 "Petal payload batches require Machine-owned approval and root selection".into(),
             ));
         }
+        // A Petal's reusable preference is not session authority. Until Broker
+        // supports verified order sessions, step up to exact approval before
+        // choosing durable paths or interpreting approval hints. Keep CLOB auth
+        // on its distinct one-use scope; never downgrade an existing attempt.
+        let review_payload = if bloom_broker_api::POLYMARKET_REVIEW_OPERATION_CLASSES
+            .contains(&req.operation_class.as_str())
+        {
+            req.selector = bloom_broker_api::PetalSignSelector::Exact;
+            let bytes = req.action.as_deref().ok_or_else(|| {
+                HostError::Invalid(
+                    "Polymarket exact signing requires its complete prepared record".into(),
+                )
+            })?;
+            if bytes.len() > bloom_broker_api::SINGLE_PAYLOAD_MAX_BYTES
+                || req.payloads.len() != 1
+                || req.signature_algorithm != "secp256k1-keccak256-recoverable"
+                || !serde_json::from_slice::<serde_json::Value>(bytes)
+                    .ok()
+                    .is_some_and(|value| value.as_array().is_some_and(|items| items.len() == 1))
+            {
+                return Err(HostError::Invalid("Polymarket exact signing requires one bounded prepared record and one recoverable Keccak payload".into()));
+            }
+            Some(bytes)
+        } else {
+            None
+        };
         let broker = self.broker.as_ref().ok_or_else(|| {
             HostError::Backend("SERVICE_UNAVAILABLE: Broker client is not configured".into())
         })?;
@@ -2252,6 +2401,16 @@ impl PetalHost for DaemonPetalHost {
                 )));
             }
         };
+        if review_payload.is_none()
+            && req.operation_class != bloom_broker_api::POLYMARKET_CLOB_AUTH_CLASS
+            && req
+                .payloads
+                .iter()
+                .any(|item| bloom_machine_client::is_signed_message(crypto_suite, &item.preimage))
+        {
+            return Err(HostError::Invalid(
+                "Signed-message batches require the single-payload exact path with a review envelope".into()));
+        }
         let account_key = self
             .account_owner(context, &req.wallet, crypto_suite, None)
             .await?;
@@ -2333,6 +2492,22 @@ impl PetalHost for DaemonPetalHost {
             package_hash: trusted_package_hash,
             route: context.route_id.clone(),
         };
+        let solana_review_binding =
+            if bloom_broker_api::pumpfun_review_required(&req.operation_class) {
+                if crypto_suite != bloom_broker_api::CryptoSuite::Ed25519Message
+                    || preimages.len() != 1
+                {
+                    return Err(HostError::Denied(
+                        "Pump transaction review requires one Ed25519 message".into(),
+                    ));
+                }
+                Some(
+                    bloom_broker_api::solana_message_binding(&preimages[0])
+                        .map_err(|error| HostError::Denied(error.to_string()))?,
+                )
+            } else {
+                None
+            };
         let (request_id, exact_state_path, owner_projection_path) = match req.selector {
             bloom_broker_api::PetalSignSelector::Exact => self.petal_signing_paths(
                 context,
@@ -2348,6 +2523,7 @@ impl PetalHost for DaemonPetalHost {
                 &req.operation_class,
                 preimages.len(),
                 account_key.as_ref(),
+                solana_review_binding.as_ref(),
             )?,
         };
         if req
@@ -2365,7 +2541,7 @@ impl PetalHost for DaemonPetalHost {
                 bloom_broker_api::Digest32::from_bytes(sha2::Sha256::digest(payload).into())
             })
             .collect::<Vec<_>>();
-        let canonical_facts = match req.selector {
+        let mut canonical_facts = match req.selector {
             bloom_broker_api::PetalSignSelector::Exact => serde_json::json!({
                 "schema": "bloom.machine.petal-exact-batch-facts.v1",
                 "request_id": request_id,
@@ -2398,6 +2574,9 @@ impl PetalHost for DaemonPetalHost {
                 "required_claim_assurance": claim.claim_assurance.level(),
             }),
         };
+        if let Some(binding) = solana_review_binding {
+            canonical_facts["solana_message_binding"] = serde_json::json!(binding);
+        }
         let catalog = self.provenance_catalog.clone().ok_or_else(|| {
             HostError::Backend("installer provenance catalog is not configured".into())
         })?;
@@ -2434,10 +2613,11 @@ impl PetalHost for DaemonPetalHost {
                     &trusted_subject,
                     &claim,
                     req.claim_assurance_evidence.as_deref(),
+                    review_payload,
                 )
                 .await
         }
-        .map_err(HostError::Denied)?;
+        .map_err(exact_signing_host_error)?;
         match outcome {
             bloom_vfs::ExactPayloadBatchOutcome::ApprovalRequired {
                 approval_id,
@@ -2629,6 +2809,23 @@ impl PetalHost for DaemonPetalHost {
                 );
             }
         }
+        // The registry is consulted by chain and the signature carries the id
+        // the node reports, not the configured one, so the classifier needs
+        // both. It is read here, after the pending scan, so that reusing an
+        // entry never needs the node; staging then reads the same cached
+        // value, and a node that cannot say which chain it is fails the
+        // stage rather than being guessed at.
+        let reported_chain_id = chain
+            .chain_id()
+            .await
+            .map_err(|error| HostError::Backend(format!("chain id for {}: {error}", req.chain)))?;
+        let typed_erc20_transfer = decode_petal_erc20_transfer(
+            &req,
+            chain.spec().chain_id,
+            reported_chain_id,
+            requested_to,
+            requested_value,
+        )?;
         let staged = service
             .tx_engine
             .stage_with_execution_origin_and_fee_overrides(
@@ -2636,17 +2833,25 @@ impl PetalHost for DaemonPetalHost {
                 &req.wallet,
                 wallet_address,
                 RawIntent {
-                    body: RawIntentBody::Raw {
-                        to: req.to,
-                        value: format!("{} wei", req.value_wei),
-                        data: req.data_hex,
+                    body: match typed_erc20_transfer {
+                        Some((recipient, amount)) => RawIntentBody::Send {
+                            to: bloom_proto::checksum_address(&recipient),
+                            value: "0".into(),
+                            token: Some(req.to),
+                            amount: format!("{amount} base"),
+                            data: None,
+                        },
+                        None => RawIntentBody::Raw {
+                            to: req.to,
+                            value: format!("{} wei", req.value_wei),
+                            data: req.data_hex,
+                        },
                     },
                     chain: Some(req.chain.clone()),
                     gas: GasStrategy::Auto,
                     nonce: req.nonce,
                     gas_limit_hint: None,
                     usd_value_hint: None,
-                    review_mode: None,
                 },
                 &chain,
                 &wallet_policy,
@@ -2692,7 +2897,17 @@ impl PetalHost for DaemonPetalHost {
             .map_err(|e| HostError::NotFound(format!("outbox {outbox_id}: {e}")))?;
         self.authorize_petal_outbox_owner(context, &wallet, &entry.staged)
             .await?;
-        if entry.staged.resolved_execution_origin() != origin {
+        // Scoped to the package, like inspection: a Petal that stages from one
+        // route and confirms from another is the documented layout, and Morpho
+        // and Robinhood both use it. Route-binding made their confirm
+        // unreachable, so a multi-step deposit wedged at its first step. The
+        // digest is what establishes "this same trusted Petal"; the route id
+        // names a file inside one immutable artifact, not a principal.
+        if !entry
+            .staged
+            .resolved_execution_origin()
+            .same_package(&origin)
+        {
             return Err(HostError::Denied(
                 "outbox entry was not staged by this trusted Petal".into(),
             ));
@@ -2758,6 +2973,13 @@ impl PetalHost for DaemonPetalHost {
                 &outbox_id,
                 Some(requirement),
             ),
+            Err(bloom_tx::TxEngineError::PolicyDenied(_)) => Err(HostError::Backend(
+                petal_policy_denial(&service.tx_engine, &wallet, &chain_name, &outbox_id),
+            )),
+            // The owner declined: final, as for a direct confirm.
+            Err(error @ bloom_tx::TxEngineError::ApprovalDenied(_)) => {
+                Err(HostError::Denied(format!("confirm EVM outbox: {error}")))
+            }
             Err(error) => Err(HostError::Backend(format!("confirm EVM outbox: {error}"))),
         }
     }
@@ -2786,8 +3008,8 @@ impl PetalHost for DaemonPetalHost {
             .await?;
         // Inspection is read-only, so it is scoped to the package rather than
         // to the route that staged the entry: a Petal's status route must be
-        // able to reconcile what its execute route staged. Confirmation stays
-        // route-bound because it dispatches signing.
+        // able to reconcile what its execute route staged. Confirmation is
+        // scoped the same way; see `evm_tx_confirm` for why.
         if !entry
             .staged
             .resolved_execution_origin()
@@ -2802,18 +3024,47 @@ impl PetalHost for DaemonPetalHost {
             .outbox
             .read_receipt(&wallet, &chain_name, &outbox_id)
             .map_err(|e| HostError::Backend(format!("read EVM outbox receipt: {e}")))?;
-        let state = receipt
-            .as_ref()
-            .map(|receipt| receipt.outcome.clone())
-            .unwrap_or_else(|| entry.staged.status.to_string());
+        // A same-nonce cancellation that may be signed or broadcast is not
+        // visible in the status; report it, or the Petal sees an untouched
+        // pending or sent entry.
+        let state = match &receipt {
+            Some(receipt) => receipt.outcome.clone(),
+            None if entry.state != bloom_tx::outbox::OutboxState::Failed
+                && bloom_tx::outbox::cancel_attempted(&entry) =>
+            {
+                "cancelling".to_owned()
+            }
+            // An older Bloom released this entry although it may be signed;
+            // "failed" would invite a second payment.
+            None if entry.state == bloom_tx::outbox::OutboxState::Failed
+                && entry
+                    .dir
+                    .join(bloom_tx::outbox::SIGNING_UNKNOWN_FILE)
+                    .exists() =>
+            {
+                "signing_unknown".to_owned()
+            }
+            None => entry.staged.status.to_string(),
+        };
         let receipt_json = receipt
             .map(|receipt| serde_json::to_string(&receipt))
             .transpose()
             .map_err(|e| HostError::Backend(format!("encode EVM outbox receipt: {e}")))?;
+        // A broadcast whose RPC reply was lost records its hash only in the
+        // attempt marker; report it so the caller can still track the tx.
+        let tx_hash = match entry.staged.tx_hash.clone() {
+            Some(hash) => Some(hash),
+            None => service
+                .tx_engine
+                .outbox
+                .read_broadcast_attempt(&entry, bloom_tx::outbox::BroadcastAttemptKind::Confirm)
+                .map_err(|e| HostError::Backend(format!("read EVM broadcast attempt: {e}")))?
+                .map(|attempt| attempt.tx_hash),
+        };
         Ok(EvmOutboxInspection {
             outbox_id,
             state,
-            tx_hash: entry.staged.tx_hash,
+            tx_hash,
             receipt_json,
         })
     }
@@ -2868,10 +3119,11 @@ async fn daemon_petal_chain_read(
         "eth_getBalance" if matches!(params.len(), 1 | 2) => {
             require_latest_block_param(&params, 1)?;
             let address = parse_petal_address(&params[0], "eth_getBalance address")?;
-            let balance = chain
-                .balance(address)
-                .await
-                .map_err(|e| HostError::Backend(format!("native balance: {e}")))?;
+            let balance = chain.balance(address).await.map_err(|e| match e {
+                // Deterministic, not an outage: do not invite a retry.
+                bloom_evm::ChainError::NoNativeAsset(_) => HostError::Invalid(e.to_string()),
+                e => HostError::Backend(format!("native balance: {e}")),
+            })?;
             format!("{balance:#x}")
         }
         "eth_getCode" if matches!(params.len(), 1 | 2) => {
@@ -2913,6 +3165,28 @@ async fn daemon_petal_chain_read(
                 .await
                 .map_err(|e| HostError::Backend(format!("eth_call: {e}")))?;
             format!("0x{}", hex::encode(bytes))
+        }
+        "eth_getTransactionReceipt" => {
+            let [hash_param] = params.as_slice() else {
+                return Err(HostError::Invalid(
+                    "eth_getTransactionReceipt takes a single transaction hash".into(),
+                ));
+            };
+            let hash: alloy::primitives::B256 = hash_param
+                .as_str()
+                .ok_or_else(|| {
+                    HostError::Invalid("eth_getTransactionReceipt hash must be a string".into())
+                })?
+                .parse()
+                .map_err(|e| HostError::Invalid(format!("eth_getTransactionReceipt hash: {e}")))?;
+            // The guest parses this response as raw JSON, so return the
+            // receipt object (or null) without the string-quoting tail below.
+            let receipt = chain
+                .receipt_json(hash)
+                .await
+                .map_err(|e| HostError::Backend(format!("transaction receipt: {e}")))?;
+            return serde_json::to_string(&receipt)
+                .map_err(|e| HostError::Backend(format!("encode receipt: {e}")));
         }
         "eth_chainId" | "eth_getBalance" | "eth_getCode" | "eth_call" => {
             return Err(HostError::Invalid(format!(
@@ -2973,6 +3247,74 @@ fn parse_petal_hex_bytes(value: &str, field: &str) -> Result<Vec<u8>, HostError>
     hex::decode(value).map_err(|e| HostError::Invalid(format!("{field}: {e}")))
 }
 
+/// Recognize the one contract-call shape whose policy semantics Bloom can
+/// verify without trusting Petal-authored labels: canonical ERC-20
+/// `transfer(address,uint256)`. The transaction engine reconstructs the
+/// calldata from these decoded fields and reads token metadata onchain before
+/// classifying it as an ERC-20 transfer. Everything else remains a generic
+/// contract call, as does any call when the node reports a chain id other
+/// than the configured one.
+fn decode_petal_erc20_transfer(
+    request: &EvmTransactionRequest,
+    spec_chain_id: u64,
+    reported_chain_id: u64,
+    requested_to: Address,
+    requested_value: U256,
+) -> Result<Option<(Address, U256)>, HostError> {
+    if !requested_value.is_zero() {
+        return Ok(None);
+    }
+    // The registry is read by chain, and the signature is for the id the
+    // node reports. If the two disagree, a token curated for the configured
+    // chain would be typed and priced under that chain's name while being
+    // signed for another. Nothing here can say which chain is meant, so the
+    // call stays generic with its bytes intact.
+    if reported_chain_id != spec_chain_id {
+        return Ok(None);
+    }
+    // The selector and ABI shape say what the call looks like, not what the
+    // contract at `to` does with it. Any contract can answer `decimals()`,
+    // return "USDC" from `symbol()`, and run something else entirely under
+    // 0xa9059cbb. Typed treatment vouches for semantics, so it is only given
+    // to a contract Bloom already knows is a token. Anything else stays a
+    // generic call with its bytes intact - and is not validated below either,
+    // because Bloom will not be rebuilding it.
+    if bloom_tx::tx_engine::known_token(reported_chain_id, requested_to).is_none() {
+        return Ok(None);
+    }
+    let calldata = parse_petal_hex_bytes(&request.data_hex, "data-hex")?;
+    if !calldata.starts_with(&IERC20::transferCall::SELECTOR) {
+        return Ok(None);
+    }
+    // A registered token runs `transfer` whatever follows its two words:
+    // Solidity ignores trailing calldata. Left generic, a longer call would
+    // move the same tokens to the same recipient while policy checked the
+    // token contract in place of that recipient, so one extra byte would step
+    // around the recipient rule the canonical call is held to. Only the exact
+    // shape is typed; any other length under this selector is refused.
+    if calldata.len() != IERC20::transferCall::SELECTOR.len() + 64 {
+        return Err(HostError::Invalid(format!(
+            "ERC-20 transfer calldata to a registered token must be exactly 68 bytes, not {}",
+            calldata.len()
+        )));
+    }
+    // The engine rebuilds the call from the decoded fields, so anything the
+    // decoder tolerates and drops would be a silent payload change. Validate
+    // the encoding, then require the re-encoding to reproduce the exact bytes:
+    // dirty padding in the address word fails both checks instead of being
+    // staged as a different transaction than the Petal handed over.
+    let call = IERC20::transferCall::abi_decode_validate(&calldata)
+        .map_err(|error| HostError::Invalid(format!("ERC-20 transfer calldata: {error}")))?;
+    if call.abi_encode() != calldata {
+        return Err(HostError::Invalid(
+            "ERC-20 transfer calldata is not canonical: re-encoding the decoded \
+             recipient and amount does not reproduce the supplied bytes"
+                .into(),
+        ));
+    }
+    Ok(Some((call.to, call.amount)))
+}
+
 /// Retain account-0 operation hashes exactly. Additional accounts bind the
 /// entire parent (or stop target) KeyRef, not a guest slot or display path.
 fn petal_scoped_identity(
@@ -3023,8 +3365,12 @@ fn petal_pending_request_matches(
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis())
         .unwrap_or(u128::MAX);
+    // Scoped to the package, like confirm and inspection. A route that stages
+    // the step another route already staged (Morpho's `confirm` restaging
+    // after a lost outbox id) must find that entry, not stage a duplicate at
+    // the next nonce that needs its own approval.
     staged.expires_ms > now_ms
-        && staged.resolved_execution_origin() == *origin
+        && staged.resolved_execution_origin().same_package(origin)
         && staged.from.parse::<Address>().ok() == Some(requested_from)
         && staged
             .to
@@ -3032,6 +3378,8 @@ fn petal_pending_request_matches(
             .and_then(|to| to.parse::<Address>().ok())
             == Some(requested_to)
         && staged.value_wei.parse::<U256>().ok() == Some(requested_value)
+        // `evm_tx_stage` accepts only lowercase canonical hex, and the engine
+        // stores calldata lowercase, so the strings compare exactly.
         && staged.data_hex == request.data_hex
         && request.nonce.is_none_or(|nonce| staged.nonce == nonce)
         && request
@@ -3076,6 +3424,63 @@ fn petal_outbox_outcome(
         plan_md,
         approval_required,
     })
+}
+
+/// The refusal a Petal reports when policy denies a confirm, naming each
+/// check that denied it. `policy denied` alone does not say whether the
+/// recipient, the contract or an unacknowledged warning was the cause, so the
+/// agent reading it has nothing to act on. The checks are the ones recorded
+/// at staging, read back from the entry the engine just refused.
+fn petal_policy_denial(tx_engine: &TxEngine, wallet: &str, chain: &str, outbox_id: &str) -> String {
+    use bloom_proto::policy::PolicyOutcome;
+
+    let mut refusal = String::from("confirm EVM outbox: policy denied");
+    let Ok(entry) = tx_engine.outbox.read(wallet, chain, outbox_id) else {
+        return refusal;
+    };
+    let checks = &entry.staged.policy_checks;
+    // A hard deny refuses on its own; without one, the refusal came from
+    // warnings the Petal did not acknowledge.
+    let blocking = if checks.iter().any(|c| c.outcome == PolicyOutcome::Deny) {
+        PolicyOutcome::Deny
+    } else {
+        PolicyOutcome::Warn
+    };
+    let causes: Vec<String> = checks
+        .iter()
+        .filter(|c| c.outcome == blocking)
+        .map(|c| format!("{}: {}", c.rule, c.message))
+        .collect();
+    if !causes.is_empty() {
+        refusal.push_str(": ");
+        refusal.push_str(&causes.join("; "));
+    }
+    refusal
+}
+
+fn petal_http_transport_error(
+    phase: &str,
+    method: &str,
+    url: &str,
+    error: reqwest::Error,
+) -> HostError {
+    // URL userinfo, paths and queries can hold credentials, so the message
+    // names only method and host. reqwest prints the URL from its own field,
+    // which without_url() clears; the source chain (DNS, connect, TLS,
+    // timeout) is appended as is and, in the pinned reqwest, carries no URL.
+    let host = url::Url::parse(url)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_owned))
+        .unwrap_or_else(|| "<invalid url>".into());
+    let error = error.without_url();
+    let mut message = format!("http_fetch {phase}: {method} {host}: {error}");
+    let mut source = std::error::Error::source(&error);
+    while let Some(cause) = source {
+        message.push_str(": ");
+        message.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    HostError::Backend(message)
 }
 
 fn resolve_redirect_target(current_url: &str, location: &str) -> Result<String, HostError> {
@@ -3131,7 +3536,6 @@ fn audit_http_target(raw: &str) -> serde_json::Value {
             "scheme": url.scheme(),
             "host": url.host_str(),
             "port": url.port(),
-            "path": url.path(),
         }),
         Err(_) => serde_json::json!({ "invalid": true }),
     }
@@ -3285,7 +3689,7 @@ struct CanonicalBatchConfirmation {
 
 fn batch_confirmation_result_json(
     result: Result<ConfirmBatchResult, TxEngineError>,
-) -> Result<serde_json::Value, String> {
+) -> Result<serde_json::Value, bloom_tx::tx_engine::BatchConfirmError> {
     match result {
         Ok(result) => Ok(serde_json::json!({
             "status": "succeeded",
@@ -3306,7 +3710,7 @@ fn batch_confirmation_result_json(
             "ceremony_expires_at": requirement.expires_ms,
             "reason": requirement.reason,
         })),
-        Err(error) => Err(error.to_string()),
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -3316,8 +3720,12 @@ impl ipc::BatchConfirmationService for CanonicalBatchConfirmation {
         request: ipc::BatchConfirmIpcRequest,
     ) -> ipc::BatchConfirmFuture<'a> {
         Box::pin(async move {
-            if !(1..=32).contains(&request.txs.len()) {
-                return Err("transaction batch must contain 1 to 32 children".into());
+            let max = bloom_tx::tx_engine::MAX_BATCH_CHILDREN;
+            if !(1..=max).contains(&request.txs.len()) {
+                return Err(format!("transaction batch must contain 1 to {max} children").into());
+            }
+            if request.account >= (1_u32 << 31) {
+                return Err("account must be between 0 and 2147483647".to_owned().into());
             }
             let wallet_id = bloom_broker_api::Token::new(request.wallet.clone())
                 .map_err(|error| format!("invalid wallet ID: {error}"))?;
@@ -3337,17 +3745,28 @@ impl ipc::BatchConfirmationService for CanonicalBatchConfirmation {
                 if chain_name.is_empty() || id.is_empty() {
                     return Err(format!(
                         "tx ref '{reference}' must include non-empty chain and id"
-                    ));
+                    )
+                    .into());
                 }
                 if !unique_refs.insert((chain_name.to_owned(), id.to_owned())) {
-                    return Err(format!(
-                        "transaction batch contains duplicate ref '{reference}'"
-                    ));
+                    return Err(
+                        format!("transaction batch contains duplicate ref '{reference}'").into(),
+                    );
                 }
+                let map_refusal = |error: bloom_vfs::HandlerError| match error {
+                    bloom_vfs::HandlerError::Refused(message) => {
+                        bloom_tx::tx_engine::BatchConfirmError::Refused(message)
+                    }
+                    other => bloom_tx::tx_engine::BatchConfirmError::Failed(other.to_string()),
+                };
+                self.wallets
+                    .require_outbox_account(&request.wallet, request.account, chain_name, id)
+                    .await
+                    .map_err(map_refusal)?;
                 self.wallets
                     .require_outbox_petal_eligibility(&request.wallet, chain_name, id)
                     .await
-                    .map_err(|error| error.to_string())?;
+                    .map_err(map_refusal)?;
                 let chain = self
                     .chains
                     .get(chain_name)
@@ -3410,7 +3829,7 @@ impl ipc::BatchConfirmationService for CanonicalBatchConfirmation {
             let projected = batch_confirmation_result_json(result);
             let (outcome, result_data) = match &projected {
                 Ok(value) => ("ok", value.clone()),
-                Err(error) => ("error", serde_json::json!({"error": error})),
+                Err(error) => ("error", serde_json::json!({"error": error.to_string()})),
             };
             self.audit
                 .append(AuditRecord {
@@ -3674,6 +4093,18 @@ impl AccountPetalMount for AccountPetals {
             .collect())
     }
 
+    fn installed_package(&self, petal: &str) -> Option<String> {
+        self.runner
+            .store()
+            .resolve_petal_owner(petal)
+            .ok()
+            .flatten()
+    }
+
+    fn package_confirms_outbox(&self, package_hash: &str) -> Option<bool> {
+        self.runner.package_confirms_outbox(package_hash).ok()
+    }
+
     async fn stop_session(
         &self,
         account: &AccountPetalContext,
@@ -3767,6 +4198,164 @@ impl AccountPetalMount for AccountPetals {
     }
 }
 
+/// What a Petal's use of `wallet` does with its eligibility: go on when the
+/// policy allows it, wait on a policy change, or fail with
+/// [`eligibility_host_error`].
+fn petal_eligibility_outcome(
+    wallet: &str,
+    eligibility: Result<bloom_machine_client::PetalEligibility, bloom_vfs::HandlerError>,
+) -> Result<Option<bloom_machine_client::PendingPolicyUpdate>, HostError> {
+    match eligibility.map_err(|error| eligibility_host_error(wallet, error))? {
+        bloom_machine_client::PetalEligibility::Allowed(_) => Ok(None),
+        bloom_machine_client::PetalEligibility::AwaitingPolicyApproval(pending) => {
+            Ok(Some(pending))
+        }
+        // Not produced here: this request is proposed at any version.
+        bloom_machine_client::PetalEligibility::ChangedSinceCreation(_) => Err(HostError::Denied(
+            "wallet policy does not allow this Petal package".into(),
+        )),
+    }
+}
+
+/// The error a Petal gets when its wallet's policy could not be made to allow
+/// it. What clears up on a retry goes back as a backend error whose message
+/// the Petal shows the agent whole: a wait for the Petals chosen during
+/// setup, or another command holding the wallet's policy for a moment. A
+/// denial would reach the agent only as a refusal, and some Petals answer it
+/// by asking the owner instead. Anything else is a denial.
+fn eligibility_host_error(wallet: &str, error: bloom_vfs::HandlerError) -> HostError {
+    if let Some(message) = bloom_vfs::handlers::wallets::default_policy_waiting_message(&error) {
+        warn!(wallet = %wallet, reason = %message, "petal.default_policy_waiting");
+        return HostError::Backend(message.to_owned());
+    }
+    if bloom_vfs::handlers::wallets::is_policy_coordination_busy(&error) {
+        warn!(wallet = %wallet, reason = %error, "petal.policy_coordination_busy");
+        return HostError::Backend(format!(
+            "{}: another command is changing this wallet's policy; retry this operation in a few seconds",
+            bloom_vfs::handlers::wallets::POLICY_COORDINATION_BUSY
+        ));
+    }
+    HostError::Denied(error.to_string())
+}
+
+/// A wallet's setup resolved against the Petals installed now: what its
+/// default policy allows. Machine's first Petal proposal and `bloom wallet
+/// default-policy` both read a setup through [`chosen_petals`], so which
+/// Petals count, and what each allows, is decided in one place.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ChosenPetals {
+    /// Each chosen, installed Petal.
+    pub installed: Vec<ChosenPetal>,
+    /// The destinations every installed Petal's transactions need.
+    pub destinations: Vec<bloom_broker_api::PolicyDestination>,
+    /// Chosen Petals with no installed package, so not proposed: one may
+    /// still be installing after Machine started, or have failed to.
+    pub not_installed: Vec<String>,
+}
+
+/// A chosen Petal and the package installed for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChosenPetal {
+    pub name: String,
+    /// The installed package's hash, as the Petal store names it.
+    pub hash: String,
+    pub package: bloom_broker_api::Digest32,
+}
+
+/// Resolve a wallet's setup against `store`: each chosen Petal that is
+/// installed, with its package, and the destinations it needs. A chosen
+/// Petal that is not installed is listed in `not_installed`, so a proposal
+/// waits for it rather than leave it out of the policy for good. Only the
+/// Petals setup offers ([`bloom_proto::config::SETUP_PETALS`]) count. One
+/// whose owner record cannot be read, or holds an invalid package hash,
+/// fails the whole setup, so nothing is proposed.
+pub fn chosen_petals(
+    store: &PetalStore,
+    chosen: &bloom_proto::config::WalletSetup,
+) -> Result<ChosenPetals, HandlerError> {
+    let mut petals = ChosenPetals::default();
+    for name in chosen.petals.keys() {
+        // Setup never offers these, so a config naming one, as only a hand
+        // edit or a Petal since dropped from the catalog can, allows nothing
+        // more; no release installs it, so waiting for it would never end.
+        if !bloom_proto::config::SETUP_PETALS.contains(&name.as_str()) {
+            warn!(petal = %name, "default_policy.petal_not_in_setup_ignored");
+            continue;
+        }
+        let installed = store.resolve_petal_owner(name).map_err(|error| {
+            warn!(petal = %name, %error, "petal.default_policy_owner_unreadable");
+            HandlerError::backend(format!("read the installed {name} Petal: {error}"))
+        })?;
+        let Some(hash) = installed else {
+            petals.not_installed.push(name.clone());
+            continue;
+        };
+        let package = bloom_broker_api::Digest32::new(hash.clone()).map_err(|error| {
+            HandlerError::backend(format!(
+                "the installed {name} Petal has an invalid package hash: {error}"
+            ))
+        })?;
+        petals
+            .destinations
+            .extend(default_policy_destinations(name));
+        petals.installed.push(ChosenPetal {
+            name: name.clone(),
+            hash,
+            package,
+        });
+    }
+    Ok(petals)
+}
+
+/// What a wallet's first Petal proposal also allows, from its setup: the
+/// packages and destinations [`chosen_petals`] resolves.
+fn default_policy_setup(
+    store: &PetalStore,
+    chosen: &bloom_proto::config::WalletSetup,
+) -> Result<bloom_vfs::handlers::DefaultPolicySetup, HandlerError> {
+    let chosen = chosen_petals(store, chosen)?;
+    Ok(bloom_vfs::handlers::DefaultPolicySetup {
+        packages: chosen
+            .installed
+            .into_iter()
+            .map(|petal| petal.package)
+            .collect(),
+        destinations: chosen.destinations,
+        not_installed: chosen.not_installed,
+    })
+}
+
+/// [`default_policy_setup`] for `wallet`, from the config on disk now, not a
+/// copy taken when Machine started, so a setup saved since is the one
+/// proposed. A config that cannot be read stops the proposal.
+fn saved_default_policy_setup(
+    store: &PetalStore,
+    config_path: &std::path::Path,
+    wallet: &str,
+) -> Result<bloom_vfs::handlers::DefaultPolicySetup, bloom_vfs::HandlerError> {
+    let config = Config::load(config_path).map_err(|error| {
+        bloom_vfs::HandlerError::backend(format!(
+            "read {wallet}'s setup before proposing its policy: {error}"
+        ))
+    })?;
+    default_policy_setup(store, config.setup.wallet(wallet))
+}
+
+/// The fixed contracts a chosen Petal transacts with, as Broker policy
+/// destinations. The table lives in Bloom's source, never in config, and a
+/// test checks every entry is a valid destination, so none is dropped here.
+pub fn default_policy_destinations(name: &str) -> Vec<bloom_broker_api::PolicyDestination> {
+    bloom_proto::petal_destinations::for_petal(name)
+        .iter()
+        .filter_map(|destination| {
+            Some(bloom_broker_api::PolicyDestination {
+                chain: bloom_broker_api::Token::new(destination.chain.to_owned()).ok()?,
+                destination: destination.destination.to_owned(),
+            })
+        })
+        .collect()
+}
+
 /// All wired-up state the daemon owns. Cheap to clone (everything is
 /// behind Arc/clone-safe inner types).
 #[derive(Clone)]
@@ -3856,6 +4445,19 @@ fn ceremony_projection_records(root: &Path) -> Result<Vec<PathBuf>, DaemonError>
     }
     records.sort();
     Ok(records)
+}
+
+/// Only a refusal proves no signature exists; a Petal may rebuild after
+/// `Denied` but must keep its payload after `Backend`. The unknown outcome
+/// carries no Broker text: Petal SDKs classify host errors by words such as
+/// "denied" or "invalid", and it must never read as a refusal.
+fn exact_signing_host_error(error: bloom_vfs::ExactSigningError) -> HostError {
+    match error {
+        bloom_vfs::ExactSigningError::Refused(reason) => HostError::Denied(reason),
+        bloom_vfs::ExactSigningError::OutcomeUnknown(_) => {
+            HostError::Backend("signing outcome unknown; it may already be signed".into())
+        }
+    }
 }
 
 /// Stop every durable Petal ceremony projection from advertising an owner
@@ -3967,14 +4569,35 @@ impl Daemon {
         let home_write_permit = self.home_write_permit.clone().ok_or_else(|| {
             "batch confirmation is unavailable without the Machine home write permit".to_owned()
         })?;
-        Ok(Arc::new(CanonicalBatchConfirmation {
-            tx_engine: self.tx_engine.clone(),
-            home_write_permit,
-            chains: self.chains.clone(),
-            wallet_projections: self.wallet_projections.clone(),
-            wallets: self.wallets.clone(),
-            audit: self.audit.clone(),
-        }))
+        let service: Arc<dyn ipc::BatchConfirmationService> =
+            Arc::new(CanonicalBatchConfirmation {
+                tx_engine: self.tx_engine.clone(),
+                home_write_permit,
+                chains: self.chains.clone(),
+                wallet_projections: self.wallet_projections.clone(),
+                wallets: self.wallets.clone(),
+                audit: self.audit.clone(),
+            });
+        // The same service backs `wallets/<wallet>/<n>/confirm-batch`, so a
+        // mount and MCP reach what `bloom wallet confirm-batch` does. Weak:
+        // the service holds the handler.
+        let weak = Arc::downgrade(&service);
+        self.wallets
+            .set_batch_confirm(Arc::new(move |wallet, account, txs, text| {
+                let service = weak.upgrade();
+                Box::pin(async move {
+                    let service = service
+                        .ok_or_else(|| "batch confirmation service has stopped".to_owned())?;
+                    let request = ipc::BatchConfirmIpcRequest {
+                        wallet,
+                        account,
+                        txs,
+                        text,
+                    };
+                    service.confirm_batch(request).await
+                })
+            }));
+        Ok(service)
     }
 
     /// Build a fully-wired daemon from the home directory, materialising
@@ -4542,6 +5165,25 @@ impl Daemon {
             })),
         );
 
+        // Build the petals runtime: content-addressed store under
+        // `~/.bloom/petals/store`, name registry under
+        // `~/.bloom/petals/registry`, and a wasmtime engine. Petal
+        // packages are exposed under `petals/`.
+        let petals_root = home.root().join("petals");
+        let petal_store = PetalStore::open(petals_root.join("store"))
+            .map_err(|e| DaemonError::Audit(format!("petals store: {e}")))?;
+
+        // A wallet's first Petal proposal also allows every installed Petal
+        // its setup chose.
+        let default_policy_packages: bloom_vfs::handlers::DefaultPolicyPackages = {
+            // Read from disk on each call, not from the copy Machine loaded at
+            // startup, and installed hashes resolved on each call too, so a
+            // Petal update is picked up without a restart. A config that
+            // cannot be read stops the proposal.
+            let config_path = home.config_path();
+            let store = petal_store.clone();
+            Arc::new(move |wallet: &str| saved_default_policy_setup(&store, &config_path, wallet))
+        };
         let wallets_handler = Arc::new(
             WalletsHandler::new(
                 chains.clone(),
@@ -4555,16 +5197,9 @@ impl Daemon {
             .with_home_write_permit_opt(home_write_permit.clone())
             .with_mempool_indexes(mempool_indexes.clone())
             .with_solana(solana_engines)
-            .with_solana_reads(solana_chain_registry.clone()),
+            .with_solana_reads(solana_chain_registry.clone())
+            .with_default_policy_packages(default_policy_packages),
         );
-
-        // Build the petals runtime: content-addressed store under
-        // `~/.bloom/petals/store`, name registry under
-        // `~/.bloom/petals/registry`, and a wasmtime engine. Petal
-        // packages are exposed under `petals/`.
-        let petals_root = home.root().join("petals");
-        let petal_store = PetalStore::open(petals_root.join("store"))
-            .map_err(|e| DaemonError::Audit(format!("petals store: {e}")))?;
         let petal_registry = Arc::new(
             NameRegistry::open(petals_root.join("registry"))
                 .map_err(|e| DaemonError::Audit(format!("petals registry: {e}")))?,
@@ -4617,6 +5252,19 @@ impl Daemon {
         let petals_doc_renderer: Arc<dyn Fn() -> Vec<u8> + Send + Sync> =
             Arc::new(move || render_installed_petals_doc(&petals_for_docs));
 
+        // The central outbox handler is shared: `/outbox` serves it, and the
+        // views pages read staged and recorded operations back through its own
+        // trait so a page cannot drift from what `/outbox` reports.
+        let central_outbox_handler = Arc::new(OutboxHandler::new(CentralOutbox::new(
+            home.root().join("central_outbox"),
+        )));
+        // Cloned before the prices mount consumes the client.
+        let views_prices = prices.clone();
+
+        let petal_signing_requests = Arc::new(PetalSigningRequestsHandler::new(
+            home.cache_dir().join("petal-signing-requests"),
+            broker.clone(),
+        ));
         let mut vfs_builder = Vfs::builder()
             .mount(
                 "petal-key-requests",
@@ -4626,10 +5274,7 @@ impl Daemon {
             )
             .mount(
                 "petal-signing-requests",
-                Arc::new(PetalSigningRequestsHandler::new(
-                    home.cache_dir().join("petal-signing-requests"),
-                    broker.clone(),
-                )) as _,
+                petal_signing_requests.clone() as _,
             )
             .mount("petals", petal_router as _)
             .mount(
@@ -4682,12 +5327,23 @@ impl Daemon {
             )
             .mount("ens", Arc::new(EnsHandler::new(ens_client.clone())) as _)
             .mount("prices", Arc::new(PricesHandler::new(prices)) as _)
+            // views/ — read-only HTML pages a person opens in a browser from
+            // the mount. Observation only: it holds the public wallet
+            // projection and the chain registry, and no write surface.
             .mount(
-                "outbox",
-                Arc::new(OutboxHandler::new(CentralOutbox::new(
-                    home.root().join("central_outbox"),
-                ))) as _,
+                "views",
+                Arc::new(
+                    ViewsHandler::new(
+                        wallet_projections.clone(),
+                        chains.clone(),
+                        views_prices,
+                        central_outbox_handler.clone(),
+                    )
+                    .with_address_book(address_book_arc.clone())
+                    .with_solana_reads(solana_chain_registry.clone()),
+                ) as _,
             )
+            .mount("outbox", central_outbox_handler.clone() as _)
             .mount(
                 "addressbook",
                 Arc::new(
@@ -4700,9 +5356,22 @@ impl Daemon {
         // Answers: what wallets need attention, what confirms are pending,
         // what risk data is stale.
         let next_wallet_projections = wallet_projections.clone();
+        let next_wallet_tree = wallets_handler.clone();
         vfs_builder = vfs_builder.with_root_dynamic_async("next.md", move || {
             let projections = next_wallet_projections.clone();
-            async move { render_next_actions(projections.as_ref()).await }
+            let wallet_tree = next_wallet_tree.clone();
+            let petal_signing = petal_signing_requests.clone();
+            async move {
+                let packages = wallet_tree.clone();
+                let installed = move |petal: &str| packages.installed_petal_package(petal);
+                render_next_actions(
+                    projections.as_ref(),
+                    wallet_tree.as_ref(),
+                    Some(petal_signing.as_ref()),
+                    &installed,
+                )
+                .await
+            }
         });
 
         let vfs = vfs_builder
@@ -4948,6 +5617,37 @@ impl Daemon {
         self.machine_broker.clone()
     }
 
+    /// Propose every package in `packages` and every destination in
+    /// `destinations` together through the wallet's existing policy
+    /// operation. `Allowed` means the policy allows all of them. Only the
+    /// policy wallet creation installed is added to: once it has changed,
+    /// nothing is proposed.
+    pub async fn ensure_default_policy(
+        &self,
+        wallet: &str,
+        packages: &[bloom_broker_api::Digest32],
+        destinations: &[bloom_broker_api::PolicyDestination],
+    ) -> Result<bloom_machine_client::PetalEligibility, bloom_vfs::HandlerError> {
+        self.wallets
+            .ensure_petal_packages_allowed(wallet, packages, destinations)
+            .await
+    }
+
+    /// `wallet`'s policy once its retained proposals are reconciled, so a
+    /// change the owner approved meanwhile commits: the change still waiting
+    /// for the owner, or the current policy. The waiting change is this
+    /// request's own only when it adds nothing else. Proposes nothing.
+    pub async fn reconciled_wallet_policy(
+        &self,
+        wallet: &str,
+        packages: &[bloom_broker_api::Digest32],
+        destinations: &[bloom_broker_api::PolicyDestination],
+    ) -> Result<bloom_vfs::handlers::ReconciledPolicy, bloom_vfs::HandlerError> {
+        self.wallets
+            .reconciled_policy(wallet, packages, destinations)
+            .await
+    }
+
     /// Idempotent: ensure background workers are running. Already
     /// invoked by [`from_home`] when a tokio runtime is available; call
     /// this after entering an async context if construction happened
@@ -5047,6 +5747,19 @@ impl Daemon {
         let interval = Duration::from_secs(60);
         let background_span = tracing::Span::current();
         let handle = tokio::spawn(async move {
+            // Once per start: an older Bloom may have moved possibly signed
+            // entries to failed/; mark them so nobody retries them blindly.
+            let marking = outbox.clone();
+            match tokio::task::spawn_blocking(move || marking.mark_possibly_signed_failed()).await {
+                Ok(Ok(marked)) => {
+                    for entry in marked {
+                        let staged = entry.staged;
+                        warn!(id = %staged.id, wallet = %staged.wallet, chain = %staged.chain, nonce = staged.nonce, "outbox.failed_entry_signing_unknown");
+                    }
+                }
+                Ok(Err(error)) => warn!(%error, "outbox.signing_unknown_scan_failed"),
+                Err(error) => warn!(%error, "outbox.signing_unknown_scan_failed"),
+            }
             // Tick at `interval`, but exit promptly when the cancel
             // channel flips. We use `tokio::select!` so a long sleep
             // doesn't delay shutdown.
@@ -5059,7 +5772,15 @@ impl Daemon {
                             .duration_since(UNIX_EPOCH)
                             .map(|d| d.as_millis())
                             .unwrap_or(0);
-                        match run_expiry_sweep_once(&outbox, &audit, now_ms) {
+                        // The sweep waits for the outbox lifecycle file lock;
+                        // keep that wait off the async worker.
+                        let (sweep_outbox, sweep_audit) = (outbox.clone(), audit.clone());
+                        let swept = tokio::task::spawn_blocking(move || {
+                            run_expiry_sweep_once(&sweep_outbox, &sweep_audit, now_ms)
+                        })
+                        .await
+                        .unwrap_or_else(|error| Err(error.to_string()));
+                        match swept {
                             Ok(0) => tracing::trace!("outbox.sweep_expired.empty"),
                             Ok(n) => info!(swept = n, "outbox.sweep_expired"),
                             Err(error) => {
@@ -5068,26 +5789,26 @@ impl Daemon {
                             },
                         }
                         if let Some(solana_outbox) = &solana_outbox {
-                            // Live heights first: a Solana entry may only be
-                            // terminally expired when the cluster itself has
-                            // moved past the blockhash window. Chains whose
-                            // height cannot be observed are retained this
-                            // tick rather than judged by the wall estimate.
-                            let mut live_heights = std::collections::HashMap::new();
-                            for name in solana_chains.list_names() {
-                                let Some(client) = solana_chains.get(&name) else {
-                                    continue;
-                                };
-                                match client.get_block_height().await {
-                                    Ok(height) => {
-                                        live_heights.insert(name, height);
+                            let live_heights = solana_sweep_heights(&solana_chains).await;
+                            let mut observed = std::collections::HashSet::new();
+                            match solana_outbox.expired_pending(now_ms, &live_heights) {
+                                Ok(entries) => for entry in entries {
+                                    let Ok(Some(signature)) = solana_outbox.recorded_signature(&entry) else {
+                                        continue;
+                                    };
+                                    let Some(client) = solana_chains.get(&entry.staged.chain) else {
+                                        continue;
+                                    };
+                                    // Each probe searches transaction history. Only an
+                                    // observation counts; absence never retires a signature.
+                                    let probes = client.probe_signature_status_all_endpoints(&signature).await;
+                                    if probes.iter().any(|probe| matches!(&probe.status, Ok(Some(_)))) {
+                                        observed.insert((entry.staged.chain, signature));
                                     }
-                                    Err(error) => {
-                                        warn!(chain = %name, error = %error, "solana_outbox.sweep_height_unavailable")
-                                    }
-                                }
+                                },
+                                Err(error) => warn!(error = %error, "solana_outbox.sweep_signature_scan_failed"),
                             }
-                            match run_solana_expiry_sweep_once(solana_outbox, &audit, now_ms, &live_heights) {
+                            match run_solana_expiry_sweep_once(solana_outbox, &audit, now_ms, &live_heights, &observed) {
                                 Ok(0) => tracing::trace!("solana_outbox.sweep_expired.empty"),
                                 Ok(n) => info!(swept = n, "solana_outbox.sweep_expired"),
                                 Err(e) => warn!(error = %e, "solana_outbox.sweep_expired_failed"),
@@ -5167,12 +5888,32 @@ fn configured_mount(
     })
 }
 
-async fn render_next_actions(projections: &dyn WalletProjectionReader) -> Vec<u8> {
-    render_next_actions_with_timeout(projections, WALLET_PROJECTION_LIVE_TIMEOUT).await
+/// The installed package hash of a Petal by name, and whether that package
+/// confirms its own outbox entries.
+type InstalledPetals = dyn Fn(&str) -> Option<(String, bool)> + Send + Sync;
+
+async fn render_next_actions(
+    projections: &dyn WalletProjectionReader,
+    wallet_tree: &dyn Handler,
+    petal_signing: Option<&PetalSigningRequestsHandler>,
+    installed: &InstalledPetals,
+) -> Vec<u8> {
+    render_next_actions_with_timeout(
+        projections,
+        wallet_tree,
+        petal_signing,
+        installed,
+        WALLET_PROJECTION_LIVE_TIMEOUT,
+    )
+    .await
 }
 
+/// Renders `/next.md`. `wallet_tree` is the handler mounted at `wallets/`.
 async fn render_next_actions_with_timeout(
     projections: &dyn WalletProjectionReader,
+    wallet_tree: &dyn Handler,
+    petal_signing: Option<&PetalSigningRequestsHandler>,
+    installed: &InstalledPetals,
     live_timeout: Duration,
 ) -> Vec<u8> {
     let mut md = String::from("# Next Actions\n\n");
@@ -5211,11 +5952,441 @@ async fn render_next_actions_with_timeout(
         md.push('\n');
     }
 
-    if !wallet_projection_unavailable && stale_wallets.is_empty() {
-        md.push_str("No wallets with pending actions.\n\n");
-        md.push_str("All policies are signed and no outbox confirms await review.\n");
+    if wallet_projection_unavailable {
+        md.push_str("Outboxes and policy updates were not checked.\n");
+    } else {
+        let wallet_ids: Vec<String> = wallets
+            .iter()
+            .map(|projection| projection.wallet.wallet_id.as_str().to_owned())
+            .collect();
+        md.push_str(
+            &render_pending_actions(
+                wallet_tree,
+                petal_signing,
+                installed,
+                &wallet_ids,
+                live_timeout,
+            )
+            .await,
+        );
+        md.push_str(&render_wallet_paths(wallet_tree, &wallet_ids, live_timeout).await);
     }
     md.into_bytes()
+}
+
+struct HeldNow {
+    balances: Vec<(String, String)>,
+    errors: std::collections::BTreeMap<String, String>,
+}
+
+/// The account's nonzero balances and per-chain read errors from
+/// `holdings.json`, or `None` when `holdings.json` cannot be read in time.
+async fn held_now(
+    tree: &dyn Handler,
+    wallet: &str,
+    account: &str,
+    limit: Duration,
+) -> Option<HeldNow> {
+    let path = VfsPath::parse(&format!("/{wallet}/{account}/holdings.json")).ok()?;
+    // Kept just above `holdings.json`'s 5 s per-chain cap so one slow chain
+    // lands in `errors` instead of aborting the whole read.
+    let read = tokio::time::timeout(limit.min(Duration::from_secs(6)), tree.read(&path)).await;
+    let holdings: serde_json::Value = serde_json::from_slice(&read.ok()?.ok()?).ok()?;
+    let balances = holdings["holdings"]
+        .as_array()?
+        .iter()
+        .filter(|h| h["raw"].as_str() != Some("0"))
+        .filter_map(|h| {
+            Some((
+                h["chain"].as_str()?.to_owned(),
+                h["display"].as_str()?.to_owned(),
+            ))
+        })
+        .collect();
+    let errors = holdings
+        .get("errors")
+        .and_then(serde_json::Value::as_object)
+        .map(|map| {
+            map.iter()
+                .filter_map(|(chain, reason)| Some((chain.clone(), reason.as_str()?.to_owned())))
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(HeldNow { balances, errors })
+}
+
+/// The account's EVM and/or Solana addresses, read from `address.evm` and
+/// `address.sol` so a reader of `next.md` never needs a separate read.
+async fn account_addresses(
+    tree: &dyn Handler,
+    wallet: &str,
+    account: &str,
+    limit: Duration,
+) -> Vec<String> {
+    let cap = limit.min(Duration::from_secs(2));
+    let mut out = Vec::new();
+    for file in ["address.evm", "address.sol"] {
+        if let Ok(path) = VfsPath::parse(&format!("/{wallet}/{account}/{file}"))
+            && let Ok(Ok(bytes)) = tokio::time::timeout(cap, tree.read(&path)).await
+            && let Ok(text) = std::str::from_utf8(&bytes)
+        {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_owned());
+            }
+        }
+    }
+    out
+}
+
+/// Where each account's balances and outboxes are, so a reader of `next.md`
+/// has real paths, addresses and balances without listing the tree first.
+async fn render_wallet_paths(
+    wallet_tree: &dyn Handler,
+    wallet_ids: &[String],
+    live_timeout: Duration,
+) -> String {
+    const SHOWN: usize = 8;
+    let names = |path: String| async move {
+        let path = VfsPath::parse(&path).ok()?;
+        let listed = tokio::time::timeout(live_timeout, wallet_tree.list(&path)).await;
+        Some(
+            listed
+                .ok()?
+                .ok()?
+                .into_iter()
+                .filter(|entry| entry.kind == bloom_vfs::handler::EntryKind::Dir)
+                .map(|entry| entry.name)
+                .collect::<Vec<_>>(),
+        )
+    };
+    let mut lines = String::new();
+    let more = |hidden: usize, what: &str| match hidden {
+        0 => String::new(),
+        n => format!("- and {n} more; list `{what}`\n"),
+    };
+    // Rows first, then every account's balances and addresses at once: each
+    // read is capped, so one slow chain costs the whole render that cap, not
+    // a multiple of it.
+    let mut rows = Vec::new();
+    for wallet in wallet_ids.iter().take(SHOWN) {
+        let accounts: Vec<String> = names(format!("/{wallet}"))
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|name| name.parse::<u32>().is_ok())
+            .collect();
+        for account in accounts.iter().take(SHOWN) {
+            let chains = names(format!("/{wallet}/{account}/chains"))
+                .await
+                .unwrap_or_default();
+            if !chains.is_empty() {
+                rows.push((wallet, account.clone(), Some(chains)));
+            }
+        }
+        let hidden = more(
+            accounts.len().saturating_sub(SHOWN),
+            &format!("wallets/{wallet}/"),
+        );
+        if !hidden.is_empty() {
+            rows.push((wallet, hidden, None));
+        }
+    }
+    let held = futures::future::join_all(rows.iter().map(|(wallet, account, chains)| async move {
+        match chains {
+            Some(_) => {
+                let (h, addrs) = tokio::join!(
+                    held_now(wallet_tree, wallet, account, live_timeout),
+                    account_addresses(wallet_tree, wallet, account, live_timeout),
+                );
+                (h, addrs)
+            }
+            None => (None, Vec::new()),
+        }
+    }))
+    .await;
+    let mut shown_policy_wallet: Option<&str> = None;
+    for ((wallet, account, chains), (held, addrs)) in rows.iter().zip(held) {
+        let Some(chains) = chains else {
+            lines.push_str(account);
+            continue;
+        };
+        let show_policy = shown_policy_wallet != Some(wallet.as_str());
+        shown_policy_wallet = Some(wallet.as_str());
+        let root = format!("wallets/{wallet}/{account}");
+        let addr_part = if addrs.is_empty() {
+            String::new()
+        } else {
+            format!(" `{}`", addrs.join("`, `"))
+        };
+        let Some(held) = held else {
+            if show_policy {
+                lines.push_str(&format!(
+                    "- `{wallet}` account `{account}`{addr_part}: policy `wallets/{wallet}/policy.json`; balances `{root}/holdings.json`; send `{root}/chains/<chain>/outbox/send.tx` on {}\n",
+                    chains.join(", ")
+                ));
+            } else {
+                lines.push_str(&format!(
+                    "- `{wallet}` account `{account}`{addr_part}: balances `{root}/holdings.json`; send `{root}/chains/<chain>/outbox/send.tx` on {}\n",
+                    chains.join(", ")
+                ));
+            }
+            continue;
+        };
+        // Each funded chain with its balances and direct send.tx path, so the
+        // agent can act without listing the tree or outbox first.
+        if show_policy {
+            lines.push_str(&format!(
+                "- `{wallet}` account `{account}`{addr_part} (policy `wallets/{wallet}/policy.json`, balances `{root}/holdings.json`):\n"
+            ));
+        } else {
+            lines.push_str(&format!(
+                "- `{wallet}` account `{account}`{addr_part} (balances `{root}/holdings.json`):\n"
+            ));
+        }
+        let mut funded = Vec::new();
+        let mut failed = Vec::new();
+        let mut empty = Vec::new();
+        for chain in chains {
+            if held.balances.iter().any(|(on, _)| on == chain) {
+                funded.push(chain);
+            } else if let Some(reason) = held.errors.get(chain) {
+                failed.push((chain.as_str(), reason.as_str()));
+            } else {
+                empty.push(chain.as_str());
+            }
+        }
+        for chain in funded {
+            let mut here: Vec<&str> = held
+                .balances
+                .iter()
+                .filter(|(on, _)| on == chain)
+                .map(|(_, display)| display.as_str())
+                .collect();
+            if let Some(reason) = held.errors.get(chain) {
+                here.push(reason.as_str());
+            }
+            lines.push_str(&format!(
+                "  - {chain}: {}; send `{root}/chains/{chain}/outbox/send.tx`\n",
+                here.join(", ")
+            ));
+        }
+        for (chain, reason) in failed {
+            let reason = if reason.is_empty() {
+                "could not read"
+            } else {
+                reason
+            };
+            lines.push_str(&format!(
+                "  - {chain}: {reason}; send `{root}/chains/{chain}/outbox/send.tx`\n",
+            ));
+        }
+        if !empty.is_empty() {
+            lines.push_str(&format!(
+                "  - nothing held on {}; send `{root}/chains/<chain>/outbox/send.tx`\n",
+                empty.join(", ")
+            ));
+        }
+    }
+    lines.push_str(&more(wallet_ids.len().saturating_sub(SHOWN), "wallets/"));
+    if lines.is_empty() {
+        String::new()
+    } else {
+        format!("\n## Wallets\n\n{lines}")
+    }
+}
+
+/// Child directories of `wallets/<path>`. A missing path has none; any other
+/// failure goes to `unreadable`, so next.md never reports it as empty.
+async fn wallet_dirs(tree: &dyn Handler, path: &str, unreadable: &mut Vec<String>) -> Vec<String> {
+    let listed = match VfsPath::parse(path) {
+        Ok(parsed) => tree.list(&parsed).await,
+        Err(error) => Err(HandlerError::invalid(error.to_string())),
+    };
+    match listed {
+        Ok(entries) => entries
+            .into_iter()
+            .filter(|entry| entry.kind == EntryKind::Dir)
+            .map(|entry| entry.name)
+            .collect(),
+        Err(HandlerError::NotFound(_)) => Vec::new(),
+        Err(error) => {
+            unreadable.push(format!("- `wallets/{path}/` could not be read: {error}\n"));
+            Vec::new()
+        }
+    }
+}
+
+/// The Petal that staged `entry`, from the `execution_origin` in its
+/// `intent.json`, and whether it can still confirm it. Solana and directly
+/// staged entries have none.
+async fn staging_petal(
+    tree: &dyn Handler,
+    installed: &InstalledPetals,
+    entry: &str,
+) -> Option<(String, bool)> {
+    let path = VfsPath::parse(&format!("{entry}/intent.json")).ok()?;
+    let intent: serde_json::Value = serde_json::from_slice(&tree.read(&path).await.ok()?).ok()?;
+    let origin = serde_json::from_value(intent["execution_origin"].clone()).ok()?;
+    bloom_vfs::handlers::outbox::staging_petal(&origin, installed)
+}
+
+/// One line for a pending outbox entry. `ceremony_url` is an owner
+/// capability, so it stays in the challenge file.
+async fn outbox_entry_line(tree: &dyn Handler, installed: &InstalledPetals, entry: &str) -> String {
+    let read = match VfsPath::parse(&format!("{entry}/approval_challenge.json")) {
+        Ok(path) => tree.read(&path).await,
+        Err(error) => Err(HandlerError::invalid(error.to_string())),
+    };
+    let challenge: serde_json::Value = match read {
+        Err(HandlerError::NotFound(_)) => {
+            let confirm = match staging_petal(tree, installed, entry).await {
+                Some((petal, false)) => {
+                    return format!(
+                        "- `wallets/{entry}/`: staged, not confirmed. {}\n",
+                        bloom_vfs::handlers::outbox::restage_through(&petal)
+                    );
+                }
+                Some((petal, true)) => format!(
+                    "confirm {}",
+                    bloom_vfs::handlers::outbox::through_staging_petal(&petal)
+                ),
+                None => "write `confirm` to its `confirm`".into(),
+            };
+            return format!(
+                "- `wallets/{entry}/`: staged, not confirmed. Review its `plan.md`; {confirm} only if the owner still wants it, or write `cancel` to its `confirm` to discard it.\n"
+            );
+        }
+        Err(error) => {
+            return format!(
+                "- `wallets/{entry}/`: its `approval_challenge.json` could not be read: {error}\n"
+            );
+        }
+        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+    };
+    let field = |name: &str| challenge.get(name).and_then(|value| value.as_str());
+    let retry_body = match challenge.get("retry_body") {
+        Some(serde_json::Value::String(body)) => body.clone(),
+        None | Some(serde_json::Value::Null) => "confirm".into(),
+        Some(body) => body.to_string(),
+    };
+    // A Petal-staged entry retries through its Petal, which `next` names.
+    let retry = match field("staged_by") {
+        Some(_) => String::new(),
+        None => format!(
+            " `retry_path`: `{}`; `retry_body`: `{retry_body}`.",
+            field("retry_path").unwrap_or("its `confirm`")
+        ),
+    };
+    format!(
+        "- `wallets/{entry}/`: owner approval `{}`. {}{retry} `ceremony_url` is in its `approval_challenge.json`.\n",
+        field("state").unwrap_or("unknown"),
+        field("next").unwrap_or(""),
+    )
+}
+
+/// Lists each wallet's pending outbox entries and policy updates by walking
+/// the `wallets/` routes an agent would list, then the Petal signing requests
+/// that await the owner. A listing can omit an entry it cannot read, so the
+/// empty case reports what was listed, not an all-clear.
+async fn render_pending_actions(
+    tree: &dyn Handler,
+    petal_signing: Option<&PetalSigningRequestsHandler>,
+    installed: &InstalledPetals,
+    wallets: &[String],
+    timeout: Duration,
+) -> String {
+    let (mut outbox, mut policy, mut unreadable) = (Vec::new(), Vec::new(), Vec::new());
+    let mut signing = Vec::new();
+    let scan = async {
+        for wallet in wallets {
+            let updates = format!("{wallet}/policy-updates/pending");
+            for id in wallet_dirs(tree, &updates, &mut unreadable).await {
+                // Reading `status.json` reconciles a cancelled, expired or
+                // failed ceremony out of `pending/`.
+                let read = match VfsPath::parse(&format!("{updates}/{id}/status.json")) {
+                    Ok(path) => tree.read(&path).await,
+                    Err(error) => Err(HandlerError::invalid(error.to_string())),
+                };
+                match read.map(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes)) {
+                    Ok(Ok(status)) if status["state"] != "pending" => {}
+                    Ok(Ok(_)) => policy.push(format!(
+                        "- `wallets/{updates}/{id}/`: awaits the owner's approval. Read its `status.json`.\n"
+                    )),
+                    Ok(Err(error)) => unreadable.push(format!(
+                        "- `wallets/{updates}/{id}/status.json` could not be parsed: {error}\n"
+                    )),
+                    Err(HandlerError::NotFound(_)) => {}
+                    Err(error) => unreadable.push(format!(
+                        "- `wallets/{updates}/{id}/status.json` could not be read: {error}\n"
+                    )),
+                }
+            }
+            for account in wallet_dirs(tree, wallet, &mut unreadable).await {
+                if account.parse::<u32>().is_err() {
+                    continue;
+                }
+                let chains = format!("{wallet}/{account}/chains");
+                for chain in wallet_dirs(tree, &chains, &mut unreadable).await {
+                    let pending = format!("{chains}/{chain}/outbox/pending");
+                    for id in wallet_dirs(tree, &pending, &mut unreadable).await {
+                        outbox.push(
+                            outbox_entry_line(tree, installed, &format!("{pending}/{id}")).await,
+                        );
+                    }
+                }
+            }
+        }
+        // `ceremony_url` is an owner capability, so it stays in the record.
+        let awaiting = match petal_signing {
+            Some(requests) => requests.awaiting_owner().await,
+            None => Ok(Vec::new()),
+        };
+        match awaiting {
+            Ok(requests) => {
+                for (name, request) in requests {
+                    match request {
+                        Ok(request) if request.status == "awaiting_owner_approval" => {
+                            signing.push(format!(
+                                "- `petal-signing-requests/{name}`: `{}` on wallet `{}` awaits the owner's approval. `ceremony_url` is in that file.\n",
+                                request.operation_class, request.wallet,
+                            ));
+                        }
+                        Ok(_) => {}
+                        Err(error) => unreadable.push(format!(
+                            "- `petal-signing-requests/{name}` could not be read: {error}\n"
+                        )),
+                    }
+                }
+            }
+            Err(error) => unreadable.push(format!(
+                "- `petal-signing-requests/` could not be read: {error}\n"
+            )),
+        }
+    };
+    if tokio::time::timeout(timeout, scan).await.is_err() {
+        unreadable.push(format!(
+            "- The check stopped after {}s; list `outbox/pending/` and `policy-updates/pending/` directly.\n",
+            timeout.as_secs_f32()
+        ));
+    }
+    let mut md = String::new();
+    for (title, lines) in [
+        ("Pending Outbox Entries", outbox),
+        ("Pending Policy Updates", policy),
+        ("Pending Petal Signing Requests", signing),
+        ("Not Checked", unreadable),
+    ] {
+        if !lines.is_empty() {
+            md.push_str(&format!("## {title}\n\n{}\n", lines.concat()));
+        }
+    }
+    if md.is_empty() {
+        md.push_str(
+            "No outbox entry, policy update or Petal signing request is listed as pending.\n",
+        );
+    }
+    md
 }
 
 fn run_expiry_sweep_once(
@@ -5278,6 +6449,31 @@ fn run_expiry_sweep_once(
     swept.map_err(|error| error.to_string())
 }
 
+/// Live heights for the expiry sweep: a Solana entry may only be terminally
+/// expired when every configured endpoint has finalized past the blockhash
+/// window. Chains where any endpoint lags or cannot answer report their
+/// lowest height or none, so their entries are retained this tick rather
+/// than judged by the wall estimate.
+async fn solana_sweep_heights(
+    chains: &bloom_solana::SolanaChainRegistry,
+) -> std::collections::HashMap<String, u64> {
+    let mut live_heights = std::collections::HashMap::new();
+    for name in chains.list_names() {
+        let Some(client) = chains.get(&name) else {
+            continue;
+        };
+        match client.finalized_block_height_all_endpoints().await {
+            Ok(height) => {
+                live_heights.insert(name, height);
+            }
+            Err(error) => {
+                warn!(chain = %name, error = %error, "solana_outbox.sweep_height_unavailable")
+            }
+        }
+    }
+    live_heights
+}
+
 /// Solana sibling of [`run_expiry_sweep_once`]: same audit-wrapped shape,
 /// over `bloom_solana_tx::outbox::SolanaOutbox` instead of EVM's
 /// `bloom_tx::outbox::Outbox` (Fix D, PLAN-SOLANA-PR-FIXES.md).
@@ -5286,10 +6482,11 @@ fn run_solana_expiry_sweep_once(
     audit: &AuditLog,
     now_ms: u128,
     live_block_heights: &std::collections::HashMap<String, u64>,
+    observed: &std::collections::HashSet<(String, String)>,
 ) -> Result<usize, String> {
     // As for EVM: an idle tick changes nothing and is not journaled.
     if outbox
-        .expired_pending(now_ms, live_block_heights)
+        .sweep_targets(now_ms, live_block_heights, observed)
         .map_err(|error| error.to_string())?
         .is_empty()
     {
@@ -5321,7 +6518,7 @@ fn run_solana_expiry_sweep_once(
         .map_err(|error| {
             format!("Machine audit unavailable before Solana expiry sweep: {error}")
         })?;
-    let swept = outbox.sweep_expired(now_ms, live_block_heights);
+    let swept = outbox.sweep_expired_with_statuses(now_ms, live_block_heights, observed);
     let result = match &swept {
         Ok(count) => serde_json::json!({"outcome": "completed", "swept": count}),
         Err(error) => serde_json::json!({"outcome": "error", "error": error.to_string()}),
@@ -5634,8 +6831,7 @@ fn render_petal_discovery_markdown(installed: &[bloom_petals::package::PetalDisc
              - Directory: `petals/{name}/`\n\
              - Summary: {summary}\n\
              - Declared capabilities: {capabilities}\n\
-             - Package documentation: `petals/{name}/README.md`, \
-             `petals/{name}/AGENTS.md`\n\n",
+             - Package documentation: `petals/{name}/README.md`\n\n",
             name = petal.name,
         ));
     }
@@ -5644,11 +6840,131 @@ fn render_petal_discovery_markdown(installed: &[bloom_petals::package::PetalDisc
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn http_audit_target_omits_credentials_and_path() {
+        let target = super::audit_http_target(
+            "https://user:password@example.com/path-secret?key=query-secret",
+        );
+        assert_eq!(
+            target,
+            serde_json::json!({"scheme":"https", "host":"example.com", "port":null})
+        );
+        assert_eq!(
+            super::audit_http_target("invalid-secret"),
+            serde_json::json!({"invalid":true})
+        );
+    }
+
     use super::*;
     use bloom_broker_api::{MachineBrokerRequest, MachineBrokerResponse, MachineBrokerService};
     use bloom_vfs::VfsPath;
     use bloom_vfs::handler::Entry;
     use bloom_vfs::handler::Handler;
+
+    #[test]
+    fn safe_petal_review_mapping_rejects_class_substitution() {
+        let petal_review_payload = |operation, claim, action| {
+            super::petal_review_payload(
+                operation,
+                claim,
+                action,
+                bloom_broker_api::CryptoSuite::Secp256k1Keccak256Recoverable,
+                b"transaction",
+            )
+        };
+        let safe = bloom_broker_api::SAFE_CONFIRM_OPERATION_CLASS;
+        let envelope = b"safe review".as_slice();
+        assert_eq!(
+            petal_review_payload(safe, safe, Some(envelope)).unwrap(),
+            Some(envelope)
+        );
+        assert!(matches!(
+            petal_review_payload(safe, safe, None),
+            Err(HostError::Invalid(message)) if message.contains("requires a review envelope")
+        ));
+        assert_eq!(
+            petal_review_payload("transaction.confirm", "transaction.confirm", Some(envelope))
+                .unwrap(),
+            None
+        );
+        for (operation, claim) in [(safe, "transaction.confirm"), ("transaction.confirm", safe)] {
+            assert!(matches!(
+                petal_review_payload(operation, claim, Some(envelope)),
+                Err(HostError::Invalid(message)) if message.contains("does not match")
+            ));
+        }
+    }
+
+    #[test]
+    fn message_review_mapping_keeps_full_envelopes_and_refuses_downgrades() {
+        let petal_review_payload = |operation, claim, action| {
+            super::petal_review_payload(
+                operation,
+                claim,
+                action,
+                bloom_broker_api::CryptoSuite::Secp256k1Keccak256Recoverable,
+                b"message",
+            )
+        };
+        let envelope =
+            br#"{"schema":"bloom.message.review.v1","kind":"personal","message":"exact text"}"#
+                .as_slice();
+        for class in bloom_broker_api::MESSAGE_REVIEW_OPERATION_CLASSES {
+            assert_eq!(
+                petal_review_payload(class, class, Some(envelope)).unwrap(),
+                Some(envelope)
+            );
+            assert!(petal_review_payload(class, class, None).is_err());
+            assert!(petal_review_payload(class, class, Some(b"raw action")).is_err());
+            assert!(petal_review_payload(class, "another.class", Some(envelope)).is_err());
+        }
+        assert_eq!(
+            petal_review_payload("custom.message", "custom.message", Some(envelope)).unwrap(),
+            Some(envelope)
+        );
+        assert_eq!(
+            petal_review_payload("custom.message", "custom.message", Some(b"legacy action"))
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn unlisted_signed_messages_require_review_envelopes() {
+        use bloom_broker_api::CryptoSuite::*;
+        let envelope = br#"{"schema":"bloom.message.review.v1"}"#.as_slice();
+        for preimage in [
+            b"\x19\x01typed data".as_slice(),
+            b"\x19Ethereum Signed Message",
+            b"\x19",
+        ] {
+            for action in [None, Some(b"legacy action".as_slice())] {
+                assert!(matches!(
+                    petal_review_payload("custom.message", "custom.message", action,
+                        Secp256k1Keccak256Recoverable, preimage),
+                    Err(HostError::Invalid(message)) if message.contains("requires a message review envelope")
+                ));
+            }
+            assert_eq!(
+                petal_review_payload(
+                    "custom.message",
+                    "custom.message",
+                    Some(envelope),
+                    Secp256k1Keccak256Recoverable,
+                    preimage
+                )
+                .unwrap(),
+                Some(envelope)
+            );
+            for suite in [Ed25519Message, Secp256k1Sha256Recoverable] {
+                assert_eq!(
+                    petal_review_payload("custom.message", "custom.message", None, suite, preimage)
+                        .unwrap(),
+                    None
+                );
+            }
+        }
+    }
 
     #[cfg(feature = "mount")]
     #[test]
@@ -5660,6 +6976,442 @@ mod tests {
 
         config.nfs_listen_addr = "not-a-socket".to_owned();
         assert!(configured_mount(&config, std::path::Path::new("/tmp/bloom-mount")).is_err());
+    }
+
+    /// USDC on Ethereum: in the curated registry, so the classifier will look
+    /// at a call addressed to it on mainnet.
+    const KNOWN_TOKEN: &str = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48";
+    /// Not in the registry: a contract Bloom knows nothing about.
+    const UNKNOWN_CONTRACT: &str = "0x0000000000000000000000000000000000000010";
+    const MAINNET: u64 = 1;
+    const ANVIL: u64 = 31337;
+
+    fn petal_evm_request(to: &str, value_wei: &str, data_hex: String) -> EvmTransactionRequest {
+        EvmTransactionRequest {
+            wallet: "alice".into(),
+            chain: "anvil".into(),
+            to: to.into(),
+            value_wei: value_wei.into(),
+            data_hex,
+            nonce: None,
+            max_fee_per_gas: None,
+            max_priority_fee_per_gas: None,
+            context: None,
+        }
+    }
+
+    fn classify(
+        request: &EvmTransactionRequest,
+        value: U256,
+    ) -> Result<Option<(Address, U256)>, HostError> {
+        decode_petal_erc20_transfer(
+            request,
+            MAINNET,
+            MAINNET,
+            request.to.parse().unwrap(),
+            value,
+        )
+    }
+
+    fn canonical_transfer(recipient: Address, amount: u64) -> Vec<u8> {
+        IERC20::transferCall {
+            to: recipient,
+            amount: U256::from(amount),
+        }
+        .abi_encode()
+    }
+
+    fn hex0x(bytes: &[u8]) -> String {
+        format!("0x{}", hex::encode(bytes))
+    }
+
+    /// The registry is read by chain and the signature is for the id the node
+    /// reports. When the two disagree a transfer stays generic, even to a
+    /// token curated for the configured chain, rather than being typed for
+    /// one chain and signed for another.
+    #[test]
+    fn a_node_reporting_another_chain_leaves_a_curated_transfer_generic() {
+        let recipient: Address = "0x0000000000000000000000000000000000000020"
+            .parse()
+            .unwrap();
+        let request = petal_evm_request(KNOWN_TOKEN, "0", hex0x(&canonical_transfer(recipient, 1)));
+        let to: Address = KNOWN_TOKEN.parse().unwrap();
+        let classify = |spec: u64, reported: u64| {
+            decode_petal_erc20_transfer(&request, spec, reported, to, U256::ZERO).unwrap()
+        };
+        assert!(classify(MAINNET, MAINNET).is_some(), "agreeing ids: typed");
+        assert!(
+            classify(ANVIL, 1).is_none(),
+            "node says mainnet, config says anvil"
+        );
+        assert!(
+            classify(1, ANVIL).is_none(),
+            "node says anvil, config says mainnet"
+        );
+        // Curated on the reported chain but not the configured one is still
+        // a disagreement, not a lookup on the reported chain.
+        assert!(classify(8453, 1).is_none());
+    }
+
+    /// Chain id 31337 does not prove a node forked mainnet: any code can sit at
+    /// mainnet USDC's address on a local Anvil. With both ids agreeing on
+    /// 31337 the call still stays generic, and it is not validated either,
+    /// because Bloom will not rebuild it.
+    #[test]
+    fn a_local_anvil_does_not_borrow_mainnet_tokens() {
+        let recipient: Address = "0x0000000000000000000000000000000000000020"
+            .parse()
+            .unwrap();
+        let to: Address = KNOWN_TOKEN.parse().unwrap();
+        let mut calldata = canonical_transfer(recipient, 1);
+        let request = petal_evm_request(KNOWN_TOKEN, "0", hex0x(&calldata));
+        assert_eq!(
+            decode_petal_erc20_transfer(&request, ANVIL, ANVIL, to, U256::ZERO).unwrap(),
+            None
+        );
+        calldata[4] = 1;
+        let dirty = petal_evm_request(KNOWN_TOKEN, "0", hex0x(&calldata));
+        assert_eq!(
+            decode_petal_erc20_transfer(&dirty, ANVIL, ANVIL, to, U256::ZERO).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn petal_erc20_transfer_is_decoded_only_from_the_exact_canonical_shape() {
+        let recipient: Address = "0x0000000000000000000000000000000000000020"
+            .parse()
+            .unwrap();
+        let calldata = canonical_transfer(recipient, 42);
+        let request = petal_evm_request(KNOWN_TOKEN, "0", hex0x(&calldata));
+        assert_eq!(
+            classify(&request, U256::ZERO).unwrap(),
+            Some((recipient, U256::from(42_u64)))
+        );
+
+        let mut trailing = calldata;
+        trailing.push(0);
+        let request = petal_evm_request(KNOWN_TOKEN, "0", hex0x(&trailing));
+        assert!(matches!(
+            classify(&request, U256::ZERO),
+            Err(HostError::Invalid(_))
+        ));
+    }
+
+    /// The token ignores trailing calldata and runs the transfer anyway. Left
+    /// generic, the padded call would be checked against the token contract
+    /// instead of its recipient, so one byte would sidestep the recipient rule
+    /// the canonical call meets. Under the `transfer` selector, a registered
+    /// token gets the exact shape or a refusal, never a generic call.
+    #[test]
+    fn a_registered_token_transfer_of_any_other_length_is_refused_not_left_generic() {
+        let recipient: Address = "0x0000000000000000000000000000000000000020"
+            .parse()
+            .unwrap();
+        let canonical = canonical_transfer(recipient, 42);
+        let mut longer = canonical.clone();
+        longer.extend_from_slice(&[0; 32]);
+        for calldata in [
+            [canonical.as_slice(), &[0]].concat(),
+            longer,
+            canonical[..67].to_vec(),
+            IERC20::transferCall::SELECTOR.to_vec(),
+        ] {
+            let request = petal_evm_request(KNOWN_TOKEN, "0", hex0x(&calldata));
+            assert!(
+                matches!(classify(&request, U256::ZERO), Err(HostError::Invalid(_))),
+                "{} bytes under the transfer selector must be refused",
+                calldata.len()
+            );
+        }
+
+        // Another selector on the same token is not a transfer: it stays
+        // generic, bytes intact.
+        let approve = IERC20::approveCall {
+            spender: recipient,
+            amount: U256::from(42_u64),
+        }
+        .abi_encode();
+        let request = petal_evm_request(KNOWN_TOKEN, "0", hex0x(&approve));
+        assert_eq!(classify(&request, U256::ZERO).unwrap(), None);
+
+        // An unregistered contract is never rebuilt, so its length is its own.
+        let request = petal_evm_request(
+            UNKNOWN_CONTRACT,
+            "0",
+            hex0x(&[canonical.as_slice(), &[0]].concat()),
+        );
+        assert_eq!(classify(&request, U256::ZERO).unwrap(), None);
+    }
+
+    /// The selector and ABI shape say what a call looks like, not what the
+    /// contract does with it. A contract Bloom has never heard of can answer
+    /// `decimals()` and `symbol()` and run anything at all under 0xa9059cbb,
+    /// so it gets no typed treatment: the call stays generic, bytes intact,
+    /// and reaches the owner as the opaque contract call it is.
+    #[test]
+    fn a_transfer_shaped_call_to_an_unknown_contract_stays_generic() {
+        let recipient: Address = "0x0000000000000000000000000000000000000020"
+            .parse()
+            .unwrap();
+        let calldata = canonical_transfer(recipient, 42);
+        let request = petal_evm_request(UNKNOWN_CONTRACT, "0", hex0x(&calldata));
+        assert_eq!(
+            classify(&request, U256::ZERO).unwrap(),
+            None,
+            "a canonical transfer to an unregistered contract must not be promoted"
+        );
+    }
+
+    /// Bloom refuses only what it would otherwise rewrite. The same dirty
+    /// padding is an error on a known token, where Bloom rebuilds the call,
+    /// and nothing at all on an unknown contract, where it does not.
+    #[test]
+    fn an_unknown_contract_is_not_validated_because_it_is_not_rebuilt() {
+        let mut calldata = canonical_transfer(
+            "0x0000000000000000000000000000000000000020"
+                .parse()
+                .unwrap(),
+            42,
+        );
+        calldata[4] = 1;
+        let data_hex = hex0x(&calldata);
+
+        let unknown = petal_evm_request(UNKNOWN_CONTRACT, "0", data_hex.clone());
+        assert_eq!(
+            classify(&unknown, U256::ZERO).unwrap(),
+            None,
+            "generic, not an error: the bytes are forwarded untouched"
+        );
+
+        let known = petal_evm_request(KNOWN_TOKEN, "0", data_hex);
+        assert!(
+            matches!(classify(&known, U256::ZERO), Err(HostError::Invalid(_))),
+            "the same bytes are refused where Bloom would rebuild them"
+        );
+    }
+
+    /// The registry is matched by address bytes, so the spelling a Petal uses
+    /// for the token contract does not decide whether it is recognized.
+    #[test]
+    fn a_known_token_is_recognized_in_any_address_case() {
+        let recipient: Address = "0x0000000000000000000000000000000000000020"
+            .parse()
+            .unwrap();
+        let calldata = canonical_transfer(recipient, 7);
+        for spelling in [
+            KNOWN_TOKEN.to_string(),
+            KNOWN_TOKEN.to_ascii_uppercase().replacen("0X", "0x", 1),
+            bloom_proto::checksum_address(&KNOWN_TOKEN.parse().unwrap()),
+        ] {
+            let request = petal_evm_request(&spelling, "0", hex0x(&calldata));
+            assert_eq!(
+                classify(&request, U256::ZERO).unwrap(),
+                Some((recipient, U256::from(7_u64))),
+                "{spelling}"
+            );
+        }
+    }
+
+    /// `abi_decode` accepts a dirty address word and silently zeroes the
+    /// padding, so the engine would rebuild different bytes than the Petal
+    /// handed over. Refuse the call instead.
+    #[test]
+    fn noncanonical_address_padding_is_refused_rather_than_rewritten() {
+        let mut calldata = canonical_transfer(
+            "0x0000000000000000000000000000000000000020"
+                .parse()
+                .unwrap(),
+            42,
+        );
+        // First byte of the address word, which canonical encoding leaves zero.
+        calldata[4] = 1;
+        let request = petal_evm_request(KNOWN_TOKEN, "0", hex0x(&calldata));
+        let error =
+            classify(&request, U256::ZERO).expect_err("dirty address padding must not decode");
+        assert!(
+            matches!(error, HostError::Invalid(_)),
+            "expected an invalid-payload refusal, got {error:?}"
+        );
+    }
+
+    #[test]
+    fn value_bearing_transfer_shaped_calls_remain_generic() {
+        let calldata = canonical_transfer(Address::ZERO, 1);
+        let request = petal_evm_request(KNOWN_TOKEN, "1", hex0x(&calldata));
+        assert_eq!(classify(&request, U256::from(1_u64)).unwrap(), None);
+    }
+
+    /// A wait for the Petals chosen during setup reaches the Petal whole, as a
+    /// backend error free of the words a Petal reads as a refusal or a bad
+    /// request, so the agent sees what to wait for; anything else is denied.
+    #[test]
+    fn a_wait_for_chosen_petals_reaches_the_agent_whole() {
+        let waiting =
+            bloom_vfs::handlers::wallets::default_policy_waiting(&["hyperliquid".to_owned()]);
+        let Err(HostError::Backend(message)) = petal_eligibility_outcome("main", Err(waiting))
+        else {
+            panic!("the wait must not be a denial");
+        };
+        assert!(message.starts_with("DEFAULT_POLICY_WAITING: "), "{message}");
+        assert!(message.contains("hyperliquid"), "{message}");
+        assert!(message.contains("`docs/petals.md`"), "{message}");
+        assert!(
+            message.contains("[setup.wallets.<wallet>.petals]"),
+            "{message}"
+        );
+        let lower = message.to_ascii_lowercase();
+        for word in ["denied", "permission", "invalid", "not found"] {
+            assert!(!lower.contains(word), "{word}: {message}");
+        }
+        assert!(matches!(
+            eligibility_host_error("main", bloom_vfs::HandlerError::backend("broker refused")),
+            HostError::Denied(_)
+        ));
+        // Another command holding the wallet's policy is a retry, not a refusal.
+        let busy = bloom_vfs::HandlerError::backend(format!(
+            "{}; retry: Resource temporarily unavailable (os error 35)",
+            bloom_vfs::handlers::wallets::POLICY_COORDINATION_BUSY
+        ));
+        let Err(HostError::Backend(message)) =
+            petal_eligibility_outcome("denied-wallet", Err(busy))
+        else {
+            panic!("a busy policy must not be a denial");
+        };
+        assert!(message.contains("retry this operation"), "{message}");
+        let lower = message.to_ascii_lowercase();
+        for word in ["denied", "permission", "invalid", "not found"] {
+            assert!(!lower.contains(word), "{word}: {message}");
+        }
+    }
+
+    /// One chosen Petal whose owner record cannot be read fails the whole
+    /// default-policy setup, rather than leaving that Petal out of the first
+    /// proposal. A chosen Petal that is not installed is named, so the
+    /// proposal waits for it; a name setup never offers is ignored, since
+    /// nothing would ever install it.
+    #[test]
+    fn default_policy_setup_fails_when_an_owner_record_is_unreadable() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = PetalStore::open(temp.path()).unwrap();
+        let mut chosen = bloom_proto::config::WalletSetup::default();
+        for name in ["hyperliquid", "polymarket", "safe", "tolly", "Hyperliquid"] {
+            chosen.petals.insert(name.to_owned(), Default::default());
+        }
+
+        let setup = default_policy_setup(&store, &chosen).unwrap();
+        assert!(setup.packages.is_empty(), "nothing is installed yet");
+        // Missing chosen Petals are named, so a Petal's use waits for them;
+        // Safe, which setup never offers, a Petal no release installs, and a
+        // misspelt name are ignored though a config names them.
+        assert_eq!(setup.not_installed, ["hyperliquid", "polymarket"]);
+
+        // Installed: each package is proposed, with the destinations its
+        // transactions need: none for Hyperliquid, `petal:polymarket` on
+        // Polygon for Polymarket.
+        std::fs::create_dir_all(temp.path().join("owners")).unwrap();
+        let install = |name: &str, hash: &str| {
+            std::fs::create_dir_all(store.package_path(hash).unwrap()).unwrap();
+            std::fs::write(
+                temp.path().join("owners").join(format!("{name}.json")),
+                serde_json::json!({"name": name, "hash": hash}).to_string(),
+            )
+            .unwrap();
+        };
+        install("hyperliquid", &"ab".repeat(32));
+        let setup = default_policy_setup(&store, &chosen).unwrap();
+        assert_eq!(setup.not_installed, ["polymarket"]);
+        assert_eq!(
+            setup.packages,
+            [bloom_broker_api::Digest32::new("ab".repeat(32)).unwrap()]
+        );
+        assert!(setup.destinations.is_empty());
+        install("polymarket", &"cd".repeat(32));
+        let setup = default_policy_setup(&store, &chosen).unwrap();
+        assert!(setup.not_installed.is_empty());
+        assert_eq!(setup.packages.len(), 2);
+        // `bloom wallet default-policy` reads the same resolution, with each
+        // Petal's name and store hash, to find its earlier releases.
+        let chosen_now = chosen_petals(&store, &chosen).unwrap();
+        assert_eq!(
+            chosen_now
+                .installed
+                .iter()
+                .map(|petal| (petal.name.as_str(), petal.hash.clone()))
+                .collect::<Vec<_>>(),
+            [
+                ("hyperliquid", "ab".repeat(32)),
+                ("polymarket", "cd".repeat(32))
+            ]
+        );
+        assert_eq!(
+            chosen_now
+                .installed
+                .into_iter()
+                .map(|petal| petal.package)
+                .collect::<Vec<_>>(),
+            setup.packages
+        );
+        assert_eq!(
+            setup.destinations,
+            default_policy_destinations("polymarket")
+        );
+        assert!(
+            setup
+                .destinations
+                .contains(&bloom_broker_api::PolicyDestination {
+                    chain: bloom_broker_api::Token::new("polygon").unwrap(),
+                    destination: "petal:polymarket".into(),
+                })
+        );
+        // Every catalog destination is a valid one, so none is dropped.
+        for name in bloom_proto::config::SETUP_PETALS {
+            assert_eq!(
+                default_policy_destinations(name).len(),
+                bloom_proto::petal_destinations::for_petal(name).len(),
+                "{name}"
+            );
+        }
+
+        std::fs::write(temp.path().join("owners/polymarket.json"), b"not json").unwrap();
+        let error = default_policy_setup(&store, &chosen).unwrap_err();
+        assert!(error.to_string().contains("polymarket"), "{error}");
+        // A wallet without a setup proposes nothing beyond its request.
+        assert_eq!(
+            default_policy_setup(&store, &Default::default()).unwrap(),
+            bloom_vfs::handlers::DefaultPolicySetup::default()
+        );
+    }
+
+    /// A wallet's first proposal reads its setup from the config on disk each
+    /// time, so a setup saved after Machine started is the one proposed, and
+    /// an unreadable config stops the proposal.
+    #[test]
+    fn the_first_proposal_reads_the_saved_setup_each_time() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = PetalStore::open(temp.path().join("store")).unwrap();
+        let path = temp.path().join("config.toml");
+        let mut config = Config::local_default();
+        config.save(&path).unwrap();
+        assert_eq!(
+            saved_default_policy_setup(&store, &path, "trading").unwrap(),
+            bloom_vfs::handlers::DefaultPolicySetup::default()
+        );
+        config
+            .setup
+            .wallet_mut("trading")
+            .petals
+            .insert("hyperliquid".into(), Default::default());
+        config.save(&path).unwrap();
+        let setup = saved_default_policy_setup(&store, &path, "trading").unwrap();
+        assert_eq!(setup.not_installed, ["hyperliquid"]);
+        assert_eq!(
+            saved_default_policy_setup(&store, &path, "main").unwrap(),
+            bloom_vfs::handlers::DefaultPolicySetup::default(),
+            "another wallet's setup is not main's"
+        );
+        std::fs::write(&path, "not toml").unwrap();
+        assert!(saved_default_policy_setup(&store, &path, "trading").is_err());
     }
 
     #[test]
@@ -5789,13 +7541,393 @@ mod tests {
         }
     }
 
+    /// A `wallets/` tree: directory listings, file bodies, and one path
+    /// whose listing fails.
+    #[derive(Default)]
+    struct WalletTreeFixture {
+        dirs: std::collections::HashMap<&'static str, Vec<&'static str>>,
+        files: std::collections::HashMap<&'static str, &'static str>,
+        broken: Option<&'static str>,
+        /// How long each file read takes, like a slow chain RPC.
+        read_delay: Duration,
+    }
+
+    #[async_trait::async_trait]
+    impl Handler for WalletTreeFixture {
+        async fn lookup(&self, path: &VfsPath) -> Result<Entry, HandlerError> {
+            Err(HandlerError::not_found(path.to_string_path()))
+        }
+
+        async fn list(&self, path: &VfsPath) -> Result<Vec<Entry>, HandlerError> {
+            let key = path.segments().join("/");
+            if self.broken == Some(key.as_str()) {
+                return Err(HandlerError::backend("disk unreadable"));
+            }
+            let names = self
+                .dirs
+                .get(key.as_str())
+                .ok_or_else(|| HandlerError::not_found(key.clone()))?;
+            Ok(names.iter().map(|name| Entry::dir(name)).collect())
+        }
+
+        async fn read(&self, path: &VfsPath) -> Result<Vec<u8>, HandlerError> {
+            tokio::time::sleep(self.read_delay).await;
+            let key = path.segments().join("/");
+            self.files
+                .get(key.as_str())
+                .map(|body| body.as_bytes().to_vec())
+                .ok_or_else(|| HandlerError::not_found(key))
+        }
+    }
+
+    /// The path list is capped, and says so instead of hiding the rest.
+    #[tokio::test]
+    async fn next_md_names_the_accounts_it_leaves_out() {
+        let tree = WalletTreeFixture {
+            dirs: [
+                (
+                    "alice",
+                    vec!["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"],
+                ),
+                ("alice/0/chains", vec!["base"]),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let text = render_wallet_paths(&tree, &["alice".to_owned()], Duration::from_secs(1)).await;
+        assert!(text.contains("`alice` account `0`"), "{text}");
+        assert!(text.contains("and 2 more; list `wallets/alice/`"), "{text}");
+    }
+
+    /// An account's line carries its nonzero balances, so a reader need not
+    /// open holdings.json before acting.
+    #[tokio::test]
+    async fn next_md_shows_what_each_account_holds() {
+        let tree = WalletTreeFixture {
+            dirs: [("alice", vec!["0"]), ("alice/0/chains", vec!["arc", "base", "solana"])].into(),
+            files: [
+                (
+                    "alice/0/holdings.json",
+                    r#"{"holdings":[{"chain":"base","raw":"15","display":"1.5 ETH"},{"chain":"base","raw":"0","display":"0 USDC"}]}"#,
+                ),
+                ("alice/0/address.evm", "0x1111111111111111111111111111111111111111\n"),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let text = render_wallet_paths(&tree, &["alice".to_owned()], Duration::from_secs(1)).await;
+        assert_eq!(
+            text,
+            "\n## Wallets\n\n- `alice` account `0` `0x1111111111111111111111111111111111111111` (policy `wallets/alice/policy.json`, balances `wallets/alice/0/holdings.json`):\n  \
+             - base: 1.5 ETH; send `wallets/alice/0/chains/base/outbox/send.tx`\n  \
+             - nothing held on arc, solana; send `wallets/alice/0/chains/<chain>/outbox/send.tx`\n"
+        );
+    }
+
+    /// Chains that failed to read in `holdings.json` are reported as unread,
+    /// never as empty.
+    #[tokio::test]
+    async fn next_md_reports_failed_chains_instead_of_nothing_held() {
+        let tree = WalletTreeFixture {
+            dirs: [("alice", vec!["0"]), ("alice/0/chains", vec!["arc", "base", "solana"])].into(),
+            files: [(
+                "alice/0/holdings.json",
+                r#"{"holdings":[{"chain":"base","raw":"15","display":"1.5 ETH"}],"errors":{"arc":"could not read ETH","base":"could not read DAI"}}"#,
+            )]
+            .into(),
+            ..Default::default()
+        };
+        let text = render_wallet_paths(&tree, &["alice".to_owned()], Duration::from_secs(1)).await;
+        assert_eq!(
+            text,
+            "\n## Wallets\n\n- `alice` account `0` (policy `wallets/alice/policy.json`, balances `wallets/alice/0/holdings.json`):\n  \
+             - base: 1.5 ETH, could not read DAI; send `wallets/alice/0/chains/base/outbox/send.tx`\n  \
+             - arc: could not read ETH; send `wallets/alice/0/chains/arc/outbox/send.tx`\n  \
+             - nothing held on solana; send `wallets/alice/0/chains/<chain>/outbox/send.tx`\n"
+        );
+    }
+
+    /// AGENTS.md ends with this render, so slow chains must not add up:
+    /// every account's balances are read at once.
+    #[tokio::test]
+    async fn next_md_reads_every_accounts_balances_at_once() {
+        let tree = WalletTreeFixture {
+            dirs: [
+                ("alice", vec!["0", "1", "2", "3"]),
+                ("alice/0/chains", vec!["base"]),
+                ("alice/1/chains", vec!["base"]),
+                ("alice/2/chains", vec!["base"]),
+                ("alice/3/chains", vec!["base"]),
+            ]
+            .into(),
+            read_delay: Duration::from_millis(600),
+            ..Default::default()
+        };
+        let started = std::time::Instant::now();
+        let text = render_wallet_paths(&tree, &["alice".to_owned()], Duration::from_secs(10)).await;
+        assert!(text.contains("`alice` account `3`"), "{text}");
+        // One read at a time would take 2.4 s.
+        assert!(
+            started.elapsed() < Duration::from_millis(1500),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    fn alice_tree() -> WalletTreeFixture {
+        WalletTreeFixture {
+            dirs: [
+                ("alice", vec!["0", "policy-updates"]),
+                ("alice/0/chains", vec!["base", "ethereum"]),
+                ("alice/0/chains/base/outbox/pending", vec!["tx-staged", "tx-approval", "tx-petal", "tx-petal-staged", "tx-petal-stale"]),
+                (
+                    "alice/policy-updates/pending",
+                    vec!["policy-update-1", "policy-update-expired"],
+                ),
+            ]
+            .into(),
+            files: [
+                (
+                    "alice/policy-updates/pending/policy-update-1/status.json",
+                    r#"{"state":"pending"}"#,
+                ),
+                // Its status read reconciled the expired ceremony out of pending.
+                (
+                    "alice/policy-updates/pending/policy-update-expired/status.json",
+                    r#"{"state":"failed"}"#,
+                ),
+                (
+                "alice/0/chains/base/outbox/pending/tx-approval/approval_challenge.json",
+                r#"{"state":"awaiting_ceremony","next":"Give ceremony_url to the owner.","ceremony_url":"http://127.0.0.1:18734/c#secret","retry_path":"wallets/alice/0/chains/base/outbox/pending/tx-approval/confirm"}"#,
+                ),
+                (
+                    "alice/0/chains/base/outbox/pending/tx-petal-staged/intent.json",
+                    r#"{"id":"tx-petal-staged","execution_origin":{"petal_id":"petal:pendle","petal_digest":"aa","petal_version":"v1-package","route_id":"r000003"}}"#,
+                ),
+                // Staged by a `pendle` package that has since been upgraded.
+                (
+                    "alice/0/chains/base/outbox/pending/tx-petal-stale/intent.json",
+                    r#"{"id":"tx-petal-stale","execution_origin":{"petal_id":"petal:pendle","petal_digest":"bb","petal_version":"v1-package","route_id":"r000003"}}"#,
+                ),
+                (
+                "alice/0/chains/base/outbox/pending/tx-petal/approval_challenge.json",
+                r#"{"state":"active","next":"The owner approved. Now retry through the Petal that staged this entry (petals/pendle/; see its README) to sign and broadcast.","staged_by":"petals/pendle/"}"#,
+                ),
+            ]
+            .into(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn next_actions_lists_pending_entries_and_approvals() {
+        let pendle = |petal: &str| (petal == "pendle").then(|| ("aa".to_owned(), true));
+        let md = render_pending_actions(
+            &alice_tree(),
+            None,
+            &pendle,
+            &["alice".into()],
+            Duration::from_secs(5),
+        )
+        .await;
+
+        assert!(
+            md.contains(
+                "`wallets/alice/0/chains/base/outbox/pending/tx-staged/`: staged, not confirmed"
+            ),
+            "{md}"
+        );
+        assert!(md.contains("`wallets/alice/0/chains/base/outbox/pending/tx-approval/`: owner approval `awaiting_ceremony`"), "{md}");
+        assert!(md.contains("`retry_path`: `wallets/alice/0/chains/base/outbox/pending/tx-approval/confirm`; `retry_body`: `confirm`"), "{md}");
+        let petal = md
+            .lines()
+            .find(|line| line.contains("pending/tx-petal/"))
+            .unwrap_or_else(|| panic!("{md}"));
+        assert!(
+            petal.contains("(petals/pendle/; see its README)"),
+            "{petal}"
+        );
+        assert!(
+            !petal.contains("retry_path") && !petal.contains("`confirm`"),
+            "{petal}"
+        );
+        // Before any approval, the first confirm also goes through the Petal.
+        let staged = md
+            .lines()
+            .find(|line| line.contains("pending/tx-petal-staged/"))
+            .unwrap_or_else(|| panic!("{md}"));
+        assert!(
+            staged.contains("confirm through the Petal that staged this entry (petals/pendle/"),
+            "{staged}"
+        );
+        assert!(!staged.contains("write `confirm`"), "{staged}");
+        // An upgraded Petal cannot confirm what its old package staged.
+        let stale = md
+            .lines()
+            .find(|line| line.contains("pending/tx-petal-stale/"))
+            .unwrap_or_else(|| panic!("{md}"));
+        assert!(
+            stale.contains("petals/pendle/ can no longer confirm this entry")
+                && stale.contains("Write `cancel`")
+                && !stale.contains("confirm through"),
+            "{stale}"
+        );
+        assert!(md.contains("pending/tx-staged/`: staged, not confirmed. Review its `plan.md`; write `confirm` to its `confirm`"), "{md}");
+        assert!(
+            md.contains("`wallets/alice/policy-updates/pending/policy-update-1/`"),
+            "{md}"
+        );
+        assert!(!md.contains("policy-update-expired"), "{md}");
+        assert!(
+            !md.contains("secret"),
+            "the ceremony URL stays in the challenge file: {md}"
+        );
+        assert!(
+            !md.contains(
+                "No outbox entry, policy update or Petal signing request is listed as pending"
+            ),
+            "{md}"
+        );
+    }
+
+    #[tokio::test]
+    async fn next_actions_reports_unreadable_outbox_instead_of_nothing_pending() {
+        let mut tree = alice_tree();
+        tree.dirs.remove("alice/0/chains/base/outbox/pending");
+        tree.dirs.remove("alice/policy-updates/pending");
+        assert!(
+            render_pending_actions(
+                &tree,
+                None,
+                &|_| None,
+                &["alice".into()],
+                Duration::from_secs(5)
+            )
+            .await
+            .contains(
+                "No outbox entry, policy update or Petal signing request is listed as pending"
+            )
+        );
+
+        tree.broken = Some("alice/0/chains/ethereum/outbox/pending");
+        let md = render_pending_actions(
+            &tree,
+            None,
+            &|_| None,
+            &["alice".into()],
+            Duration::from_secs(5),
+        )
+        .await;
+        assert!(md.contains("## Not Checked"), "{md}");
+        assert!(
+            md.contains("`wallets/alice/0/chains/ethereum/outbox/pending/` could not be read: "),
+            "{md}"
+        );
+        assert!(
+            !md.contains(
+                "No outbox entry, policy update or Petal signing request is listed as pending"
+            ),
+            "{md}"
+        );
+    }
+
+    #[tokio::test]
+    async fn next_actions_lists_petal_signing_requests_awaiting_the_owner() {
+        let directory = tempfile::tempdir().unwrap();
+        let record = |id: &str, status: &str, expires: Option<u64>| {
+            std::fs::write(
+                directory.path().join(format!("{id}.json")),
+                serde_json::to_vec(&PetalSigningRequestProjection {
+                    schema: PETAL_SIGNING_STATE_SCHEMA.into(),
+                    request_id: id.into(),
+                    package_hash: "11".repeat(32),
+                    route_id: "onboard/begin".into(),
+                    wallet: "primary".into(),
+                    operation_class: "order.place".into(),
+                    payload_digest: "22".repeat(32),
+                    approval_id: Some("33".repeat(32)),
+                    status: status.into(),
+                    ceremony_url: None,
+                    ceremony_expires_at_ms: expires,
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        };
+        let (waiting, settled, expired) = ("aa".repeat(32), "bb".repeat(32), "cc".repeat(32));
+        record(&waiting, "awaiting_owner_approval", Some(u64::MAX));
+        record(&settled, "signed", None);
+        record(&expired, "awaiting_owner_approval", Some(1));
+        let broker = Arc::new(PetalExactBrokerFixture::new());
+        let requests = PetalSigningRequestsHandler::new(
+            directory.path().to_path_buf(),
+            Some(MachineBrokerClient::new(broker.clone())),
+        );
+        let tree = WalletTreeFixture::default();
+        let render = || {
+            render_pending_actions(
+                &tree,
+                Some(&requests),
+                &|_| None,
+                &[],
+                Duration::from_secs(5),
+            )
+        };
+
+        let md = render().await;
+        assert!(
+            md.contains(&format!(
+                "## Pending Petal Signing Requests\n\n- `petal-signing-requests/{waiting}.json`: `order.place` on wallet `primary` awaits the owner's approval. `ceremony_url` is in that file.\n"
+            )),
+            "{md}"
+        );
+        assert!(!md.contains(&settled) && !md.contains(&expired), "{md}");
+        assert!(
+            !md.contains("ceremony/"),
+            "the link stays in the record: {md}"
+        );
+        assert_eq!(
+            broker.requests.lock().unwrap().len(),
+            1,
+            "settled and expired records cost no Broker call"
+        );
+
+        // The owner approved: the request no longer waits.
+        broker
+            .active
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            render().await,
+            "No outbox entry, policy update or Petal signing request is listed as pending.\n"
+        );
+
+        // A request that cannot be checked is reported, not dropped.
+        record(&waiting, "awaiting_owner_approval", Some(u64::MAX));
+        let offline = PetalSigningRequestsHandler::new(directory.path().to_path_buf(), None);
+        let md = render_pending_actions(
+            &tree,
+            Some(&offline),
+            &|_| None,
+            &[],
+            Duration::from_secs(5),
+        )
+        .await;
+        assert!(
+            md.contains(&format!(
+                "## Not Checked\n\n- `petal-signing-requests/{waiting}.json` could not be read: "
+            )),
+            "{md}"
+        );
+    }
+
     #[tokio::test]
     async fn next_actions_refreshes_wallet_projections_before_rendering() {
         let projections = ProjectionRefreshFixture {
             calls: std::sync::atomic::AtomicUsize::new(0),
         };
 
-        let rendered = render_next_actions(&projections).await;
+        let rendered =
+            render_next_actions(&projections, &WalletTreeFixture::default(), None, &|_| None).await;
 
         assert_eq!(
             projections.calls.load(std::sync::atomic::Ordering::SeqCst),
@@ -5815,8 +7947,14 @@ mod tests {
             cached_calls: std::sync::atomic::AtomicUsize::new(0),
         };
 
-        let rendered =
-            render_next_actions_with_timeout(&projections, Duration::from_millis(10)).await;
+        let rendered = render_next_actions_with_timeout(
+            &projections,
+            &WalletTreeFixture::default(),
+            None,
+            &|_| None,
+            Duration::from_millis(10),
+        )
+        .await;
 
         assert_eq!(
             projections
@@ -5824,11 +7962,9 @@ mod tests {
                 .load(std::sync::atomic::Ordering::SeqCst),
             1
         );
-        assert!(
-            String::from_utf8(rendered)
-                .unwrap()
-                .contains("No wallets with pending actions.")
-        );
+        assert!(String::from_utf8(rendered).unwrap().contains(
+            "No outbox entry, policy update or Petal signing request is listed as pending"
+        ));
     }
 
     #[async_trait::async_trait]
@@ -5928,6 +8064,7 @@ mod tests {
                                 ],
                                 supported_crypto_suites: vec![
                                     bloom_broker_api::CryptoSuite::Secp256k1Sha256Recoverable,
+                                    bloom_broker_api::CryptoSuite::Secp256k1Keccak256Recoverable,
                                 ],
                             },
                         ))
@@ -6394,6 +8531,7 @@ mod tests {
         assert!(d.vfs.handler("addressbook").is_some());
         assert!(d.vfs.handler("ens").is_some());
         assert!(d.vfs.handler("petals").is_some());
+        assert!(d.vfs.handler("views").is_some());
         assert!(
             d.vfs.handler("hyperliquid").is_none(),
             "native Hyperliquid must not be mounted; use petals/hyperliquid"
@@ -6745,6 +8883,25 @@ mod tests {
 
     #[tokio::test]
     async fn exact_petal_batch_is_atomic_and_rejects_an_old_hint_after_reorder() {
+        petal_batch_approval(false).await;
+    }
+
+    #[tokio::test]
+    async fn reusable_polymarket_order_steps_up_to_exact_and_binds_review_on_retry() {
+        petal_batch_approval(true).await;
+    }
+
+    async fn petal_batch_approval(reviewed: bool) {
+        let class = if reviewed {
+            "polymarket.order.poly1271"
+        } else {
+            "order.batch"
+        };
+        let suite = if reviewed {
+            bloom_broker_api::CryptoSuite::Secp256k1Keccak256Recoverable
+        } else {
+            bloom_broker_api::CryptoSuite::Secp256k1Sha256Recoverable
+        };
         let directory = tempfile::tempdir().unwrap();
         let state_root = directory.path().join("petal-signing-requests");
         let broker = Arc::new(PetalExactBrokerFixture::new());
@@ -6764,7 +8921,7 @@ mod tests {
                 },
                 publisher: bloom_broker_api::Token::new("fixture-publisher").unwrap(),
                 operation_classes: vec![bloom_broker_api::ProvenanceOperationClass {
-                    operation_class: bloom_broker_api::Token::new("order.batch").unwrap(),
+                    operation_class: bloom_broker_api::Token::new(class).unwrap(),
                     fee_asset: None,
                 }],
                 installer_key_id: bloom_broker_api::Token::new("fixture-installer").unwrap(),
@@ -6784,11 +8941,19 @@ mod tests {
             ],
             actor: None,
         };
-        let preimages = [b"first exact payload".to_vec(), b"second".to_vec()];
+        let preimages = if reviewed {
+            vec![b"\x19\x01order".to_vec()]
+        } else {
+            vec![b"first exact payload".to_vec(), b"second".to_vec()]
+        };
         let hashes = preimages
             .iter()
             .map(|payload| {
-                bloom_broker_api::Digest32::from_bytes(sha2::Sha256::digest(payload).into())
+                bloom_broker_api::Digest32::from_bytes(if reviewed {
+                    alloy::primitives::keccak256(payload).into()
+                } else {
+                    sha2::Sha256::digest(payload).into()
+                })
             })
             .collect::<Vec<_>>();
         let batch_digest = |payloads: &[Vec<u8>]| {
@@ -6804,8 +8969,8 @@ mod tests {
         let claim = bloom_broker_api::PetalUseClaim {
             package_hash: bloom_broker_api::Digest32::from_bytes([0xbb; 32]),
             route: context.route_id.clone(),
-            operation_class: bloom_broker_api::Token::new("order.batch").unwrap(),
-            crypto_suite: bloom_broker_api::CryptoSuite::Secp256k1Sha256Recoverable,
+            operation_class: bloom_broker_api::Token::new(class).unwrap(),
+            crypto_suite: suite,
             payload_digest: batch_digest(&preimages),
             ordered_hashes: hashes.clone(),
             declared_debits: Vec::new(),
@@ -6824,14 +8989,27 @@ mod tests {
                     claimed_hash: hash.to_bytes(),
                 })
                 .collect(),
-            signature_algorithm: "secp256k1-sha256-recoverable".into(),
-            operation_class: "order.batch".into(),
+            signature_algorithm: if reviewed {
+                "secp256k1-keccak256-recoverable"
+            } else {
+                "secp256k1-sha256-recoverable"
+            }
+            .into(),
+            operation_class: class.into(),
             petal_use_claim_jcs: serde_jcs::to_vec(&claim).unwrap(),
             claim_assurance_evidence: None,
             approval_hint: None,
-            action: Some(b"two exact orders".to_vec()),
+            action: Some(if reviewed {
+                br#"[{"order":"original"}]"#.to_vec()
+            } else {
+                b"two exact orders".to_vec()
+            }),
             advisory: None,
-            selector: bloom_broker_api::PetalSignSelector::Exact,
+            selector: if reviewed {
+                bloom_broker_api::PetalSignSelector::Reusable
+            } else {
+                bloom_broker_api::PetalSignSelector::Exact
+            },
             key_ref: None,
             context: Some(context),
         };
@@ -6845,26 +9023,86 @@ mod tests {
         };
         assert!(!pending.action_id.contains("ceremony"));
         request.approval_hint = Some(pending.action_id.clone());
-        let mut reordered = request.clone();
-        reordered.payloads.swap(0, 1);
-        let reordered_preimages = reordered
-            .payloads
-            .iter()
-            .map(|item| item.preimage.clone())
-            .collect::<Vec<_>>();
-        let mut reordered_claim = claim;
-        reordered_claim.payload_digest = batch_digest(&reordered_preimages);
-        reordered_claim.ordered_hashes.reverse();
-        reordered.petal_use_claim_jcs = serde_jcs::to_vec(&reordered_claim).unwrap();
-        let error = host
-            .sign_payload_batch_outcome(reordered)
-            .await
-            .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("approval artifact does not match")
-        );
+        if reviewed {
+            let mut old_scope = request.clone();
+            old_scope.approval_hint = Some("old-reusable-approval".into());
+            assert!(
+                host.sign_payload_batch_outcome(old_scope)
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("approval artifact does not match")
+            );
+            let mut missing = request.clone();
+            missing.action = None;
+            assert!(
+                host.sign_payload_batch_outcome(missing)
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("complete prepared record")
+            );
+            let mut changed = request.clone();
+            changed.action = Some(br#"[{"order":"changed"}]"#.to_vec());
+            assert!(
+                host.sign_payload_batch_outcome(changed)
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("persisted operation identity")
+            );
+            let mut wrong_hash = request.clone();
+            wrong_hash.payloads[0].preimage.push(0);
+            assert!(
+                host.sign_payload_batch_outcome(wrong_hash)
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("claimed hashes")
+            );
+            let requests = broker.requests.lock().unwrap();
+            let prepared = requests
+                .iter()
+                .find_map(|request| match request {
+                    MachineBrokerRequest::SealedApprovalPrepare(request) => Some(request),
+                    _ => None,
+                })
+                .unwrap();
+            assert!(matches!(
+                prepared.terms.selector,
+                bloom_broker_api::ApprovalSelector::Exact { .. }
+            ));
+            assert_eq!(
+                prepared.message_review_payloads[0].decode(),
+                request.action.clone().unwrap()
+            );
+            assert!(
+                !requests
+                    .iter()
+                    .any(|request| matches!(request, MachineBrokerRequest::SigningSignBatch(_)))
+            );
+        } else {
+            let mut reordered = request.clone();
+            reordered.payloads.swap(0, 1);
+            let reordered_preimages = reordered
+                .payloads
+                .iter()
+                .map(|item| item.preimage.clone())
+                .collect::<Vec<_>>();
+            let mut reordered_claim = claim;
+            reordered_claim.payload_digest = batch_digest(&reordered_preimages);
+            reordered_claim.ordered_hashes.reverse();
+            reordered.petal_use_claim_jcs = serde_jcs::to_vec(&reordered_claim).unwrap();
+            let error = host
+                .sign_payload_batch_outcome(reordered)
+                .await
+                .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("approval artifact does not match")
+            );
+        }
 
         broker
             .active
@@ -6874,7 +9112,14 @@ mod tests {
         else {
             panic!("approved retry must return the complete signature batch");
         };
-        assert_eq!(signatures, vec![vec![0x40; 65], vec![0x41; 65]]);
+        assert_eq!(
+            signatures,
+            if reviewed {
+                vec![vec![0x40; 65]]
+            } else {
+                vec![vec![0x40; 65], vec![0x41; 65]]
+            }
+        );
         let requests = broker.requests.lock().unwrap();
         let signed = requests.iter().find_map(|request| match request {
             MachineBrokerRequest::SigningSignBatch(request) => Some(request),
@@ -7139,6 +9384,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn daemon_petal_chain_read_returns_receipt_object_and_null() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let hash = format!("0x{}", "ab".repeat(32));
+        let block = format!("0x{}", "cd".repeat(32));
+        let to = format!("0x{}", "22".repeat(20));
+        let log = serde_json::json!({
+            "address": to, "topics": [format!("0x{}", "33".repeat(32))], "data": "0x1234",
+            "logIndex": "0x0", "transactionIndex": "0x0", "transactionHash": hash,
+            "blockHash": block, "blockNumber": "0x1", "removed": false
+        });
+        let receipt = serde_json::json!({
+            "transactionHash": hash, "transactionIndex": "0x0", "blockHash": block,
+            "blockNumber": "0x1", "from": format!("0x{}", "11".repeat(20)), "to": to,
+            "cumulativeGasUsed": "0x5208", "gasUsed": "0x5208", "effectiveGasPrice": "0x1",
+            "contractAddress": null, "status": "0x1", "type": "0x2",
+            "logsBloom": format!("0x{}", "00".repeat(256)), "logs": [log]
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let rpc = tokio::spawn(async move {
+            for result in [receipt, serde_json::Value::Null] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut bytes = Vec::new();
+                let request: serde_json::Value = loop {
+                    let mut chunk = [0; 4096];
+                    let count = socket.read(&mut chunk).await.unwrap();
+                    assert!(count > 0);
+                    bytes.extend_from_slice(&chunk[..count]);
+                    if let Some(end) = bytes.windows(4).position(|part| part == b"\r\n\r\n")
+                        && let Ok(request) = serde_json::from_slice(&bytes[end + 4..])
+                    {
+                        break request;
+                    }
+                };
+                assert_eq!(request["method"], "eth_getTransactionReceipt");
+                let body =
+                    serde_json::json!({"jsonrpc": "2.0", "id": request["id"], "result": result})
+                        .to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let mut spec = bloom_proto::ChainSpec::anvil_default();
+        spec.rpc_urls = vec![format!("http://{address}")];
+        let chain = ChainClient::new(spec).unwrap();
+        let method = "eth_getTransactionReceipt";
+
+        let bad = daemon_petal_chain_read(&chain, method, r#"["not-a-hash"]"#).await;
+        assert!(matches!(bad, Err(HostError::Invalid(_))), "{bad:?}");
+
+        let params = serde_json::json!([hash]).to_string();
+        let found: serde_json::Value = serde_json::from_str(
+            &daemon_petal_chain_read(&chain, method, &params)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(found["logs"], serde_json::json!([log]));
+        let missing = daemon_petal_chain_read(&chain, method, &params)
+            .await
+            .unwrap();
+        assert_eq!(missing, "null");
+        rpc.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn daemon_petal_outbox_inspection_is_read_only_and_origin_bound() {
         let (_dir, daemon, broker) = isolation_daemon().await;
         let host =
@@ -7175,7 +9489,6 @@ mod tests {
             expires_ms: u128::MAX,
             status: bloom_proto::TxStatus::Pending,
             action_kind: bloom_proto::TxActionKind::Unknown,
-            review_mode: None,
             tx_hash: Some(tx_hash.clone()),
             token: None,
             nft: None,
@@ -7218,6 +9531,39 @@ mod tests {
             ),
             "the same request from another account must not reuse this outbox"
         );
+        // Reuse is scoped like confirm: another route of the same package
+        // finds the entry rather than staging a duplicate at the next nonce,
+        // while another digest or another Petal does not.
+        let mut other_route = origin.clone();
+        other_route.route_id = Some("r000099".into());
+        assert!(
+            petal_pending_request_matches(
+                &staged,
+                &request,
+                &other_route,
+                staged.from.parse().unwrap(),
+                staged.to.as_deref().unwrap().parse().unwrap(),
+                staged.value_wei.parse().unwrap(),
+            ),
+            "another route of the same package must reuse this outbox"
+        );
+        let mut other_digest = origin.clone();
+        other_digest.petal_digest = "c".repeat(64);
+        let mut other_petal = origin.clone();
+        other_petal.petal_id = "other".into();
+        for foreign in [other_digest, other_petal] {
+            assert!(
+                !petal_pending_request_matches(
+                    &staged,
+                    &request,
+                    &foreign,
+                    staged.from.parse().unwrap(),
+                    staged.to.as_deref().unwrap().parse().unwrap(),
+                    staged.value_wei.parse().unwrap(),
+                ),
+                "another package must not reuse this outbox: {foreign:?}"
+            );
+        }
         let mut equivalent_fee_request = request.clone();
         equivalent_fee_request.max_fee_per_gas = Some("00100".into());
         equivalent_fee_request.max_priority_fee_per_gas = Some("00010".into());
@@ -7293,6 +9639,110 @@ mod tests {
         .await
         .unwrap();
 
+        // A broadcast whose RPC reply was lost has no hash in intent.json;
+        // inspection reports the hash recorded in its attempt marker.
+        let mut unacknowledged = staged.clone();
+        unacknowledged.id = "petal-inspect-lost-reply".into();
+        unacknowledged.tx_hash = None;
+        daemon
+            .tx_engine
+            .outbox
+            .write_pending(&unacknowledged, "# plan")
+            .unwrap();
+        let entry = daemon
+            .tx_engine
+            .outbox
+            .read("w", "anvil", &unacknowledged.id)
+            .unwrap();
+        daemon
+            .tx_engine
+            .outbox
+            .write_broadcast_attempt(
+                &entry,
+                bloom_tx::outbox::BroadcastAttemptKind::Confirm,
+                &bloom_tx::outbox::BroadcastAttempt {
+                    schema: "bloom.broadcast_attempted.v1".into(),
+                    tx_hash: tx_hash.clone(),
+                    raw_tx_blake3: String::new(),
+                    raw_tx_path: "raw_tx".into(),
+                    from: unacknowledged.from.clone(),
+                    to: unacknowledged.to.clone(),
+                    nonce: unacknowledged.nonce,
+                    chain_id: unacknowledged.chain_id,
+                    created_ms: 1,
+                    transport: bloom_tx::outbox::BroadcastTransport::PublicRpc,
+                    private_provider: None,
+                },
+            )
+            .unwrap();
+        let inspection = host
+            .evm_tx_inspect(
+                "w".into(),
+                "anvil".into(),
+                unacknowledged.id.clone(),
+                Some(context.clone()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(inspection.state, "pending");
+        assert_eq!(inspection.tx_hash.as_deref(), Some(tx_hash.as_str()));
+
+        // A dispatched cancellation is reported, not hidden behind the
+        // unchanged status; the hash stays the original transaction's.
+        daemon
+            .tx_engine
+            .outbox
+            .write_artefact(
+                &entry.dir,
+                bloom_tx::outbox::SIGNING_STATE_FILE,
+                br#"{"sign_dispatched":true,"action_id":"31337:petal-inspect-lost-reply:cancel"}"#,
+            )
+            .unwrap();
+        let inspection = host
+            .evm_tx_inspect(
+                "w".into(),
+                "anvil".into(),
+                unacknowledged.id.clone(),
+                Some(context.clone()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(inspection.state, "cancelling");
+        assert_eq!(inspection.tx_hash.as_deref(), Some(tx_hash.as_str()));
+
+        // An entry an older Bloom moved to failed/ although it may be signed
+        // is not reported as a retryable failure.
+        let entry = daemon
+            .tx_engine
+            .outbox
+            .read("w", "anvil", &unacknowledged.id)
+            .unwrap();
+        daemon
+            .tx_engine
+            .outbox
+            .transition(&entry, bloom_tx::outbox::OutboxState::Failed)
+            .unwrap();
+        assert_eq!(
+            daemon
+                .tx_engine
+                .outbox
+                .mark_possibly_signed_failed()
+                .unwrap()
+                .len(),
+            1
+        );
+        let inspection = host
+            .evm_tx_inspect(
+                "w".into(),
+                "anvil".into(),
+                unacknowledged.id.clone(),
+                Some(context.clone()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(inspection.state, "signing_unknown");
+        assert_eq!(inspection.tx_hash.as_deref(), Some(tx_hash.as_str()));
+
         let mut other_app = context.clone();
         other_app.petal_root = "other".into();
         let denied = host
@@ -7305,6 +9755,53 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(denied, HostError::Denied(_)));
+
+        // A legacy hard-policy refusal moved to failed/ without persisting its
+        // status. Outbox reads report it failed, so a Petal can retry, and
+        // inspection does not rewrite it.
+        let mut legacy = staged.clone();
+        legacy.id = "legacy-refusal".into();
+        legacy.policy_checks = vec![bloom_proto::policy::PolicyCheck::hard(
+            "recipient",
+            bloom_proto::policy::PolicyOutcome::Deny,
+            "Safe is not an allowed destination",
+        )];
+        daemon
+            .tx_engine
+            .outbox
+            .write_pending(&legacy, "plan")
+            .unwrap();
+        let entry = daemon
+            .tx_engine
+            .outbox
+            .read("w", "anvil", &legacy.id)
+            .unwrap();
+        daemon
+            .tx_engine
+            .outbox
+            .transition(&entry, bloom_tx::outbox::OutboxState::Failed)
+            .unwrap();
+        let entry = daemon
+            .tx_engine
+            .outbox
+            .read("w", "anvil", &legacy.id)
+            .unwrap();
+        let intent = std::fs::read(entry.dir.join("intent.json")).unwrap();
+        let inspection = host
+            .evm_tx_inspect(
+                "w".into(),
+                "anvil".into(),
+                legacy.id.clone(),
+                Some(context.clone()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(inspection.state, "failed");
+        assert_eq!(
+            std::fs::read(entry.dir.join("intent.json")).unwrap(),
+            intent,
+            "inspection must be read-only"
+        );
 
         let mut other_context = context;
         other_context.package_hash = "c".repeat(64);
@@ -7768,7 +10265,6 @@ ws_url = "wss://example.invalid"
             expires_ms: 0,
             status: bloom_proto::TxStatus::Pending,
             action_kind: bloom_proto::TxActionKind::ContractCreation,
-            review_mode: None,
             tx_hash: None,
             token: None,
             nft: None,
@@ -7820,7 +10316,6 @@ ws_url = "wss://example.invalid"
             expires_ms: 0,
             status: bloom_proto::TxStatus::Pending,
             action_kind: bloom_proto::TxActionKind::ContractCreation,
-            review_mode: None,
             tx_hash: None,
             token: None,
             nft: None,
@@ -8071,7 +10566,6 @@ ws_url = "wss://example.invalid"
             expires_ms: 1,
             status: bloom_proto::TxStatus::Pending,
             action_kind: bloom_proto::TxActionKind::Unknown,
-            review_mode: None,
             tx_hash: None,
             token: None,
             nft: None,
@@ -8118,6 +10612,7 @@ ws_url = "wss://example.invalid"
                     &d.audit,
                     now_ms,
                     &std::collections::HashMap::new(),
+                    &std::collections::HashSet::new(),
                 )
                 .unwrap(),
                 0
@@ -8138,6 +10633,59 @@ ws_url = "wss://example.invalid"
     // above: call the sweep function directly rather than waiting on the
     // real 60s tick, but exercise the exact outbox root
     // `spawn_background_tasks` itself constructs (`home.outbox_dir()`).
+    /// A loopback Solana RPC answering `getBlockHeight` with `height`, or
+    /// failing every request when `height` is `None`.
+    async fn spawn_solana_height_stub(height: Option<u64>) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let _ = socket.read(&mut [0u8; 8192]).await;
+                let body = match height {
+                    Some(h) => format!(r#"{{"jsonrpc":"2.0","id":1,"result":{h}}}"#),
+                    None => r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"down"}}"#
+                        .to_string(),
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        });
+        format!("http://{addr}/")
+    }
+
+    /// Every configured endpoint must be past the window before the sweep
+    /// may retire even an unsigned entry.
+    #[tokio::test]
+    async fn solana_sweep_height_requires_every_endpoint() {
+        let fast = spawn_solana_height_stub(Some(200)).await;
+        for slow in [Some(50), None] {
+            let slow = spawn_solana_height_stub(slow).await;
+            let registry = bloom_solana::SolanaChainRegistry::new();
+            registry.add(
+                bloom_solana::SolanaClient::build(&bloom_solana::SolanaSpec {
+                    name: "solana-devnet".into(),
+                    endpoints: [&fast, &slow]
+                        .map(|url| bloom_solana::EndpointSpec {
+                            url: url.to_string(),
+                            weight: 100,
+                            cu_per_sec: None,
+                            max_rps: None,
+                            http_only: false,
+                        })
+                        .to_vec(),
+                    expected_genesis_base58: None,
+                })
+                .unwrap(),
+            );
+            let heights = solana_sweep_heights(&registry).await;
+            assert!(heights.get("solana-devnet").is_none_or(|h| *h <= 50));
+        }
+    }
+
     #[tokio::test]
     async fn solana_sweep_reaps_an_expired_staged_transfer() {
         let dir = tempfile::tempdir().unwrap();
@@ -8173,6 +10721,7 @@ ws_url = "wss://example.invalid"
             &d.audit,
             2,
             &std::collections::HashMap::from([("solana-devnet".to_string(), 101_u64)]),
+            &std::collections::HashSet::new(),
         )
         .unwrap();
         assert_eq!(n, 1, "an abandoned, expired Solana stage must be reaped");
@@ -8218,7 +10767,6 @@ ws_url = "wss://example.invalid"
             expires_ms: 1,
             status: bloom_proto::TxStatus::Pending,
             action_kind: bloom_proto::TxActionKind::Unknown,
-            review_mode: None,
             tx_hash: None,
             token: None,
             nft: None,
@@ -8472,6 +11020,8 @@ ws_url = "wss://example.invalid"
         /// Keys whose approvals were revoked: the signing edge refuses them
         /// naming the revoked approval.
         revoked: parking_lot::Mutex<Vec<(bloom_broker_api::KeyRef, String)>>,
+        /// Optional status returned by `sealed_approval.status`.
+        approval_status: parking_lot::Mutex<Option<bloom_broker_api::ApprovalLifecycleState>>,
     }
 
     impl TwoFamilyAccountBroker {
@@ -8487,6 +11037,7 @@ ws_url = "wss://example.invalid"
                 revoke_results: parking_lot::Mutex::new(None),
                 revoke_requests: parking_lot::Mutex::new(Vec::new()),
                 revoked: parking_lot::Mutex::new(Vec::new()),
+                approval_status: parking_lot::Mutex::new(None),
             })
         }
 
@@ -8512,12 +11063,12 @@ ws_url = "wss://example.invalid"
 
         fn policy(&self) -> bloom_broker_api::SignedPolicySnapshot {
             let canonical = serde_json::to_vec(&bloom_broker_api::CanonicalWalletPolicy {
+                clear_signing: None,
                 wallet_id: bloom_broker_api::Token::new("w").unwrap(),
                 maximum_approval_lifetime_ms: 3_600_000,
                 allowed_petal_packages: Vec::new(),
                 allowed_destinations: Vec::new(),
                 required_verifiers: Vec::new(),
-                clear_signing: None,
             })
             .unwrap();
             bloom_broker_api::SignedPolicySnapshot {
@@ -8719,6 +11270,36 @@ ws_url = "wss://example.invalid"
                     MachineBrokerRequest::SigningSignBatch(r) => Ok(
                         MachineBrokerResponse::SigningSignBatch(self.signing_result(&r)),
                     ),
+                    MachineBrokerRequest::SealedApprovalPrepare(r) => {
+                        Ok(MachineBrokerResponse::SealedApprovalPrepare(
+                            bloom_broker_api::SealedApprovalPrepareResponse {
+                                approval_id: r.terms.approval_id()?,
+                                state: bloom_broker_api::ApprovalPrepareState::AwaitingCeremony,
+                                ceremony_url: "http://localhost:18734/ceremony/test-petal-decline"
+                                    .into(),
+                                ceremony_expires_at_ms: r.terms.expires_at_ms,
+                                review_manifest_digest: bloom_broker_api::Digest32::from_bytes(
+                                    [8; 32],
+                                ),
+                            },
+                        ))
+                    }
+                    MachineBrokerRequest::SealedApprovalStatus(r) => {
+                        let state = self
+                            .approval_status
+                            .lock()
+                            .unwrap_or(bloom_broker_api::ApprovalLifecycleState::AwaitingCeremony);
+                        Ok(MachineBrokerResponse::SealedApprovalStatus(
+                            bloom_broker_api::ApprovalPublicStatus {
+                                approval_id: r.id,
+                                wallet_id: bloom_broker_api::Token::new("w").unwrap(),
+                                state,
+                                effective_claim_assurance: None,
+                                ceremony_url: None,
+                                ceremony_expires_at_ms: None,
+                            },
+                        ))
+                    }
                     other => Err(ProtocolError::new(
                         ProtocolErrorCode::UnknownMethod,
                         format!("unhandled {other:?}"),
@@ -8931,7 +11512,7 @@ allowed = ["bloom:vfs.read"]
                 )
                 .unwrap();
             let reusable = host
-                .petal_reusable_signing_paths(&context, "w", "test.intent", 1, Some(key))
+                .petal_reusable_signing_paths(&context, "w", "test.intent", 1, Some(key), None)
                 .unwrap();
             identities.push((exact, reusable));
         }
@@ -8946,7 +11527,57 @@ allowed = ["bloom:vfs.read"]
                 "w",
                 "test.intent",
                 1,
-                Some(&changed_locator)
+                Some(&changed_locator),
+                None
+            )
+            .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn solana_review_identity_excludes_blockhash_and_replaces_unreviewed_grants() {
+        let (_dir, daemon, _) = isolation_daemon().await;
+        let host = test_petal_host(&daemon)
+            .with_petal_signing_state_root(daemon.home.cache_dir().join("signing"));
+        let context = account_route_context("w", Some(0), None);
+        let payload = hex::decode(bloom_broker_api::solana_vectors::MESSAGE_HEX).unwrap();
+        let binding = bloom_broker_api::solana_message_binding(&payload).unwrap();
+        let original = host
+            .petal_reusable_signing_paths(&context, "w", "pumpfun.buy", 1, None, Some(&binding))
+            .unwrap();
+        let old = host
+            .petal_reusable_signing_paths(&context, "w", "pumpfun.buy", 1, None, None)
+            .unwrap();
+        assert_ne!(original, old, "old opaque grants must not be reused");
+        // The frozen fixture has three static accounts and one-byte count.
+        let mut fresh = payload.clone();
+        fresh[100..132].fill(0x55);
+        let fresh_binding = bloom_broker_api::solana_message_binding(&fresh).unwrap();
+        assert_eq!(binding, fresh_binding);
+        assert_eq!(
+            original,
+            host.petal_reusable_signing_paths(
+                &context,
+                "w",
+                "pumpfun.buy",
+                1,
+                None,
+                Some(&fresh_binding)
+            )
+            .unwrap()
+        );
+        let mut altered = payload;
+        *altered.last_mut().unwrap() ^= 1;
+        let altered_binding = bloom_broker_api::solana_message_binding(&altered).unwrap();
+        assert_ne!(
+            original,
+            host.petal_reusable_signing_paths(
+                &context,
+                "w",
+                "pumpfun.buy",
+                1,
+                None,
+                Some(&altered_binding)
             )
             .unwrap()
         );
@@ -9005,6 +11636,194 @@ allowed = ["bloom:vfs.read"]
             matches!(error, HostError::Denied(ref message) if message.contains("another account")),
             "{error}"
         );
+        assert!(broker.sign_calls.lock().is_empty());
+    }
+
+    /// A hard policy denial ends a Petal-staged entry exactly as it ends one
+    /// staged directly: the confirm through its Petal fails, the entry moves
+    /// to `failed/` with its deny, and nothing is signed or left to retry.
+    #[tokio::test]
+    async fn petal_confirm_of_a_hard_denied_entry_fails_it_without_signing() {
+        let (_dir, daemon, broker) = isolation_daemon().await;
+        let host =
+            test_petal_host(&daemon).with_broker(Some(MachineBrokerClient::new(broker.clone())));
+        let context = account_route_context("w", Some(0), None);
+        let staged: bloom_proto::StagedTx = serde_json::from_value(serde_json::json!({
+            "id": "denied-outbox", "wallet": "w", "chain": "ethereum", "chain_id": 1,
+            "from": broker.child(true, 0).address, "to": broker.child(true, 1).address,
+            "value_wei": "0", "data_hex": "0x", "gas_limit": 21000, "nonce": 0,
+            "policy_checks": [{"rule": "destinations.allow", "outcome": "deny", "message": "not on allowlist"}],
+            "created_ms": 1, "expires_ms": 99999999999999u64, "status": "pending",
+            "execution_origin": DaemonPetalHost::petal_execution_origin(&context).unwrap(),
+        }))
+        .unwrap();
+        daemon
+            .tx_engine
+            .outbox
+            .write_pending(&staged, "# denied fixture")
+            .unwrap();
+        let error = host
+            .evm_tx_confirm(
+                "w".into(),
+                "ethereum".into(),
+                staged.id.clone(),
+                false,
+                Some(context),
+            )
+            .await
+            .unwrap_err();
+        // The refusal names the check that denied it, so the agent reading it
+        // knows the destination is the cause, not only that policy refused.
+        assert_eq!(
+            error.to_string(),
+            "backend: confirm EVM outbox: policy denied: destinations.allow: not on allowlist"
+        );
+        let entry = daemon
+            .tx_engine
+            .outbox
+            .read("w", "ethereum", &staged.id)
+            .unwrap();
+        assert_eq!(entry.state, bloom_tx::outbox::OutboxState::Failed);
+        let checks = std::fs::read_to_string(entry.dir.join("policy_check.json")).unwrap();
+        assert!(checks.contains("\"deny\""), "{checks}");
+        assert!(broker.sign_calls.lock().is_empty());
+
+        // With no deny, an unacknowledged warning is what refuses, and the
+        // refusal names it the same way. The entry stays pending for a retry
+        // that acknowledges it.
+        let mut warned = staged;
+        warned.id = "warned-outbox".into();
+        warned.policy_checks = vec![bloom_proto::policy::PolicyCheck::soft(
+            "caps.require_confirm_above_usd",
+            bloom_proto::policy::PolicyOutcome::Warn,
+            "usd 12.00 > soft 10.00",
+        )];
+        daemon
+            .tx_engine
+            .outbox
+            .write_pending(&warned, "# warned fixture")
+            .unwrap();
+        let error = host
+            .evm_tx_confirm(
+                "w".into(),
+                "ethereum".into(),
+                warned.id.clone(),
+                false,
+                Some(account_route_context("w", Some(0), None)),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "backend: confirm EVM outbox: policy denied: \
+             caps.require_confirm_above_usd: usd 12.00 > soft 10.00"
+        );
+        let entry = daemon
+            .tx_engine
+            .outbox
+            .read("w", "ethereum", &warned.id)
+            .unwrap();
+        assert_eq!(entry.state, bloom_tx::outbox::OutboxState::Pending);
+        assert!(broker.sign_calls.lock().is_empty());
+    }
+
+    /// An owner-declined Petal confirm fails with `HostError::Denied` keeping
+    /// the `"approval denied:"` prefix that downstream Petals match on, moves
+    /// the entry to `failed/`, and never signs.
+    #[tokio::test]
+    async fn petal_confirm_of_a_declined_entry_fails_with_approval_denied_prefix() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let rpc_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buf = vec![0u8; 8192];
+                    let _ = socket.read(&mut buf).await;
+                    let body = r#"{"jsonrpc":"2.0","id":1,"result":"0x"}"#;
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        let (_dir, daemon, broker) = isolation_daemon().await;
+        daemon.chains.add(
+            ChainClient::new(ChainSpec {
+                name: "anvil".into(),
+                chain_id: 31337,
+                rpc_urls: vec![format!("http://{addr}/")],
+                rpc_endpoints: Vec::new(),
+                etherscan_api_url: None,
+                display_name: None,
+                native_symbol: "ETH".into(),
+                native_decimals: 18,
+                legacy_tx: false,
+                op_stack: false,
+            })
+            .unwrap(),
+        );
+        let host =
+            test_petal_host(&daemon).with_broker(Some(MachineBrokerClient::new(broker.clone())));
+        let context = account_route_context("w", Some(0), None);
+        let staged: bloom_proto::StagedTx = serde_json::from_value(serde_json::json!({
+            "id": "declined-outbox", "wallet": "w", "chain": "anvil", "chain_id": 31337,
+            "from": broker.child(true, 0).address, "to": broker.child(true, 1).address,
+            "value_wei": "0", "data_hex": "0x", "gas_limit": 21000, "nonce": 0,
+            "policy_checks": [],
+            "created_ms": 1, "expires_ms": 99999999999999u64, "status": "pending",
+            "execution_origin": DaemonPetalHost::petal_execution_origin(&context).unwrap(),
+        }))
+        .unwrap();
+        daemon
+            .tx_engine
+            .outbox
+            .write_pending(&staged, "# declined fixture")
+            .unwrap();
+        // First confirm prepares the approval ceremony.
+        let prepared = host
+            .evm_tx_confirm(
+                "w".into(),
+                "anvil".into(),
+                staged.id.clone(),
+                false,
+                Some(context.clone()),
+            )
+            .await
+            .unwrap();
+        assert!(prepared.approval_required.is_some());
+
+        // Owner declines the ceremony; second confirm must report Denied with
+        // the stable "approval denied:" prefix and move the entry to failed/.
+        *broker.approval_status.lock() = Some(bloom_broker_api::ApprovalLifecycleState::Cancelled);
+        let error = host
+            .evm_tx_confirm(
+                "w".into(),
+                "anvil".into(),
+                staged.id.clone(),
+                false,
+                Some(context),
+            )
+            .await
+            .unwrap_err();
+        rpc_task.abort();
+        assert!(
+            matches!(error, HostError::Denied(ref msg) if msg.contains("approval denied:")),
+            "expected HostError::Denied with 'approval denied:', got: {error}"
+        );
+        assert!(error.to_string().contains("approval denied:"), "{error}");
+        let entry = daemon
+            .tx_engine
+            .outbox
+            .read("w", "anvil", &staged.id)
+            .unwrap();
+        assert_eq!(entry.state, bloom_tx::outbox::OutboxState::Failed);
         assert!(broker.sign_calls.lock().is_empty());
     }
 
@@ -9914,6 +12733,39 @@ allowed = ["bloom:vfs.read"]
         assert!(
             names.contains(&"unknown-eeeeeeeeeeee"),
             "an unmounted session renders under unknown-<hash prefix>: {names:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn petal_http_transport_errors_name_method_host_and_cause_but_no_url_data() {
+        // A closed port: Linux and macOS both refuse the connect at once.
+        // (A bound socket that never listens times out on macOS instead.)
+        let port = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let url = format!(
+            "http://fixture-user:fixture-password@127.0.0.1:{port}/fixture-path-token?key=fixture-query-token"
+        );
+        let original = reqwest::Client::new().get(&url).send().await.unwrap_err();
+        let message = petal_http_transport_error("send", "GET", &url, original).to_string();
+        for value in [
+            "fixture-user",
+            "fixture-password",
+            "fixture-path-token",
+            "fixture-query-token",
+        ] {
+            assert!(!message.contains(value), "URL data leaked: {message}");
+        }
+        assert!(
+            message.contains("http_fetch send: GET 127.0.0.1: "),
+            "method and host were dropped: {message}"
+        );
+        assert!(
+            message.contains("tcp connect error"),
+            "transport cause was dropped: {message}"
         );
     }
 }
