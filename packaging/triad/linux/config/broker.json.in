@@ -1,7 +1,5 @@
 {
   "journal_path": "/var/lib/bloom/@LOGIN_UID@/broker/journal.db",
-  "authority_path": "/var/lib/bloom/@LOGIN_UID@/broker/authority.db",
-  "ceremony_path": "/var/lib/bloom/@LOGIN_UID@/broker/ceremonies.db",
   "signer_socket_path": "/run/bloom/@LOGIN_UID@/signer/rpc/signer.sock",
   "broker_signing_key_id": "bloom-broker-signing-@LOGIN_UID@",
   "broker_signing_seed_hex": "@BROKER_SIGNING_SEED_HEX@",

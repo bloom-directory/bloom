@@ -870,16 +870,6 @@ fn render_developer_runtime_paths(config_dir: &Path, developer_root: &Path) -> R
     let mut broker: serde_json::Value =
         serde_json::from_slice(&fs::read(config_dir.join("broker.json"))?)?;
     broker["journal_path"] = state.join("broker/journal.db").display().to_string().into();
-    broker["authority_path"] = state
-        .join("broker/authority.db")
-        .display()
-        .to_string()
-        .into();
-    broker["ceremony_path"] = state
-        .join("broker/ceremonies.db")
-        .display()
-        .to_string()
-        .into();
     broker["signer_socket_path"] = runtime
         .join("signer/signer.sock")
         .display()
@@ -3604,8 +3594,6 @@ mod tests {
         assert!(signer["network_containment"].is_null());
         for path in [
             &broker["journal_path"],
-            &broker["authority_path"],
-            &broker["ceremony_path"],
             &broker["signer_socket_path"],
             &broker["provenance_catalog_path"],
             &signer["database_path"],

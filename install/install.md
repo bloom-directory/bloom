@@ -237,7 +237,8 @@ they stay out of the AppleScript source:
 Never add a `user name` or `password` parameter to `do shell script`.
 
 Require a successful privileged installer exit on either target. Keep the signed
-staging directory available for reinstall or diagnosis.
+staging directory available for reinstall or diagnosis. Bloom v0.6.0 drops legacy
+v1 passkey migration; migrate any v1 passkey wallets on v0.5.x before upgrading.
 
 The privileged step can run for several minutes. Besides installing the
 services, it prepares Bloom's hosted ceremony relay, which lets the human

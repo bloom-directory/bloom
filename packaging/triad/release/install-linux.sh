@@ -585,7 +585,7 @@ install_linux_release() {
       echo "installed Linux release is unsafe" >&2
       return 65
     }
-    for binary in bloom bloom-broker bloom-signer bloom-signer-migrate; do
+    for binary in bloom bloom-broker bloom-signer; do
       [[ -f "$release/$binary" && ! -L "$release/$binary" ]] && \
         cmp -s "$payload/bin/$binary" "$release/$binary" || {
           echo "installed Linux release does not match signed payload" >&2
@@ -596,7 +596,7 @@ install_linux_release() {
   fi
   stage="$release_base/.release.$$.new"
   mkdir "$stage"
-  for binary in bloom bloom-broker bloom-signer bloom-signer-migrate; do
+  for binary in bloom bloom-broker bloom-signer; do
     install -m 0755 "$payload/bin/$binary" "$stage/$binary"
   done
   # Records the state versions this release's services migrate to, so a later
@@ -1339,13 +1339,14 @@ sha256_digest() {
 }
 
 verify_sha256_manifest() {
-  manifest="$1"
+  local manifest="$1"
+  local manifest_dir manifest_name
   manifest_dir="$(dirname "$manifest")"
   manifest_name="$(basename "$manifest")"
   if command -v sha256sum >/dev/null 2>&1; then
-    (cd "$manifest_dir" && sha256sum -c "$manifest_name" >/dev/null)
+    (cd "$manifest_dir" && sha256sum -c "$manifest_name" >/dev/null) || return
   elif command -v shasum >/dev/null 2>&1; then
-    (cd "$manifest_dir" && shasum -a 256 -c "$manifest_name" >/dev/null)
+    (cd "$manifest_dir" && shasum -a 256 -c "$manifest_name" >/dev/null) || return
   else
     echo "Linux installation requires sha256sum or shasum" >&2
     return 69
@@ -1486,7 +1487,6 @@ case "$action" in
       bin/bloom \
       bin/bloom-broker \
       bin/bloom-signer \
-      bin/bloom-signer-migrate \
       SHA256SUMS \
       installer/linux/config/edge-manifest.json.in \
       installer/linux/config/broker.json.in \
