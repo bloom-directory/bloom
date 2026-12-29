@@ -308,6 +308,7 @@ mod tests {
             _: &[u8],
             _: [u8; 32],
             _: &PaidHttpSigningFacts,
+            _: Option<&[u8]>,
         ) -> Result<[u8; 65], String> {
             panic!("Solana must not use an EVM signer")
         }

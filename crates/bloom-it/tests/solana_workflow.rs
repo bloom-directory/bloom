@@ -56,12 +56,12 @@ struct SolanaBroker {
 impl SolanaBroker {
     fn policy(&self, wallet_id: Token) -> SignedPolicySnapshot {
         let canonical = serde_json::to_vec(&CanonicalWalletPolicy {
+            clear_signing: None,
             wallet_id: wallet_id.clone(),
             maximum_approval_lifetime_ms: 3_600_000,
             allowed_petal_packages: Vec::new(),
             allowed_destinations: Vec::new(),
             required_verifiers: Vec::new(),
-            clear_signing: None,
         })
         .unwrap();
         SignedPolicySnapshot {
@@ -241,6 +241,31 @@ fn rpc(method: &str, params: serde_json::Value) -> Result<serde_json::Value> {
 
 fn step(n: &str, msg: &str) {
     println!("\n=== {n} :: {msg}");
+}
+
+/// Bloom sends an approved Solana transfer itself the moment the Broker
+/// reports the approval active, so a confirm written just after approval
+/// races that send. Either way it answers with the send's outcome; an error
+/// passes only if the entry was in fact submitted, never because it left
+/// `pending/` for `failed/` or was cancelled.
+async fn confirm_or_already_sent(daemon: &Daemon, confirm: &VfsPath) -> Result<()> {
+    let error = match daemon.vfs.write(confirm, b"y\n").await {
+        Ok(()) => return Ok(()),
+        Err(error) => error,
+    };
+    let segments = confirm.segments();
+    let [.., pending, id, _] = segments else {
+        return Err(anyhow!("confirm: {error}"));
+    };
+    assert_eq!(pending, "pending", "{confirm:?} is not a pending confirm");
+    let outbox = segments[..segments.len() - 3].join("/");
+    let submitted = VfsPath::parse(&format!("/{outbox}/sent/{id}/submitted.json")).unwrap();
+    match daemon.vfs.lookup(&submitted).await {
+        Ok(_) => Ok(()),
+        Err(_) => Err(anyhow!(
+            "confirm: {error} (and the entry was not submitted)"
+        )),
+    }
 }
 
 // ------------------------------------------------------------------ main ---
@@ -426,19 +451,30 @@ async fn solana_full_stage_confirm_flow() -> Result<()> {
     );
 
     // 6. Stage.
-    step("6", "stage a transfer by writing outbox/new.tx");
+    step(
+        "6",
+        "stage and ask the owner in one write to outbox/send.tx",
+    );
     let destination = bs58::encode([0xbbu8; 32]).into_string();
     let intent = serde_json::json!({"destination": destination, "lamports": 250_000_000u64});
-    daemon
+    let send_tx = VfsPath::parse("/wallets/alice/0/chains/solana-local/outbox/send.tx").unwrap();
+    let sent = daemon
         .vfs
-        .write(&new_tx, serde_json::to_vec(&intent)?.as_slice())
-        .await
-        .map_err(|e| anyhow!("stage write: {e}"))?;
+        .write(&send_tx, serde_json::to_vec(&intent)?.as_slice())
+        .await;
+    assert!(
+        matches!(
+            &sent,
+            Err(bloom_vfs::handler::HandlerError::ApprovalPending(_))
+        ),
+        "send.tx must stage, then stop at the owner's approval: {sent:?}"
+    );
     let pending = daemon
         .vfs
         .list(&VfsPath::parse("/wallets/alice/0/chains/solana-local/outbox/pending").unwrap())
         .await
         .map_err(|e| anyhow!("list pending: {e}"))?;
+    assert_eq!(pending.len(), 1, "send.tx stages exactly one entry");
     let id = pending
         .first()
         .ok_or_else(|| anyhow!("no pending entry staged"))?
@@ -462,11 +498,10 @@ async fn solana_full_stage_confirm_flow() -> Result<()> {
     );
     assert_eq!(staged["fee_payer"].as_str().unwrap(), address);
 
-    // 7. Confirm must fail closed before owner approval.
-    step(
-        "7",
-        "first confirm must fail closed (no Sealed Approval yet)",
-    );
+    // 7. `send.tx` was the first confirm, and it failed closed above. The
+    // fixture Broker signs whenever it is asked, so a second confirm before
+    // the approval is not tested here; the real Broker refuses it.
+    step("7", "the entry's confirm is the repeat send.tx names");
     let confirm = VfsPath::parse(&format!(
         "/wallets/alice/0/chains/solana-local/outbox/pending/{id}/confirm"
     ))
@@ -475,24 +510,13 @@ async fn solana_full_stage_confirm_flow() -> Result<()> {
         Ok(e) => println!("    lookup confirm -> mode {:o}", e.mode),
         Err(e) => return Err(anyhow!("lookup confirm failed: {e}")),
     }
-    let first = daemon.vfs.write(&confirm, b"y\n").await;
-    match &first {
-        Err(e) => println!("    first confirm correctly refused: {e}"),
-        Ok(()) => {
-            return Err(anyhow!(
-                "SECURITY: confirm succeeded without owner approval"
-            ));
-        }
-    }
 
     // 8. Owner completes the ceremony; retry confirms, signs, broadcasts.
+    //    Bloom also sends the entry itself as soon as it sees the approval
+    //    active, so the retry may instead learn that it was already sent.
     step("8", "owner approves; confirm again -> sign + broadcast");
     broker.approval_active.store(true, Ordering::SeqCst);
-    daemon
-        .vfs
-        .write(&confirm, b"y\n")
-        .await
-        .map_err(|e| anyhow!("second confirm: {e}"))?;
+    confirm_or_already_sent(&daemon, &confirm).await?;
     println!("    confirm accepted");
 
     let sent = daemon

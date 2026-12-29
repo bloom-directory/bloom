@@ -36,7 +36,7 @@ use crate::{DispatchOp, DispatchRequest};
 /// hooks can use the validated, narrowed result after an async route lookup.
 const RUNTIME_METADATA_CACHE_CAPACITY: usize = 1024;
 
-pub(crate) const PETAL_DOCUMENT_NAMES: [&str; 2] = ["README.md", "AGENTS.md"];
+pub(crate) const PETAL_DOCUMENT_NAMES: [&str; 1] = ["README.md"];
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct RuntimeMetadataCacheKey {
@@ -179,9 +179,11 @@ fn host_from_handler(e: HandlerError) -> HostError {
     match e {
         HandlerError::NotFound(s) => HostError::NotFound(s),
         HandlerError::NotADir(s) | HandlerError::NotAFile(s) => HostError::Invalid(s),
-        HandlerError::PermissionDenied | HandlerError::OperationNotPermitted => {
-            HostError::Denied("vfs".into())
-        }
+        HandlerError::PermissionDenied
+        | HandlerError::Denied(_)
+        | HandlerError::OperationNotPermitted
+        | HandlerError::ApprovalPending(_) => HostError::Denied("vfs".into()),
+        HandlerError::Refused(s) => HostError::Denied(s),
         HandlerError::Invalid(s) => HostError::Invalid(s),
         HandlerError::Unsupported(s) => HostError::Backend(format!("unsupported: {s}")),
         HandlerError::Backend(s) => HostError::Backend(s),
@@ -199,6 +201,8 @@ pub struct PetalRunner {
     provenance_catalog: Option<Arc<ProvenanceCatalog>>,
     catalog_shape_error: Option<String>,
     prepared_private_stores: Arc<Mutex<HashSet<String>>>,
+    /// Per package hash: whether it confirms its own outbox entries.
+    outbox_confirmers: Arc<Mutex<BTreeMap<String, bool>>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -221,6 +225,7 @@ impl PetalRunner {
             provenance_catalog: None,
             catalog_shape_error: None,
             prepared_private_stores: Arc::new(Mutex::new(HashSet::new())),
+            outbox_confirmers: Arc::default(),
         }
     }
 
@@ -340,6 +345,34 @@ impl PetalRunner {
                 self.carry_private_store(meta, None).map(|_| ())
             },
         )
+    }
+
+    /// [`Self::install_staged_petal_package`] with the permit to change the
+    /// package's Petal already held, as from
+    /// [`crate::store::PetalStore::activation_permit_waiting`].
+    pub fn install_staged_petal_package_permitted<F>(
+        &self,
+        permit: crate::store::ActivationPermit,
+        staged: crate::store::StagedPetalPackage,
+        source: Option<crate::meta::PetalSourceProvenance>,
+        commit_guard: F,
+    ) -> Result<
+        (
+            crate::store::InstallResult,
+            crate::meta::PetalMeta,
+            RouteIndex,
+        ),
+        PetalError,
+    >
+    where
+        F: Fn() -> Result<(), PetalError>,
+    {
+        self.store
+            .install_staged_with_permit(permit, staged, source, commit_guard, |meta| {
+                let name = meta.name.as_deref().expect("staged package name");
+                self.check_activation(&meta.hash, name)?;
+                self.carry_private_store(meta, None).map(|_| ())
+            })
     }
 
     fn prepare_private_store(
@@ -495,6 +528,27 @@ impl PetalRunner {
 
     pub fn registry(&self) -> &Arc<NameRegistry> {
         &self.registry
+    }
+
+    /// Whether any route of package `hash` imports the outbox `confirm`, so
+    /// the Petal confirms the entries it stages itself. Packages are
+    /// immutable, so the answer is cached per hash.
+    pub fn package_confirms_outbox(&self, hash: &str) -> Result<bool, PetalError> {
+        if let Some(confirms) = self.outbox_confirmers.lock().get(hash) {
+            return Ok(*confirms);
+        }
+        let mut confirms = false;
+        for route in self.store.load_route_index(hash)?.routes {
+            let wasm = self.store.read_route_artifact(hash, &route.route_id)?;
+            if crate::package::component_imports_outbox_confirm(&wasm)? {
+                confirms = true;
+                break;
+            }
+        }
+        self.outbox_confirmers
+            .lock()
+            .insert(hash.to_owned(), confirms);
+        Ok(confirms)
     }
 
     /// Remove an installed petal and any petname pointing at it. The
@@ -740,7 +794,7 @@ impl PetalRunner {
         trusted_params: &[(String, String)],
         account: Option<&AccountPetalContext>,
     ) -> Result<DispatchOutput, PetalError> {
-        let execution = self.store.execution_guard().await;
+        let execution = self.store.execution_guard(mount).await;
         self.dispatch_petal_route_with_execution_permit(
             mount,
             request,
@@ -765,7 +819,7 @@ impl PetalRunner {
         opts: RunOptions,
         trusted_params: &[(String, String)],
         account: Option<&AccountPetalContext>,
-        _execution: &tokio::sync::RwLockReadGuard<'_, ()>,
+        _execution: &crate::store::ExecutionGuard,
     ) -> Result<DispatchOutput, PetalError> {
         if let Some((name, _)) = request
             .ctx
@@ -1580,10 +1634,15 @@ namespaces = ["settings"]
         let data =
             crate::private_store::PrivateStore::open(runner.store().private_data_root()).unwrap();
         // This is the same shared permit dispatch holds for the guest lifetime.
-        let active = runner.store().execution_guard().await;
-        let concurrent = runner.store().execution_guard().await;
+        let active = runner.store().execution_guard("echo").await;
+        let concurrent = runner.store().execution_guard("echo").await;
         data.put(&predecessor, "settings/value", b"before", false)
             .unwrap();
+        // Typed, so Machine can try a refused install again.
+        assert!(matches!(
+            runner.store().uninstall(&predecessor),
+            Err(crate::PetalError::Busy)
+        ));
         assert!(
             runner
                 .store()
@@ -2138,7 +2197,7 @@ namespaces = ["wallets"]
             .unwrap_err();
         assert!(
             err.to_string()
-                .contains("requires missing petal.toml cap bloom:vfs.read"),
+                .contains(r#"requires missing petal.toml cap "bloom:vfs.read""#),
             "{err}"
         );
     }

@@ -24,6 +24,7 @@ solana-instruction = "3.2.0"
 wincode = "0.6"
 
 [dev-dependencies]
+alloy-dyn-abi.workspace = true
 reqwest.workspace = true
 url.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

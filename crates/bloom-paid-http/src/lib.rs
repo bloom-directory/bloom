@@ -64,7 +64,8 @@ pub trait PaidHttpHostSigner: Send + Sync {
     }
     /// Sign an exact payload-bearing request. `signing_hash` must equal the
     /// selected suite's hash of `preimage`; the authority service verifies
-    /// that binding before approval or signing.
+    /// that binding before approval or signing. `review_envelope` is the
+    /// message Broker decodes for the owner, when the protocol has one.
     async fn sign_paid_http_payload(
         &self,
         intent: &str,
@@ -72,6 +73,7 @@ pub trait PaidHttpHostSigner: Send + Sync {
         preimage: &[u8],
         signing_hash: [u8; 32],
         facts: &PaidHttpSigningFacts,
+        review_envelope: Option<&[u8]>,
     ) -> Result<[u8; 65], String>;
 
     /// Sign `signing_hash` under the live paid-HTTP grant for `intent`
@@ -121,11 +123,19 @@ pub struct ParsedRequest {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum TomlMaxAmountUsd {
+    Int(i64),
+    Float(f64),
+    String(String),
+}
+
+#[derive(Debug, Deserialize)]
 struct TomlRequest {
     method: Option<String>,
     url: String,
     wallet: Option<String>,
-    max_amount_usd: Option<String>,
+    max_amount_usd: Option<TomlMaxAmountUsd>,
     #[serde(default)]
     headers: BTreeMap<String, String>,
     body: Option<TomlBody>,
@@ -134,6 +144,18 @@ struct TomlRequest {
 #[derive(Debug, Deserialize)]
 struct TomlBody {
     inline: Option<String>,
+}
+
+fn parse_max_amount_usd(raw: &str) -> Result<f64, String> {
+    let val: f64 = raw.parse().map_err(|_| {
+        format!("invalid max_amount_usd '{raw}': write a bare non-negative number like 0.05")
+    })?;
+    if !val.is_finite() || val < 0.0 {
+        return Err(format!(
+            "invalid max_amount_usd '{raw}': write a bare non-negative number like 0.05"
+        ));
+    }
+    Ok(val)
 }
 
 pub fn parse_request(input: &str) -> Result<ParsedRequest, String> {
@@ -145,6 +167,19 @@ pub fn parse_request(input: &str) -> Result<ParsedRequest, String> {
         && trimmed.contains('=')
         && let Ok(t) = toml::from_str::<TomlRequest>(trimmed)
     {
+        let max_amount_usd = match t.max_amount_usd {
+            Some(TomlMaxAmountUsd::Int(v)) => Some(parse_max_amount_usd(&v.to_string())?),
+            Some(TomlMaxAmountUsd::Float(v)) => {
+                if !v.is_finite() || v < 0.0 {
+                    return Err(format!(
+                        "invalid max_amount_usd '{v}': write a bare non-negative number like 0.05"
+                    ));
+                }
+                Some(v)
+            }
+            Some(TomlMaxAmountUsd::String(v)) => Some(parse_max_amount_usd(&v)?),
+            None => None,
+        };
         return Ok(ParsedRequest {
             method: t
                 .method
@@ -152,7 +187,7 @@ pub fn parse_request(input: &str) -> Result<ParsedRequest, String> {
                 .to_ascii_uppercase(),
             url: Url::parse(&t.url).map_err(|e| format!("url: {e}"))?,
             wallet: t.wallet,
-            max_amount_usd: t.max_amount_usd.as_deref().and_then(|v| v.parse().ok()),
+            max_amount_usd,
             headers: t.headers,
             body: t.body.and_then(|b| b.inline),
         });
@@ -170,9 +205,10 @@ pub fn parse_request(input: &str) -> Result<ParsedRequest, String> {
     for attr in parts {
         if let Some(v) = attr.strip_prefix("wallet=") {
             wallet = Some(v.trim_matches('"').to_string());
-        }
-        if let Some(v) = attr.strip_prefix("max_amount_usd=") {
-            max_amount_usd = v.trim_matches('"').parse().ok();
+        } else if let Some(v) = attr.strip_prefix("max_amount_usd=") {
+            max_amount_usd = Some(parse_max_amount_usd(v.trim_matches('"'))?);
+        } else {
+            return Err(format!("unknown request attribute: {attr}"));
         }
     }
     let mut headers = BTreeMap::new();
@@ -557,6 +593,9 @@ fn is_known_six_decimal_usd_asset(asset: &str) -> bool {
             | "0x20c000000000000000000000b9537d11c60e8b50"
             // USD0 on Tempo.
             | "0x779ded0c9e1022225f8e0630b35a9b54be713736"
+            // USDC on Arc (mainnet 5042 and testnet 5042002): the ERC-20 interface of Arc's
+            // native USDC, 6 decimals, the asset x402 sellers on Arc quote in.
+            | "0x3600000000000000000000000000000000000000"
     )
 }
 
@@ -1159,5 +1198,45 @@ mod tests {
             usd_to_atomic_units(Some("0x20C000000000000000000000b9537d11c60E8b50"), 5.0),
             Some(5_000_000)
         );
+    }
+
+    #[test]
+    fn arc_usdc_amounts_are_six_decimals() {
+        let arc_usdc = Some("0x3600000000000000000000000000000000000000");
+        assert!(networks_equivalent("5042", "eip155:5042"));
+        // An x402 seller on Arc quoting 0.01 USDC sends the atomic amount "10000".
+        assert_eq!(
+            parse_payment_amount_usd(arc_usdc, Some("10000")),
+            Some(0.01)
+        );
+        assert_eq!(usd_to_atomic_units(arc_usdc, 0.25), Some(250_000));
+    }
+
+    #[test]
+    fn parse_request_rejects_bad_max_amount_usd_and_unknown_attributes() {
+        let err =
+            crate::parse_request("GET https://api.example/x max_amount_usd=$0.05").unwrap_err();
+        assert!(err.contains("invalid max_amount_usd"), "{err}");
+        let err = crate::parse_request("GET https://api.example/x max_amount_usd=-1").unwrap_err();
+        assert!(err.contains("invalid max_amount_usd"), "{err}");
+        let err = crate::parse_request("GET https://api.example/x foo=bar").unwrap_err();
+        assert!(err.contains("unknown request attribute"), "{err}");
+        let parsed = crate::parse_request("GET https://api.example/x max_amount_usd=0.05").unwrap();
+        assert_eq!(parsed.max_amount_usd, Some(0.05));
+
+        let parsed = crate::parse_request(
+            "method = \"POST\"\nurl = \"https://api.example/x\"\nmax_amount_usd = 0.05\n",
+        )
+        .unwrap();
+        assert_eq!(parsed.method, "POST");
+        assert_eq!(parsed.max_amount_usd, Some(0.05));
+
+        let parsed =
+            crate::parse_request("url = \"https://api.example/x\"\nmax_amount_usd = 5\n").unwrap();
+        assert_eq!(parsed.max_amount_usd, Some(5.0));
+
+        let err = crate::parse_request("url = \"https://api.example/x\"\nmax_amount_usd = -1\n")
+            .unwrap_err();
+        assert!(err.contains("invalid max_amount_usd"), "{err}");
     }
 }

@@ -13,6 +13,7 @@ use alloy::eips::BlockNumberOrTag;
 use alloy::network::{Ethereum, ReceiptResponse, TransactionBuilder};
 use alloy::primitives::{Address, B256, BlockHash, Bytes, U256};
 use alloy::providers::{Provider, RootProvider};
+use alloy::rpc::json_rpc::ErrorPayload;
 use alloy::rpc::types::eth::state::StateOverride;
 use alloy::rpc::types::eth::{
     Block, Filter, Log, Transaction, TransactionReceipt, TransactionRequest,
@@ -25,6 +26,7 @@ use thiserror::Error;
 use tracing::{debug, warn};
 
 use bloom_proto::{ChainId, ChainSpec};
+use bloom_rpc::is_revert_reply;
 
 pub use bloom_rpc::Session;
 
@@ -83,6 +85,20 @@ sol! {
     }
 }
 
+sol! {
+    #[sol(rpc)]
+    #[allow(missing_docs)]
+    interface IMulticall3 {
+        struct Call3 { address target; bool allowFailure; bytes callData; }
+        struct Call3Result { bool success; bytes returnData; }
+        function aggregate3(Call3[] calldata calls) external payable returns (Call3Result[] memory returnData);
+    }
+}
+
+/// Multicall3's address, the same on every chain where it is deployed.
+pub const MULTICALL3: Address =
+    alloy::primitives::address!("cA11bde05977b3631167028862bE2a173976CA11");
+
 /// ERC-165 interface IDs for the standards we care about.
 pub const ERC165_INTERFACE_ID_ERC721: [u8; 4] = [0x80, 0xac, 0x58, 0xcd];
 pub const ERC165_INTERFACE_ID_ERC1155: [u8; 4] = [0xd9, 0xb6, 0x7a, 0x26];
@@ -109,6 +125,10 @@ pub enum ChainError {
     Url(String),
     #[error("rpc: {0}")]
     Rpc(String),
+    /// The chain has no native token (Tempo), so there is no native balance
+    /// or native value to read or send. Deterministic, never retryable.
+    #[error("chain '{0}' has no native token; its fees are paid in tokens")]
+    NoNativeAsset(String),
 }
 
 impl From<TransportError> for ChainError {
@@ -120,6 +140,43 @@ impl From<TransportError> for ChainError {
 impl From<bloom_rpc::BloomRpcError> for ChainError {
     fn from(e: bloom_rpc::BloomRpcError) -> Self {
         map_rpc_error(e)
+    }
+}
+
+/// The refusal for a chain whose `eth_getBalance` is not a balance.
+pub fn no_native_asset(spec: &ChainSpec) -> ChainError {
+    ChainError::NoNativeAsset(spec.name.clone())
+}
+
+/// Whether a contract call failed at the node (transport, rate limit, or
+/// another error reply) rather than in the contract (a revert, or return data
+/// that does not decode). A node failure means: send no more requests.
+fn is_node_failure(error: &alloy::contract::Error) -> bool {
+    match error {
+        alloy::contract::Error::TransportError(e) => {
+            e.as_error_resp().is_none_or(|resp| !is_revert_reply(resp))
+        }
+        _ => false,
+    }
+}
+
+/// The revert data a revert reply carries, or empty when it carries none.
+/// alloy's extraction only looks when the message says "revert", so a code-3
+/// reply worded otherwise is read from its `data` directly.
+fn revert_data(payload: &ErrorPayload) -> Bytes {
+    payload
+        .as_revert_data()
+        .or_else(|| {
+            let data = payload.data.as_ref()?;
+            serde_json::from_str::<Bytes>(data.get()).ok()
+        })
+        .unwrap_or_default()
+}
+
+fn node_failure(error: alloy::contract::Error) -> ChainError {
+    match error {
+        alloy::contract::Error::TransportError(e) => e.into(),
+        other => ChainError::Rpc(other.to_string()),
     }
 }
 
@@ -174,7 +231,7 @@ fn revert_replay_request<T: TxTrait>(from: Address, tx: &T) -> TransactionReques
 /// One alloy provider backed by the layered `bloom-rpc` engine.
 ///
 /// The provider is a `RootProvider<Ethereum>` whose transport is the
-/// fallback fan-out built by `bloom_rpc::RpcEngine::build`. Existing
+/// endpoint pool built by `bloom_rpc::RpcEngine::build`. Existing
 /// call sites that grab `provider()` keep working unchanged — only the
 /// underlying transport changed.
 #[derive(Clone)]
@@ -195,7 +252,7 @@ impl ChainClient {
     /// Construct a client from a `ChainSpec`.
     ///
     /// Builds the layered `bloom_rpc::RpcEngine` (retry → optional
-    /// throttle → HTTP, all behind a `FallbackLayer`) for every entry
+    /// throttle → HTTP, all behind a health-ranked endpoint pool) for every entry
     /// returned by `spec.endpoints()`. Returns
     /// `ChainError::NoEndpoints` when the spec resolves to zero
     /// endpoints (both `rpc_urls` and `rpc_endpoints` empty), and
@@ -348,6 +405,9 @@ impl ChainClient {
     }
 
     pub async fn balance(&self, addr: Address) -> Result<U256, ChainError> {
+        if !self.spec.has_native_asset() {
+            return Err(no_native_asset(&self.spec));
+        }
         Ok(self.primary.get_balance(addr).await?)
     }
 
@@ -560,7 +620,13 @@ impl ChainClient {
     /// * `Ok(Err(returndata))` — the call reverted; `returndata` is the
     ///   raw revert payload (possibly empty when the contract reverted
     ///   with no reason).
-    /// * `Err(e)` — transport/RPC failure unrelated to a revert.
+    /// * `Err(ChainError::Rpc(_))` — the node answered with an error that
+    ///   is not a revert (see [`is_revert_reply`]): an invalid API key, an
+    ///   unsupported method, out of gas. The message keeps the reply's code
+    ///   and text. Also when no endpoint answered but the provider refused
+    ///   the endpoint's key, plan or quota with 401, 402 or 403
+    ///   ([`bloom_rpc::is_refused_by_provider`]).
+    /// * `Err(ChainError::Transport(_))` — no answer from any endpoint.
     pub async fn eth_call_capture_revert(
         &self,
         req: TransactionRequest,
@@ -573,24 +639,83 @@ impl ChainClient {
         };
         match result {
             Ok(bytes) => Ok(Ok(bytes)),
-            Err(e) => match &e {
-                TransportError::ErrorResp(payload) => {
-                    let data = payload.as_revert_data().unwrap_or_else(|| {
-                        // The RPC error came back tagged as a revert but
-                        // carried no payload — log so callers chasing an
-                        // empty `Bytes` know it wasn't a decoder bug.
-                        debug!("eth_call_capture_revert.empty_payload");
-                        Default::default()
-                    });
-                    Ok(Err(data))
+            Err(TransportError::ErrorResp(payload)) if is_revert_reply(&payload) => {
+                let data = revert_data(&payload);
+                if data.is_empty() {
+                    // Log so callers chasing an empty `Bytes` know it
+                    // wasn't a decoder bug.
+                    debug!("eth_call_capture_revert.empty_payload");
                 }
-                _ => Err(ChainError::Transport(e.to_string())),
-            },
+                Ok(Err(data))
+            }
+            Err(TransportError::ErrorResp(payload)) => Err(ChainError::Rpc(payload.to_string())),
+            // No node ran the call, but none will until the endpoint's key,
+            // plan or quota is fixed: a refusal, not an outage.
+            Err(e) if bloom_rpc::is_refused_by_provider(&e) => Err(ChainError::Rpc(e.to_string())),
+            Err(e) => Err(ChainError::Transport(e.to_string())),
         }
+    }
+
+    /// Simulate `calls` in order, each on the state the earlier ones leave
+    /// (`eth_simulateV1`), so a call that depends on an earlier one (a supply
+    /// after its approval) is judged as it will run. One outcome per call,
+    /// as [`Self::eth_call_capture_revert`] gives. `Err` when the node cannot
+    /// simulate a sequence.
+    pub async fn simulate_sequence(
+        &self,
+        calls: &[TransactionRequest],
+    ) -> Result<Vec<Result<Bytes, Bytes>>, ChainError> {
+        let payload = serde_json::json!({ "blockStateCalls": [{ "calls": calls }] });
+        let res: serde_json::Value = self
+            .primary
+            .client()
+            .request("eth_simulateV1", (payload, "latest"))
+            .await
+            .map_err(|e| ChainError::Rpc(e.to_string()))?;
+        let outcomes = res[0]["calls"]
+            .as_array()
+            .filter(|outcomes| outcomes.len() == calls.len())
+            .ok_or_else(|| ChainError::Decode("eth_simulateV1: unexpected result shape".into()))?;
+        let bytes = |value: &serde_json::Value| {
+            value
+                .as_str()
+                .and_then(|hex| hex.parse::<Bytes>().ok())
+                .unwrap_or_default()
+        };
+        Ok(outcomes
+            .iter()
+            .map(|outcome| {
+                if outcome["status"] == "0x1" {
+                    Ok(bytes(&outcome["returnData"]))
+                } else if outcome["error"]["data"].is_string() {
+                    Err(bytes(&outcome["error"]["data"]))
+                } else {
+                    Err(bytes(&outcome["returnData"]))
+                }
+            })
+            .collect())
     }
 
     pub async fn gas_price(&self) -> Result<u128, ChainError> {
         Ok(self.primary.get_gas_price().await?)
+    }
+
+    pub async fn max_priority_fee_per_gas(&self) -> Result<u128, ChainError> {
+        Ok(self.primary.get_max_priority_fee_per_gas().await?)
+    }
+
+    /// Fee caps from a known gas-price quote and the node's priority quote.
+    pub async fn eip1559_fees(&self, gas_price: u128) -> (u128, u128) {
+        let priority = match self.max_priority_fee_per_gas().await {
+            Ok(priority) => priority.max(1),
+            Err(error) => {
+                // A fraction of gasPrice can fall below a chain's minimum
+                // tip. Its full quote is the conservative fallback.
+                warn!(%error, chain = %self.spec.name, "tx.priority_fee_fallback");
+                gas_price.max(1)
+            }
+        };
+        (gas_price.max(priority).saturating_mul(2), priority)
     }
 
     pub async fn estimate_gas(
@@ -644,11 +769,60 @@ impl ChainClient {
         let contract = IERC20::new(token, self.primary.clone());
         match contract.balanceOf(holder).call().await {
             Ok(b) => Ok(Some(b)),
+            Err(e) if is_node_failure(&e) => Err(node_failure(e)),
             Err(e) => {
                 debug!(error = %e, "erc20_balance.call_failed");
                 Ok(None)
             }
         }
+    }
+
+    /// `holder`'s `balanceOf` for each token in one Multicall3 `eth_call`, so
+    /// a rate-limited free RPC sees one request instead of one per token. A
+    /// token whose read fails is `None`. `Ok(None)` means Multicall3 is
+    /// unusable on this node (no code, or a revert), so the caller may read
+    /// tokens one by one; a throttled or failed node is an error instead.
+    pub async fn token_balances_by_multicall(
+        &self,
+        holder: Address,
+        tokens: &[Address],
+    ) -> Result<Option<Vec<Option<U256>>>, ChainError> {
+        use alloy::sol_types::SolCall;
+        let calls = tokens
+            .iter()
+            .map(|&token| IMulticall3::Call3 {
+                target: token,
+                allowFailure: true,
+                callData: IERC20::balanceOfCall { account: holder }
+                    .abi_encode()
+                    .into(),
+            })
+            .collect();
+        let results = match IMulticall3::new(MULTICALL3, self.primary.clone())
+            .aggregate3(calls)
+            .call()
+            .await
+        {
+            Ok(results) => results,
+            Err(e) if is_node_failure(&e) => return Err(node_failure(e)),
+            Err(e) => {
+                debug!(error = %e, "multicall3.unavailable");
+                return Ok(None);
+            }
+        };
+        if results.len() != tokens.len() {
+            return Ok(None);
+        }
+        Ok(Some(
+            results
+                .iter()
+                .map(|r| {
+                    r.success
+                        .then(|| IERC20::balanceOfCall::abi_decode_returns(&r.returnData).ok())
+                        .flatten()
+                })
+                .collect(),
+        ))
     }
 
     /// Read an ERC-20 token's `allowance(owner, spender)`. Returns
@@ -1002,6 +1176,23 @@ impl ChainRegistry {
             .values()
             .find(|c| c.spec().chain_id == chain_id)
             .map(|c| c.spec().name.clone())
+    }
+
+    /// The one chain whose numeric id `id` is, as paths accept it: none when
+    /// `id` is itself a chain name or two chains share it (a fork and the
+    /// network it copies), so an ambiguous id never picks one.
+    pub fn named_by_id(&self, id: &str) -> Option<String> {
+        let id: u64 = id.parse().ok()?;
+        let chains = self.inner.read();
+        if chains.keys().any(|name| name.parse::<u64>() == Ok(id)) {
+            return None;
+        }
+        let mut named = chains
+            .iter()
+            .filter(|(_, client)| client.spec().chain_id == id)
+            .map(|(name, _)| name.clone());
+        let only = named.next()?;
+        named.next().is_none().then_some(only)
     }
 
     pub fn from_chains<I: IntoIterator<Item = ChainSpec>>(specs: I) -> Result<Self, ChainError> {
@@ -1477,6 +1668,19 @@ mod mock_rpc_tests {
     }
 
     #[tokio::test]
+    async fn balance_is_refused_on_a_chain_without_a_native_token() {
+        // No eth_getBalance response: the read must not reach the RPC.
+        let url = spawn_mock(responses()).await;
+        let mut spec = ChainSpec::anvil_default();
+        spec.chain_id = bloom_proto::chain::TEMPO_MODERATO_CHAIN_ID;
+        spec.rpc_urls = vec![url];
+        let c = ChainClient::new(spec).unwrap();
+        let addr = address!("0x1111111111111111111111111111111111111111");
+        let error = c.balance(addr).await.unwrap_err();
+        assert!(matches!(error, ChainError::NoNativeAsset(_)), "{error}");
+    }
+
+    #[tokio::test]
     async fn balance_zero_for_unknown_account() {
         let mut r = responses();
         r.insert(
@@ -1746,6 +1950,62 @@ mod mock_rpc_tests {
     }
 
     #[tokio::test]
+    async fn multicall_revert_means_unavailable_in_any_case() {
+        for message in ["execution reverted", "Execution Reverted"] {
+            let mut r = responses();
+            r.insert(
+                "eth_call".into(),
+                vec![MockResponse::Err(3, message.into(), None)],
+            );
+            let c = client_at(&spawn_mock(r).await);
+            let token = address!("0x6666666666666666666666666666666666666666");
+            let holder = address!("0x7777777777777777777777777777777777777777");
+            let read = c.token_balances_by_multicall(holder, &[token]).await;
+            assert!(matches!(read, Ok(None)), "{message}: {read:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn multicall_rate_limit_is_an_error() {
+        // Falling back here would send one more request per token to a node
+        // that just refused one.
+        let mut r = responses();
+        r.insert(
+            "eth_call".into(),
+            vec![MockResponse::Err(
+                -32005,
+                "rate limit exceeded".into(),
+                None,
+            )],
+        );
+        let c = client_at(&spawn_mock(r).await);
+        let token = address!("0x6666666666666666666666666666666666666666");
+        let holder = address!("0x7777777777777777777777777777777777777777");
+        assert!(
+            c.token_balances_by_multicall(holder, &[token])
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn erc20_balance_reports_a_throttled_node_instead_of_no_balance() {
+        let mut r = responses();
+        r.insert(
+            "eth_call".into(),
+            vec![MockResponse::Err(
+                -32005,
+                "rate limit exceeded".into(),
+                None,
+            )],
+        );
+        let c = client_at(&spawn_mock(r).await);
+        let token = address!("0x6666666666666666666666666666666666666666");
+        let holder = address!("0x7777777777777777777777777777777777777777");
+        assert!(c.erc20_balance(token, holder).await.is_err());
+    }
+
+    #[tokio::test]
     async fn erc20_symbol_happy_path() {
         let mut r = responses();
         r.insert(
@@ -1924,6 +2184,28 @@ mod mock_rpc_tests {
         assert_eq!(v["gasUsed"], "0x1");
     }
 
+    // -- simulate_sequence -------------------------------------------------
+
+    #[tokio::test]
+    async fn simulate_sequence_reports_each_call_in_order() {
+        let mut r = responses();
+        r.insert(
+            "eth_simulateV1".into(),
+            vec![MockResponse::Ok(
+                r#"[{"calls":[{"status":"0x1","returnData":"0x01"},{"status":"0x0","returnData":"0x","error":{"code":3,"message":"execution reverted","data":"0xdead"}}]}]"#
+                    .into(),
+            )],
+        );
+        let url = spawn_mock(r).await;
+        let c = client_at(&url);
+        let calls = [TransactionRequest::default(), TransactionRequest::default()];
+        let out = c.simulate_sequence(&calls).await.unwrap();
+        assert_eq!(out[0].as_ref().unwrap().as_ref(), &[0x01]);
+        assert_eq!(out[1].as_ref().unwrap_err().as_ref(), &[0xde, 0xad]);
+        // A node without the method, or a result of the wrong length, is an error.
+        assert!(c.simulate_sequence(&calls[..1]).await.is_err());
+    }
+
     // -- eth_call_capture_revert ------------------------------------------
 
     #[tokio::test]
@@ -1978,6 +2260,193 @@ mod mock_rpc_tests {
         }
     }
 
+    #[tokio::test]
+    async fn eth_call_capture_revert_reports_only_reverts_as_reverts() {
+        /// An error reply, and the revert data it must yield, or `None`
+        /// when it must surface as an RPC error instead.
+        struct Case {
+            code: i64,
+            message: &'static str,
+            data: Option<&'static str>,
+            revert: Option<&'static [u8]>,
+        }
+        let case = |code, message, data, revert| Case {
+            code,
+            message,
+            data,
+            revert,
+        };
+        let cases = [
+            // geth, reth and anvil, with revert data.
+            case(
+                3,
+                "execution reverted",
+                Some("0xdead"),
+                Some(&[0xde, 0xad][..]),
+            ),
+            // geth and erigon, revert without data.
+            case(-32000, "execution reverted", None, Some(&[][..])),
+            // besu.
+            case(
+                -32000,
+                "Execution reverted",
+                Some("0xbeef"),
+                Some(&[0xbe, 0xef][..]),
+            ),
+            // hardhat.
+            case(
+                -32603,
+                "VM Exception while processing transaction: reverted with reason string 'x'",
+                None,
+                Some(&[][..]),
+            ),
+            // Code 3 worded without "revert": its data is still the revert.
+            case(
+                3,
+                "execution error",
+                Some("0xc0de"),
+                Some(&[0xc0, 0xde][..]),
+            ),
+            // Replies about the endpoint or the request, not the contract.
+            case(-32000, "invalid project id", None, None),
+            case(
+                -32601,
+                "the method eth_call does not exist/is not available",
+                None,
+                None,
+            ),
+            case(-32603, "internal error", None, None),
+            case(-32000, "out of gas", None, None),
+        ];
+        let mut r = responses();
+        r.insert(
+            "eth_call".into(),
+            cases
+                .iter()
+                .map(|c| {
+                    let data = c.data.map(|hex| format!("\"{hex}\""));
+                    MockResponse::Err(c.code, c.message.into(), data)
+                })
+                .collect(),
+        );
+        let url = spawn_mock(r).await;
+        let client = client_at(&url);
+        for Case {
+            code,
+            message,
+            revert,
+            ..
+        } in cases
+        {
+            let out = client
+                .eth_call_capture_revert(TransactionRequest::default(), None)
+                .await;
+            match (out, revert) {
+                (Ok(Err(data)), Some(expected)) => {
+                    assert_eq!(data.as_ref(), expected, "{code} {message}");
+                }
+                (Err(ChainError::Rpc(text)), None) => {
+                    assert!(text.contains(message), "{code} {message}: {text}");
+                    assert!(text.contains(&code.to_string()), "{code} {message}: {text}");
+                }
+                (other, expected) => {
+                    panic!("{code} {message}: got {other:?}, expected revert data {expected:?}")
+                }
+            }
+        }
+    }
+
+    /// A local endpoint answering every request with `status` and `body`.
+    async fn spawn_status(status: &'static str, body: &'static str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    // Read the whole request first, so the client sees the
+                    // answer rather than a reset connection.
+                    let mut request = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        match sock.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => request.extend_from_slice(&buf[..n]),
+                        }
+                        let Some(head) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
+                            continue;
+                        };
+                        let length = String::from_utf8_lossy(&request[..head])
+                            .to_ascii_lowercase()
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:")?.trim().parse().ok())
+                            .unwrap_or(0usize);
+                        if request.len() >= head + 4 + length {
+                            break;
+                        }
+                    }
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n\
+                         content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(response.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        url
+    }
+
+    /// A provider refusing the endpoint's key, plan or quota means no node
+    /// will run the call until the endpoint is fixed. That is a node
+    /// error, which a pre-broadcast simulation refuses, not "no answer",
+    /// which it lets through to a ceremony whose broadcast would fail the
+    /// same way. A dead endpoint is still "no answer", and a refusal is
+    /// reported over it whichever fails last.
+    #[tokio::test]
+    async fn eth_call_capture_revert_reports_a_refused_key_as_a_node_error() {
+        let call = || {
+            TransactionRequest::default().to(address!("68b3465833fb72A70ecDF485E0e4C7bD8665Fc45"))
+        };
+        let dead = {
+            let port = std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+            format!("http://127.0.0.1:{port}")
+        };
+        for status in ["401 Unauthorized", "402 Payment Required", "403 Forbidden"] {
+            let refused = spawn_status(
+                status,
+                r#"{"jsonrpc":"2.0","id":0,"error":{"code":-32000,"message":"Must be authenticated!"}}"#,
+            )
+            .await;
+            for urls in [
+                vec![refused.clone()],
+                vec![refused.clone(), dead.clone()],
+                vec![dead.clone(), refused.clone()],
+            ] {
+                let mut spec = ChainSpec::anvil_default();
+                spec.rpc_urls = urls.clone();
+                let err = ChainClient::new(spec)
+                    .unwrap()
+                    .eth_call_capture_revert(call(), None)
+                    .await
+                    .expect_err("no node ran the call");
+                assert!(
+                    matches!(&err, ChainError::Rpc(text) if text.contains(&status[..3])),
+                    "{status} over {urls:?}: {err:?}"
+                );
+            }
+        }
+        let err = client_at(&dead)
+            .eth_call_capture_revert(call(), None)
+            .await
+            .expect_err("nothing answers");
+        assert!(matches!(err, ChainError::Transport(_)), "{err:?}");
+    }
+
     // -- transport-layer error mapping ------------------------------------
 
     #[tokio::test]
@@ -1990,6 +2459,20 @@ mod mock_rpc_tests {
         let c = ChainClient::new(spec).unwrap();
         let err = c.block_number().await.unwrap_err();
         assert!(matches!(err, ChainError::Transport(_)), "got {err:?}");
+    }
+
+    #[tokio::test]
+    async fn transport_errors_do_not_quote_the_endpoint_url() {
+        // Vendors put API keys in the userinfo, the path or the query.
+        let c = client_at("http://user:USERINFO-KEY@127.0.0.1:1/v2/PATH-KEY?apikey=QUERY-KEY");
+        let err = c.block_number().await.unwrap_err().to_string();
+        for key in ["USERINFO-KEY", "PATH-KEY", "QUERY-KEY"] {
+            assert!(!err.contains(key), "{key} leaked: {err}");
+        }
+        assert!(
+            err.contains("connection failed (http://127.0.0.1:1)"),
+            "{err}"
+        );
     }
 
     // -- NFT (ERC-721 / ERC-1155) helpers --------------------------------
