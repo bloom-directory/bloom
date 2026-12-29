@@ -2197,7 +2197,7 @@ namespaces = ["wallets"]
             .unwrap_err();
         assert!(
             err.to_string()
-                .contains("requires missing petal.toml cap bloom:vfs.read"),
+                .contains(r#"requires missing petal.toml cap "bloom:vfs.read""#),
             "{err}"
         );
     }
