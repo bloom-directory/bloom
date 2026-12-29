@@ -2999,7 +2999,7 @@ dependencies = [
 [[package]]
 name = "bloom-signer-derive"
 version = "0.1.0"
-source = "git+https://github.com/bloom-directory/bloom-signer.git?rev=25cecbecb72e63d95f985b21633a348c910fcb90#25cecbecb72e63d95f985b21633a348c910fcb90"
+source = "git+https://github.com/bloom-directory/bloom-signer.git?rev=328f49eb236a7454cac0d86efc5fe609618ac732#328f49eb236a7454cac0d86efc5fe609618ac732"
 dependencies = [
  "bip39",
  "ed25519-dalek",
