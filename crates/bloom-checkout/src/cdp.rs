@@ -31,14 +31,6 @@ impl std::fmt::Display for OversizedReply {
 
 impl std::error::Error for OversizedReply {}
 
-pub(crate) struct ProcessorResponse {
-    pub session: String,
-    pub request: String,
-    pub frame: String,
-    pub loader: String,
-    pub link: String,
-}
-
 pub(crate) struct FrameContext {
     pub session: String,
     pub world: i64,
@@ -74,7 +66,6 @@ fn tree_frames(
 
 /// Chrome's debugging channel is inherited pipe descriptors, never a TCP port.
 pub(crate) struct Cdp {
-    pub(crate) processor_responses: Arc<Mutex<Vec<ProcessorResponse>>>,
     child: Mutex<Child>,
     writer: Mutex<File>,
     replies: Replies,
@@ -169,12 +160,14 @@ impl Cdp {
                 if let Some(frame) = frames.iter_mut().find(|(known, _, _, _)| known == id) {
                     frame.2 = session.clone();
                 }
-                let tree = self
-                    .call(Some(&session), "Page.getFrameTree", json!({}))
-                    .await;
+                let tree = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    self.call(Some(&session), "Page.getFrameTree", json!({})),
+                )
+                .await;
                 let tree = match tree {
-                    Ok(tree) => tree,
-                    Err(error) => {
+                    Ok(Ok(tree)) => tree,
+                    Ok(Err(error)) => {
                         // A navigation can detach the cached OOPIF session while
                         // retaining its target. Fail this observation closed and
                         // attach anew on the caller's next observation.
@@ -188,6 +181,12 @@ impl Cdp {
                             .await;
                         return Err(error);
                     }
+                    Err(_) => {
+                        // Skip unresponsive third-party/tracking OOPIFs instead of
+                        // stalling the entire page snapshot for 30s.
+                        attached.insert(id.to_owned());
+                        continue;
+                    }
                 };
                 tree_frames(&tree["frameTree"], &session, Some(parent), &mut frames);
                 attached.insert(id.to_owned());
@@ -198,27 +197,40 @@ impl Cdp {
         }
         let mut contexts = Vec::new();
         for (frame_id, url, session, parent_id) in frames {
-            let isolated = self
-                .call(
-                    Some(&session),
-                    "Page.createIsolatedWorld",
-                    json!({
-                        "frameId":frame_id,"worldName":world_name,"grantUniveralAccess":false
-                    }),
-                )
-                .await?;
+            let is_root = parent_id.is_none();
+            let isolated_call = self.call(
+                Some(&session),
+                "Page.createIsolatedWorld",
+                json!({
+                    "frameId":frame_id,"worldName":world_name,"grantUniveralAccess":false
+                }),
+            );
+            let isolated = if is_root {
+                isolated_call.await?
+            } else {
+                match tokio::time::timeout(Duration::from_secs(2), isolated_call).await {
+                    Ok(Ok(v)) => v,
+                    _ => continue,
+                }
+            };
             let world = isolated["executionContextId"]
                 .as_i64()
                 .context("Missing frame context")?;
             // Frame-tree URLs may be empty while an OOPIF is already loaded.
             // Read identity from this exact isolated document, never guess its URL.
-            let identity = self
-                .call(
-                    Some(&session),
-                    "Runtime.evaluate",
-                    json!({"contextId":world,"expression":"location.href","returnByValue":true}),
-                )
-                .await?;
+            let identity_call = self.call(
+                Some(&session),
+                "Runtime.evaluate",
+                json!({"contextId":world,"expression":"location.href","returnByValue":true}),
+            );
+            let identity = if is_root {
+                identity_call.await?
+            } else {
+                match tokio::time::timeout(Duration::from_secs(2), identity_call).await {
+                    Ok(Ok(v)) => v,
+                    _ => continue,
+                }
+            };
             let url = identity["result"]["value"]
                 .as_str()
                 .unwrap_or(&url)
@@ -289,12 +301,10 @@ impl Cdp {
         drop(command_read);
         drop(event_write);
         let replies: Replies = Arc::new(Mutex::new(HashMap::new()));
-        let processor_responses = Arc::new(Mutex::new(Vec::<ProcessorResponse>::new()));
         let browser = Arc::new(Self {
             child: Mutex::new(child),
             writer: Mutex::new(File::from(command_write)),
             replies: replies.clone(),
-            processor_responses: processor_responses.clone(),
             iframe_sessions: Mutex::new(HashMap::new()),
             sequence: AtomicU64::new(1),
         });
@@ -315,55 +325,11 @@ impl Cdp {
                                 discarding = false;
                                 continue;
                             }
-                            if let Ok(value) = serde_json::from_slice::<Value>(&frame) {
-                                if value["method"] == "Network.responseReceived" {
-                                    let params = &value["params"];
-                                    if params["response"]["status"] == 200
-                                        && let Some(url) = params["response"]["url"]
-                                            .as_str()
-                                            .and_then(|url| url::Url::parse(url).ok())
-                                        && url.origin().ascii_serialization()
-                                            == "https://merchant-ui-api.stripe.com"
-                                        && url.query().is_none()
-                                        && let Some(link) = url
-                                            .path()
-                                            .strip_prefix("/payment-links/")
-                                            .filter(|link| {
-                                                !link.is_empty()
-                                                    && link.bytes().all(|b| {
-                                                        b.is_ascii_alphanumeric() || b == b'_'
-                                                    })
-                                            })
-                                        && let (
-                                            Some(session),
-                                            Some(request),
-                                            Some(frame),
-                                            Some(loader),
-                                        ) = (
-                                            value["sessionId"].as_str(),
-                                            params["requestId"].as_str(),
-                                            params["frameId"].as_str(),
-                                            params["loaderId"].as_str(),
-                                        )
-                                    {
-                                        let mut responses = processor_responses.lock();
-                                        if responses.len() == 16 {
-                                            responses.remove(0);
-                                        }
-                                        responses.push(ProcessorResponse {
-                                            session: session.into(),
-                                            request: request.into(),
-                                            frame: frame.into(),
-                                            loader: loader.into(),
-                                            link: link.into(),
-                                        });
-                                    }
-                                }
-                                if let Some(id) = value["id"].as_u64()
-                                    && let Some(reply) = replies.lock().remove(&id)
-                                {
-                                    let _ = reply.send(Ok(value));
-                                }
+                            if let Ok(value) = serde_json::from_slice::<Value>(&frame)
+                                && let Some(id) = value["id"].as_u64()
+                                && let Some(reply) = replies.lock().remove(&id)
+                            {
+                                let _ = reply.send(Ok(value));
                             }
                             frame.clear();
                         } else if discarding {

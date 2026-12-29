@@ -10,8 +10,8 @@ const sessionKey = 'bloom.checkout.session';
 let session = '';
 let frameUrl;
 let reconnectFailures = 0;
-// Saved-details controls appear only for records the person has.
-let hasSaved = false;
+// Saved-card controls appear only when the page has card fields.
+let hasCards = false;
 document.getElementById('controls').disabled = true;
 function privateFetch(path, options = {}) {
   return fetch(path, {...options, credentials:'omit', headers:{...options.headers,Authorization:`Bearer ${session}`}});
@@ -24,6 +24,7 @@ function closeView(message) {
   document.getElementById('controls').hidden = true;
   document.getElementById('controls').disabled = true;
   document.getElementById('saved-tools').hidden = true;
+  document.getElementById('verdict-row').hidden = true;
   document.getElementById('task').hidden = true;
   document.getElementById('purpose').hidden = true;
   document.getElementById('saved-approval').removeAttribute('href');
@@ -81,26 +82,26 @@ stayCheckbox.addEventListener('change',()=>{
   act({action:'stay_signed_in',stay_signed_in:staySignedIn});
 });
 document.getElementById('finish').addEventListener('click',()=>act({action:'finish',stay_signed_in:staySignedIn}));
+document.getElementById('verdict-confirmed').addEventListener('click',()=>{
+  const code = document.getElementById('verdict-code').value.trim();
+  act({action:'finish',stay_signed_in:staySignedIn,verdict:'confirmed',order_id:code || null});
+});
+document.getElementById('verdict-failed').addEventListener('click',()=>act({action:'finish',stay_signed_in:staySignedIn,verdict:'not_charged'}));
 async function savedOptions() {
   const response = await privateFetch('/saved');
   if (!response.ok) return;
-  const records = await response.json();
-  for (const [id, row, list, key] of [
-    ['saved-traveler', 'traveler-row', records.records, 'record_id'],
-    ['saved-card', 'card-row', records.cards, 'card_id'],
-  ]) {
-    document.getElementById(row).hidden = !list.length;
-    hasSaved ||= list.length > 0;
-    const select = document.getElementById(id);
-    for (const item of list) {
-      const option = document.createElement('option');
-      option.value = item[key];
-      option.textContent = key === 'card_id' ? `${item.label} · ${item.brand} •••• ${item.last4}` : item.label;
-      select.append(option);
-    }
+  const {cards} = await response.json();
+  hasCards = cards.length > 0;
+  const select = document.getElementById('saved-card');
+  select.replaceChildren();
+  for (const item of cards) {
+    const option = document.createElement('option');
+    option.value = item.card_id;
+    option.textContent = `${item.label} · ${item.brand} •••• ${item.last4}`;
+    select.append(option);
   }
 }
-async function useSaved(action) {
+async function useSaved(card_id) {
   if (closed || approvalBusy || savedRequestBusy) return;
   savedRequestBusy = true;
   approvalBusy = true;
@@ -110,16 +111,15 @@ async function useSaved(action) {
   try {
     await queue;
     const response = await privateFetch('/saved', {method:'POST',
-      headers:{'Content-Type':'application/json'}, body:JSON.stringify(action)});
+      headers:{'Content-Type':'application/json'}, body:JSON.stringify({card_id})});
     if (!response.ok) {
       const reason = (await response.json().catch(() => ({}))).reason;
       throw Error(reason === 'receiving_origin_unreviewed'
-        ? "This page's card fields are not from a known payment provider, so Bloom will not fill a saved card here. You can type the card yourself in this view. Your seller session is still open."
+        ? "This page's card fields are not hosted over HTTPS, so Bloom will not fill a saved card here. You can type the card yourself in this view. Your seller session is still open."
         : 'Check the page and any previous payment before trying again. Your seller session is still open.');
     }
     const result = await response.json();
     showSaved({busy:true, status:result});
-    document.getElementById('unpaid-checked').checked = false;
   } catch (error) {
     approvalBusy = false;
     savedNotice = error.message;
@@ -129,7 +129,7 @@ async function useSaved(action) {
 function showSaved(saved) {
   const link = document.getElementById('saved-approval');
   approvalBusy = savedRequestBusy || !!saved?.busy;
-  for (const id of ['fill-traveler','pay-saved','saved-traveler','saved-card','unpaid-checked']) {
+  for (const id of ['pay-saved','saved-card']) {
     document.getElementById(id).disabled = approvalBusy;
   }
   if (!saved) { link.hidden = true; link.removeAttribute('href'); return; }
@@ -139,21 +139,13 @@ function showSaved(saved) {
   else link.removeAttribute('href');
   document.getElementById('saved-status').textContent = saved.busy
     ? 'Approve or cancel in the review tab. This seller session stays open; page controls are paused.'
-    : savedNotice || (state?.state === 'traveler_filled'
-      ? 'Saved details filled. Check them on the seller page before continuing.'
-      : state?.state === 'failed_before_release'
-        ? 'No saved details were filled. Correct the page or request a new approval.'
-        : 'The result is uncertain. Check the seller before attempting payment again.');
+    : savedNotice || (state?.state === 'failed_before_release'
+      ? 'No saved card was used. Correct the page or request a new approval.'
+      : 'The result is uncertain. Check the seller before attempting payment again.');
 }
-document.getElementById('fill-traveler').addEventListener('click', () => {
-  const record_id = document.getElementById('saved-traveler').value;
-  if (record_id) void useSaved({action:'record', record_id});
-});
 document.getElementById('pay-saved').addEventListener('click', () => {
   const card_id = document.getElementById('saved-card').value;
-  const unpaid_checked = document.getElementById('unpaid-checked').checked;
-  if (card_id && unpaid_checked) void useSaved({action:'pay',card_id,unpaid_checked});
-  else document.getElementById('saved-status').textContent = 'Choose a card and check that this order has not already been paid.';
+  if (card_id) void useSaved(card_id);
 });
 // What each state means for the person watching, in plain words.
 const describe = state => ({
@@ -176,14 +168,22 @@ async function refresh() {
     }
     const state=await response.json();status.textContent=describe(state);
     reconnectFailures = 0;
-    document.getElementById('saved-tools').hidden = !state.can_use_saved || !hasSaved || Boolean(state.signing_in);
-    const canStay = Boolean(state.can_stay_signed_in);
+    document.getElementById('controls').hidden = false;
+    document.getElementById('heading').textContent = 'Complete your checkout';
+    document.getElementById('purpose').textContent = 'Finish a bank check or complete checkout here. Check the shop and total before paying.';
+    document.getElementById('purpose').hidden = false;
+    const savedActive = Boolean(state.saved?.busy || state.saved?.status);
+    const showCard = hasCards && (Boolean(state.has_card_fields) || savedActive);
+    document.getElementById('card-row').hidden = !showCard;
+    document.getElementById('saved-tools').hidden = !state.can_use_saved || Boolean(state.signing_in) || !showCard;
+    const canStay = Boolean(state.can_stay_signed_in) && !['submitted','booked','paid'].includes(state.state);
     staySignedIn = canStay && Boolean(state.stay_signed_in);
     document.getElementById('stay-row').hidden = !canStay;
     stayCheckbox.checked = staySignedIn;
     const stayNote = document.getElementById('stay-note');
     stayNote.hidden = !canStay;
     if (canStay) {
+      stayCheckbox.nextSibling.textContent = ' Keep me signed in after closing';
       stayNote.textContent = state.human_control
         ? 'When you finish signing in, this view closes by itself. Check this first to stay signed in: the agent can then read and click account pages. Bloom blocks card and password fields and only the order buttons it recognises, so a payment method saved at this shop can still be charged.'
         : 'Do not save your card in the merchant app. Keeping the session signed in lets the agent act in your account, so only enable this if no payment method is saved there.';
@@ -194,7 +194,13 @@ async function refresh() {
     // Label and note follow the current state: a later Pay click must not
     // leave "Close without paying" on screen.
     const note = document.getElementById('note');
-    document.getElementById('finish').textContent = 'Close';
+    const finishBtn = document.getElementById('finish');
+    const showVerdict = !state.closed &&
+      !state.human_control && ['submitted','needs_input','manual_required','uncertain'].includes(state.state);
+    document.getElementById('verdict-row').hidden = !showVerdict;
+    document.getElementById('verdict-failed').hidden = true;
+    finishBtn.classList.toggle('primary', !showVerdict);
+    finishBtn.textContent = showVerdict ? 'Close (unsure)' : 'Close';
     note.textContent = state.state==='needs_input'
       ? 'A form error does not prove no payment was sent. Check the merchant and your bank before paying again.'
       : 'Closing before the site confirms leaves the result unknown. Check your email and bank before paying again.';
@@ -203,23 +209,34 @@ async function refresh() {
       status.textContent="You're in control. The agent can't see this view.";
       document.getElementById('heading').textContent="Your turn in Bloom's browser";
       document.getElementById('purpose').hidden=true;
-      document.getElementById('finish').textContent='Done';
-      note.hidden=true;
+      finishBtn.textContent = showVerdict ? 'Done (unsure)' : 'Done';
+      note.hidden=!showVerdict;
     }
     if(state.closed) {
       closeView(describe(state) + ' You can close this tab and return to Bloom.');
+      try { window.close(); } catch (_) {}
       return;
     }
     // An opaque origin ("null") is a blank or error tab, not a site.
     pages.replaceChildren(...state.pages.map(page=>{const option=document.createElement('option');option.value=page.target;option.textContent=page.origin==='null'?'Blank page':page.origin;option.selected=page.target===state.selected_page;return option;}));
-    if (state.pages.find(page=>page.target===state.selected_page)?.origin==='null') status.textContent='This tab has no site open. Click Done and ask the agent to open the site, then start again.';
-    const frame = await privateFetch('/frame');
-    if (!frame.ok) throw Error('Browser image unavailable');
-    if (frame.ok && !closed) {
-      const previous = frameUrl;
-      frameUrl = URL.createObjectURL(await frame.blob());
-      screen.src = frameUrl;
-      if (previous) URL.revokeObjectURL(previous);
+    const blankPage = state.pages.find(page=>page.target===state.selected_page)?.origin==='null';
+    const win = document.querySelector('.window');
+    if (blankPage) {
+      // Never show an empty black about:blank frame.
+      win.hidden = true;
+      screen.hidden = true;
+      document.getElementById('controls').disabled = approvalBusy;
+      status.textContent='This tab has no site open. Click Done and ask the agent to open the site, then start again.';
+    } else {
+      win.hidden = false;
+      const frame = await privateFetch('/frame');
+      if (!frame.ok) throw Error('Browser image unavailable');
+      if (frame.ok && !closed) {
+        const previous = frameUrl;
+        frameUrl = URL.createObjectURL(await frame.blob());
+        screen.src = frameUrl;
+        if (previous) URL.revokeObjectURL(previous);
+      }
     }
   } catch (_) {
     reconnectFailures += 1;
@@ -228,7 +245,7 @@ async function refresh() {
     status.textContent = reconnectFailures >= 10
       ? 'Connection lost. If Bloom restarted, close this tab and check Bloom for the recorded outcome; do not repeat a payment.'
       : 'Connection lost. Reconnecting; do not repeat a payment.';
-  } finally { if (!closed) setTimeout(refresh, reconnectFailures >= 10 ? 5000 : 800); }
+  } finally { if (!closed) setTimeout(refresh, reconnectFailures >= 10 ? 5000 : 300); }
 }
 async function openView() {
   try {

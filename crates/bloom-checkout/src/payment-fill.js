@@ -21,8 +21,10 @@
   }
   // Native editing first: masked fields keep their own copy of what was
   // typed and reject a value set from outside when the person leaves.
+  const norm = s => s.replace(/[\s/-]/g, '').toLowerCase();
   const typed = e instanceof HTMLInputElement && e.getRootNode().activeElement === e
-    && (e.select(), document.execCommand('insertText', false, value));
+    && (e.select(), document.execCommand('insertText', false, value))
+    && norm(e.value) === norm(value);
   if (typed) e.dispatchEvent(new KeyboardEvent('keyup', {key: value.slice(-1), bubbles: true}));
   else {
     Object.getOwnPropertyDescriptor(prototype, 'value').set.call(e, value);

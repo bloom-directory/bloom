@@ -1,4 +1,4 @@
-use crate::service::{CheckoutService, SavedAction, ViewAction, loggable};
+use crate::service::{CheckoutService, PaySavedCard, ViewAction, loggable};
 use axum::{
     Json, Router,
     extract::State,
@@ -108,12 +108,12 @@ async fn saved_options(
 async fn saved(
     State(service): State<Arc<CheckoutService>>,
     headers: HeaderMap,
-    Json(action): Json<SavedAction>,
+    Json(action): Json<PaySavedCard>,
 ) -> Response {
     let Ok(token) = token(&headers, &service, true) else {
         return StatusCode::FORBIDDEN.into_response();
     };
-    match service.private_saved(&token, action).await {
+    match service.private_saved(&token, action.card_id).await {
         Ok(value) => Json(value).into_response(),
         Err(error) => {
             eprintln!("checkout saved action failed: {}", loggable(&error));
