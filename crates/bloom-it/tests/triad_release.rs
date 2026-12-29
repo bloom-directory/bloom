@@ -179,11 +179,13 @@ fn release_compatibility_declares_each_edge_without_a_global_protocol_range() {
     ] {
         assert!(compatibility.contains(&format!("{revision} = \"")));
     }
-    for (component, current, downgrade_floor) in
-        [("machine", 3, 3), ("broker", 3, 3), ("signer", 2, 2)]
-    {
+    for (component, current, downgrade_floor, migration_floor) in [
+        ("machine", 3, 3, 1),
+        ("broker", 3, 3, 2),
+        ("signer", 2, 2, 1),
+    ] {
         assert!(compatibility.contains(&format!(
-            "[state.{component}]\ncurrent = {current}\ndowngrade_floor = {downgrade_floor}\nmigration_floor = 1"
+            "[state.{component}]\ncurrent = {current}\ndowngrade_floor = {downgrade_floor}\nmigration_floor = {migration_floor}"
         )));
     }
 }
