@@ -2378,7 +2378,7 @@ dependencies = [
 [[package]]
 name = "bloom-broker-api"
 version = "0.1.0"
-source = "git+https://github.com/bloom-directory/bloom-broker.git?rev=ab61aff58eec2cd074524fc7f9ec4bf3e7df29a2#ab61aff58eec2cd074524fc7f9ec4bf3e7df29a2"
+source = "git+https://github.com/bloom-directory/bloom-broker.git?rev=2f2ced12108f31dd26a40ce19989de502336a1a7#2f2ced12108f31dd26a40ce19989de502336a1a7"
 dependencies = [
  "bech32",
  "bloom-rpc-wire",
@@ -2844,7 +2844,7 @@ dependencies = [
 [[package]]
 name = "bloom-signer-api"
 version = "0.1.0"
-source = "git+https://github.com/bloom-directory/bloom-signer.git?rev=10add8591936bbfee1af88a4d765cf7b6f81965e#10add8591936bbfee1af88a4d765cf7b6f81965e"
+source = "git+https://github.com/bloom-directory/bloom-signer.git?rev=4e2a80d1e444adb7cce6c0ce083e3fcafed3fae9#4e2a80d1e444adb7cce6c0ce083e3fcafed3fae9"
 dependencies = [
  "bloom-rpc-wire",
  "ed25519-dalek",
@@ -2853,13 +2853,14 @@ dependencies = [
  "serde_jcs",
  "serde_json",
  "sha2 0.11.0",
+ "thiserror 2.0.21",
  "url",
 ]
 
 [[package]]
 name = "bloom-signer-derive"
 version = "0.1.0"
-source = "git+https://github.com/bloom-directory/bloom-signer.git?rev=10add8591936bbfee1af88a4d765cf7b6f81965e#10add8591936bbfee1af88a4d765cf7b6f81965e"
+source = "git+https://github.com/bloom-directory/bloom-signer.git?rev=4e2a80d1e444adb7cce6c0ce083e3fcafed3fae9#4e2a80d1e444adb7cce6c0ce083e3fcafed3fae9"
 dependencies = [
  "bip39",
  "ed25519-dalek",
