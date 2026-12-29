@@ -641,7 +641,6 @@ impl CheckoutService {
                 card_id,
                 record_id,
                 fields,
-                username_ref,
                 words,
                 agent_description,
                 take_over,
@@ -665,16 +664,10 @@ impl CheckoutService {
                         return Err(Refusal::NotResolvable.into());
                     }
                     return self
-                        .request_record(
-                            operation_id,
-                            record_id,
-                            fields,
-                            username_ref,
-                            agent_description,
-                        )
+                        .request_record(operation_id, record_id, fields, agent_description)
                         .await;
                 }
-                if !fields.is_empty() || username_ref.is_some() {
+                if !fields.is_empty() {
                     return Err(Refusal::RecordFieldsNeedRecordId.into());
                 }
                 // A label is a few words with a letter, not page content.
@@ -3040,7 +3033,6 @@ mod tests {
                     card_id: Some("home".into()),
                     record_id: None,
                     fields: Default::default(),
-                    username_ref: None,
                     words: bloom_checkout_api::PageWords {
                         total_label,
                         pay_label,
@@ -3169,7 +3161,6 @@ mod tests {
                     card_id: None,
                     record_id: None,
                     fields: Default::default(),
-                    username_ref: None,
                     words: Default::default(),
                     agent_description: "Fixture".into(),
                     take_over: true,
@@ -3238,7 +3229,6 @@ mod tests {
                 card_id: None,
                 record_id: None,
                 fields: Default::default(),
-                username_ref: None,
                 words: Default::default(),
                 agent_description: "Check it".into(),
                 take_over: true,
@@ -4486,7 +4476,6 @@ mod tests {
                 card_id: Some("fixture-card".into()),
                 record_id: None,
                 fields: Default::default(),
-                username_ref: None,
                 words: Default::default(),
                 agent_description: "Fixture".into(),
                 take_over: false,
@@ -4554,7 +4543,6 @@ mod tests {
             card_id: None,
             record_id: None,
             fields: Default::default(),
-            username_ref: None,
             words: Default::default(),
             agent_description: "Fixture".into(),
             take_over: false,
@@ -4630,7 +4618,6 @@ mod tests {
                 card_id: None,
                 record_id: None,
                 fields: Default::default(),
-                username_ref: None,
                 words: Default::default(),
                 agent_description: "Fixture".into(),
                 take_over: false,
@@ -4707,7 +4694,6 @@ mod tests {
                 card_id: None,
                 record_id: None,
                 fields: Default::default(),
-                username_ref: None,
                 words: Default::default(),
                 agent_description: "Fixture again".into(),
                 take_over: false,
@@ -4729,7 +4715,6 @@ mod tests {
                 card_id: None,
                 record_id: None,
                 fields: Default::default(),
-                username_ref: None,
                 words: Default::default(),
                 agent_description: "It went through".into(),
                 take_over: false,
@@ -4745,7 +4730,6 @@ mod tests {
                 card_id: None,
                 record_id: None,
                 fields: Default::default(),
-                username_ref: None,
                 words: Default::default(),
                 agent_description: "It went through".into(),
                 take_over: true,
@@ -4819,7 +4803,6 @@ mod tests {
                 card_id: None,
                 record_id: None,
                 fields: Default::default(),
-                username_ref: None,
                 words: Default::default(),
                 agent_description: "Fixture after resolve".into(),
                 take_over: false,
@@ -4855,7 +4838,6 @@ mod tests {
                 card_id: None,
                 record_id: None,
                 fields: Default::default(),
-                username_ref: None,
                 words: Default::default(),
                 agent_description: "Check it".into(),
                 take_over: true,

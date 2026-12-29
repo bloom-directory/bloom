@@ -90,7 +90,6 @@ impl CheckoutService {
         operation_id: String,
         record_id: String,
         fields: BTreeMap<String, String>,
-        username_ref: Option<String>,
         agent_description: String,
     ) -> Result<Value> {
         Token::new(&record_id).map_err(|_| Refusal::InvalidRecordId)?;
@@ -109,9 +108,6 @@ impl CheckoutService {
             }
             _ => return Err(Refusal::RecordUnavailable.into()),
         };
-        if username_ref.is_some() {
-            return Err(Refusal::UsernameRefForLoginOnly.into());
-        }
         let mut wanted = wanted(&record, &fields)?;
         let refs = fields.values().cloned().collect::<Vec<_>>();
         let (tab, bound) = self.browser.handoff_with(&refs).await?;

@@ -348,8 +348,6 @@ struct CheckoutInput {
     #[serde(default)]
     fields: std::collections::BTreeMap<String, String>,
     #[serde(default)]
-    username_ref: Option<String>,
-    #[serde(default)]
     total_label: Option<String>,
     #[serde(default)]
     pay_label: Option<String>,
@@ -475,7 +473,6 @@ impl Handler for CheckoutHandler {
                         card_id: request.card_id,
                         record_id: request.record_id,
                         fields: request.fields,
-                        username_ref: request.username_ref,
                         words: bloom_checkout_api::PageWords {
                             total_label: request.total_label,
                             pay_label: request.pay_label,

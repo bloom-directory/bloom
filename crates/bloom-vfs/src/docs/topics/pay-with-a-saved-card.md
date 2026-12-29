@@ -8,18 +8,17 @@ them only on Bloom's private ceremony page. Every operation, request and slot
 ID you create below is a new 64-character lowercase hex string. A `card_id`
 or `record_id` you create is a short name that starts with a letter (`home`).
 
-## Saved cards, details and logins
+## Saved cards and details
 
 - `cards/index.json` lists card IDs, labels, brands and last four digits. If
   it is empty, ask the person to add a card first: approvals use the passkey
   set up with the first card.
 - Add: write `cards/add.json` with `operation_id`, `card_id` and `label`.
   Delete: write `cards/delete.json` with `operation_id` and `card_id`.
-- `saved/index.json` lists saved details (`kind` `person`: name, contact,
-  address, travel fields) and logins (`kind` `login`, with its `origin`):
-  IDs, labels and field names only. Save or replace: `saved/save.json` with
-  `operation_id`, `record_id`, `kind`, a public `label`, and for a login the
-  page's `origin`. Delete: `saved/delete.json`.
+- `saved/index.json` lists saved details (name, contact, address, travel
+  fields): IDs, labels and field names only. Save or replace: `saved/save.json`
+  with `operation_id`, `record_id`, and a public `label`. Delete:
+  `saved/delete.json`.
 - For each of these, read `<cards|saved>/operations/<operation_id>/ceremony.json`
   and send the person its URL.
 - If the card passkey is lost, existing saved cards and details cannot be
@@ -56,7 +55,7 @@ label.
   clicking it. If a popup closes or downloads a file, shopping continues on the
   remaining page; take a new snapshot.
 
-## Saved details and logins
+## Saved details
 
 At an address, contact or passenger form, write a request with `record_id`
 and `fields`: each field name from the record (`postal_code`, or a part:
@@ -69,26 +68,14 @@ One approval covers the shop visit: for 30 minutes, a later request for the
 same record on the same site fills at once (`details_filled`, no link).
 Request each form as usual. Fields inside a payment provider's frame work
 too, one request for each frame; its first use asks the person again.
-An item (`kind` `item`) is one named value the person saved, such as a tax
-ID: map its only field, `value`, to the `element_ref`. A person's
-`document_number` (passport or ID number) maps the same way. Bloom replaces
-their text with `[hidden]` in snapshots and approval previews; this is a text
-filter for the value as typed, not isolation from a hostile agent, so use a
+A person's `document_number` (passport or ID number) maps the same way. Bloom
+replaces its text with `[hidden]` in snapshots and approval previews; this is a
+text filter for the value as typed, not isolation from a hostile agent, so use a
 take-over when a value must stay strictly private. A field that alters the
-value ends in `unfilled_fields`, empty; use a take-over for it. Never ask the person to
-tell you such a value. If the form needs one that is not saved, write
-`saved/save.json` with `kind` `item`, a short `record_id` and a clear
-`label`; the person types only that value.
+value ends in `unfilled_fields`, empty; use a take-over for it. Never ask the
+person to tell you such a value.
 
-At a login page whose origin is listed, write a request with `record_id` and,
-if the page shows one, `username_ref`. Bloom types the password itself and
-you never see it. Afterwards shopping restarts on a blank page, signed in:
-reopen the shop. `needs_input` here means the site wanted more, such as a
-code: the sign-in page is closed, so do the whole sign-in in a take-over.
-If the shop is not listed, ask the person once whether to
-save it (`saved/save.json` with the page's origin); otherwise use a take-over.
-
-Use a take-over for passport fields, codes and unlisted logins.
+Use a take-over for passport fields, codes and logins.
 
 ## Pay
 
@@ -121,7 +108,7 @@ take-over for that step; never bypass the guard.
 
 ## Blocks: take-over
 
-For a code, captcha, bot check or unsaved login, write a request with
+For a code, captcha, bot check or login, write a request with
 `"take_over": true` and an `agent_description` telling the person what to do.
 Send the ceremony URL. They work in Bloom's browser and click Done.
 Any interaction may charge a shop-saved method, so the result remains
@@ -145,12 +132,11 @@ bank charge.
 | State | Meaning and next step |
 | --- | --- |
 | `details_filled` | Saved details are on the page. Continue there. |
-| `signed_in` | The saved login worked. Reopen the shop. |
 | `booked`, `paid` | Merchant reported success. `outcome.order_id` is the code shown; for flights it is not proof of a ticket. |
 | `requested`, `preparing`, `awaiting_approval`, `release_started` | The request is in progress. Read status; do not submit another payment. |
 | `restart_cancelling` | Checkout restarted and is reconciling the old approval with Broker. Wait for a definite result; do not request another payment. Checkout remains unavailable while Broker cannot confirm the outcome. |
 | `filled`, `submitted` | Payment details were filled or a submission was attempted; neither proves payment. Bloom refuses another checkout at that shop. |
-| `needs_input` | For a payment, the page wants more input and payment may already be submitted; the person finishes in the private view (including completing or declining any optional wallet signup). For a saved login, the sign-in page is already closed; redo the login in a take-over. |
+| `needs_input` | The page wants more input and payment may already be submitted; the person finishes in the private view (including completing or declining any optional wallet signup). |
 | `partially_filled`, `disclosure_unknown`, `uncertain` | Unknown whether money moved; a decline shown by the merchant also ends here. Bloom refuses another checkout at that shop. A take-over with `"resolves": "<id>"` lets the person inspect it; Done alone does not clear uncertainty or permit a duplicate attempt. |
 | `manual_required`, `human_control` | The person must continue in the private view. |
 | `failed_before_release`, `cancelled`, `expired`, `resolved` | The request has ended. Check its history before deciding what to do next. |
@@ -184,10 +170,6 @@ When preparation falls back to the person, `reason` says why:
   said it refused the payment. Tell the person so, and that the shop may
   need another payment method. The page text does not prove that nothing was charged; resolve it
   like any `uncertain` payment before paying again.
-- `login_fields_unsupported`: no single password box (or username box) on
-  the main page. Use a take-over.
-- `login_origin_mismatch`: the login was saved for another site. Open its
-  saved origin, or use a take-over.
 
 If the same reason repeats on an unchanged page, use a take-over.
 `failed_before_release` without `reason` means no approval was prepared, for

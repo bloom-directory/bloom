@@ -14,16 +14,6 @@ const FORM: &str = r#"<form>
 <label>Kortti <input id=k autocomplete=cc-number></label>
 </form><iframe src="/?frame"></iframe>"#;
 
-const SIGN_IN: &str = r#"<form id=f><label>Tunnus <input id=u></label>
-<label>Salasana <input id=p type=password></label><button>Kirjaudu</button></form>
-<script>f.onsubmit=e=>{e.preventDefault();if(u.value==='alice'&&p.value==='hunter2')
-{document.cookie='session=ok';document.body.innerHTML='<h1>Tervetuloa</h1>';}};</script>"#;
-
-const TWO_STEP: &str = r#"<form id=f><label>Tunnus <input id=u></label><button>Jatka</button></form>
-<script>f.onsubmit=e=>{e.preventDefault();if(!window.p){f.insertAdjacentHTML('beforeend',
-'<input id=p type=password>');return;}if(u.value==='alice'&&p.value==='hunter2')
-{document.cookie='session=ok';document.body.innerHTML='<h1>Tervetuloa</h1>';}};</script>"#;
-
 struct Fixture {
     service: Arc<CheckoutService>,
     origin: String,
@@ -197,7 +187,6 @@ async fn refs(service: &CheckoutService, labels: &[(&str, &str)]) -> BTreeMap<St
 async fn request(
     service: &Arc<CheckoutService>,
     fields: BTreeMap<String, String>,
-    username_ref: Option<String>,
 ) -> Result<Value> {
     service
         .request(Request::Checkout {
@@ -205,7 +194,6 @@ async fn request(
             card_id: None,
             record_id: Some("me".into()),
             fields,
-            username_ref,
             words: Default::default(),
             agent_description: "Shipping form".into(),
             take_over: false,
@@ -252,7 +240,7 @@ async fn the_agent_maps_details_in_any_language_and_keeps_the_page() {
         ],
     )
     .await;
-    let status = request(&f.service, fields, None).await.unwrap();
+    let status = request(&f.service, fields).await.unwrap();
     assert_eq!(status["state"], "awaiting_approval");
     // Shopping is paused until the person answers.
     assert!(
@@ -291,7 +279,7 @@ async fn a_document_number_is_typed_but_hidden_from_the_agent() {
     let values = json!({"document_number":"SYN-12345678"});
     let (f, approve) = fixture(FORM, person, values).await;
     let fields = refs(&f.service, &[("document_number", "Etunimi")]).await;
-    request(&f.service, fields, None).await.unwrap();
+    request(&f.service, fields).await.unwrap();
     approve.store(1, Ordering::SeqCst);
     let status = settled(&f.service).await;
     assert_eq!(status.state, "details_filled");
@@ -321,7 +309,7 @@ async fn a_later_form_at_the_same_shop_needs_no_second_approval() {
     });
     let (f, approve) = fixture(FORM, person, values).await;
     let fields = refs(&f.service, &[("given_name", "Etunimi")]).await;
-    request(&f.service, fields, None).await.unwrap();
+    request(&f.service, fields).await.unwrap();
     // One approval requests every agent-visible field plus document_number,
     // excluding other document fields such as document_kind.
     assert_eq!(
@@ -358,7 +346,6 @@ async fn a_later_form_at_the_same_shop_needs_no_second_approval() {
             card_id: None,
             record_id: Some("me".into()),
             fields,
-            username_ref: None,
             words: Default::default(),
             agent_description: "Next form".into(),
             take_over: false,
@@ -397,7 +384,6 @@ async fn a_later_form_at_the_same_shop_needs_no_second_approval() {
             card_id: None,
             record_id: Some("me".into()),
             fields,
-            username_ref: None,
             words: Default::default(),
             agent_description: "Address".into(),
             take_over: false,
@@ -414,7 +400,7 @@ async fn kept_values_stay_on_the_site_they_were_approved_for() {
     let values = json!({"given_name":"Aino"});
     let (f, approve) = fixture(FORM, person, values).await;
     let fields = refs(&f.service, &[("given_name", "Etunimi")]).await;
-    request(&f.service, fields, None).await.unwrap();
+    request(&f.service, fields).await.unwrap();
     approve.store(1, Ordering::SeqCst);
     assert_eq!(settled(&f.service).await.filled_fields, ["given_name"]);
     // The same server under its other name is another origin.
@@ -437,7 +423,6 @@ async fn kept_values_stay_on_the_site_they_were_approved_for() {
             card_id: None,
             record_id: Some("me".into()),
             fields,
-            username_ref: None,
             words: Default::default(),
             agent_description: "Other site".into(),
             take_over: false,
@@ -473,7 +458,7 @@ async fn a_field_in_a_payment_providers_frame_is_filled() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     let inner = inner.expect("the frame's form never showed");
-    request(&f.service, [("given_name".to_owned(), inner)].into(), None)
+    request(&f.service, [("given_name".to_owned(), inner)].into())
         .await
         .unwrap();
     approve.store(1, Ordering::SeqCst);
@@ -508,7 +493,7 @@ async fn a_value_the_field_empties_is_reported_unfilled() {
     let values = json!({"given_name":"Aino"});
     let (f, approve) = fixture(DIGITS, person, values).await;
     let fields = refs(&f.service, &[("given_name", "Etunimi")]).await;
-    request(&f.service, fields, None).await.unwrap();
+    request(&f.service, fields).await.unwrap();
     approve.store(1, Ordering::SeqCst);
     let status = settled(&f.service).await;
     assert_eq!(status.state, "details_filled");
@@ -528,7 +513,7 @@ async fn a_hidden_value_the_field_cuts_is_emptied() {
     let values = json!({"document_number":"SYN12345678"});
     let (f, approve) = fixture(DIGITS, person, values).await;
     let fields = refs(&f.service, &[("document_number", "Etunimi")]).await;
-    request(&f.service, fields, None).await.unwrap();
+    request(&f.service, fields).await.unwrap();
     approve.store(1, Ordering::SeqCst);
     let status = settled(&f.service).await;
     assert_eq!(status.unfilled_fields, ["document_number"]);
@@ -554,7 +539,7 @@ async fn a_short_document_number_stays_out_and_the_rest_fills() {
         &[("given_name", "Etunimi"), ("document_number", "Sukunimi")],
     )
     .await;
-    request(&f.service, fields, None).await.unwrap();
+    request(&f.service, fields).await.unwrap();
     approve.store(1, Ordering::SeqCst);
     let status = settled(&f.service).await;
     assert_eq!(status.state, "details_filled");
@@ -588,18 +573,12 @@ async fn unsafe_or_stale_mappings_are_refused_and_shopping_continues() {
         "password or card",
     ));
     for (fields, reason) in cases {
-        let error = request(&f.service, fields, None)
-            .await
-            .unwrap_err()
-            .to_string();
+        let error = request(&f.service, fields).await.unwrap_err().to_string();
         assert!(error.contains(reason), "{error}");
         assert!(f.service.store.get(OP).is_err());
     }
     let card = refs(&f.service, &[("postal_code", "Kortti")]).await;
-    let error = request(&f.service, card, None)
-        .await
-        .unwrap_err()
-        .to_string();
+    let error = request(&f.service, card).await.unwrap_err().to_string();
     assert!(error.contains("password or card"), "{error}");
     // The same form again, inside a frame: its fields come last. One
     // request fills one document: the page or one frame.
@@ -618,26 +597,17 @@ async fn unsafe_or_stale_mappings_are_refused_and_shopping_continues() {
         ("family_name".to_owned(), outer),
     ]
     .into();
-    let error = request(&f.service, mixed, None)
-        .await
-        .unwrap_err()
-        .to_string();
+    let error = request(&f.service, mixed).await.unwrap_err().to_string();
     assert!(error.contains("different frame"), "{error}");
     let twice = refs(
         &f.service,
         &[("given_name", "Etunimi"), ("family_name", "Etunimi")],
     )
     .await;
-    let error = request(&f.service, twice, None)
-        .await
-        .unwrap_err()
-        .to_string();
+    let error = request(&f.service, twice).await.unwrap_err().to_string();
     assert!(error.contains("mapped twice"), "{error}");
     let passport = refs(&f.service, &[("document_kind", "Etunimi")]).await;
-    let error = request(&f.service, passport, None)
-        .await
-        .unwrap_err()
-        .to_string();
+    let error = request(&f.service, passport).await.unwrap_err().to_string();
     assert!(error.contains("take-over"), "{error}");
     // Nothing was asked of the person, and the agent can still shop.
     assert!(!f.methods.lock().contains(&"record".to_owned()));
@@ -652,7 +622,7 @@ async fn unsafe_or_stale_mappings_are_refused_and_shopping_continues() {
 async fn the_agent_can_withdraw_an_unanswered_request() {
     let (f, _) = fixture(FORM, person, json!({})).await;
     let fields = refs(&f.service, &[("given_name", "Etunimi")]).await;
-    request(&f.service, fields, None).await.unwrap();
+    request(&f.service, fields).await.unwrap();
     let status = f
         .service
         .request(Request::Cancel {
@@ -669,7 +639,7 @@ async fn a_replaced_record_requires_a_new_approval() {
     let values = json!({"given_name":"Ada"});
     let (f, approve) = fixture(FORM, person, values).await;
     let fields = refs(&f.service, &[("given_name", "Etunimi")]).await;
-    let first = request(&f.service, fields, None).await.unwrap();
+    let first = request(&f.service, fields).await.unwrap();
     assert_eq!(first["state"], "awaiting_approval");
     approve.store(1, Ordering::SeqCst);
     assert_eq!(settled(&f.service).await.state, "details_filled");
@@ -683,7 +653,6 @@ async fn a_replaced_record_requires_a_new_approval() {
             card_id: None,
             record_id: Some("me".into()),
             fields,
-            username_ref: None,
             words: Default::default(),
             agent_description: "Same revision".into(),
             take_over: false,
@@ -703,7 +672,6 @@ async fn a_replaced_record_requires_a_new_approval() {
             card_id: None,
             record_id: Some("me".into()),
             fields,
-            username_ref: None,
             words: Default::default(),
             agent_description: "Updated revision".into(),
             take_over: false,
@@ -769,20 +737,6 @@ async fn record_refusals_cross_the_socket_with_their_specific_error_text() {
     .await;
     assert_eq!(bad_id.to_string(), "Invalid record ID");
 
-    let wrong_arg = send(json!({
-        "method": "checkout",
-        "operation_id": OP,
-        "record_id": "me",
-        "fields": {},
-        "username_ref": "1:0",
-        "agent_description": "Login arg on person"
-    }))
-    .await;
-    assert_eq!(
-        wrong_arg.to_string(),
-        "\"username_ref\" is for a saved login"
-    );
-
     let missing_record_id = send(json!({
         "method": "checkout",
         "operation_id": OP,
@@ -792,7 +746,7 @@ async fn record_refusals_cross_the_socket_with_their_specific_error_text() {
     .await;
     assert_eq!(
         missing_record_id.to_string(),
-        "\"fields\" and \"username_ref\" need a record_id"
+        "\"fields\" needs a record_id"
     );
 
     server.abort();

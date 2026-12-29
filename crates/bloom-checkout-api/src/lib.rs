@@ -32,7 +32,7 @@ pub enum Request {
         request: BrowseRequest,
     },
     /// With `card_id`, Bloom fills that saved card. With `record_id`, Bloom
-    /// fills saved details or signs in with a saved login. Without either,
+    /// fills saved details. Without either,
     /// Bloom clicks the merchant's pay button and the merchant charges the
     /// payment method saved in the buyer's account there. `take_over` instead
     /// hands the browser to the human (a code, passport details) and buys
@@ -47,9 +47,6 @@ pub enum Request {
         /// `born_on.day`) and the `element_ref` it goes into.
         #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
         fields: std::collections::BTreeMap<String, String>,
-        /// For a login: the username box, when the page shows one.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        username_ref: Option<String>,
         /// For a payment: the page's own words, when Bloom may not know them.
         #[serde(default)]
         words: PageWords,
@@ -79,7 +76,7 @@ pub enum Request {
 pub struct HistoryEntry {
     /// Unix seconds when the agent asked.
     pub created: u64,
-    /// `card`, `site`, `take_over`, `record` (saved details) or `login`.
+    /// `card`, `site`, `take_over`, or `record` (saved details).
     pub kind: String,
     pub description: String,
     /// The shop's origin, when Bloom could read the page.
@@ -147,11 +144,6 @@ pub enum PreparationReason {
     FieldsUnsupported,
     /// A frame that would receive the card is not a reviewed payment host.
     ReceivingOriginUnreviewed,
-    /// The page has no single visible password box (or username box) in the
-    /// top document.
-    LoginFieldsUnsupported,
-    /// The page is not the site the login was saved for.
-    LoginOriginMismatch,
     /// After the pay click the shop's page said it refused the payment.
     /// Page text is not proof that nothing was charged: the state stays
     /// `uncertain` until the person has checked.
@@ -166,8 +158,6 @@ impl std::fmt::Display for PreparationReason {
             Self::ChargeTermsUnreadable => "charge_terms_unreadable",
             Self::FieldsUnsupported => "fields_unsupported",
             Self::ReceivingOriginUnreviewed => "receiving_origin_unreviewed",
-            Self::LoginFieldsUnsupported => "login_fields_unsupported",
-            Self::LoginOriginMismatch => "login_origin_mismatch",
             Self::ShopRefused => "shop_refused",
         })
     }
@@ -203,11 +193,7 @@ pub enum Refusal {
     InvalidRecordId,
     /// The named saved record does not exist or could not be fetched.
     RecordUnavailable,
-    /// `username_ref` was sent for a non-login record.
-    UsernameRefForLoginOnly,
-    /// `fields` was sent for a login record.
-    FieldsForDetailsOnly,
-    /// `fields` or `username_ref` was sent without `record_id`.
+    /// `fields` was sent without `record_id`.
     RecordFieldsNeedRecordId,
     /// `total_label` or `pay_label` is too long or lacks letters.
     InvalidPageLabels,
@@ -245,14 +231,8 @@ impl std::fmt::Display for Refusal {
             Self::RecordUnavailable => {
                 f.write_str("Saved record unavailable; read saved/index.json")
             }
-            Self::UsernameRefForLoginOnly => {
-                f.write_str("\"username_ref\" is for a saved login")
-            }
-            Self::FieldsForDetailsOnly => {
-                f.write_str("\"fields\" is for saved details; a login takes \"username_ref\"")
-            }
             Self::RecordFieldsNeedRecordId => {
-                f.write_str("\"fields\" and \"username_ref\" need a record_id")
+                f.write_str("\"fields\" needs a record_id")
             }
             Self::InvalidPageLabels => {
                 f.write_str("\"total_label\" and \"pay_label\" are the page's own short labels")

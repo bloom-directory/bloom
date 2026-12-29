@@ -200,7 +200,7 @@ capability, session secret and screenshots never appear in VFS. Approved
 active status includes a public `view_url` pointing to `/view`; it grants no
 access without that browser's existing origin-scoped session key. It is not reachable from another device.
 
-Takeover is for an unsaved login, verification, travel-document entry or an
+Takeover is for a login, verification, travel-document entry or an
 unsupported field. Takeover buys nothing and releases no card; saved-card and site
 payment need their separate approval for the exact merchant/total.
 
@@ -209,8 +209,8 @@ payment need their separate approval for the exact merchant/total.
 Machine may `click`, `type` and `select` on merchant pages, so the agent
 fills signup forms, chooses plans and options and builds the basket itself.
 Every session refuses three things: a control with payment wording, a card
-field and a password field. The person handles those in a take-over, an
-approved payment, or an approved saved login.
+field and a password field. The person handles those in a take-over or an
+approved payment.
 
 A take-over that sees password or one-time-code fields done closes by itself,
 unless the person already used a saved traveler or card there. It keeps the
