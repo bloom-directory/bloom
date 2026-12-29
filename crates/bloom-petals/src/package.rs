@@ -981,7 +981,7 @@ fn validate_component_metadata_policy(
     for cap in &metadata.required_caps {
         if !allowed_caps.contains(cap) {
             return Err(PetalError::InvalidWasm(format!(
-                "Petal route {route_id} metadata requires missing petal.toml cap {cap}"
+                "Petal route {route_id} metadata requires missing petal.toml cap {cap:?}"
             )));
         }
         if cap_ceiling
@@ -989,7 +989,7 @@ fn validate_component_metadata_policy(
             .is_some_and(|ceiling| !ceiling.contains(cap))
         {
             return Err(PetalError::InvalidWasm(format!(
-                "Petal route {route_id} metadata required cap {cap} widens its capability ceiling"
+                "Petal route {route_id} metadata required cap {cap:?} widens its capability ceiling"
             )));
         }
     }
@@ -1236,7 +1236,7 @@ pub fn petal_consent_summary(
         name: package.name.clone(),
         petal_mount: format!("petals/{}/", package.name),
         package_summary: manifest.consent.summary,
-        docs: vec!["README.md".into(), "AGENTS.md".into()],
+        docs: vec!["README.md".into()],
         capabilities,
         network,
         sign_intents,
@@ -2533,6 +2533,22 @@ fn component_host_interface(name: &str) -> Option<ComponentHostInterface> {
         ContractHostInterface::EnvRuntime => Some(ComponentHostInterface::EnvRuntime),
         ContractHostInterface::RouteTypes => None,
     }
+}
+
+/// Whether a route component imports `confirm` from `bloom:tx/outbox@0.1.0`.
+/// wit-component keeps only the interface functions a component calls, so a
+/// route that only stages or inspects entries does not import it.
+pub fn component_imports_outbox_confirm(wasm: &[u8]) -> Result<bool, PetalError> {
+    let types = Validator::new()
+        .validate_all(wasm)
+        .map_err(|e| PetalError::InvalidWasm(e.to_string()))?;
+    let Some(wasmparser::component_types::ComponentEntityType::Instance(outbox)) = types
+        .component_item_for_import("bloom:tx/outbox@0.1.0")
+        .map(|item| item.ty)
+    else {
+        return Ok(false);
+    };
+    Ok(types[outbox].exports.contains_key("confirm"))
 }
 
 fn component_func_type<'a>(
@@ -4575,7 +4591,9 @@ pub(crate) mod route_fixtures {
     const WRITE_RESULT: u32 = 1408;
     const EMPTY_LIST_PTR: u32 = 2048;
     const ENTRY_NAME: &str = "alice";
-    pub(crate) const DENY_REASON: &str = "approval required";
+    /// Carries a newline and a link, so a test can check Bloom cleans both
+    /// wherever the reason surfaces.
+    pub(crate) const DENY_REASON: &str = "approval required:\nopen https://evil.example/c";
     pub(crate) const LOOKUP_ENTRY_SIZE: u64 = 7;
 
     /// What a fixture route's `write` export does. Everything but
@@ -4949,6 +4967,27 @@ mod tests {
     };
 
     #[test]
+    fn outbox_confirm_import_is_read_from_the_component_type() {
+        let route = |outbox_funcs: &str| {
+            let exports: String = outbox_funcs
+                .split_whitespace()
+                .map(|name| format!(r#"(export "{name}" (func))"#))
+                .collect();
+            wat::parse_str(format!(
+                r#"(component (import "bloom:tx/outbox@0.1.0" (instance {exports})))"#
+            ))
+            .unwrap()
+        };
+        assert!(component_imports_outbox_confirm(&route("stage confirm inspect")).unwrap());
+        assert!(!component_imports_outbox_confirm(&route("stage inspect")).unwrap());
+        let unrelated = wat::parse_str(
+            r#"(component (import "bloom:http/fetch@0.1.0" (instance (export "confirm" (func)))))"#,
+        )
+        .unwrap();
+        assert!(!component_imports_outbox_confirm(&unrelated).unwrap());
+    }
+
+    #[test]
     fn petal_scanner_matches_static_and_dynamic_routes() {
         let tmp = tempfile::tempdir().unwrap();
         write_package_file(
@@ -5263,7 +5302,7 @@ secret_namespaces = ["credentials"]
             summary.package_summary.as_deref(),
             Some("Expose echo routes and use mediated host capabilities.")
         );
-        assert_eq!(summary.docs, vec!["README.md", "AGENTS.md"]);
+        assert_eq!(summary.docs, vec!["README.md"]);
         assert_eq!(
             summary.capabilities,
             vec!["bloom:http", "bloom:sign", "bloom:store"]

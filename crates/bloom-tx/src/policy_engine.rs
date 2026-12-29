@@ -439,7 +439,7 @@ fn check_lists(
         (ListMode::Allow, false) => out.push(PolicyCheck::hard(
             rule,
             PolicyOutcome::Deny,
-            format!("{} not on allowlist", target_lc),
+            format!("{} not on allowlist (check policy.json)", target_lc),
         )),
     }
 }
@@ -652,6 +652,47 @@ mod tests {
                 has_hard_violation(&evaluate(
                     &policy,
                     "base",
+                    U256::ZERO,
+                    18,
+                    staged_by(origin, ROUTER),
+                )),
+                "{origin:?}"
+            );
+        }
+    }
+
+    /// Pendle's catalog entry names the Petal, not its router or the tokens it
+    /// approves. A listed router would let any staged call to it through, and
+    /// a listed token any `transfer` or `approve` of it.
+    #[test]
+    fn only_pendle_may_call_its_router() {
+        let destinations = bloom_proto::petal_destinations::for_petal("pendle");
+        assert!(
+            destinations
+                .iter()
+                .all(|destination| destination.destination == "petal:pendle"),
+            "{destinations:?}"
+        );
+        let listed: Vec<&str> = destinations
+            .iter()
+            .filter(|destination| destination.chain == "arbitrum")
+            .map(|destination| destination.destination)
+            .collect();
+        assert_eq!(listed, ["petal:pendle"]);
+        let policy = policy_allowing(&listed);
+        const ROUTER: &str = "0x888888888889758f76e7103c6cbf23abbf58f946";
+        assert!(!has_hard_violation(&evaluate(
+            &policy,
+            "arbitrum",
+            U256::ZERO,
+            18,
+            staged_by(Some("petal:pendle"), ROUTER),
+        )));
+        for origin in [Some("petal:enso"), None] {
+            assert!(
+                has_hard_violation(&evaluate(
+                    &policy,
+                    "arbitrum",
                     U256::ZERO,
                     18,
                     staged_by(origin, ROUTER),

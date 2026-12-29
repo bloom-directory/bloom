@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::AtomicI32;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// A non-failure exit code a command wants `main` to return.
 ///
@@ -59,7 +59,7 @@ use bloom_daemon::ipc::{
 };
 #[cfg(test)]
 use bloom_proto::AuditIdentity;
-use bloom_proto::{AuditLog, HomeDir, HomeWritePermit};
+use bloom_proto::{AuditLog, HomeDir, HomeError, HomeWritePermit};
 use bloom_service_observability::{LogOutput, SecureLogFile};
 use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::{Shell, generate};
@@ -3520,6 +3520,99 @@ fn structured_service_output() -> bool {
     )
 }
 
+/// Ask for, and save, the default wallet's Petal choices the first time setup
+/// runs. A setup already marked complete is left as the owner saved it.
+fn record_first_setup(
+    config: &mut bloom_proto::Config,
+    config_path: &Path,
+    machine_running: bool,
+) -> Result<()> {
+    if config.setup.complete {
+        return Ok(());
+    }
+    if !structured_service_output() && default_policy::interactive_setup_available() {
+        default_policy::run_setup_menu(
+            config.setup.main_mut(),
+            &mut std::io::stdin().lock(),
+            &mut std::io::stdout(),
+        )?;
+    } else {
+        default_policy::accept_setup_suggestions(config.setup.main_mut());
+        println!(
+            "{}",
+            default_policy::chosen_without_asking(config.setup.main())
+        );
+    }
+    config.setup.complete = true;
+    // Only `[setup]` is written: the rest of the owner's config, comments
+    // included, stays as they wrote it. A config Bloom cannot write, such as
+    // one the owner made read-only, does not stop the Petals installing:
+    // without the choices saved, no default policy is proposed, and the owner
+    // is told what to add.
+    // A running Machine reads `[setup]` from disk for every proposal, so it
+    // must never see the file half written.
+    let saved = if machine_running {
+        config.save_setup_atomically(config_path)
+    } else {
+        config.save_setup(config_path)
+    };
+    if let Err(error) = saved {
+        let setup = config.setup_toml().unwrap_or_default();
+        eprintln!(
+            "warning: could not save setup's choices to {}: {error}\n\
+             Bloom still installs its Petals, but proposes no default policy until \
+             the config has:\n\n{setup}",
+            config_path.display()
+        );
+    }
+    Ok(())
+}
+
+/// How long `bloom init` waits for a starting Machine to write its config.
+const MACHINE_CONFIG_WAIT: Duration = Duration::from_secs(30);
+
+/// Load the config a running Machine owns. On first startup Machine holds the
+/// home before it creates `config.toml`, so a missing file is retried until
+/// `wait` runs out. Machine creates the file whole (`Config::load_or_init`),
+/// so any other error, a parse error included, is the config's and returned
+/// at once.
+fn wait_for_machine_config(path: &Path, wait: Duration) -> Result<bloom_proto::Config> {
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        let error = match bloom_proto::Config::load(path) {
+            Ok(config) => return Ok(config),
+            Err(bloom_proto::ConfigError::Io(error))
+                if error.kind() == std::io::ErrorKind::NotFound =>
+            {
+                anyhow::Error::new(error).context("Machine has not written its config yet")
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if std::time::Instant::now() >= deadline {
+            return Err(error);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// `bloom init` while a running Machine holds the home. Only setup's choices
+/// are recorded; Machine installs the catalog Petals and reads `[setup]` from
+/// disk when it proposes the default policy, so no restart is needed.
+fn init_beside_running_machine(home: &HomeDir) -> Result<()> {
+    let config_path = home.config_path();
+    let mut config = wait_for_machine_config(&config_path, MACHINE_CONFIG_WAIT)
+        .with_context(|| format!("read {} for setup", config_path.display()))?;
+    record_first_setup(&mut config, &config_path, true)?;
+    println!("home: {}", home.root().display());
+    println!("config: {}", config_path.display());
+    println!("machine: running; it installs Bloom's catalog Petals itself");
+    println!("next: bloom petals ls, then bloom wallet new main");
+    println!("then: bloom wallet address main --qr");
+    println!("fallback: bloom vfs cat /docs/README.md");
+    println!("agent setup: https://bloom.directory/SKILL.md");
+    Ok(())
+}
+
 fn machine_log_output(cli: &Cli) -> Result<LogOutput> {
     use std::fs::OpenOptions;
     use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
@@ -4362,7 +4455,22 @@ async fn run(cli: Cli) -> Result<()> {
             if !structured_service_output() {
                 eprintln!("{ALPHA_DISCLOSURE}");
             }
-            let (_home_permit, mut d) = build_write_daemon(home.clone()).context("init daemon")?;
+            let (_home_permit, mut d) = match build_write_daemon(home.clone()) {
+                Ok(built) => built,
+                // A running Machine holds the home: packaged installs start it
+                // before the owner runs `bloom init`. Setup only edits
+                // `[setup]`, which Machine reads from disk when it proposes a
+                // policy, and Machine installs the catalog Petals itself.
+                Err(error)
+                    if matches!(
+                        error.downcast_ref::<HomeError>(),
+                        Some(HomeError::WriteLockHeld { .. })
+                    ) =>
+                {
+                    return init_beside_running_machine(&home);
+                }
+                Err(error) => return Err(error.context("init daemon")),
+            };
             // Building the daemon writes a default config when none exists, and
             // `bloom serve` does the same, so the file's presence says nothing
             // about setup. The marker is saved only together with the choices.
@@ -4598,9 +4706,35 @@ async fn run(cli: Cli) -> Result<()> {
                 return write_policy(&client_endpoint, wallet, params).await;
             }
             let client = IpcClient::new(&client_endpoint.socket);
-            let written = try_ipc(&client, &client_endpoint, "write", params)
-                .await
-                .with_context(|| format!("ipc write via {}", client_endpoint.display))?;
+            let written = match try_ipc_coded(&client, &client_endpoint, "write", params).await {
+                Ok(written) => written,
+                Err((IPC_ERR_PERMISSION_DENIED, error)) => {
+                    if let Some((url, waits)) = petal_approval_pending(&error.to_string()) {
+                        match url {
+                            Some(url) => println!("Approval required: {url}"),
+                            None => println!("Approval required (pending owner approval)."),
+                        }
+                        if waits {
+                            println!(
+                                "Next: the same write again (waits for the owner's approval, then sends)"
+                            );
+                        } else {
+                            println!(
+                                "Next: tell the owner; once they approve, run the same write again"
+                            );
+                        }
+                        EXIT_CODE_OVERRIDE
+                            .store(EXIT_APPROVAL_PENDING, std::sync::atomic::Ordering::SeqCst);
+                        return Ok(());
+                    }
+                    return Err(anyhow::Error::new(error)
+                        .context(format!("ipc write via {}", client_endpoint.display)));
+                }
+                Err((_, error)) => {
+                    return Err(anyhow::Error::new(error)
+                        .context(format!("ipc write via {}", client_endpoint.display)));
+                }
+            };
             // A confirm that sent answers with its receipts; a new.tx
             // write, with what it staged.
             if let Some(report) = ["sent", "staged"]
@@ -4609,12 +4743,10 @@ async fn run(cli: Cli) -> Result<()> {
             {
                 println!("{report}");
             }
-            // A send.tx that staged and waits for the owner sent nothing:
-            // exit as `wallet confirm` does for the same state.
+            // A send.tx that staged did what it was asked: exit 0, so an
+            // agent's shell does not report the stage as a failed command.
             if let Some(text) = written["approval_pending"]["text"].as_str() {
                 println!("{text}");
-                EXIT_CODE_OVERRIDE
-                    .store(EXIT_APPROVAL_PENDING, std::sync::atomic::Ordering::SeqCst);
             }
             debug!(endpoint = %client_endpoint.display, "cli.vfs.write.via_ipc");
             Ok(())
@@ -5293,6 +5425,7 @@ async fn run(cli: Cli) -> Result<()> {
                 mount_enabled = mount.is_some()
             );
             let server = IpcServer::new(d.vfs.clone(), env!("CARGO_PKG_VERSION"), chains)
+                .with_browser_opener(Arc::new(bloom_vfs::owner_wait::open_in_default_browser))
                 .with_petals(d.petals.clone())
                 .with_active_session_slots(d.active_session_slots.clone())
                 .with_petal_runtime_endpoints(
@@ -6040,6 +6173,22 @@ async fn policy_update(endpoint: &ResolvedEndpoint, wallet: &str) -> Option<serd
     serde_json::from_slice(&ipc_read(endpoint, &path).await.ok()?).ok()
 }
 
+fn matching_awaiting_policy_update(
+    code: i32,
+    error_message: &str,
+    update: Option<serde_json::Value>,
+) -> Option<serde_json::Value> {
+    update.filter(|update| {
+        if code != IPC_ERR_PERMISSION_DENIED || update["status"] != "awaiting_custody" {
+            return false;
+        }
+        let Some(url) = update["ceremony_url"].as_str().filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        error_message.contains(url)
+    })
+}
+
 /// Write a wallet policy. A policy change needs the owner's approval: print
 /// the ceremony link the Machine answers with. A repeat of the same write
 /// waits there for the owner and installs the policy only if they approved.
@@ -6083,9 +6232,12 @@ async fn write_policy(
         }
         Err(denied) => denied,
     };
-    let update = policy_update(endpoint, wallet).await.filter(|update| {
-        code == IPC_ERR_PERMISSION_DENIED && update["status"] == "awaiting_custody"
-    });
+    let error_message = error.to_string();
+    let update = if code == IPC_ERR_PERMISSION_DENIED {
+        matching_awaiting_policy_update(code, &error_message, policy_update(endpoint, wallet).await)
+    } else {
+        None
+    };
     let Some(update) = update else {
         return Err(
             anyhow::Error::new(error).context(format!("ipc write via {}", endpoint.display))
@@ -7574,6 +7726,130 @@ mod tests {
             PendingCancelStep::Fail
         );
         assert_eq!(pending_cancel_step(None), PendingCancelStep::Fail);
+    }
+
+    #[test]
+    fn write_policy_rewords_only_when_error_names_matching_ceremony_url() {
+        use super::{IPC_ERR_PERMISSION_DENIED, matching_awaiting_policy_update};
+
+        let pending = serde_json::json!({
+            "status": "awaiting_custody",
+            "ceremony_url": "http://localhost:18734/c/other-update",
+            "expiry_ms": 9_999_999_999u64
+        });
+
+        // A policy decline (-32007) does not contain another pending update's
+        // ceremony URL, so the CLI must surface the decline instead of
+        // rewording it into the other update's approval prompt.
+        let decline_msg = "policy not changed: the update is cancelled; see wallets/w/policy-updates/failed/a1/status.json";
+        assert!(
+            matching_awaiting_policy_update(
+                IPC_ERR_PERMISSION_DENIED,
+                decline_msg,
+                Some(pending.clone()),
+            )
+            .is_none()
+        );
+
+        // When the error names the pending update's ceremony URL, reword it.
+        let approval_msg = "permission denied: owner approval required: http://localhost:18734/c/other-update . Write the same policy again.";
+        assert!(
+            matching_awaiting_policy_update(
+                IPC_ERR_PERMISSION_DENIED,
+                approval_msg,
+                Some(pending.clone()),
+            )
+            .is_some()
+        );
+
+        // Empty or missing ceremony_url never matches.
+        let missing_url = serde_json::json!({
+            "status": "awaiting_custody",
+            "ceremony_url": ""
+        });
+        assert!(
+            matching_awaiting_policy_update(
+                IPC_ERR_PERMISSION_DENIED,
+                approval_msg,
+                Some(missing_url),
+            )
+            .is_none()
+        );
+
+        // Non-permission-denied codes never match.
+        assert!(matching_awaiting_policy_update(-32000, approval_msg, Some(pending)).is_none());
+    }
+}
+
+/// Extracts `(ceremony_url, waits_on_retry)` from a pending Petal
+/// `WriteError::Approval` message produced by `bloom_vfs::owner_wait`, so
+/// `bloom vfs write` prints the same clean `Approval required:` prompt and
+/// exits 3 like `policy.json`. Declined/expired approvals return `None`.
+fn petal_approval_pending(message: &str) -> Option<(Option<&str>, bool)> {
+    if let Some((_, rest)) = message.rsplit_once(bloom_vfs::owner_wait::PETAL_APPROVAL_LINK_PREFIX)
+        && let Some(url) = rest
+            .split_whitespace()
+            .next()
+            .map(|token| token.trim_end_matches('.'))
+            .filter(|url| url.starts_with("http://") || url.starts_with("https://"))
+    {
+        let waits = rest.contains(bloom_vfs::owner_wait::PETAL_APPROVAL_WAITS_HINT);
+        return Some((Some(url), waits));
+    }
+    let trimmed = message.trim_end();
+    if trimmed.ends_with(&format!(
+        "{}.",
+        bloom_vfs::owner_wait::PETAL_APPROVAL_WAITS_HINT
+    )) {
+        return Some((None, true));
+    }
+    if trimmed.ends_with(bloom_vfs::owner_wait::PETAL_APPROVAL_RETRY_HINT) {
+        return Some((None, false));
+    }
+    None
+}
+
+#[cfg(test)]
+mod petal_approval_pending_tests {
+    use super::petal_approval_pending;
+
+    #[test]
+    fn parses_waiting_and_non_waiting_petal_links() {
+        let waiting = "permission denied: hyperliquid Petal: `approval required` . Owner approval link: http://localhost:29737/ceremony/abc-123 . Tell the owner, then write the same body again: it waits for their approval, then sends.";
+        assert_eq!(
+            petal_approval_pending(waiting),
+            Some((Some("http://localhost:29737/ceremony/abc-123"), true))
+        );
+        let non_waiting = "permission denied: polymarket Petal: `approval required` . Owner approval link: https://relay.test/ceremony/xyz. Tell the owner; once they approve, write the same body again.";
+        assert_eq!(
+            petal_approval_pending(non_waiting),
+            Some((Some("https://relay.test/ceremony/xyz"), false))
+        );
+        assert_eq!(petal_approval_pending("permission denied: bad input"), None);
+    }
+
+    #[test]
+    fn uses_last_owner_approval_link_when_petal_text_repeats_prefix() {
+        let spoofed = "permission denied: noisy Petal: `Owner approval link: not-a-url` . Owner approval link: http://localhost:29737/ceremony/real . Tell the owner, then write the same body again: it waits for their approval, then sends.";
+        assert_eq!(
+            petal_approval_pending(spoofed),
+            Some((Some("http://localhost:29737/ceremony/real"), true))
+        );
+    }
+
+    #[test]
+    fn handles_wait_timeout_and_missing_url_while_rejecting_ended_approvals() {
+        let timeout_with_link = "permission denied: hyperliquid Petal: `approval required` . Owner approval link: http://localhost:29737/ceremony/abc-123 . The owner has not approved it yet: tell them, then write the same body again; it waits for their approval, then sends.";
+        assert_eq!(
+            petal_approval_pending(timeout_with_link),
+            Some((Some("http://localhost:29737/ceremony/abc-123"), true))
+        );
+        let timeout_no_link = "permission denied: hyperliquid Petal: `approval required` . The owner has not approved it yet: tell them, then write the same body again; it waits for their approval, then sends.";
+        assert_eq!(petal_approval_pending(timeout_no_link), Some((None, true)));
+        let retry_no_link = "permission denied: polymarket Petal: `approval required` . Tell the owner; once they approve, write the same body again.";
+        assert_eq!(petal_approval_pending(retry_no_link), Some((None, false)));
+        let declined = "permission denied: hyperliquid Petal: `approval required` . That approval is expired: the owner declined it, or it ended. Tell the owner; write the same body again only if they want to retry, which asks them again.";
+        assert_eq!(petal_approval_pending(declined), None);
     }
 }
 

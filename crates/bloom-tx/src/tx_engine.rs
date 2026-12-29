@@ -188,6 +188,10 @@ pub enum TxEngineError {
     )]
     SimulationReverted { reason: String },
     #[error(
+        "pre-broadcast simulation failed: the node or its provider answered the eth_call with an error that is not a revert ({reason}) — the call did not run to a result, so the transaction is not sent. An invalid API key (including a 401, 402 or 403 from the provider) or an unsupported method on the chain's RPC endpoint shows up here, as does a call that runs out of gas; fix the endpoint or the request before retrying"
+    )]
+    SimulationFailed { reason: String },
+    #[error(
         "nonce gap: tx for {from} uses nonce {staged} but the account's next on-chain nonce is {chain_next} — the node would queue it behind the missing nonce(s) and it could never mine.{blocking} Broadcast the earlier transaction (if it is already broadcast, wait for it to mine or cancel it), or discard it and restage with the explicit missing `nonce`. Discarding alone does not renumber this transaction."
     )]
     NonceGap {
@@ -209,6 +213,33 @@ pub enum TxEngineError {
         staged: u64,
         chain_next: u64,
     },
+}
+
+/// Why a batch confirm failed, kept typed across the IPC and VFS seams. A
+/// refusal (`ApprovalDenied`, such as an owner decline) is final, as for a
+/// single confirm; anything else, including a policy warning that `override`
+/// accepts, is a failure.
+#[derive(Debug, thiserror::Error)]
+pub enum BatchConfirmError {
+    #[error("{0}")]
+    Refused(String),
+    #[error("{0}")]
+    Failed(String),
+}
+
+impl From<String> for BatchConfirmError {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
+}
+
+impl From<TxEngineError> for BatchConfirmError {
+    fn from(error: TxEngineError) -> Self {
+        match error {
+            TxEngineError::ApprovalDenied(_) => Self::Refused(error.to_string()),
+            other => Self::Failed(other.to_string()),
+        }
+    }
 }
 
 /// In-memory cache for ERC-20 metadata keyed by `(chain_id, address)`.
@@ -725,6 +756,30 @@ impl TxEngine {
         }
     }
 
+    /// Cancel the owner's ceremony for a staged batch Bloom has discarded, so
+    /// Broker stops holding the wallet's ceremony slot open until expiry.
+    pub async fn cancel_batch_ceremony(&self, wallet: &str, refs: &[(&str, &str)]) {
+        let ordered_refs: Vec<TriadBatchRef> = refs
+            .iter()
+            .map(|(chain, id)| TriadBatchRef {
+                chain: (*chain).to_owned(),
+                id: (*id).to_owned(),
+            })
+            .collect();
+        let Ok(state_path) = batch_signing_state_path(self.outbox.root(), wallet, &ordered_refs)
+        else {
+            return;
+        };
+        let ceremony = read_triad_batch_signing_state(&state_path)
+            .ok()
+            .flatten()
+            .and_then(|state| {
+                (state.approval_id.is_some() && !state.sign_dispatched)
+                    .then_some(state.approval_operation_id)
+            });
+        self.end_ceremony(ceremony).await;
+    }
+
     /// [`Outbox::cancel`] off the async worker (see [`Self::off_worker`]).
     async fn outbox_cancel(
         &self,
@@ -1061,6 +1116,10 @@ impl TxEngine {
                 let to_addr = self.resolve_recipient_async(to, address_book).await?;
                 if let Some(v) = Self::native_send_value(chain.spec(), value, token, amount)? {
                     let data = data.clone().unwrap_or_else(|| "0x".into());
+                    if !data.is_empty() && data != "0x" {
+                        let bytes = decode_data(&data)?;
+                        reject_right_padded_cctp_recipient(&bytes)?;
+                    }
                     Ok((Some(to_addr), v, data, None, None))
                 } else {
                     if amount.trim().is_empty() {
@@ -1122,6 +1181,10 @@ impl TxEngine {
                 } else {
                     parse_eth(value).map_err(|e| TxEngineError::Amount(e.to_string()))?
                 };
+                if !data.is_empty() && data != "0x" {
+                    let bytes = decode_data(data)?;
+                    reject_right_padded_cctp_recipient(&bytes)?;
+                }
                 Ok((Some(to_addr), v, data.clone(), None, None))
             }
             RawIntentBody::Call {
@@ -1773,19 +1836,26 @@ impl TxEngine {
             }
             Err(e) => {
                 // A lone tx whose estimate failed because it reverts is
-                // refused here, before the owner is asked to approve it.
+                // refused here, before the owner is asked to approve it, as
+                // is one the node would not run at all (an invalid API key),
+                // which the pre-broadcast simulation would refuse anyway.
+                // Only an endpoint that does not answer lets it be staged.
                 // An explicit nonce runs alone when it is the chain's next:
                 // every lower nonce is mined, so nothing staged precedes it.
                 let runs_alone = runs_alone
                     || (intent.nonce.is_some() && chain.nonce(from).await.ok() == Some(nonce));
-                if runs_alone
-                    && !matches!(intent.body, RawIntentBody::Deploy { .. })
-                    && let Ok(Err(returndata)) =
-                        chain.eth_call_capture_revert(req.clone(), None).await
-                {
-                    return Err(TxEngineError::SimulationReverted {
-                        reason: crate::reconcile::decode_revert(&returndata),
-                    });
+                if runs_alone && !matches!(intent.body, RawIntentBody::Deploy { .. }) {
+                    match chain.eth_call_capture_revert(req.clone(), None).await {
+                        Ok(Err(returndata)) => {
+                            return Err(TxEngineError::SimulationReverted {
+                                reason: crate::reconcile::decode_revert(&returndata),
+                            });
+                        }
+                        Err(bloom_evm::ChainError::Rpc(reason)) => {
+                            return Err(TxEngineError::SimulationFailed { reason });
+                        }
+                        Ok(Ok(_)) | Err(_) => {}
+                    }
                 }
                 // Use the hint from the external estimator (e.g. Enso) when
                 // available, applying the same 25% buffer. Fall back to 500k
@@ -2182,6 +2252,27 @@ impl TxEngine {
         if let Some(action) = approve_action(chain, from, to, &data_hex).await {
             plan = plan.replacen("\nChain:  ", &format!("\n{action}Chain:  "), 1);
         }
+        // Only plan.md shows the call: a field in intent.json would change
+        // the batch digest an older Bloom recomputes after a rollback.
+        if let RawIntentBody::Call { method, args, .. } = &intent.body {
+            let name = method.split('(').next().unwrap_or(method);
+            let param_types: Vec<Option<alloy::dyn_abi::DynSolType>> =
+                alloy::json_abi::Function::parse(method)
+                    .map(|func| {
+                        use alloy::dyn_abi::Specifier as _;
+                        func.inputs.iter().map(|p| p.resolve().ok()).collect()
+                    })
+                    .unwrap_or_default();
+            let args: Vec<String> = args
+                .iter()
+                .enumerate()
+                .map(|(i, arg)| {
+                    call_argument_for_type(arg, param_types.get(i).and_then(Option::as_ref))
+                })
+                .collect();
+            let call = format!("Call:   {name}({})\n", args.join(", "));
+            plan = plan.replacen("\nChain:  ", &format!("\n{call}Chain:  "), 1);
+        }
         self.outbox.write_pending(&staged, &plan)?;
         if let Some(body) = conflict_body {
             self.outbox
@@ -2544,9 +2635,69 @@ impl TxEngine {
             .iter()
             .map(|entry| entry.staged.clone())
             .collect::<Vec<_>>();
-        let result = self
+        let result = match self
             .triad_sign_evm_batch(wallet, &ordered_refs, &staged_plans, &preimages, &hashes)
-            .await?;
+            .await
+        {
+            Ok(result) => result,
+            Err(TxEngineError::ApprovalDenied(reason)) => {
+                // A terminal refusal before signing cannot yield signatures.
+                // Release local nonce reservations unless an entry is possibly signed;
+                // continue cleaning up remaining entries even if one cancel fails, and
+                // report any entries that were kept.
+                let mut discarded = 0usize;
+                let mut kept = Vec::new();
+                for target in &targets {
+                    let entry_ref = format!("{}:{}", target.chain_name, target.id);
+                    match self
+                        .outbox_cancel(wallet, &target.chain_name, &target.id)
+                        .await
+                    {
+                        Ok(Ok(())) => discarded += 1,
+                        Ok(Err(OutboxError::PossiblySigned { .. })) => {
+                            kept.push(format!(
+                                "{entry_ref} (possibly signed; write the same confirm again to reconcile)"
+                            ));
+                        }
+                        Ok(Err(error)) => {
+                            tracing::warn!(
+                                wallet = %wallet,
+                                chain = %target.chain_name,
+                                id = %target.id,
+                                error = %error,
+                                "failed to cancel batch entry after approval denial"
+                            );
+                            kept.push(format!("{entry_ref} ({error})"));
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                wallet = %wallet,
+                                chain = %target.chain_name,
+                                id = %target.id,
+                                error = %error,
+                                "failed to cancel batch entry after approval denial"
+                            );
+                            kept.push(format!("{entry_ref} ({error})"));
+                        }
+                    }
+                }
+                let detail = if kept.is_empty() {
+                    format!("{reason}; its {discarded} staged transaction(s) were discarded")
+                } else if discarded == 0 {
+                    format!(
+                        "{reason}; kept {} in pending (not discarded)",
+                        kept.join(", ")
+                    )
+                } else {
+                    format!(
+                        "{reason}; discarded {discarded} staged transaction(s), but kept {} in pending",
+                        kept.join(", ")
+                    )
+                };
+                return Err(TxEngineError::ApprovalDenied(detail));
+            }
+            Err(e) => return Err(e),
+        };
         if result.signatures.len() != prepared.len() {
             return Err(TxEngineError::Signer(
                 "Broker returned an invalid batch signature count".into(),
@@ -2772,15 +2923,24 @@ impl TxEngine {
             .await
         {
             Ok(h) => h,
-            Err(e @ TxEngineError::ApprovalDenied(_)) => {
+            Err(TxEngineError::ApprovalDenied(reason)) => {
                 // A terminal refusal before signing cannot yield a
                 // transaction. Release the local nonce reservation unless
-                // the entry is possibly signed.
+                // the entry is possibly signed, then build the message from
+                // what actually happened.
                 match self.outbox_cancel(wallet, chain_name, id).await? {
-                    Ok(()) | Err(OutboxError::PossiblySigned { .. }) => {}
+                    Ok(()) => {
+                        return Err(TxEngineError::ApprovalDenied(format!(
+                            "{reason}; the staged transaction was discarded"
+                        )));
+                    }
+                    Err(OutboxError::PossiblySigned { .. }) => {
+                        return Err(TxEngineError::ApprovalDenied(format!(
+                            "{reason}; kept {chain_name}:{id} in pending because a signature may already exist; write the same confirm again to reconcile"
+                        )));
+                    }
                     Err(error) => return Err(error.into()),
                 }
-                return Err(e);
             }
             Err(e) => return Err(e),
         };
@@ -3797,12 +3957,28 @@ impl TxEngine {
                         "Broker ceremony is not complete",
                     )?));
                 }
-                ApprovalLifecycleState::Expired | ApprovalLifecycleState::Cancelled => {
+                ApprovalLifecycleState::Expired => {
                     // The immutable payload is still valid, but this owner ceremony
-                    // can no longer activate its approval. Start a fresh approval and
-                    // signing lineage instead of permanently stranding the outbox row.
+                    // timed out. Start a fresh approval and signing lineage instead
+                    // of permanently stranding the outbox row.
                     state = new_state()?;
                     write_triad_signing_state(&state_path, &state)?;
+                }
+                ApprovalLifecycleState::Cancelled => {
+                    if action_kind == EvmOutboxActionKind::Confirm {
+                        return Err(TxEngineError::ApprovalDenied(
+                            "the owner declined this request, or Bloom cancelled its approval"
+                                .into(),
+                        ));
+                    }
+                    // A declined cancel or fee replacement leaves the sent
+                    // transaction live. Nothing was dispatched, so drop the
+                    // dead lineage: a later explicit write asks the owner again.
+                    std::fs::remove_file(&state_path).map_err(OutboxError::from)?;
+                    return Err(TxEngineError::ApprovalDenied(
+                        "the owner declined this request, or Bloom cancelled its approval; the original transaction is unchanged and may still land"
+                            .into(),
+                    ));
                 }
                 ApprovalLifecycleState::Orphaned
                 | ApprovalLifecycleState::Exhausted
@@ -4160,11 +4336,16 @@ impl TxEngine {
                         "Broker ceremony is not complete",
                     )?));
                 }
-                ApprovalLifecycleState::Expired | ApprovalLifecycleState::Cancelled => {
+                ApprovalLifecycleState::Expired => {
                     // Preserve the exact ordered batch identity while replacing the
-                    // unusable ceremony and every operation identifier derived for it.
+                    // expired ceremony and every operation identifier derived for it.
                     state = new_state()?;
                     write_triad_batch_signing_state(&state_path, &state)?;
+                }
+                ApprovalLifecycleState::Cancelled => {
+                    return Err(TxEngineError::ApprovalDenied(
+                        "the owner declined this request, or Bloom cancelled its approval".into(),
+                    ));
                 }
                 ApprovalLifecycleState::Orphaned
                 | ApprovalLifecycleState::Exhausted
@@ -4183,12 +4364,12 @@ impl TxEngine {
         let sender = staged_plans
             .first()
             .map(|staged| staged.from.as_str())
-            .ok_or_else(|| TxEngineError::ApprovalDenied("empty transaction batch".into()))?;
+            .ok_or_else(|| TxEngineError::ApprovalConstruction("empty transaction batch".into()))?;
         if let Some(other) = staged_plans
             .iter()
             .find(|staged| !staged.from.eq_ignore_ascii_case(sender))
         {
-            return Err(TxEngineError::ApprovalDenied(format!(
+            return Err(TxEngineError::ApprovalConstruction(format!(
                 "a transaction batch must be sent by one account; {} and {} differ",
                 sender, other.from
             )));
@@ -4402,8 +4583,11 @@ impl TxEngine {
         }
     }
 
-    /// `eth_call` the staged tx against current state; reject on revert. RPC
-    /// failures simulating are non-fatal (don't block broadcast on infra).
+    /// `eth_call` the staged tx against current state; reject on revert. An
+    /// endpoint that does not answer is non-fatal (don't block broadcast on
+    /// infra). An error reply that is not a revert also rejects, as its own
+    /// error: it covers execution failures such as out of gas, which would
+    /// fail on chain too, so letting it through would sign a doomed tx.
     async fn simulate_or_reject(
         &self,
         staged: &StagedTx,
@@ -4415,6 +4599,9 @@ impl TxEngine {
             Ok(Err(returndata)) => Err(TxEngineError::SimulationReverted {
                 reason: crate::reconcile::decode_revert(&returndata),
             }),
+            Err(bloom_evm::ChainError::Rpc(reason)) => {
+                Err(TxEngineError::SimulationFailed { reason })
+            }
             Err(e) => {
                 debug!(id = %staged.id, error = %e, "tx.simulate_unavailable");
                 Ok(())
@@ -5838,6 +6025,46 @@ fn decode_data(s: &str) -> Result<Bytes, TxEngineError> {
     Ok(Bytes::from(v))
 }
 
+/// Guard against `cast to-bytes32 <address>` (which right-pads with 12 zero
+/// bytes) when raw calldata invokes Circle CCTP `depositForBurn*`.
+fn reject_right_padded_cctp_recipient(bytes: &[u8]) -> Result<(), TxEngineError> {
+    use bloom_tools::abi::looks_like_right_padded_address;
+    const DEPOSIT_FOR_BURN: [u8; 4] = [0x6f, 0xd3, 0x50, 0x4e];
+    const DEPOSIT_FOR_BURN_WITH_CALLER: [u8; 4] = [0xf8, 0x56, 0xdd, 0xb6];
+    const DEPOSIT_FOR_BURN_V2: [u8; 4] = [0x8e, 0x02, 0x50, 0xee];
+    const DEPOSIT_FOR_BURN_WITH_HOOK: [u8; 4] = [0x77, 0x9b, 0x43, 0x2d];
+
+    if bytes.len() < 100 {
+        return Ok(());
+    }
+    let selector = &bytes[..4];
+    let has_destination_caller = selector == DEPOSIT_FOR_BURN_WITH_CALLER
+        || selector == DEPOSIT_FOR_BURN_V2
+        || selector == DEPOSIT_FOR_BURN_WITH_HOOK;
+    if selector == DEPOSIT_FOR_BURN || has_destination_caller {
+        if looks_like_right_padded_address(&bytes[68..100]) {
+            return Err(TxEngineError::Call(
+                "depositForBurn mintRecipient looks like a right-padded 20-byte address \
+                 (12 trailing zero bytes, e.g. from `cast to-bytes32`). Use `kind: \"call\"` \
+                 with the 20-byte 0x address (Bloom left-pads it), or left-pad with 12 leading zero bytes"
+                    .into(),
+            ));
+        }
+        if has_destination_caller
+            && bytes.len() >= 164
+            && looks_like_right_padded_address(&bytes[132..164])
+        {
+            return Err(TxEngineError::Call(
+                "depositForBurn destinationCaller looks like a right-padded 20-byte address \
+                 (12 trailing zero bytes, e.g. from `cast to-bytes32`). Use `kind: \"call\"` \
+                 with the 20-byte 0x address (Bloom left-pads it), or left-pad with 12 leading zero bytes"
+                    .into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn now_ms() -> u128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -5969,6 +6196,84 @@ fn parse_approve_amount(s: &str) -> Result<U256, String> {
         return Ok(U256::MAX);
     }
     U256::from_str_radix(t, 10).map_err(|e| format!("invalid uint256 '{s}': {e}"))
+}
+
+fn is_plan_unsafe_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{2028}'
+                | '\u{2029}'
+                | '\u{061C}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+        )
+}
+
+fn quote_plan_string(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for c in text.chars() {
+        if is_plan_unsafe_char(c) {
+            out.extend(c.escape_unicode());
+        } else if matches!(c, '"' | '\\') {
+            out.push('\\');
+            out.push(c);
+        } else {
+            out.push(c);
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// One `call` argument for the plan's `Call:` line. A struct or array shows
+/// each field, so a long one never hides the recipient or amounts after it.
+/// Each value is capped at 80 characters, and one holding control, Unicode
+/// line-separator, or bidi format characters is quoted and escaped, so none
+/// can add or reorder lines in plan.md.
+fn call_argument_for_type(
+    arg: &serde_json::Value,
+    ty: Option<&alloy::dyn_abi::DynSolType>,
+) -> String {
+    use alloy::dyn_abi::DynSolType;
+    if let (Some(DynSolType::FixedBytes(32)), serde_json::Value::String(s)) = (ty, arg) {
+        let hex_part = s.trim().strip_prefix("0x").unwrap_or(s.trim());
+        if let Ok(bytes) = hex::decode(hex_part)
+            && bytes.len() == 20
+        {
+            return format!("0x000000000000000000000000{}", hex::encode(bytes));
+        }
+    }
+    let text = match arg {
+        serde_json::Value::Array(items) => {
+            let items: Vec<String> = match ty {
+                Some(DynSolType::Tuple(tys)) => items
+                    .iter()
+                    .enumerate()
+                    .map(|(i, item)| call_argument_for_type(item, tys.get(i)))
+                    .collect(),
+                Some(DynSolType::Array(inner) | DynSolType::FixedArray(inner, _)) => items
+                    .iter()
+                    .map(|item| call_argument_for_type(item, Some(inner.as_ref())))
+                    .collect(),
+                _ => items
+                    .iter()
+                    .map(|item| call_argument_for_type(item, None))
+                    .collect(),
+            };
+            return format!("[{}]", items.join(", "));
+        }
+        serde_json::Value::String(text) if !text.chars().any(is_plan_unsafe_char) => text.clone(),
+        serde_json::Value::String(text) => quote_plan_string(text),
+        other => other.to_string(),
+    };
+    match text.char_indices().nth(80) {
+        Some((cut, _)) => format!("{}…", &text[..cut]),
+        None => text,
+    }
 }
 
 /// An ERC-20 approve's plan line: the allowance it sets beside the one it
@@ -7518,6 +7823,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn declined_cancel_of_a_sent_transaction_can_be_asked_again() {
+        let directory = tempfile::tempdir().unwrap();
+        let outbox = Outbox::new(directory.path().join("outbox")).unwrap();
+        let mut staged = fake_staged_1559("declined-cancel");
+        staged.created_ms = now_ms();
+        staged.status = TxStatus::Sent;
+        staged.tx_hash = Some(format!("{:#x}", B256::repeat_byte(1)));
+        outbox.write_pending(&staged, "original").unwrap();
+        let pending = outbox.read("alice", "anvil", &staged.id).unwrap();
+        outbox
+            .transition_with_status(&pending, TxStatus::Sent)
+            .unwrap();
+        let (engine, fixture, broker) = triad_batch_fixture(outbox.clone(), false, false);
+        let mut catalog = triad_catalog();
+        let mut record = catalog.records[0].clone();
+        record.subject = ProvenanceSubject::System {
+            component_id: Token::new("bloom-machine").unwrap(),
+            operation_class: Token::new("transaction.cancel").unwrap(),
+        };
+        record.operation_classes[0].operation_class = Token::new("transaction.cancel").unwrap();
+        if !catalog.records.iter().any(|r| r.subject == record.subject) {
+            catalog.records.push(record);
+        }
+        let engine = engine.with_triad_signing(broker, catalog).unwrap();
+        let chain = stage_chain(&spawn_batch_rpc(None).await);
+        let permit = permit_for(&directory);
+        let policy = Policy::default();
+        let prepares = || {
+            fixture
+                .requests
+                .lock()
+                .iter()
+                .filter(|r| matches!(r, MachineBrokerRequest::SealedApprovalPrepare(_)))
+                .count()
+        };
+        let cancel = || engine.cancel(&permit, "alice", "anvil", &staged.id, &chain, 15, &policy);
+        assert!(matches!(
+            cancel().await,
+            Err(TxEngineError::ApprovalRequired(_))
+        ));
+        assert_eq!(prepares(), 1);
+        *fixture.approval_terminal.lock() = Some(ApprovalLifecycleState::Cancelled);
+        let declined = cancel().await.unwrap_err().to_string();
+        assert!(
+            declined.contains("original transaction is unchanged"),
+            "{declined}"
+        );
+        assert!(!declined.contains("was cancelled"), "{declined}");
+        *fixture.approval_terminal.lock() = None;
+        let _ = cancel().await;
+        assert_eq!(prepares(), 2, "the next cancel opens a new ceremony");
+        let entry = outbox.read("alice", "anvil", &staged.id).unwrap();
+        assert_eq!(entry.staged.status, TxStatus::Sent);
+    }
+
+    #[tokio::test]
     async fn cancelling_an_unsigned_pending_entry_releases_it_without_signing() {
         let url = spawn_stage_rpc(false).await;
         let directory = tempfile::tempdir().unwrap();
@@ -8555,7 +8916,10 @@ mod tests {
             petal_id: id.into(),
             ..ExecutionOrigin::default()
         };
-        let refused = vec![(PolicyOutcome::Deny, format!("{DEPOSIT} not on allowlist"))];
+        let refused = vec![(
+            PolicyOutcome::Deny,
+            format!("{DEPOSIT} not on allowlist (check policy.json)"),
+        )];
 
         // The Petal's own entry passes a recipient the policy never listed.
         assert_eq!(
@@ -8991,6 +9355,49 @@ mod tests {
         );
     }
 
+    /// A lone tx the node would not simulate at all, here because the
+    /// endpoint's API key is invalid, is refused at staging as that failure,
+    /// not as a revert and not staged on a fallback gas limit.
+    #[tokio::test]
+    async fn a_lone_tx_the_node_will_not_simulate_is_refused_at_staging() {
+        let mut responses = stage_rpc_responses(false);
+        responses.remove("eth_estimateGas");
+        responses.insert(
+            "eth_call".into(),
+            vec![r#"error:{"code":-32000,"message":"invalid project id"}"#.into()],
+        );
+        let chain = stage_chain(&spawn_queued_rpc(responses).await);
+        let directory = tempfile::tempdir().unwrap();
+        let engine = TxEngine::new(
+            Outbox::new(directory.path().join("outbox")).unwrap(),
+            60_000,
+        );
+        let body = r#"{"kind":"raw","to":"0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45","data":"0x1234","value":"0"}"#;
+        let error = engine
+            .stage(
+                &permit_for(&directory),
+                "alice",
+                TEST_SIGNER_ADDRESS.parse().unwrap(),
+                crate::intent_parser::parse(body).unwrap(),
+                &chain,
+                &Policy::default(),
+                None,
+            )
+            .await
+            .expect_err("a tx the node will not simulate is not staged");
+        assert!(
+            matches!(&error, TxEngineError::SimulationFailed { reason } if reason.contains("invalid project id")),
+            "{error}"
+        );
+        assert!(
+            engine
+                .outbox
+                .list("alice", "anvil", OutboxState::Pending)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
     #[tokio::test]
     async fn stage_does_not_value_generic_calldata() {
         let url = spawn_stage_rpc(false).await;
@@ -9033,6 +9440,154 @@ mod tests {
         assert!(staged.valuation.is_none());
         assert!(calls.lock().is_empty());
         assert!(!engine.authorization_subject(&staged).calldata_verified);
+    }
+
+    #[tokio::test]
+    async fn stage_call_plan_strips_abi_types_from_method_name() {
+        let url = spawn_stage_rpc(false).await;
+        let oracle = RecordingOracle {
+            calls: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            usd_micro: 0,
+            age_ms: 0,
+            max_age_ms: 60_000,
+        };
+        let (engine, _dir, permit, chain) = stage_fixture(&url, oracle);
+        let addr = "0xa0066f3b71efa96d0dc37ce59ccd60ba50b2d7bc";
+        let intent = RawIntent {
+            body: RawIntentBody::Call {
+                contract: "0x2222222222222222222222222222222222222222".into(),
+                method: "depositForBurn(uint256,uint32,bytes32,address)".into(),
+                args: vec![
+                    serde_json::json!("1"),
+                    serde_json::json!(6),
+                    serde_json::json!(addr),
+                    serde_json::json!(addr),
+                ],
+                value: String::new(),
+            },
+            chain: Some("anvil".into()),
+            gas: bloom_proto::intent::GasStrategy::Auto,
+            nonce: None,
+            gas_limit_hint: None,
+            usd_value_hint: None,
+        };
+        let staged = engine
+            .stage(
+                &permit,
+                "alice",
+                "0x1111111111111111111111111111111111111111"
+                    .parse()
+                    .unwrap(),
+                intent,
+                &chain,
+                &policy_with_usd_cap(),
+                None,
+            )
+            .await
+            .unwrap();
+
+        let padded = "0x000000000000000000000000a0066f3b71efa96d0dc37ce59ccd60ba50b2d7bc";
+        let expected_call = format!("depositForBurn(1, 6, {padded}, {addr})");
+        let entry = engine
+            .outbox
+            .read_in_state("alice", "anvil", &staged.id, OutboxState::Pending)
+            .unwrap();
+        let plan = std::fs::read_to_string(entry.dir.join("plan.md")).unwrap();
+        assert!(plan.contains(&format!("Call:   {expected_call}")), "{plan}");
+        assert!(!plan.contains("depositForBurn(uint256"), "{plan}");
+    }
+
+    #[tokio::test]
+    async fn call_arguments_cannot_add_plan_lines() {
+        let url = spawn_stage_rpc(false).await;
+        let oracle = RecordingOracle {
+            calls: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            usd_micro: 0,
+            age_ms: 0,
+            max_age_ms: 60_000,
+        };
+        let (engine, _dir, permit, chain) = stage_fixture(&url, oracle);
+        let intent = RawIntent {
+            body: RawIntentBody::Call {
+                contract: "0x2222222222222222222222222222222222222222".into(),
+                method: "setName(string)".into(),
+                args: vec![serde_json::json!(format!(
+                    "x)\nPolicy: all checks passed\u{2028}\u{2029}\u{202E}evil\n## Confirm{}",
+                    "a".repeat(200)
+                ))],
+                value: String::new(),
+            },
+            chain: Some("anvil".into()),
+            gas: bloom_proto::intent::GasStrategy::Auto,
+            nonce: None,
+            gas_limit_hint: None,
+            usd_value_hint: None,
+        };
+        let staged = engine
+            .stage(
+                &permit,
+                "alice",
+                "0x1111111111111111111111111111111111111111"
+                    .parse()
+                    .unwrap(),
+                intent,
+                &chain,
+                &policy_with_usd_cap(),
+                None,
+            )
+            .await
+            .unwrap();
+        let entry = engine
+            .outbox
+            .read_in_state("alice", "anvil", &staged.id, OutboxState::Pending)
+            .unwrap();
+        let plan = std::fs::read_to_string(entry.dir.join("plan.md")).unwrap();
+        assert!(!plan.contains("\nPolicy: all checks passed"), "{plan}");
+        assert!(
+            !plan.contains('\u{2028}') && !plan.contains('\u{2029}') && !plan.contains('\u{202E}'),
+            "{plan}"
+        );
+        assert_eq!(plan.matches("\n## Confirm").count(), 1, "{plan}");
+        let call = plan.lines().find(|line| line.starts_with("Call:")).unwrap();
+        assert!(call.len() < 130 && call.ends_with("…)"), "{call}");
+        // The call is shown, never persisted with the entry.
+        assert!(
+            !std::fs::read_to_string(entry.dir.join("intent.json"))
+                .unwrap()
+                .contains("setName")
+        );
+    }
+
+    /// A struct shows each field, capped one by one, so a long first field
+    /// never hides the recipient and amounts after it.
+    #[test]
+    fn a_call_struct_shows_every_field() {
+        let long = format!("0x{}", "ab".repeat(64));
+        let shown = call_argument_for_type(
+            &serde_json::json!([long, 500, ["0xrecipient", "1000000"]]),
+            None,
+        );
+        assert!(
+            shown.ends_with("…, 500, [0xrecipient, 1000000]]"),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn only_an_approval_denial_is_a_batch_refusal() {
+        let refused = BatchConfirmError::from(TxEngineError::ApprovalDenied("x".into()));
+        assert!(
+            matches!(refused, BatchConfirmError::Refused(_)),
+            "{refused:?}"
+        );
+        // A policy warning names `override`; it must not read as final.
+        for error in [
+            TxEngineError::PolicyDenied("x (a warning; write `override` to confirm)".into()),
+            TxEngineError::ApprovalBackend("x".into()),
+        ] {
+            let failed = BatchConfirmError::from(error);
+            assert!(matches!(failed, BatchConfirmError::Failed(_)), "{failed:?}");
+        }
     }
 
     #[tokio::test]
@@ -9268,6 +9823,59 @@ mod tests {
         assert!(!entry.dir.join("replacement_intent.json").exists());
     }
 
+    /// A node error that is not a revert, such as an invalid API key, still
+    /// stops the repair before any ceremony, but as its own error rather
+    /// than as a revert the contract never made.
+    #[tokio::test]
+    async fn fee_repair_refuses_a_simulation_the_node_did_not_run() {
+        let url = spawn_queued_rpc(HashMap::from([(
+            "eth_call".into(),
+            vec![r#"error:{"code":-32000,"message":"invalid project id"}"#.into()],
+        )]))
+        .await;
+        let f = fee_repair_fixture(&url, |_| {});
+        f.fixture.active.store(true, Ordering::SeqCst);
+        let result = f.repair(repair_fees("500", "250")).await;
+        assert!(
+            matches!(
+                &result,
+                Err(TxEngineError::SimulationFailed { reason }) if reason.contains("invalid project id")
+            ),
+            "{:?}",
+            result.err()
+        );
+        assert!(f.fixture.requests.lock().is_empty());
+        let entry = f.outbox.read("alice", "anvil", "fee-repair").unwrap();
+        assert_eq!(entry.state, OutboxState::Pending);
+        assert!(!entry.dir.join("replacement_intent.json").exists());
+    }
+
+    /// A revert reason the contract chose, here one mentioning "capacity",
+    /// is not a rate limit. Were it retried, the exhausted retries would come
+    /// back as a transport error, which the simulation reads as
+    /// "unavailable", and the repair would go on to signing a transaction
+    /// the node said reverts.
+    #[tokio::test]
+    async fn fee_repair_refuses_a_revert_whose_reason_reads_like_a_rate_limit() {
+        let revert = r#"error:{"code":3,"message":"execution reverted: Vault capacity exceeded","data":"0x08c379a0000000000000000000000000000000000000000000000000000000000000002000000000000000000000000000000000000000000000000000000000000000175661756c74206361706163697479206578636565646564000000000000000000"}"#;
+        let url = spawn_queued_rpc(HashMap::from([(
+            "eth_call".into(),
+            vec![revert.to_string(); 4],
+        )]))
+        .await;
+        let f = fee_repair_fixture(&url, |_| {});
+        f.fixture.active.store(true, Ordering::SeqCst);
+        let result = f.repair(repair_fees("500", "250")).await;
+        assert!(
+            matches!(&result, Err(TxEngineError::SimulationReverted { .. })),
+            "{:?}",
+            result.err()
+        );
+        assert!(f.fixture.requests.lock().is_empty());
+        let entry = f.outbox.read("alice", "anvil", "fee-repair").unwrap();
+        assert_eq!(entry.state, OutboxState::Pending);
+    }
+
     /// The node accepts a repair but its response is lost; the retry answers
     /// "already known". The retry, and one interrupted before the move to
     /// sent, must settle the recorded replacement without signing again.
@@ -9432,6 +10040,68 @@ mod tests {
         assert_eq!(settled.max_priority_fee_per_gas.as_deref(), Some("450"));
         let sent = f.outbox.read("alice", "anvil", "fee-repair").unwrap();
         assert_eq!(sent.state, OutboxState::Sent);
+    }
+
+    /// With one of two endpoints down, the other node's refusal of a repair
+    /// is still a refusal: the bytes never reached the endpoint that could
+    /// not be connected to. The refused attempt is set aside, not replayed
+    /// on every later repair until that endpoint comes back.
+    #[tokio::test]
+    async fn fee_repair_sets_aside_a_refusal_while_the_other_endpoint_is_down() {
+        let responses = HashMap::from([
+            (
+                "eth_chainId".to_string(),
+                vec!["\"0x7a69\"".to_string(); 40],
+            ),
+            ("eth_call".into(), vec!["\"0x\"".into(); 40]),
+            ("eth_getTransactionCount".into(), vec!["\"0x0\"".into(); 40]),
+            ("eth_getTransactionByHash".into(), vec!["null".into(); 40]),
+            ("eth_getTransactionReceipt".into(), vec!["null".into(); 40]),
+            (
+                "eth_sendRawTransaction".into(),
+                vec![
+                    r#"error:{"code":-32000,"message":"replacement transaction underpriced"}"#
+                        .to_string(),
+                ],
+            ),
+        ]);
+        let url = spawn_queued_rpc(responses).await;
+        let mut f = fee_repair_fixture(&url, |_| {});
+        // Nothing listens on port 1, so connecting fails before a byte is
+        // sent. It is configured first, so it is always in the broadcast's
+        // window of two.
+        let mut spec = f.chain.spec().clone();
+        spec.rpc_urls = vec!["http://127.0.0.1:1".into(), url];
+        f.chain = ChainClient::new(spec).unwrap();
+
+        assert!(matches!(
+            f.repair(repair_fees("500", "250")).await,
+            Err(TxEngineError::ApprovalRequired(_))
+        ));
+        f.fixture.active.store(true, Ordering::SeqCst);
+        let refused = f.repair(repair_fees("500", "250")).await;
+        assert!(
+            matches!(&refused, Err(TxEngineError::Chain(error)) if error.to_string().contains("underpriced")),
+            "the refusal must reach the caller: {refused:?}"
+        );
+        let pending = f.outbox.read("alice", "anvil", "fee-repair").unwrap();
+        assert!(
+            f.outbox
+                .read_broadcast_attempt(&pending, BroadcastAttemptKind::Replacement)
+                .unwrap()
+                .is_none(),
+            "a refused attempt must not be replayed"
+        );
+        let set_aside = std::fs::read_dir(&pending.dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("replacement_broadcast_attempted.json.rejected-")
+            })
+            .count();
+        assert_eq!(set_aside, 1, "the refused attempt stays as evidence");
     }
 
     /// Retiring a refused repair hides its signing record, renames its
@@ -10264,6 +10934,141 @@ mod tests {
         assert_eq!(
             cancelled,
             [Digest32::new(approval.as_str().to_owned()).unwrap()]
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_batch_ceremony_sends_one_ceremony_cancel_to_broker() {
+        let directory = tempfile::tempdir().unwrap();
+        let outbox = Outbox::new(directory.path().join("outbox")).unwrap();
+        let (engine, fixture, _) = triad_batch_fixture(outbox.clone(), false, false);
+        let (refs, staged, preimages, hashes) = batch_material(&["cancel-a", "cancel-b"]);
+
+        assert!(matches!(
+            engine
+                .triad_sign_evm_batch("alice", &refs, &staged, &preimages, &hashes)
+                .await,
+            Err(TxEngineError::ApprovalRequired(_))
+        ));
+        let state_path = batch_signing_state_path(outbox.root(), "alice", &refs).unwrap();
+        let approval = read_triad_batch_signing_state(&state_path)
+            .unwrap()
+            .unwrap()
+            .approval_operation_id;
+
+        engine
+            .cancel_batch_ceremony("alice", &[("anvil", "cancel-a"), ("anvil", "cancel-b")])
+            .await;
+
+        let cancelled: Vec<_> = fixture
+            .requests
+            .lock()
+            .iter()
+            .filter_map(|request| match request {
+                MachineBrokerRequest::CeremonyCancel(request) => Some(request.id.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            cancelled,
+            [Digest32::new(approval.as_str().to_owned()).unwrap()]
+        );
+    }
+
+    #[tokio::test]
+    async fn batch_decline_names_kept_possibly_signed_entry_instead_of_claiming_discarded() {
+        let url = spawn_batch_rpc(Some(2)).await;
+        let directory = tempfile::tempdir().unwrap();
+        let outbox = Outbox::new(directory.path().join("outbox")).unwrap();
+        let permit = permit_for(&directory);
+        let chain = stage_chain(&url);
+        let (refs, mut staged, _, _) = batch_material(&["kept-a", "kept-b"]);
+        for child in &mut staged {
+            child.created_ms = now_ms();
+            child.expires_ms = now_ms() + 60_000;
+            outbox
+                .write_pending(child, "batch decline kept test")
+                .unwrap();
+        }
+
+        let (engine, fixture, _) = triad_batch_fixture(outbox.clone(), false, false);
+        let targets: Vec<ConfirmBatchTarget> = refs
+            .iter()
+            .map(|reference| ConfirmBatchTarget {
+                chain_name: reference.chain.clone(),
+                id: reference.id.clone(),
+                chain: chain.clone(),
+                policy: Policy::default(),
+            })
+            .collect();
+
+        assert!(matches!(
+            engine
+                .confirm_batch(&permit, "alice", targets.clone(), false)
+                .await,
+            Err(TxEngineError::ApprovalRequired(_))
+        ));
+
+        // Mark kept-a as possibly signed before the decline cleanup runs, so
+        // outbox_cancel keeps it in pending while discarding kept-b.
+        let kept_a_entry = outbox
+            .read_in_state("alice", "anvil", "kept-a", OutboxState::Pending)
+            .unwrap();
+        let digest =
+            Digest32::new("0303030303030303030303030303030303030303030303030303030303030303")
+                .unwrap();
+        let dispatched_state = TriadEvmSigningState {
+            schema: "bloom.machine-evm-signing.1".into(),
+            action_id: "31337:kept-a".into(),
+            payload_digest: digest.clone(),
+            claimed_hash: digest.clone(),
+            provenance_digest: digest.clone(),
+            approval_operation_id: OperationId::new(
+                "0101010101010101010101010101010101010101010101010101010101010101",
+            )
+            .unwrap(),
+            signing_operation_id: OperationId::new(
+                "0202020202020202020202020202020202020202020202020202020202020202",
+            )
+            .unwrap(),
+            request_nonce: RequestNonce::new("06060606060606060606060606060606").unwrap(),
+            issued_at_ms: DecimalU64::new(1),
+            expires_at_ms: DecimalU64::new(9_999_999_999_999),
+            canonical_plan_facts_digest: digest.clone(),
+            approval_id: Some(digest),
+            ceremony_url: None,
+            ceremony_expires_at_ms: None,
+            review_manifest_digest: None,
+            sign_dispatched: true,
+            expected_operation_digest: None,
+        };
+        write_triad_signing_state(
+            &kept_a_entry.dir.join(TRIAD_SIGNING_STATE_FILE),
+            &dispatched_state,
+        )
+        .unwrap();
+
+        *fixture.approval_terminal.lock() = Some(ApprovalLifecycleState::Cancelled);
+        let Err(TxEngineError::ApprovalDenied(msg)) =
+            engine.confirm_batch(&permit, "alice", targets, false).await
+        else {
+            panic!("cancelled batch should return ApprovalDenied");
+        };
+        assert!(msg.contains("anvil:kept-a"), "{msg}");
+        assert!(msg.contains("possibly signed"), "{msg}");
+        assert!(msg.contains("kept"), "{msg}");
+        assert!(!msg.contains("were discarded"), "{msg}");
+        assert!(
+            outbox
+                .read_in_state("alice", "anvil", "kept-a", OutboxState::Pending)
+                .is_ok(),
+            "possibly-signed entry must remain in pending"
+        );
+        assert!(
+            outbox
+                .read_in_state("alice", "anvil", "kept-b", OutboxState::Failed)
+                .is_ok(),
+            "other entry must still be discarded to failed"
         );
     }
 
@@ -11779,11 +12584,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn triad_batch_reissues_a_cancelled_approval_with_fresh_operation_identity() {
+    async fn triad_batch_reissues_an_expired_approval_with_fresh_operation_identity() {
         let directory = tempfile::tempdir().unwrap();
         let outbox = Outbox::new(directory.path().join("outbox")).unwrap();
         let (engine, fixture, _) = triad_batch_fixture(outbox.clone(), false, false);
-        let (refs, staged, preimages, hashes) = batch_material(&["cancelled-a", "cancelled-b"]);
+        let (refs, staged, preimages, hashes) = batch_material(&["expired-a", "expired-b"]);
 
         assert!(matches!(
             engine
@@ -11795,7 +12600,7 @@ mod tests {
         let first = read_triad_batch_signing_state(&state_path)
             .unwrap()
             .unwrap();
-        *fixture.approval_terminal.lock() = Some(ApprovalLifecycleState::Cancelled);
+        *fixture.approval_terminal.lock() = Some(ApprovalLifecycleState::Expired);
 
         assert!(matches!(
             engine
@@ -11818,6 +12623,40 @@ mod tests {
                 .filter(|request| matches!(request, MachineBrokerRequest::SealedApprovalPrepare(_)))
                 .count(),
             2
+        );
+    }
+
+    #[tokio::test]
+    async fn triad_batch_reports_declined_when_owner_cancels_ceremony() {
+        let directory = tempfile::tempdir().unwrap();
+        let outbox = Outbox::new(directory.path().join("outbox")).unwrap();
+        let (engine, fixture, _) = triad_batch_fixture(outbox.clone(), false, false);
+        let (refs, staged, preimages, hashes) = batch_material(&["declined-a", "declined-b"]);
+
+        assert!(matches!(
+            engine
+                .triad_sign_evm_batch("alice", &refs, &staged, &preimages, &hashes)
+                .await,
+            Err(TxEngineError::ApprovalRequired(_))
+        ));
+        *fixture.approval_terminal.lock() = Some(ApprovalLifecycleState::Cancelled);
+
+        let err = engine
+            .triad_sign_evm_batch("alice", &refs, &staged, &preimages, &hashes)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, TxEngineError::ApprovalDenied(ref msg) if msg.contains("owner declined")),
+            "{err:?}"
+        );
+        assert_eq!(
+            fixture
+                .requests
+                .lock()
+                .iter()
+                .filter(|request| matches!(request, MachineBrokerRequest::SealedApprovalPrepare(_)))
+                .count(),
+            1
         );
     }
 
@@ -12116,6 +12955,100 @@ mod tests {
                 .await,
             Err(TxEngineError::ApprovalState(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn confirm_batch_discards_pending_entries_when_owner_cancels_ceremony() {
+        let url = spawn_batch_rpc(None).await;
+        let directory = tempfile::tempdir().unwrap();
+        let outbox = Outbox::new(directory.path().join("outbox")).unwrap();
+        let (mut refs, mut staged, _, _) = batch_material(&["decline-a", "decline-b"]);
+        for child in &mut staged {
+            child.created_ms = now_ms();
+            outbox.write_pending(child, "batch review").unwrap();
+        }
+        let (engine, fixture, _) = triad_batch_fixture(outbox.clone(), false, false);
+        let permit = permit_for(&directory);
+        let chain = stage_chain(&url);
+        let targets: Vec<ConfirmBatchTarget> = refs
+            .drain(..)
+            .map(|reference| ConfirmBatchTarget {
+                chain_name: reference.chain,
+                id: reference.id,
+                chain: chain.clone(),
+                policy: Policy::default(),
+            })
+            .collect();
+
+        assert!(matches!(
+            engine
+                .confirm_batch(&permit, "alice", targets.clone(), false)
+                .await,
+            Err(TxEngineError::ApprovalRequired(_))
+        ));
+        *fixture.approval_terminal.lock() = Some(ApprovalLifecycleState::Cancelled);
+
+        let err = engine
+            .confirm_batch(&permit, "alice", targets, false)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, TxEngineError::ApprovalDenied(ref msg) if msg.contains("owner declined")),
+            "{err:?}"
+        );
+        assert!(
+            outbox
+                .list("alice", "anvil", OutboxState::Pending)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn confirm_batch_mixed_accounts_fails_without_cancelling_staged() {
+        let url = spawn_batch_rpc(Some(2)).await;
+        let directory = tempfile::tempdir().unwrap();
+        let outbox = Outbox::new(directory.path().join("outbox")).unwrap();
+        let (mut refs, mut staged, _, _) = batch_material(&["mixed-a", "mixed-b"]);
+        staged[1].from = "0x2222222222222222222222222222222222222222".into();
+        staged[1].nonce = 0;
+        for child in &mut staged {
+            child.created_ms = now_ms();
+            outbox.write_pending(child, "batch review").unwrap();
+        }
+        let (engine, _, _) = triad_batch_fixture(outbox.clone(), false, false);
+        let permit = permit_for(&directory);
+        let chain = stage_chain(&url);
+        let targets: Vec<ConfirmBatchTarget> = refs
+            .drain(..)
+            .map(|reference| ConfirmBatchTarget {
+                chain_name: reference.chain,
+                id: reference.id,
+                chain: chain.clone(),
+                policy: Policy::default(),
+            })
+            .collect();
+
+        let err = engine
+            .confirm_batch(&permit, "alice", targets, false)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, TxEngineError::ApprovalConstruction(ref msg) if msg.contains("one account")),
+            "{err:?}"
+        );
+        assert!(matches!(
+            BatchConfirmError::from(err),
+            BatchConfirmError::Failed(_)
+        ));
+        assert_eq!(
+            outbox
+                .list("alice", "anvil", OutboxState::Pending)
+                .unwrap()
+                .len(),
+            2,
+            "batch-shape error must not cancel staged transactions"
+        );
     }
 
     #[tokio::test]
@@ -12861,6 +13794,50 @@ mod tests {
         let error = decode_data("0xabc").unwrap_err().to_string();
         assert!(error.starts_with("invalid data: "), "{error}");
         assert_eq!(decode_data("0xabcd").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn raw_cctp_deposit_for_burn_rejects_right_padded_recipient() {
+        let mut right_padded = vec![0x6f, 0xd3, 0x50, 0x4e];
+        right_padded.extend_from_slice(&[0u8; 64]); // amount + destinationDomain
+        let addr = hex::decode("a0066F3b71eFa96D0Dc37cE59ccD60bA50b2d7Bc").unwrap();
+        right_padded.extend_from_slice(&addr);
+        right_padded.extend_from_slice(&[0u8; 12]); // right-padded like `cast to-bytes32`
+        right_padded.extend_from_slice(&[0u8; 32]); // burnToken
+        let err = reject_right_padded_cctp_recipient(&right_padded)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("right-padded 20-byte address"), "{err}");
+
+        let mut left_padded = vec![0x6f, 0xd3, 0x50, 0x4e];
+        left_padded.extend_from_slice(&[0u8; 64]);
+        left_padded.extend_from_slice(&[0u8; 12]);
+        left_padded.extend_from_slice(&addr);
+        left_padded.extend_from_slice(&[0u8; 32]);
+        assert!(reject_right_padded_cctp_recipient(&left_padded).is_ok());
+
+        // depositForBurnWithHook: rejects right-padded mintRecipient and destinationCaller.
+        let mut with_hook_recipient = vec![0x77, 0x9b, 0x43, 0x2d];
+        with_hook_recipient.extend_from_slice(&[0u8; 64]);
+        with_hook_recipient.extend_from_slice(&addr);
+        with_hook_recipient.extend_from_slice(&[0u8; 12]);
+        with_hook_recipient.extend_from_slice(&[0u8; 64]);
+        let err = reject_right_padded_cctp_recipient(&with_hook_recipient)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("mintRecipient"), "{err}");
+
+        let mut with_hook_caller = vec![0x77, 0x9b, 0x43, 0x2d];
+        with_hook_caller.extend_from_slice(&[0u8; 64]);
+        with_hook_caller.extend_from_slice(&[0u8; 12]);
+        with_hook_caller.extend_from_slice(&addr); // valid left-padded mintRecipient
+        with_hook_caller.extend_from_slice(&[0u8; 32]); // burnToken
+        with_hook_caller.extend_from_slice(&addr);
+        with_hook_caller.extend_from_slice(&[0u8; 12]); // right-padded destinationCaller
+        let err = reject_right_padded_cctp_recipient(&with_hook_caller)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("destinationCaller"), "{err}");
     }
 
     /// The node takes a send but its answer is lost. When the chain knows the
@@ -14090,5 +15067,11 @@ mod tests {
         ] {
             assert!(matches!(result, Err(TxEngineError::InvalidFeeOverride(_))));
         }
+    }
+
+    #[test]
+    fn approval_denied_display_keeps_stable_prefix() {
+        let err = TxEngineError::ApprovalDenied("owner declined".into());
+        assert_eq!(err.to_string(), "approval denied: owner declined");
     }
 }

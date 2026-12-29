@@ -31,6 +31,7 @@ pub fn for_petal(name: &str) -> &'static [PetalPolicyDestination] {
         "enso" => ENSO_POLICY_DESTINATIONS,
         "near-intents" => NEAR_INTENTS_POLICY_DESTINATIONS,
         "polymarket" => POLYMARKET_POLICY_DESTINATIONS,
+        "pendle" => PENDLE_POLICY_DESTINATIONS,
         _ => &[],
     }
 }
@@ -167,3 +168,74 @@ pub const POLYMARKET_POLICY_DESTINATIONS: &[PetalPolicyDestination] = &[PetalPol
 
 /// What Polymarket stages, as Machine records it on an outbox entry.
 const POLYMARKET_STAGED: &str = "petal:polymarket";
+
+/// Pendle buys, sells and redeems PT through its router, after an exact
+/// approval of the input token for a buy or of the PT for a sell or
+/// redemption, so the approval's target varies per market. Listing the router
+/// would let any staged call to it, from another Petal or the agent's own raw
+/// call, through, and listing a token would let any `transfer` or `approve` of
+/// it pass. `petal:pendle` instead trusts only what this Petal stages: the
+/// pinned release checks the market against Pendle's curated list and its
+/// pinned factories, and bounds each step to the intent. Every transaction is
+/// still an approval the owner signs.
+///
+/// The chains are the ones the pinned release trades on, by Bloom chain name
+/// (the Chains table in its README). Some are not in Bloom's default config;
+/// their entries take effect once the owner configures that chain.
+pub const PENDLE_POLICY_DESTINATIONS: &[PetalPolicyDestination] = &[
+    PetalPolicyDestination {
+        chain: "ethereum",
+        destination: PENDLE_STAGED,
+    },
+    PetalPolicyDestination {
+        chain: "arbitrum",
+        destination: PENDLE_STAGED,
+    },
+    PetalPolicyDestination {
+        chain: "base",
+        destination: PENDLE_STAGED,
+    },
+    PetalPolicyDestination {
+        chain: "bsc",
+        destination: PENDLE_STAGED,
+    },
+    PetalPolicyDestination {
+        chain: "hyperliquid",
+        destination: PENDLE_STAGED,
+    },
+    PetalPolicyDestination {
+        chain: "optimism",
+        destination: PENDLE_STAGED,
+    },
+    PetalPolicyDestination {
+        chain: "robinhood",
+        destination: PENDLE_STAGED,
+    },
+    PetalPolicyDestination {
+        chain: "monad",
+        destination: PENDLE_STAGED,
+    },
+    PetalPolicyDestination {
+        chain: "sonic",
+        destination: PENDLE_STAGED,
+    },
+    PetalPolicyDestination {
+        chain: "mantle",
+        destination: PENDLE_STAGED,
+    },
+    PetalPolicyDestination {
+        chain: "berachain",
+        destination: PENDLE_STAGED,
+    },
+    PetalPolicyDestination {
+        chain: "xlayer",
+        destination: PENDLE_STAGED,
+    },
+    PetalPolicyDestination {
+        chain: "plasma",
+        destination: PENDLE_STAGED,
+    },
+];
+
+/// What Pendle stages, as Machine records it on an outbox entry.
+const PENDLE_STAGED: &str = "petal:pendle";

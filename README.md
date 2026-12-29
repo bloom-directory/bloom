@@ -43,7 +43,7 @@ The shortest agent setup path is:
 To install the agent skill from this repository, use
 `npx skills add bloom-directory/bloom --skill bloom`, on ClawHub
 `clawhub install @bloom-directory/bloom`, or in Claude Code
-`/plugin install bloom --marketplace bloom-directory/bloom`. This installs
+`/plugin install bloom-wallet --marketplace bloom-directory/bloom`. This installs
 guidance, not the Bloom software. The [skill](./plugins/bloom/skills/bloom/SKILL.md) connects an existing
 session first and hands operation over to Bloom's filesystem. See
 [skill distribution](./docs/agent-skill.md) for publishing and website updates.
@@ -69,8 +69,8 @@ Bloom gives an agent a safe wallet workspace:
   are signed;
 - inspect a generated `plan.md` before anything is signed;
 - confirm a staged transaction only after user approval;
-- enforce policy: spend caps, allow/deny lists, contract-call gates,
-  private orderflow settings, and hash-chained audit logging.
+- enforce policy: destination and Petal allow lists, spending limits on signed
+  approvals, and hash-chained audit logging.
 
 Bloom ships read-ready RPC defaults for major EVM networks — Ethereum,
 Base, Tempo, Robinhood Chain, Arbitrum, Optimism, Polygon, BNB Smart Chain,
@@ -99,7 +99,9 @@ Petals you chose: `bloom wallet new main` then asks you to approve one policy
 that allows all of them, in the same step. If you create the wallet first,
 Bloom proposes nothing until they are installed; then run
 `bloom wallet default-policy main` for that one approval. If a Petal stays
-missing, restart Bloom. Every transaction still needs your approval.
+missing, restart Bloom. `bloom init` works while packaged Bloom is running:
+it saves your choices, and the running Bloom installs the Petals and reads
+them when it proposes the policy. Every transaction still needs your approval.
 
 Native Solana transfers use the same wallet outbox shape as EVM transfers,
 with genesis pinning, exact-message semantic verification in Broker,
@@ -226,8 +228,9 @@ A fresh Bloom VFS root exposes these default entries:
   [Hyperliquid](https://github.com/bloom-directory/bloom-petal-hyperliquid),
   [Enso](https://github.com/bloom-directory/bloom-petal-enso),
   [Near Intents](https://github.com/bloom-directory/bloom-petal-near),
-  [Feedback](https://github.com/bloom-directory/bloom-petal-feedback), and
-  [Safe](https://github.com/bloom-directory/bloom-petal-safe) releases.
+  [Feedback](https://github.com/bloom-directory/bloom-petal-feedback),
+  [Safe](https://github.com/bloom-directory/bloom-petal-safe), and
+  [Pendle](https://github.com/bloom-directory/bloom-petal-pendle) releases.
   Tolly is excluded until its explicit-account release is available.
   Read `docs/petals.md` in the VFS for the exact installed set, mount
   directories, summaries, and declared capabilities.

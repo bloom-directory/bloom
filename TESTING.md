@@ -61,12 +61,16 @@ checks identity metadata and a Machine-home marker. No wallet operations run.
 Evidence stays in `/var/tmp/bloom-headless-test.*`; do not publish raw logs.
 Full readiness needs NFS support, not a container that rejects mounts.
 
-The release workflow runs these checks on a fresh Ubuntu VM after publication,
-requiring the staged tag to match the release. Its second run proves a same-release
-reinstall, not a version upgrade. Older-to-newer upgrade acceptance remains a
-separate disposable-host check. This is a post-publication smoke check, not a
-pre-publication candidate gate; it uses the checkout's guide and setup script,
-not the separately hosted website copies.
+Before publishing, the release workflow runs both checks on fresh Ubuntu x86_64
+and aarch64 VMs using the signed artifacts from the signing job. To reproduce this
+mode, pass the signed artifact directory as the second argument to each command
+and set `BLOOM_EXPECTED_RELEASE_TAG` to the candidate tag. Both runs use the same
+artifacts, so the second run covers a same-release reinstall. Older-to-newer
+upgrade acceptance is a separate disposable-host check.
+
+After publishing, the workflow runs `download` on both architectures using the
+checkout's `install/setup.sh`. It verifies that public latest resolves to the
+expected tag and that the published bundle downloads and stages successfully.
 Run [skill checks and model evals](evals/skills/README.md) separately.
 
 ## Triad and Solana ladders

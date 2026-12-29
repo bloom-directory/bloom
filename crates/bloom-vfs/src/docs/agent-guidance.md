@@ -1,64 +1,35 @@
 # Bloom
 
-Bloom holds this machine's wallets. You propose; the owner approves each
-action on a Broker browser page; Bloom signs and sends. Paths here are
-relative to this file's directory. Without a mount, `bloom vfs cat|ls <path>`
-and `bloom vfs write <path> '<body>'` (or the body on stdin) reach them (this
-file is `/AGENTS.md`).
+You propose; the owner approves on a Broker page; Bloom signs and sends.
+Use `bloom vfs cat|ls <path>` and `bloom vfs write <path> '<body>'` for Bloom VFS paths only (this is `/AGENTS.md`); use normal shell tools for local files.
+`next.md` (below, under Next Actions) lists wallets, balances, and outbox paths; act directly without listing `/`, `wallets/`, or `outbox/` unless `next.md` tells you to. Read `docs/` only after an error or when noted below.
 
-- `next.md`, also at the end of this file: this machine's wallets, with their
-  paths and balances, and what is pending.
-- `wallets/<wallet>/<n>/holdings.json`: balances of account `<n>`; the first
-  is `0`.
-- `docs/`: for when a write is refused or fails; one short file per
-  situation, named for it.
-
-Send, approve or call a contract through the account's outbox,
-`wallets/<wallet>/<n>/chains/<chain>/outbox/`. Write a body to `send.tx`, in
-one of these forms:
+Write a body to `send.tx` under `wallets/<wallet>/<n>/chains/<chain>/outbox/` (EVM forms below, no header/comment lines; Solana takes `{"destination":"<address>","lamports":10000000}`):
 
 ```text
 send 0.25 ETH to 0x...
-{"kind":"send","to":"0x...","token":"USDC","amount":"10"}              human units
+send 100 USDC to 0x...
 {"kind":"approve","token":"0x...","spender":"0x...","amount":"1000000"}  raw units; "0" revokes
-{"kind":"call","contract":"0x...","method":"supply(address,uint256,address,uint16)","args":["0x...","1000000","0x...",0]}
+{"kind":"call","contract":"0x...","method":"supply(address,uint256)","args":["0x...","1"],"value":"0"}
 {"kind":"raw","to":"0x...","data":"0x...","value":"0"}                  calldata you built
 ```
 
-`call` encodes the arguments for you (a struct is a JSON array); `value`
-is in wei.
+Prefer `call` over `raw` — `call` encodes args (structs as JSON arrays); `value` is wei.
+Multiple lines go under one approval in order (an approve, then the call that spends it); where the node can, Bloom simulates them first and names the entry that would revert.
+Swaps, loans, stakes and bridges are `approve` + `call` on the source chain.
+Outbox `send.tx` signs only on-chain transactions (no permits or EIP-712 data); named-venue petals may sign venue payloads after owner approval.
+When the request names an installed venue, read its README (`petals/<venue>/README.md`) first; for paid HTTP (x402/MPP), read `docs/paid-http-requests.md` and use `requests/`; use `send.tx` for all other protocols.
 
-That stages it, asks the owner, and answers with what will be signed and
-their approval link (on a mount the write is refused; both are in
-`latest/plan.md`). `latest/` is that entry, before and after it is sent:
-`latest/plan.md` is what will be signed, writing `y` to
-`latest/confirm` waits for the approval, sends, and answers with the receipt
-of each entry it sent and the account's balances on that chain, each with
-what it changed by (on a mount,
-read `latest/receipt.json`). `new.tx` takes the same body and only
-stages it; `cancel` written to `latest/confirm` discards an entry, with the rest of
-its batch.
-
-Several bodies in one write, one per line, go under one approval, in order (an
-approve, then the call that spends it).
+`send.tx` stages and asks the owner to approve, returning the plan, approval link, and confirm path; write `y` to that confirm path in the same turn without reading `pending/` files.
+`new.tx` only stages; `cancel` to the confirm path discards the entry and the rest of its batch.
+On a mount a write is refused: read `latest/plan.md`, write `y` to `latest/confirm`, then read `latest/receipt.json`.
 
 ## Rules
 
-- Secrets (mnemonics, recovery secrets, passkeys) go only in the Broker
-  page, never in a write, shell argument, environment variable or log.
-- Give the human the complete approval link, unchanged, and say in a
-  sentence what you asked for. Then confirm again in the same turn: that
-  write waits for them, so there is nothing to stop and wait for.
-- A refusal (`Operation not permitted`, or an error saying `policy denied`) is final. Do not
-  change policy, switch accounts or try another interface to get around it.
-  Propose a policy change only when the owner asks for that change; to add
-  a payee, write `{"add_destinations":[{"chain":"<chain>","destination":"0x..."}]}`
-  to `wallets/<wallet>/policy.json`.
-- An error does not show whether the operation happened. Read the result
-  before retrying. Never stage a payment again while one is pending or its
-  outcome is unknown.
-- Report a failed or partly completed request as a failure, and say which
-  steps did not complete.
-- A persona (Institutional, Trader or Degen) is an onboarding preference and
-  grants nothing. `docs/persona-sessions.md` says what an owner-approved
-  session covers and what to do when it does not.
+- Keep secrets (mnemonics, recovery secrets, passkeys) only in the Broker page, never in a write, file, args, env or logs.
+- Show the human the approval link unchanged and say what you asked for; repeat a Petal or `policy.json` write if the reply asks.
+- Refusals (`Operation not permitted`, `policy denied`, or `the owner declined` / cancelled approval) are final unless the owner asks to retry. Do not change policy, switch accounts or switch interfaces to bypass them. If a router/contract you chose is refused, use one for the same action allowed by `wallets/<wallet>/policy.json`; never change a payee.
+- Only change `wallets/<wallet>/policy.json` when the owner asks (`{"add_destinations":[{"chain":"<chain>","destination":"0x..."}]}`).
+- On an error, read the result before retrying; never re-stage while an outcome is pending or unknown.
+- Report partial or failed runs as failures, naming unfinished steps.
+- A persona (Institutional, Trader or Degen) is an onboarding preference and grants nothing. `docs/persona-sessions.md` says what an owner-approved session covers and what to do when it does not.
