@@ -183,7 +183,7 @@ impl Store {
                 row.get(0)
             })?)
     }
-    /// The shop and, when Bloom read one, the total the human approved.
+    /// Returns the most recent unresolved payment operation ID for this shop, if any.
     fn unresolved(&self, shop: &str) -> Result<Option<String>> {
         let Some(target) = shop_block_key(shop) else {
             return Ok(None);
@@ -204,9 +204,7 @@ impl Store {
         }
         Ok(None)
     }
-    /// `renewal` is the ongoing price, its period and the date it starts, as
-    /// the human approved them. It is what makes a subscription findable later,
-    /// since the shop never tells Bloom about a renewal it charges.
+    /// Records the shop origin associated with an operation.
     fn record_shop(&self, id: &str, shop: Option<&str>) -> Result<()> {
         self.0.lock().execute(
             "UPDATE operations SET shop=?2 WHERE id=?1",
@@ -2569,14 +2567,14 @@ fn shared_provider_url(raw: &str) -> Option<String> {
     }
 }
 
-/// Normalizes a merchant URL or origin for the unresolved-payment shop block:
+/// Normalizes a merchant URL or origin for matching unresolved prior attempts:
 /// - Exact host after removing a leading `www.` (+ scheme + port), so
 ///   unrelated multi-tenant platform shops (`a.myshopify.com`, `b.myshopify.com`)
 ///   and country-code domains (`a.com.ec`, `b.com.ec`) never collide.
 /// - Persistent payment links (`buy.stripe.com/<link>`) keep their path.
 /// - Session-path providers (`checkout.stripe.com`, PayPal, Mercado Pago) key
-///   by provider origin so a retry with a new session path is still blocked
-///   until the owner resolves the unknown payment.
+///   by provider origin so a retry with a new session path still surfaces a
+///   recent-attempt warning.
 fn shop_block_key(raw: &str) -> Option<String> {
     let url = url::Url::parse(raw).ok()?;
     if !matches!(url.scheme(), "http" | "https") {
@@ -4523,6 +4521,83 @@ mod tests {
         // shop; when discovery finds no pay button, Checkout opens manual_required.
         assert_eq!(result["state"], "manual_required");
         api.abort();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn unresolved_prior_attempt_adds_recent_attempt_warning_to_prepare() {
+        let (_, browser, _, server) =
+            shopping_service("<h1>Checkout</h1><p>Total USD 3.99</p><button>Pay</button>").await;
+        let root = tempfile::tempdir().unwrap();
+        let socket = root.path().join("broker.sock");
+        let service = CheckoutService::new(
+            browser.clone(),
+            &root.path().join("state.db"),
+            socket.clone(),
+            unsafe { libc::geteuid() },
+            47999,
+        )
+        .unwrap();
+        let (_, origin) = browser.shopping_scope().await.unwrap();
+        let prior = "deadbeef".to_owned() + &"a".repeat(56);
+        service
+            .store
+            .insert(
+                &Status {
+                    operation_id: prior.clone(),
+                    state: "uncertain".into(),
+                    ceremony_url: None,
+                    filled_fields: vec![],
+                    unfilled_fields: vec![],
+                    outcome: None,
+                    paused: false,
+                    reason: None,
+                    view_url: None,
+                    shop_text: None,
+                    values: None,
+                },
+                "card",
+                "Fixture prior",
+            )
+            .unwrap();
+        service.store.record_shop(&prior, Some(&origin)).unwrap();
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let seen_request = Arc::new(Mutex::new(None::<Value>));
+        let seen = seen_request.clone();
+        let broker = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = stream.into_split();
+            let mut line = String::new();
+            BufReader::new(reader).read_line(&mut line).await.unwrap();
+            let request: Value = serde_json::from_str(&line).unwrap();
+            *seen.lock() = Some(request);
+            let response = json!({"kind":"prepared","ceremony_url":"http://localhost/approve"});
+            writer
+                .write_all(format!("{response}\n").as_bytes())
+                .await
+                .unwrap();
+        });
+        let result = service
+            .request(Request::Checkout {
+                operation_id: "b".repeat(64),
+                card_id: None,
+                record_id: None,
+                words: Default::default(),
+                agent_description: "Retry after uncertain attempt".into(),
+                take_over: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(result["state"], "awaiting_approval");
+        let prepare = seen_request.lock().clone().expect("broker prepare request");
+        let warning = prepare["recent_attempt_warning"]
+            .as_str()
+            .expect("recent_attempt_warning must be populated");
+        assert!(
+            warning.contains("deadbeef"),
+            "warning should name the prior attempt prefix: {warning}"
+        );
+        broker.abort();
         server.abort();
     }
 
