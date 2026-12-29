@@ -1034,6 +1034,7 @@ impl PaidHttpHostSigner for BrokerPaidHttpHostSigner {
                 sha2::Sha256::digest(message).into(),
                 facts,
                 bloom_broker_api::CryptoSuite::Ed25519Message,
+                None,
             )
             .await?;
         raw.try_into().map_err(|raw: Vec<u8>| {
@@ -1061,6 +1062,7 @@ impl PaidHttpHostSigner for BrokerPaidHttpHostSigner {
                 signing_hash,
                 facts,
                 bloom_broker_api::CryptoSuite::Secp256k1Keccak256Recoverable,
+                review_envelope,
             )
             .await?;
         raw.try_into().map_err(|raw: Vec<u8>| {
@@ -1091,6 +1093,7 @@ impl BrokerPaidHttpHostSigner {
         signing_hash: [u8; 32],
         facts: &PaidHttpSigningFacts,
         crypto_suite: bloom_broker_api::CryptoSuite,
+        review_envelope: Option<&[u8]>,
     ) -> Result<Vec<u8>, String> {
         let operation_class = match intent {
             PAID_HTTP_X402_SIGN_INTENT => "paid-http.x402",

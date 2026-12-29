@@ -296,6 +296,7 @@ impl BrokerExactPayloadSigner {
             claimed_hash,
             CryptoSuite::Secp256k1Keccak256Recoverable,
             canonical_plan_facts,
+            review_payload,
         )
         .await
     }
@@ -311,6 +312,7 @@ impl BrokerExactPayloadSigner {
         claimed_hash: Digest32,
         crypto_suite: CryptoSuite,
         canonical_plan_facts: &serde_json::Value,
+        review_payload: Option<&[u8]>,
     ) -> Result<ExactPayloadOutcome, String> {
         let parent = state_path
             .parent()
