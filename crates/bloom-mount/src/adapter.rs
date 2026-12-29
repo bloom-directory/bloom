@@ -2476,7 +2476,9 @@ mod tests {
             "/wallets/minnow/sign/typed_data",
             "/wallets/minnow/0/chains/polygon/outbox/pending/0001/replace",
             "/wallets/minnow/0/chains/polygon/outbox/pending/0001/cancel",
+            // Only a chain named `solana` or `solana-*` forwards a cancel.
             "/wallets/minnow/0/chains/bitcoin/outbox/pending/btc-1/cancel",
+            "/wallets/minnow/0/chains/localnet/outbox/pending/sol-1/cancel",
         ] {
             let p = VfsPath::parse(path).unwrap();
             assert!(bloom_vfs::write_path_uses_wallet_signer(&p), "{path}");

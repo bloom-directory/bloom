@@ -4160,27 +4160,26 @@ summary = "Demo app used by IPC tests."
         );
     }
 
-    /// A `wallets` mount whose chain registry says which chains are Solana:
-    /// `my-cluster` is a Solana cluster with a custom name, and `solana-evm`
-    /// (like `polygon`) is an EVM chain whose name merely looks like Solana.
-    struct ChainRegistryWallets;
+    /// A `wallets` mount that answers every lookup and write with not-found
+    /// (-32004), so a write the IPC guard forwards is told apart from one it
+    /// refuses with permission-denied (-32007). The guard decides by path
+    /// alone, through `bloom_vfs::write_path_uses_wallet_signer`.
+    struct NotFoundWallets;
 
     #[async_trait::async_trait]
-    impl Handler for ChainRegistryWallets {
+    impl Handler for NotFoundWallets {
         async fn lookup(&self, path: &VfsPath) -> Result<Entry, HandlerError> {
             Err(HandlerError::NotFound(path.to_string_path()))
         }
 
-        // Not the guard's permission-denied, so a forwarded write is told
-        // apart from a guarded one.
         async fn write(&self, path: &VfsPath, _data: &[u8]) -> Result<(), HandlerError> {
             Err(HandlerError::NotFound(path.to_string_path()))
         }
     }
 
-    fn registry_vfs() -> Vfs {
+    fn not_found_wallets_vfs() -> Vfs {
         Vfs::builder()
-            .mount("wallets", Arc::new(ChainRegistryWallets))
+            .mount("wallets", Arc::new(NotFoundWallets))
             .build()
     }
 
@@ -4235,7 +4234,7 @@ summary = "Demo app used by IPC tests."
     /// `cancel` signs nothing and reaches the handler.
     #[tokio::test]
     async fn raw_ipc_write_guards_evm_cancel_and_replace_but_forwards_solana_cancel() {
-        let server = IpcServer::new(registry_vfs(), "0", vec![]);
+        let server = IpcServer::new(not_found_wallets_vfs(), "0", vec![]);
         let write = |chain: &str, action: &str| {
             server.dispatch(Request {
                 jsonrpc: "2.0".into(),
@@ -4252,9 +4251,9 @@ summary = "Demo app used by IPC tests."
         assert_eq!(write("bitcoin", "cancel").await.error.unwrap().code, -32007);
         for chain in ["solana-devnet", "solana-mainnet"] {
             let local_cancel = write(chain, "cancel").await;
-            assert_ne!(
+            assert_eq!(
                 local_cancel.error.map(|error| error.code),
-                Some(-32007),
+                Some(-32004),
                 "{chain}: a Solana cancel must reach the handler"
             );
         }
