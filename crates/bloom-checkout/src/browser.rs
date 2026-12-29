@@ -321,23 +321,31 @@ impl Browser {
         if key == "Enter" && self.signed_in.load(Ordering::SeqCst) {
             let guard_js = format!(
                 "(() => {{ const el = document.activeElement; \
-                const submitBtn = el?.form?.querySelector('button:not([type=button]):not([type=reset]),input[type=submit]'); \
+                if (!el || el === document.body || el === document.documentElement) return false; \
+                const submitBtn = el.form?.querySelector('button:not([type=button]):not([type=reset]),input[type=submit]'); \
                 const words = [el, submitBtn].filter(Boolean).map(n => (n.innerText || n.value || n.getAttribute?.('aria-label') || '').replace(/\\s+/g,' ').trim()); \
                 const pay = {}; \
                 return words.some(w => pay.test(w)); }})()",
                 crate::scripts::prepare("BLOOM_PAY_WORDS")
             );
-            if self
+            let contexts = self
                 .cdp
-                .call(
-                    Some(&tab.session),
-                    "Runtime.evaluate",
-                    json!({"expression": guard_js, "returnByValue": true}),
-                )
+                .contexts(&tab.session, "bloom-shopping")
                 .await
-                .is_ok_and(|r| r["result"]["value"] == true)
-            {
-                bail!("payment requires approval");
+                .unwrap_or_default();
+            for frame in contexts {
+                if self
+                    .cdp
+                    .call(
+                        Some(&frame.session),
+                        "Runtime.evaluate",
+                        json!({"contextId": frame.world, "expression": guard_js, "returnByValue": true}),
+                    )
+                    .await
+                    .is_ok_and(|r| r["result"]["value"] == true)
+                {
+                    bail!("payment requires approval");
+                }
             }
         }
         for kind in ["keyDown", "keyUp"] {
@@ -2883,6 +2891,106 @@ mod tests {
         assert!(err.contains("payment requires approval"), "{err}");
         let after = browser.browse(BrowseRequest::Snapshot).await.unwrap();
         assert_ne!(after["title"], "CHARGED");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn enter_key_pay_guard_blocks_top_document_and_iframe_forms() {
+        let (frame_url, frame_server) = crate::discovery::tests::fixture(
+            r#"<html><body>
+            <form onsubmit='event.preventDefault();document.title="FRAME_CHARGED"'>
+              <input id='frame-note' aria-label='Frame note'>
+              <button type='submit'>Pay now</button>
+            </form>
+            </body></html>"#
+                .into(),
+        )
+        .await;
+        let (url, server) = crate::discovery::tests::fixture(format!(
+            r#"<html><body>
+            <form onsubmit='event.preventDefault();document.title="TOP_CHARGED"'>
+              <input id='top-note' aria-label='Top note'>
+              <button type='submit'>Pay now</button>
+            </form>
+            <iframe src="{frame_url}"></iframe>
+            </body></html>"#
+        ))
+        .await;
+        let root = tempfile::tempdir().unwrap().keep();
+        let browser = Browser::launch(
+            &crate::test_chromium(),
+            &root.join("profile"),
+            &["--no-sandbox".into(), "--ignore-certificate-errors".into()],
+        )
+        .await
+        .unwrap();
+        browser.browse(BrowseRequest::Open { url }).await.unwrap();
+        browser.set_signed_in(true);
+
+        // Top document: Type { submit: true } and Press { key: "Enter" } must be blocked.
+        let snap = browser.browse(BrowseRequest::Snapshot).await.unwrap();
+        let top_ref = snap["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["label"] == "Top note")
+            .unwrap()["ref"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let err = browser
+            .browse(BrowseRequest::Type {
+                element_ref: top_ref,
+                text: "hello".into(),
+                submit: true,
+            })
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("payment requires approval"), "{err}");
+        let err = browser
+            .browse(BrowseRequest::Press {
+                key: "Enter".into(),
+            })
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("payment requires approval"), "{err}");
+
+        // Iframe: Type { submit: true } and Press { key: "Enter" } must also be blocked.
+        let snap = browser.browse(BrowseRequest::Snapshot).await.unwrap();
+        let frame_ref = snap["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["label"] == "Frame note")
+            .unwrap()["ref"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let err = browser
+            .browse(BrowseRequest::Type {
+                element_ref: frame_ref,
+                text: "hi".into(),
+                submit: true,
+            })
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("payment requires approval"), "{err}");
+        let err = browser
+            .browse(BrowseRequest::Press {
+                key: "Enter".into(),
+            })
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("payment requires approval"), "{err}");
+
+        let after = browser.browse(BrowseRequest::Snapshot).await.unwrap();
+        assert_ne!(after["title"], "TOP_CHARGED");
+        assert_ne!(after["title"], "FRAME_CHARGED");
+        frame_server.abort();
         server.abort();
     }
 }

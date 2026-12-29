@@ -148,7 +148,7 @@ mod tests {
             let mut input = String::new();
             BufReader::new(reader).read_line(&mut input).await.unwrap();
             writer
-                .write_all(b"{\"error_code\":\"form_errors\"}\n")
+                .write_all(b"{\"error_code\":\"id_used\"}\n")
                 .await
                 .unwrap();
         });
@@ -163,13 +163,10 @@ mod tests {
             })
             .await
             .unwrap_err();
-        assert!(error.contains("form errors"));
-        assert!(
-            checkout_refusal("{\"error_code\":\"form_errors\",\"value\":\"private\"}").is_none()
-        );
+        assert!(error.contains("Operation ID already used"));
+        assert!(checkout_refusal("{\"error_code\":\"id_used\",\"value\":\"private\"}").is_none());
         // Checkout serializes the same type the agent's text comes from.
         for refusal in [
-            Refusal::FormErrors,
             Refusal::IdUsed,
             Refusal::PrivateViewBusy,
             Refusal::OneAction,

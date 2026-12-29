@@ -707,4 +707,29 @@ pub(crate) mod tests {
         browser.return_control().await.unwrap();
         server.abort();
     }
+
+    #[tokio::test]
+    async fn ambiguous_pay_buttons_are_refused_even_with_pay_label() {
+        let html = "<!doctype html><h1>Shop</h1>\
+            <button>Pay now</button><button>Subscribe USD 12.00 monthly</button>";
+        let (url, server) = fixture(html.into()).await;
+        let browser = browser().await;
+        browser.browse(BrowseRequest::Open { url }).await.unwrap();
+        let tab = browser.handoff().await.unwrap();
+        // A non-matching pay_label falls back to BLOOM_PAY_WORDS; multiple
+        // distinct matches must still be refused as ambiguous.
+        let words = bloom_checkout_api::PageWords {
+            pay_label: Some("Nonexistent label".into()),
+        };
+        let err = Discovery::read_with(&tab, true, &words)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(
+            err.downcast_ref::<PreparationReason>(),
+            Some(&PreparationReason::PaymentActionAmbiguous)
+        );
+        browser.return_control().await.unwrap();
+        server.abort();
+    }
 }

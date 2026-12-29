@@ -106,7 +106,6 @@ const server = https.createServer(tlsOptions, (request,response) => {
   response.setHeader('content-type','text/html');
   if (url.pathname === '/manual') response.end('<h1>Manual fixture</h1><p>Total unavailable</p>');
   else if (url.pathname === '/ambiguous') response.end('<p>Total USD 3.99</p><form action="/done"><button>Pay</button></form><form action="/done"><button>Subscribe USD 12.00 monthly</button></form>');
-  else if (url.pathname === '/installments') response.end('<p>Total USD 3.99</p><form action="/done"><label>Installments<select name="installments"><option>Choose a schedule</option></select></label><button>Pay</button></form>');
   else if (url.pathname === '/done') { fixtureSubmissions++; response.end('<h1>Order confirmed</h1><p>Order ID: FIXTURE-1</p><p>Total USD 3.99</p>'); }
   else if (url.pathname === '/login') response.end('<form action="/account"><input name="user" aria-label="User" style="width:90vw;height:80vh;font-size:40px"></form>');
   else if (url.pathname === '/account') response.end(`<h1>Signed in as ${(url.searchParams.get('user') || '').replace(/[^a-z]/g,'')}</h1>`);
@@ -157,7 +156,7 @@ async function checkoutStatus(operation) { return vfs('cat', `/checkout/requests
 try {
   assert.deepEqual(await vfs('cat','/cards/index.json'), [], 'Use a fresh disposable candidate');
   assert.deepEqual(await vfs('cat','/checkout/history.json'), [], 'Preserve existing shopping history');
-  for (const [path, reason] of [['manual','facts_unreadable'], ['ambiguous','payment_action_ambiguous'], ['installments','charge_terms_unreadable']]) {
+  for (const [path, reason] of [['manual','facts_unreadable'], ['ambiguous','payment_action_ambiguous']]) {
     await browse({action:'open',url:merchant+path});
     await delay(500);
     const operation = id();
@@ -225,7 +224,7 @@ try {
 
   await browse({action:'open',url:merchant+'login'}); await delay(500);
   const takeOver = id();
-  await vfs('write',`/checkout/requests/${takeOver}/in.json`,{take_over:true,resolves:manual,agent_description:'Log in to the synthetic fixture shop'});
+  await vfs('write',`/checkout/requests/${takeOver}/in.json`,{take_over:true,agent_description:'Log in to the synthetic fixture shop'});
   const takeoverOpened = context.waitForEvent('page');
   await approve((await checkoutStatus(takeOver)).ceremony_url,'take-over');
   const takeoverPage = await takeoverOpened;

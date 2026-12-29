@@ -19,7 +19,7 @@
   const first = pay[0];
   const labelOf = e => (e.innerText || e.value || e.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim().toLowerCase();
   const sameLabel = first && pay.every(e => labelOf(e) === labelOf(first));
-  if (pay.length === 1 || (pay.length > 1 && (sameLabel || Boolean(payLabel)))) {
+  if (pay.length === 1 || (pay.length > 1 && sameLabel)) {
     globalThis.__bloomPayButton = first;
     return {origin: location.origin, pay_found: true};
   }

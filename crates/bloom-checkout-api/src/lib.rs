@@ -163,7 +163,6 @@ impl std::error::Error for PreparationReason {}
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "error_code", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Refusal {
-    FormErrors,
     IdUsed,
     /// Another checkout holds the private browser.
     PrivateViewBusy,
@@ -190,7 +189,6 @@ pub enum Refusal {
 impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::FormErrors => f.write_str("The page shows form errors; fix them before payment"),
             Self::IdUsed => f.write_str("Operation ID already used; check its status"),
             Self::PrivateViewBusy => f.write_str(
                 "Another checkout is open in the private view; wait until the person closes it",
