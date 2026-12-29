@@ -533,7 +533,7 @@ async fn solana_expired_blockhash_fails_closed_then_restages() -> Result<()> {
     };
     println!("    confirm correctly refused: {refusal_msg}");
     assert!(
-        refusal_msg.contains("expired") && refusal_msg.contains("send.tx again"),
+        refusal_msg.contains("expired") && refusal_msg.contains("write y to its restage"),
         "the refusal must say the blockhash expired and to send again, got: {refusal_msg}"
     );
     let last_error = read_json(
@@ -769,7 +769,8 @@ async fn solana_expired_blockhash_fails_closed_then_restages() -> Result<()> {
 /// Companion fail-closed case: when a ceremony was already prepared for T1
 /// before its blockhash expired, `confirm` MUST refuse (neither restage
 /// nor sign) even with owner approval active, and explicit `restage` produces
-/// a fresh replacement that finalizes cleanly.
+/// a fresh replacement. Confirming a replacement through to finality is the
+/// main test's.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
 async fn solana_prepared_ceremony_expired_blockhash_fails_closed_then_restages() -> Result<()> {
@@ -907,6 +908,14 @@ async fn solana_prepared_ceremony_expired_blockhash_fails_closed_then_restages()
         prepared.is_err(),
         "initial confirm must prepare the approval ceremony"
     );
+    let t1_challenge = read_json(
+        &daemon,
+        &format!(
+            "/wallets/alice/0/chains/solana-local/outbox/pending/{t1_id}/approval_challenge.json"
+        ),
+    )
+    .await?;
+    assert_eq!(t1_challenge["tx_id"].as_str(), Some(t1_id.as_str()));
 
     // Wait until T1's blockhash expires.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
@@ -933,7 +942,8 @@ async fn solana_prepared_ceremony_expired_blockhash_fails_closed_then_restages()
         }
     };
     assert!(
-        refusal_msg.contains("expired") || refusal_msg.contains("restage"),
+        refusal_msg.contains(bloom_solana_tx::engine::BLOCKHASH_EXPIRED)
+            && refusal_msg.contains("restage the transfer"),
         "prepared-ceremony expiry must fail closed with expiry guidance, got: {refusal_msg}"
     );
     assert!(

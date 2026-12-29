@@ -27,7 +27,8 @@ confirm never waits for approval: retry it there once the owner approves.
 confirms it (its `plan.md` says where) or the owner declined: tell the human; do
 not retry. On a Solana entry read its `last_error.json` first:
 `kind: blockhash_expired` means it expired before the owner was asked and can
-never be sent; write the same transfer to `send.tx` again.
+never be sent; write `y` to its `restage` and confirm the replacement that
+`failed/<id>/restage_advice.json` names.
 Identify an entry by its `intent.json` and `plan.md`, never by position.
 
 When a Petal stages a canonical ERC-20 `transfer(address,uint256)` with no

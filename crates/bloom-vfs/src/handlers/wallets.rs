@@ -3625,7 +3625,9 @@ fn record_confirm_error(
     } else if message.contains(SOLANA_EXPIRED_UNASKED) {
         (
             "blockhash_expired",
-            "This Solana entry's blockhash expired before the owner was asked, so it can never be sent and confirming it again fails the same way. Write the same transfer to send.tx again: Bloom stages it with a fresh blockhash and asks the owner.".to_owned(),
+            format!(
+                "This Solana entry's blockhash expired before the owner was asked, so it can never be sent and confirming it again fails the same way. Write y to its restage, here or in failed/{id}/ once the expiry sweep has moved it: Bloom retires this entry, stages the same transfer with a fresh blockhash, and names the replacement in failed/{id}/restage_advice.json. Confirm the replacement to ask the owner. Do not write the transfer to send.tx again, which would leave this entry restageable beside the copy."
+            ),
         )
     } else if message.contains("POLICY_APPROVAL_REQUIRED") {
         (
@@ -5758,8 +5760,8 @@ impl WalletsHandler {
                 {
                     return Err(HandlerError::Refused(format!(
                         "{SOLANA_EXPIRED_UNASKED} (valid until block height \
-                         {last_valid_block_height}, current {current}): write the transfer to \
-                         send.tx again"
+                         {last_valid_block_height}, current {current}): write y to its restage, \
+                         then confirm the replacement failed/{id}/restage_advice.json names"
                     )));
                 }
                 // Another confirm (Bloom's own, on the owner's approval) sent
@@ -11181,7 +11183,8 @@ value = "0""#,
     }
 
     /// A confirm of an unsigned entry whose blockhash expired returns a plain
-    /// error telling the caller to write the transfer to `send.tx` again.
+    /// error telling the caller to restage the entry itself, never to stage
+    /// the transfer again beside it.
     #[tokio::test]
     async fn confirm_before_any_ceremony_refuses_expired_blockhash_plainly() {
         let height = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1));
@@ -11220,7 +11223,8 @@ value = "0""#,
             .await
             .unwrap_err();
         assert!(
-            matches!(&error, HandlerError::Refused(message) if message.contains("write the transfer to send.tx again")),
+            matches!(&error, HandlerError::Refused(message) if message.contains("write y to its restage")
+                && message.contains(&format!("failed/{expired_id}/restage_advice.json"))),
             "{error:?}"
         );
         assert_eq!(
@@ -16322,14 +16326,14 @@ value = "0""#,
     /// entry only as a code, so its record says to send again, not to
     /// confirm again.
     #[test]
-    fn confirm_error_record_tells_an_expired_unasked_solana_entry_to_send_again() {
+    fn confirm_error_record_tells_an_expired_unasked_solana_entry_to_restage() {
         let directory = tempfile::tempdir().unwrap();
         record_confirm_error(
             directory.path(),
             "alice",
             "sol-1",
             &HandlerError::Refused(format!(
-                "{SOLANA_EXPIRED_UNASKED} (valid until block height 1, current 2): write the transfer to send.tx again"
+                "{SOLANA_EXPIRED_UNASKED} (valid until block height 1, current 2): write y to its restage, then confirm the replacement failed/sol-1/restage_advice.json names"
             )),
             None,
         );
@@ -16339,7 +16343,8 @@ value = "0""#,
         .unwrap();
         assert_eq!(record["kind"], "blockhash_expired");
         let next = record["next"].as_str().unwrap();
-        assert!(next.contains("send.tx again"), "{next}");
+        assert!(next.contains("Write y to its restage"), "{next}");
+        assert!(next.contains("failed/sol-1/restage_advice.json"), "{next}");
         assert!(!next.contains("write confirm again"), "{next}");
     }
 

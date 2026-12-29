@@ -129,7 +129,8 @@ unsigned expired entry to `failed/` with status `expired`. A `confirm` of an
 entry whose blockhash expired before any ceremony was prepared (no approval
 challenge, no recorded signature, no broadcast marker) is refused without
 signing, leaves the entry pending, and records `kind: blockhash_expired` in
-its `last_error.json`: the caller writes the transfer to `send.tx` again.
+its `last_error.json`: the caller writes the entry's `restage`, which retires
+it and links the replacement, rather than staging the transfer again beside it.
 Once a ceremony, signature or broadcast marker exists, an expired entry is
 left for the operator exactly as before.
 

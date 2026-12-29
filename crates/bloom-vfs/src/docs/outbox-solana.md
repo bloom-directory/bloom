@@ -34,8 +34,10 @@ it again until `receipt.json` or `unresolved.md` appears beside it.
 
 `new.tx` takes the same body and only stages it. `latest/` is the entry
 staged last, and `plan.md` in it is what will be signed. If an unsigned
-entry's blockhash expires before the owner is asked, write the transfer to
-`send.tx` again.
+entry's blockhash expires before the owner is asked, write `y` to its
+`restage`, in `pending/<id>/` or, once swept, `failed/<id>/`, and confirm the
+replacement `failed/<id>/restage_advice.json` names. Do not write the transfer
+to `send.tx` again: the expired entry would stay restageable beside the copy.
 
 The confirm answers with the result, `sent/<id>/receipt.json`, written at
 finality (about 13 s after the transfer lands); one whose `outcome` is

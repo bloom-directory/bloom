@@ -126,8 +126,18 @@ sleep 150
 ls failed/
 ```
 
-If an unsigned entry's blockhash expires before the owner is asked, confirming
-it returns an error telling you to write the transfer to `send.tx` again.
+Recover it by restaging, which retires the expired entry and names its
+replacement; confirm the replacement to ask the owner:
+
+```sh
+printf y > failed/<id>/restage
+cat failed/<id>/restage_advice.json                # replacement_id
+```
+
+Confirming an expired entry the sweep has not moved yet is refused, and its
+`last_error.json` records `kind: blockhash_expired`; restage it the same way
+from `pending/<id>/`. Do not write the transfer to `send.tx` again: the expired
+entry would stay restageable beside the copy.
 
 ## 7. Cancel
 
