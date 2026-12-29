@@ -1,13 +1,20 @@
 use crate::browser::PrivateTab;
 use anyhow::{Context, Result, bail};
-use bloom_signer_api::{Digest32, TravelerField, TravelerFillScope};
+use bloom_signer_api::{Digest32, RecordField, is_https_origin};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use zeroize::Zeroizing;
 
 pub(crate) struct TravelerDiscovery {
-    pub scope: TravelerFillScope,
+    pub origin: String,
+    pub frame_origins: Vec<String>,
+    document_binding: Digest32,
+    pub fields: Vec<RecordField>,
+    /// The origin of the document that holds the fields: the page, or a frame.
+    document_origin: String,
+    /// The origins of the frames around a framed document, nearest first.
+    pub ancestors: Vec<String>,
     session: String,
     world: i64,
     mapped: Value,
@@ -124,20 +131,32 @@ async fn evaluate(
     Ok(response["result"]["value"].clone())
 }
 
+fn validate_binding(origin: &str, frame_origins: &[String], fields: &[RecordField]) -> bool {
+    let unique_fields: std::collections::BTreeSet<_> = fields.iter().collect();
+    let unique_frames: std::collections::BTreeSet<_> = frame_origins.iter().collect();
+    is_https_origin(origin)
+        && !frame_origins.is_empty()
+        && frame_origins.len() <= 8
+        && unique_frames.len() == frame_origins.len()
+        && frame_origins.iter().all(|s| is_https_origin(s))
+        && !fields.is_empty()
+        && fields.len() <= 17
+        && unique_fields.len() == fields.len()
+}
+
 /// The fields the page asks for that the saved traveler has, bound to the
 /// document the discovery script marked with `binding`.
 fn scope_of(
     result: &Value,
-    available: &[TravelerField],
-    binding: Digest32,
-) -> Result<(TravelerFillScope, Value)> {
+    available: &[RecordField],
+) -> Result<(String, Vec<RecordField>, Value)> {
     let origin = result["origin"]
         .as_str()
         .context("Traveler origin unavailable")?
         .to_owned();
     #[derive(Deserialize)]
     struct Mapping {
-        field: TravelerField,
+        field: RecordField,
     }
     let mapped: Vec<Value> = result["mapped"]
         .as_array()
@@ -156,20 +175,14 @@ fn scope_of(
             fields.push(m.field);
         }
     }
-    let scope = TravelerFillScope {
-        origin: origin.clone(),
-        frame_origins: vec![origin],
-        document_binding: binding,
-        fields,
-    };
-    scope
-        .validate()
-        .map_err(|_| anyhow::anyhow!("No supported traveler fields on a secure booking page"))?;
-    Ok((scope, json!(mapped)))
+    if !validate_binding(&origin, std::slice::from_ref(&origin), &fields) {
+        bail!("No supported traveler fields on a secure booking page");
+    }
+    Ok((origin, fields, json!(mapped)))
 }
 
 impl TravelerDiscovery {
-    pub async fn read(tab: &PrivateTab, available: &[TravelerField]) -> Result<Self> {
+    pub async fn read(tab: &PrivateTab, available: &[RecordField]) -> Result<Self> {
         use rand::RngCore;
         let mut nonce = [0; 32];
         rand::thread_rng().fill_bytes(&mut nonce);
@@ -186,17 +199,78 @@ impl TravelerDiscovery {
             include_str!("traveler-discover.js")
         );
         let result = evaluate(tab, &root.session, root.world, expression).await?;
-        let (scope, mapped) = scope_of(&result, available, binding)?;
+        let (origin, fields, mapped) = scope_of(&result, available)?;
         Ok(Self {
-            scope,
+            document_origin: origin.clone(),
+            frame_origins: vec![origin.clone()],
+            origin,
+            document_binding: binding,
+            fields,
+            ancestors: vec![],
             session: root.session.clone(),
             world: root.world,
             mapped,
         })
     }
+    /// Binds the elements the agent named in its latest snapshot, in the top
+    /// document's `world`, for the same fill as discovery. `wanted` lists
+    /// `{ref, field, part, index}`.
+    pub async fn bind(
+        tab: &PrivateTab,
+        session: &str,
+        world: i64,
+        wanted: Value,
+        available: &[RecordField],
+        page_origin: Option<&str>,
+    ) -> Result<Self> {
+        use rand::RngCore;
+        let mut nonce = [0; 32];
+        rand::thread_rng().fill_bytes(&mut nonce);
+        let binding = Digest32::from_bytes(nonce);
+        let expression = format!(
+            "(()=>{{const nonce={},wanted={},inFrame={};return {};}})()",
+            serde_json::to_string(binding.as_str())?,
+            wanted,
+            page_origin.is_some(),
+            include_str!("person-bind.js")
+        );
+        let result = evaluate(tab, session, world, expression).await?;
+        if let Some(detail) = result["refused"].as_str() {
+            return Err(bloom_checkout_api::Refusal::FieldRefused {
+                detail: detail.to_owned(),
+            }
+            .into());
+        }
+        let (document_origin, fields, mapped) = scope_of(&result, available)?;
+        let (origin, frame_origins) = if let Some(page) = page_origin {
+            let frames = vec![document_origin.clone()];
+            if !validate_binding(page, &frames, &fields) {
+                bail!("The page is not a secure site");
+            }
+            (page.to_owned(), frames)
+        } else {
+            (document_origin.clone(), vec![document_origin.clone()])
+        };
+        let ancestors = result["ancestors"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|a| a.as_str().map(str::to_owned))
+            .collect();
+        Ok(Self {
+            origin,
+            frame_origins,
+            document_binding: binding,
+            fields,
+            document_origin,
+            ancestors,
+            session: session.to_owned(),
+            world,
+            mapped,
+        })
+    }
     pub fn field_names(&self) -> Vec<String> {
-        self.scope
-            .fields
+        self.fields
             .iter()
             .map(|f| {
                 serde_json::to_value(f)
@@ -239,8 +313,8 @@ impl TravelerDiscovery {
         }
         let expression = format!(
             "(()=>{{const nonce={},origin={},mapped={},values={};return {};}})()",
-            serde_json::to_string(self.scope.document_binding.as_str())?,
-            serde_json::to_string(&self.scope.origin)?,
+            serde_json::to_string(self.document_binding.as_str())?,
+            serde_json::to_string(&self.document_origin)?,
             self.mapped,
             serde_json::to_string(&values)?,
             include_str!("traveler-fill.js")
@@ -327,15 +401,15 @@ mod tests {
         let stale = before["elements"][0]["ref"].as_str().unwrap().to_owned();
         let tab = browser.handoff().await.unwrap();
         let fields = [
-            TravelerField::GivenName,
-            TravelerField::FamilyName,
-            TravelerField::BornOn,
-            TravelerField::Nationality,
-            TravelerField::Gender,
-            TravelerField::Email,
+            RecordField::GivenName,
+            RecordField::FamilyName,
+            RecordField::BornOn,
+            RecordField::Nationality,
+            RecordField::Gender,
+            RecordField::Email,
         ];
         let discovery = TravelerDiscovery::read(&tab, &fields).await.unwrap();
-        assert_eq!(discovery.scope.fields.len(), 6);
+        assert_eq!(discovery.fields.len(), 6);
         let values: BTreeMap<String, Zeroizing<String>> = [
             ("given_name", "SyntheticPrivateName"),
             ("family_name", "FixtureFamily"),
@@ -364,8 +438,13 @@ mod tests {
                 .is_err()
         );
         browser.return_control().await.unwrap();
+        // The page that echoed the name into its text, title and address is gone.
+        let blank = browser.browse(BrowseRequest::Snapshot).await.unwrap();
+        assert!(
+            !blank.to_string().contains("SyntheticPrivateName"),
+            "{blank}"
+        );
         browser.browse(BrowseRequest::Open { url }).await.unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
         // The filled session was discarded, so the site is ordinary shopping again.
         let snapshot = browser.browse(BrowseRequest::Snapshot).await.unwrap();
         assert!(!snapshot.to_string().contains("SyntheticPrivateName"));
@@ -381,9 +460,9 @@ mod tests {
         )
         .await;
         let tab = browser.handoff().await.unwrap();
-        let fields = [TravelerField::GivenName, TravelerField::FamilyName];
+        let fields = [RecordField::GivenName, RecordField::FamilyName];
         let discovery = TravelerDiscovery::read(&tab, &fields).await.unwrap();
-        assert_eq!(discovery.scope.fields.len(), 2);
+        assert_eq!(discovery.fields.len(), 2);
         let values = [
             ("given_name".into(), Zeroizing::new("SyntheticName".into())),
             ("family_name".into(), Zeroizing::new("Fixture".into())),
@@ -417,7 +496,7 @@ mod tests {
         .await;
         let tab = browser.handoff().await.unwrap();
         let discovery =
-            TravelerDiscovery::read(&tab, &[TravelerField::GivenName, TravelerField::Email])
+            TravelerDiscovery::read(&tab, &[RecordField::GivenName, RecordField::Email])
                 .await
                 .unwrap();
         let values = [
@@ -451,11 +530,11 @@ mod tests {
         ).await;
         let tab = browser.handoff().await.unwrap();
         let fields = [
-            TravelerField::Email,
-            TravelerField::Phone,
-            TravelerField::Gender,
-            TravelerField::GivenName,
-            TravelerField::FamilyName,
+            RecordField::Email,
+            RecordField::Phone,
+            RecordField::Gender,
+            RecordField::GivenName,
+            RecordField::FamilyName,
         ];
         let values = [
             ("email", "fixture@example.com"),
@@ -509,7 +588,7 @@ mod tests {
         .await;
         let tab = browser.handoff().await.unwrap();
         let discovery =
-            TravelerDiscovery::read(&tab, &[TravelerField::Email, TravelerField::FamilyName])
+            TravelerDiscovery::read(&tab, &[RecordField::Email, RecordField::FamilyName])
                 .await
                 .unwrap();
         let values = [("email", "fixture@example.com"), ("family_name", "Fixture")]
@@ -535,9 +614,9 @@ mod tests {
         let discovery = TravelerDiscovery::read(
             &tab,
             &[
-                TravelerField::GivenName,
-                TravelerField::FamilyName,
-                TravelerField::Email,
+                RecordField::GivenName,
+                RecordField::FamilyName,
+                RecordField::Email,
             ],
         )
         .await
@@ -570,9 +649,9 @@ mod tests {
         )
         .await;
         let tab = browser.handoff().await.unwrap();
-        let fields = [TravelerField::GivenName, TravelerField::Gender];
+        let fields = [RecordField::GivenName, RecordField::Gender];
         let discovery = TravelerDiscovery::read(&tab, &fields).await.unwrap();
-        assert_eq!(discovery.scope.fields, fields);
+        assert_eq!(discovery.fields, fields);
         let values = [
             ("given_name".into(), Zeroizing::new("SyntheticName".into())),
             ("gender".into(), Zeroizing::new("female".into())),
@@ -626,7 +705,7 @@ mod tests {
         .into_iter()
         .collect();
         let tab = browser.handoff().await.unwrap();
-        let fields = [TravelerField::DocumentExpiry, TravelerField::Gender];
+        let fields = [RecordField::DocumentExpiry, RecordField::Gender];
         let discovery = TravelerDiscovery::read(&tab, &fields).await.unwrap();
         let filled = discovery.fill(&tab, &values).await.unwrap();
         assert!(filled.contains(&"document_expiry".into()) && filled.contains(&"gender".into()));
@@ -663,7 +742,7 @@ mod tests {
         )
         .await;
         let tab = browser.handoff().await.unwrap();
-        let discovery = TravelerDiscovery::read(&tab, &[TravelerField::DocumentExpiry])
+        let discovery = TravelerDiscovery::read(&tab, &[RecordField::DocumentExpiry])
             .await
             .unwrap();
         let values = [(
@@ -703,9 +782,9 @@ mod tests {
             let discovery = TravelerDiscovery::read(
                 &tab,
                 &[
-                    TravelerField::DocumentNumber,
-                    TravelerField::DocumentCountry,
-                    TravelerField::DocumentExpiry,
+                    RecordField::DocumentNumber,
+                    RecordField::DocumentCountry,
+                    RecordField::DocumentExpiry,
                 ],
             )
             .await
@@ -753,10 +832,10 @@ mod tests {
         .await;
         let tab = browser.handoff().await.unwrap();
         let fields = [
-            TravelerField::BornOn,
-            TravelerField::Gender,
-            TravelerField::DocumentNumber,
-            TravelerField::Nationality,
+            RecordField::BornOn,
+            RecordField::Gender,
+            RecordField::DocumentNumber,
+            RecordField::Nationality,
         ];
         let discovery = TravelerDiscovery::read(&tab, &fields).await.unwrap();
         let values = [
@@ -797,7 +876,7 @@ mod tests {
         )
         .await;
         let tab = browser.handoff().await.unwrap();
-        let discovery = TravelerDiscovery::read(&tab, &[TravelerField::BornOn])
+        let discovery = TravelerDiscovery::read(&tab, &[RecordField::BornOn])
             .await
             .unwrap();
         let values = [(
@@ -830,7 +909,7 @@ mod tests {
         )
         .await;
         let tab = browser.handoff().await.unwrap();
-        let discovery = TravelerDiscovery::read(&tab, &[TravelerField::Phone])
+        let discovery = TravelerDiscovery::read(&tab, &[RecordField::Phone])
             .await
             .unwrap();
         let values = [(
@@ -858,7 +937,7 @@ mod tests {
              <input id='phone' type='tel' aria-label='Phone' pattern='[0-9]{10}'></div>",
         ).await;
         let tab = browser.handoff().await.unwrap();
-        let discovery = TravelerDiscovery::read(&tab, &[TravelerField::Phone])
+        let discovery = TravelerDiscovery::read(&tab, &[RecordField::Phone])
             .await
             .unwrap();
         let values = [(
@@ -885,7 +964,7 @@ mod tests {
         )
         .await;
         let tab = browser.handoff().await.unwrap();
-        let discovery = TravelerDiscovery::read(&tab, &[TravelerField::Phone])
+        let discovery = TravelerDiscovery::read(&tab, &[RecordField::Phone])
             .await
             .unwrap();
         let values = [(
@@ -912,7 +991,7 @@ mod tests {
         )
         .await;
         let tab = browser.handoff().await.unwrap();
-        let discovery = TravelerDiscovery::read(&tab, &[TravelerField::Phone])
+        let discovery = TravelerDiscovery::read(&tab, &[RecordField::Phone])
             .await
             .unwrap();
         let values = [(
@@ -939,7 +1018,7 @@ mod tests {
             ))
             .await;
             let tab = browser.handoff().await.unwrap();
-            let discovery = TravelerDiscovery::read(&tab, &[TravelerField::Phone])
+            let discovery = TravelerDiscovery::read(&tab, &[RecordField::Phone])
                 .await
                 .unwrap();
             let values = [(
@@ -975,13 +1054,13 @@ mod tests {
         .await;
         let tab = browser.handoff().await.unwrap();
         let fields = [
-            TravelerField::GivenName,
-            TravelerField::FamilyName,
-            TravelerField::Email,
-            TravelerField::Phone,
+            RecordField::GivenName,
+            RecordField::FamilyName,
+            RecordField::Email,
+            RecordField::Phone,
         ];
         let discovery = TravelerDiscovery::read(&tab, &fields).await.unwrap();
-        assert_eq!(discovery.scope.fields, fields);
+        assert_eq!(discovery.fields, fields);
         let values = [
             ("given_name", "Synthetic"),
             ("family_name", "Fixture"),
@@ -1017,9 +1096,9 @@ mod tests {
         .await;
         let tab = browser.handoff().await.unwrap();
         let fields = [
-            TravelerField::GivenName,
-            TravelerField::DocumentNumber,
-            TravelerField::Email,
+            RecordField::GivenName,
+            RecordField::DocumentNumber,
+            RecordField::Email,
         ];
         let discovery = TravelerDiscovery::read(&tab, &fields).await.unwrap();
         assert_eq!(
@@ -1029,8 +1108,8 @@ mod tests {
         );
         // The contact email is filled; the card holder's is not.
         assert_eq!(
-            discovery.scope.fields,
-            [TravelerField::GivenName, TravelerField::Email]
+            discovery.fields,
+            [RecordField::GivenName, RecordField::Email]
         );
         assert_eq!(discovery.field_names().len(), 2);
         server.abort();
@@ -1044,7 +1123,6 @@ mod tests {
                document.body.insertAdjacentHTML('beforeend', \"<iframe src='/?frame'></iframe>\"); }</script></body>",
         )
         .await;
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         let snapshot = browser.browse(BrowseRequest::Snapshot).await.unwrap();
         let elements = snapshot["elements"].as_array().unwrap();
         assert!(elements.iter().any(|e| e["label"] == "Frame field"));
@@ -1058,7 +1136,7 @@ mod tests {
     async fn duplicate_people_and_stale_document_bindings_fail_before_reuse() {
         let (browser,server,_)=browser_at("<input autocomplete='given-name'><input autocomplete='family-name'><input autocomplete='given-name'><input autocomplete='family-name'>").await;
         let tab = browser.handoff().await.unwrap();
-        let fields = [TravelerField::GivenName, TravelerField::FamilyName];
+        let fields = [RecordField::GivenName, RecordField::FamilyName];
         assert!(TravelerDiscovery::read(&tab, &fields).await.is_err());
         tab.cdp.evaluate(&tab.session,"document.querySelectorAll('input')[2].remove();document.querySelectorAll('input')[2].remove()".into()).await.unwrap();
         let first = TravelerDiscovery::read(&tab, &fields).await.unwrap();
