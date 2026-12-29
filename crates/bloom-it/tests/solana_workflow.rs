@@ -243,6 +243,31 @@ fn step(n: &str, msg: &str) {
     println!("\n=== {n} :: {msg}");
 }
 
+/// Bloom sends an approved Solana transfer itself the moment the Broker
+/// reports the approval active, so a confirm written just after approval
+/// races that send. Either way it answers with the send's outcome; an error
+/// passes only if the entry was in fact submitted, never because it left
+/// `pending/` for `failed/` or was cancelled.
+async fn confirm_or_already_sent(daemon: &Daemon, confirm: &VfsPath) -> Result<()> {
+    let error = match daemon.vfs.write(confirm, b"y\n").await {
+        Ok(()) => return Ok(()),
+        Err(error) => error,
+    };
+    let segments = confirm.segments();
+    let [.., pending, id, _] = segments else {
+        return Err(anyhow!("confirm: {error}"));
+    };
+    assert_eq!(pending, "pending", "{confirm:?} is not a pending confirm");
+    let outbox = segments[..segments.len() - 3].join("/");
+    let submitted = VfsPath::parse(&format!("/{outbox}/sent/{id}/submitted.json")).unwrap();
+    match daemon.vfs.lookup(&submitted).await {
+        Ok(_) => Ok(()),
+        Err(_) => Err(anyhow!(
+            "confirm: {error} (and the entry was not submitted)"
+        )),
+    }
+}
+
 // ------------------------------------------------------------------ main ---
 
 #[tokio::test(flavor = "multi_thread")]
@@ -487,13 +512,11 @@ async fn solana_full_stage_confirm_flow() -> Result<()> {
     }
 
     // 8. Owner completes the ceremony; retry confirms, signs, broadcasts.
+    //    Bloom also sends the entry itself as soon as it sees the approval
+    //    active, so the retry may instead learn that it was already sent.
     step("8", "owner approves; confirm again -> sign + broadcast");
     broker.approval_active.store(true, Ordering::SeqCst);
-    daemon
-        .vfs
-        .write(&confirm, b"y\n")
-        .await
-        .map_err(|e| anyhow!("second confirm: {e}"))?;
+    confirm_or_already_sent(&daemon, &confirm).await?;
     println!("    confirm accepted");
 
     let sent = daemon

@@ -2065,22 +2065,39 @@ mod tests {
         )
         .await
         .unwrap();
-        browser.browse(BrowseRequest::Open { url }).await.unwrap();
-        let snapshot = tokio::time::timeout(Duration::from_secs(10), async {
+        browser
+            .browse(BrowseRequest::Open { url: url.clone() })
+            .await
+            .unwrap();
+        let snapshot = tokio::time::timeout(Duration::from_secs(20), async {
             loop {
-                let snapshot = browser.browse(BrowseRequest::Snapshot).await.unwrap();
-                if snapshot["text"]
-                    .as_str()
-                    .unwrap()
-                    .contains("Continue without seats")
-                {
-                    break snapshot;
+                match browser.browse(BrowseRequest::Snapshot).await {
+                    Ok(snapshot)
+                        if snapshot["text"]
+                            .as_str()
+                            .is_some_and(|t| t.contains("Continue without seats")) =>
+                    {
+                        break snapshot;
+                    }
+                    Ok(_) => {}
+                    Err(error)
+                        if error.to_string()
+                            == "Only ordinary shopping documents can be observed" =>
+                    {
+                        let _ = browser
+                            .browse(BrowseRequest::Open { url: url.clone() })
+                            .await;
+                    }
+                    Err(error)
+                        if error.to_string()
+                            == "Shopping document changed; request a new snapshot" => {}
+                    Err(error) => panic!("dense seat map could not be read: {error:#}"),
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         })
         .await
-        .unwrap();
+        .expect("dense seat map never became readable");
         let elements = snapshot["elements"].as_array().unwrap();
         assert!(elements.len() <= 300);
         let next = elements

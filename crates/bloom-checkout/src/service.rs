@@ -2756,9 +2756,38 @@ mod tests {
         .await
         .unwrap();
         browser
-            .browse(crate::browser::BrowseRequest::Open { url })
+            .browse(crate::browser::BrowseRequest::Open { url: url.clone() })
             .await
             .unwrap();
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                match browser
+                    .browse(crate::browser::BrowseRequest::Snapshot)
+                    .await
+                {
+                    Ok(snapshot)
+                        if snapshot["url"]
+                            .as_str()
+                            .is_some_and(|u| u.starts_with("https://")) =>
+                    {
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(error)
+                        if error.to_string()
+                            == "Only ordinary shopping documents can be observed" =>
+                    {
+                        let _ = browser
+                            .browse(crate::browser::BrowseRequest::Open { url: url.clone() })
+                            .await;
+                    }
+                    Err(_) => {}
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("fixture page never loaded");
         let tab = browser.handoff().await.unwrap();
         if lose_shopping {
             browser.lose_shopping_context().await;
