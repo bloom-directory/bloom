@@ -2467,7 +2467,7 @@ dependencies = [
 [[package]]
 name = "bloom-broker-api"
 version = "0.1.0"
-source = "git+https://github.com/bloom-directory/bloom-broker.git?rev=855d091c2056323dee66ae44db7c70ce5f3c77e9#855d091c2056323dee66ae44db7c70ce5f3c77e9"
+source = "git+https://github.com/bloom-directory/bloom-broker.git?rev=4e56b5f3a5888aba7da83824a0ac849087a2ee37#4e56b5f3a5888aba7da83824a0ac849087a2ee37"
 dependencies = [
  "bech32",
  "bloom-rpc-wire",
@@ -9265,7 +9265,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.2",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix 1.1.6",
  "windows-sys 0.61.2",

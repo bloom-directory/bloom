@@ -1341,11 +1341,12 @@ impl WalletsHandler {
     /// fan-out across unrelated chains when callers only need a single chain.
     async fn chain_holdings_json(
         &self,
+        wallet: &str,
         view: &AccountView,
         chain: &str,
     ) -> Result<Vec<u8>, HandlerError> {
         let deadline = tokio::time::Instant::now() + HOLDINGS_CHAIN_TIMEOUT;
-        let read = self.chain_holdings(view, chain, deadline).await?;
+        let read = self.chain_holdings(wallet, view, chain, deadline).await?;
         let mut holdings = Vec::new();
         let mut errors = serde_json::Map::new();
         Self::record_chain_holdings(chain, read, &mut holdings, &mut errors);
@@ -1620,7 +1621,7 @@ impl WalletsHandler {
                     .ok_or_else(|| HandlerError::not_found(rest.join("/")))
             }
             [dir, chain, leaf] if dir == "chains" && leaf == "holdings.json" => {
-                self.chain_holdings_json(&view, chain).await
+                self.chain_holdings_json(wallet, &view, chain).await
             }
             [dir, chain, chain_rest @ ..] if dir == "chains" => {
                 if self.is_solana_chain(chain) {
