@@ -329,7 +329,7 @@ impl SolanaTransferEngine {
     /// Refuse to replace `staged` unless the chain still identifies as the
     /// cluster it was staged and approved on, never one a changed pin now
     /// points at.
-    pub async fn require_cluster(&self, staged: &StagedSolanaTransfer) -> Result<(), EngineError> {
+    async fn require_cluster(&self, staged: &StagedSolanaTransfer) -> Result<(), EngineError> {
         let live = self.client.verify_genesis().await?;
         if live == staged.genesis_hash {
             return Ok(());
@@ -476,6 +476,9 @@ impl SolanaTransferEngine {
                 "only an expired failed transfer can be restaged".into(),
             ));
         }
+        // First, since another cluster's block height says nothing about
+        // when this entry expires.
+        self.require_cluster(&entry.staged).await?;
         // Expired, or too close to it to ask the owner: `sign` refuses to
         // open a ceremony then, so restage must accept what it refused.
         let current = self.client.get_block_height().await?;
@@ -502,7 +505,6 @@ impl SolanaTransferEngine {
             .map_err(|error| EngineError::Invalid(format!("destination base58: {error}")))?
             .try_into()
             .map_err(|_| EngineError::Invalid("destination must be 32 bytes".into()))?;
-        self.require_cluster(&entry.staged).await?;
         let replacement_id = self.outbox.reserve_restage_replacement(&entry)?;
         let replacement = match self.outbox.read(wallet, &self.chain, &replacement_id) {
             Ok(replacement) => replacement.staged,

@@ -767,8 +767,8 @@ async fn solana_expired_blockhash_fails_closed_then_restages() -> Result<()> {
 }
 
 /// Companion fail-closed case: when a ceremony was already prepared for T1
-/// before its blockhash expired, `confirm` MUST refuse (never inline-restage
-/// or sign) even with owner approval active, and explicit `restage` produces
+/// before its blockhash expired, `confirm` MUST refuse (neither restage
+/// nor sign) even with owner approval active, and explicit `restage` produces
 /// a fresh replacement that finalizes cleanly.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
@@ -921,7 +921,7 @@ async fn solana_prepared_ceremony_expired_blockhash_fails_closed_then_restages()
         current = block_height()?;
     }
 
-    // With a prepared ceremony, confirm MUST fail closed on expiry (no inline
+    // With a prepared ceremony, confirm MUST fail closed on expiry (no
     // restage, no sign, no broadcast) even with owner approval active.
     broker.approval_active.store(true, Ordering::SeqCst);
     let refusal_msg = match daemon.vfs.write(&confirm_t1, b"y\n").await {

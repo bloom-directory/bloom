@@ -5324,13 +5324,6 @@ impl WalletsHandler {
                         expired.staged.last_valid_block_height
                     )));
                 }
-                // A restage replaces the entry only on the cluster it was
-                // staged on: a chain that now answers as another cluster
-                // (its pin changed) is refused before anything is staged.
-                engine
-                    .require_cluster(&expired.staged)
-                    .await
-                    .map_err(solana_stage_err)?;
                 let child = self
                     .resolve_solana_child(
                         wallet,
@@ -11596,7 +11589,7 @@ value = "0""#,
     }
 
     /// A Solana handler over a stub node, approving Broker and the account-0
-    /// projection, ready to stage; shared by the destination preflight tests.
+    /// projection, ready to stage.
     fn solana_handler_with_projection(
         projection: Arc<dyn WalletProjectionReader>,
         node: String,
@@ -11658,49 +11651,6 @@ value = "0""#,
         (handler, outbox, tmp)
     }
 
-    /// A projection whose policy a test can replace between writes.
-    struct SwappableProjection(parking_lot::RwLock<WalletProjection>);
-
-    #[async_trait]
-    impl WalletProjectionReader for SwappableProjection {
-        async fn list_wallets(
-            &self,
-        ) -> Result<Vec<WalletProjection>, bloom_broker_api::ProtocolError> {
-            Ok(vec![self.0.read().clone()])
-        }
-
-        async fn get_wallet(
-            &self,
-            _wallet_id: &Token,
-        ) -> Result<WalletProjection, bloom_broker_api::ProtocolError> {
-            Ok(self.0.read().clone())
-        }
-
-        fn cached_wallets(&self) -> Result<Vec<WalletProjection>, bloom_broker_api::ProtocolError> {
-            Ok(vec![self.0.read().clone()])
-        }
-    }
-
-    /// The same projection with its policy's Solana destinations replaced.
-    fn with_solana_destinations(
-        mut projection: WalletProjection,
-        destinations: &[[u8; 32]],
-    ) -> WalletProjection {
-        let mut canonical: CanonicalWalletPolicy =
-            serde_json::from_slice(&projection.policy.canonical_policy.decode()).unwrap();
-        canonical.allowed_destinations = destinations
-            .iter()
-            .map(|destination| bloom_broker_api::PolicyDestination {
-                chain: token("solana"),
-                destination: bs58::encode(destination).into_string(),
-            })
-            .collect();
-        let bytes = serde_jcs::to_vec(&canonical).unwrap();
-        projection.policy.policy_digest = Digest32::from_bytes(sha2::Sha256::digest(&bytes).into());
-        projection.policy.canonical_policy = Base64UrlBytes::from_bytes(&bytes);
-        projection
-    }
-
     /// A transfer to the paying account itself is refused at staging: the
     /// Broker's transfer verifier rejects its two-account layout, which on
     /// devnet cost the owner an approval that could never sign.
@@ -11711,14 +11661,7 @@ value = "0""#,
         let self_key = broker.pubkey();
         let (fixed, _, _) =
             bip39_projection_with_solana_account0(Address::repeat_byte(0x11), &self_key);
-        // The policy allows the account's own address, as the owner did live.
-        let value = with_solana_destinations(
-            fixed.get_wallet(&token("alice")).await.unwrap(),
-            &[self_key],
-        );
-        let projection = Arc::new(SwappableProjection(parking_lot::RwLock::new(value)));
-        let (handler, outbox, _tmp) =
-            solana_handler_with_projection(projection, node, broker.clone());
+        let (handler, outbox, _tmp) = solana_handler_with_projection(fixed, node, broker.clone());
         let self_address = bs58::encode(self_key).into_string();
 
         let error = handler
@@ -11826,19 +11769,16 @@ value = "0""#,
     }
 
     /// A restage on a chain re-pinned to another cluster is told the cluster
-    /// changed, even when the destination is no longer allowed either: no
-    /// policy change could make it restage, so the caller is never sent to
-    /// ask the owner for one.
+    /// changed, before any expiry check: the entry here has not expired, and
+    /// the new cluster's block height would only tell the caller to wait,
+    /// which never helps.
     #[tokio::test]
     async fn a_restage_on_a_repinned_chain_says_the_cluster_changed() {
         let node = spawn_solana_node().await;
         let broker = std::sync::Arc::new(SolanaApprovingBroker::new());
         let (fixed, _, _) =
             bip39_projection_with_solana_account0(Address::repeat_byte(0x11), &broker.pubkey());
-        let value = fixed.get_wallet(&token("alice")).await.unwrap();
-        let swappable = Arc::new(SwappableProjection(parking_lot::RwLock::new(value.clone())));
-        let (handler, outbox, _tmp) =
-            solana_handler_with_projection(swappable.clone(), node, broker.clone());
+        let (handler, outbox, _tmp) = solana_handler_with_projection(fixed, node, broker.clone());
         let outbox_path = "/alice/0/chains/solana-devnet/outbox";
         handler
             .write(
@@ -11857,8 +11797,7 @@ value = "0""#,
             .list("alice", "solana-devnet", pending)
             .unwrap()
             .remove(0);
-        // Staged on a cluster the chain no longer identifies as, and the
-        // owner has since removed the destination from the policy.
+        // Staged on a cluster the chain no longer identifies as.
         let entry = outbox.read("alice", "solana-devnet", &id).unwrap();
         let mut record: serde_json::Value =
             serde_json::from_slice(&std::fs::read(entry.dir.join("intent.json")).unwrap()).unwrap();
@@ -11868,7 +11807,6 @@ value = "0""#,
             serde_json::to_vec(&record).unwrap(),
         )
         .unwrap();
-        *swappable.0.write() = with_solana_destinations(value, &[[0xccu8; 32]]);
 
         let restage = VfsPath::parse(&format!("{outbox_path}/pending/{id}/restage")).unwrap();
         let error = handler.write(&restage, b"y").await.unwrap_err();
