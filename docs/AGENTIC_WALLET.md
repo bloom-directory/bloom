@@ -36,7 +36,7 @@ An agent using Bloom can:
 - make free or paid HTTP requests through `/requests`, with paid HTTP 402
   challenges staged for review before any x402 or Tempo MPP credential is
   signed;
-- enforce wallet policy: spend caps, allow/deny lists, contract-call gates, private orderflow preferences, and audit logging;
+- enforce wallet policy: destination and Petal allow lists, spending limits on signed approvals, and audit logging;
 - use thirteen read-ready public EVM networks immediately after setup: Ethereum, Base, Tempo, Robinhood Chain, Arbitrum, Optimism, Polygon, BNB Smart Chain, Avalanche, Gnosis, Linea, HyperEVM, and Arc, plus local Anvil.
 
 Mainnet and L2 broadcast routing is enabled by default. Live sends still require the applicable signing, policy, confirmation, and Sealed Approval gates. After setup, the mounted `AGENTS.md` and `docs/` describe discovery, wallet creation, and the transaction loop for the installed version.
@@ -123,22 +123,6 @@ content-type: application/json
 These examples produce pre-trade risk checks, venue-specific wallet
 intelligence, or onchain data routes that can affect a wallet action.
 
-Paid requests are denied by default. Change them only through the paying
-wallet's canonical `policy.json` custody flow, and keep both global and
-request-local caps tight. Start from the current complete document rather than
-constructing a partial policy:
-
-```sh
-cat /bloom/wallets/research/policy.json > proposed-policy.json
-# Edit the payments fields in proposed-policy.json while preserving the full
-# canonical policy document, then stage the exact bytes through Broker.
-cp proposed-policy.json /bloom/wallets/research/policy.json
-cat /bloom/wallets/research/policy-updates/latest/status.json
-cat /bloom/wallets/research/policy-updates/latest/approval_challenge.json
-# Complete the projected policy_update ceremony, then retry identical bytes.
-cp proposed-policy.json /bloom/wallets/research/policy.json
-```
-
 The confirm path re-checks the current wallet policy. Hard denials block the
 request; warnings require the wallet policy's override sentinel instead of a
 plain `confirm` write. Request artifacts redact sensitive headers such as
@@ -150,14 +134,14 @@ its authority sections are explicitly superseded by the triad architecture.
 
 ## Wallet policy and passkey review
 
-Each wallet has one canonical `policy.json`. Different sections cover different
-surfaces:
+Each wallet has one canonical `policy.json` enforced by Broker:
 
-- `[approval]` decides whether Bloom must ask before each money-moving action or may act later inside signed rules.
-- `[limits]` provides cross-surface USD budgets for autonomous execution.
-- `[caps]` applies broad EVM transaction caps.
-- `[defi]`, `[polymarket]`, and `[payments]` add surface-specific limits. Petal
-  authority is additionally bound to installer-pinned package and route scope.
+- `allowed_destinations` lists the per-chain destination addresses the wallet may send to.
+- `allowed_petal_packages` pins the installer-verified Petal package digests allowed to act on the wallet.
+- `maximum_approval_lifetime_ms` bounds how long a signed Sealed Approval may remain active.
+- `required_verifiers` names any external verifiers required before signing.
+
+Spending and rate limits live on signed Sealed Approvals (`limits` on the approval grant) and inside individual Petals rather than in `policy.json`.
 
 Writing `policy.json` first calls Broker `policy.validate_update`. Broker builds
 the exact review and originates a `policy_update` custody ceremony; Signer
