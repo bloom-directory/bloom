@@ -62,7 +62,7 @@ async fn fixture(record: Value, values: Value) -> (Fixture, Arc<AtomicU8>) {
                     }
                     "record" => {
                         prepared = req.clone();
-                        let requested: Vec<String> = req["scope"]["fields"]
+                        let requested: Vec<String> = req["fields"]
                             .as_array()
                             .unwrap()
                             .iter()
@@ -128,7 +128,6 @@ async fn fixture(record: Value, values: Value) -> (Fixture, Arc<AtomicU8>) {
 fn person() -> Value {
     json!({
         "record_id": "me",
-        "kind": "person",
         "label": "Personal",
         "fields": ["given_name", "family_name", "email", "phone", "address_line1", "postal_code", "document_number"]
     })

@@ -15,10 +15,9 @@ ID is a new 64-character lowercase hex string. A browse slot, `card_id`, or
   set up with the first card.
 - Add: write `cards/add.json` with `operation_id`, `card_id`, and `label`.
   Delete: write `cards/delete.json` with `operation_id` and `card_id`.
-- `saved/index.json` lists saved contact records (`kind` `person`: name,
-  contact, address, travel fields). Save or replace: `saved/save.json` with
-  `operation_id`, `record_id`, `kind`, and a public `label`. Delete:
-  `saved/delete.json`.
+- `saved/index.json` lists saved contact records (name, contact, address,
+  travel fields). Save or replace: `saved/save.json` with `operation_id`,
+  `record_id`, and a public `label`. Delete: `saved/delete.json`.
 - For each of these, read `<cards|saved>/operations/<operation_id>/ceremony.json`
   and send the person its URL.
 
