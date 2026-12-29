@@ -3775,8 +3775,12 @@ impl TxEngine {
                             {
                                 Ok(status) => {
                                     status.operation_id == state.signing_operation_id
-                                        && classify_operation_state(status.state)
-                                            == OperationOutcomeClass::DefinitelyNoSignature
+                                        && matches!(
+                                            status.state,
+                                            OperationState::Denied
+                                                | OperationState::Cancelled
+                                                | OperationState::Failed
+                                        )
                                 }
                                 Err(error) => error.code == ProtocolErrorCode::ApprovalNotFound,
                             };
@@ -3835,8 +3839,8 @@ impl TxEngine {
                                 .into(),
                         ));
                     }
-                    match classify_operation_state(status.state) {
-                        OperationOutcomeClass::Succeeded => {
+                    match status.state {
+                        OperationState::Succeeded => {
                             let result = status.result.ok_or_else(|| {
                                 TxEngineError::ApprovalState(
                                     "succeeded Broker operation omitted its signing result".into(),
@@ -3844,13 +3848,20 @@ impl TxEngine {
                             })?;
                             return complete_triad_signing_result(&state_path, &mut state, result);
                         }
-                        OperationOutcomeClass::InFlight => {
+                        OperationState::Received
+                        | OperationState::Validated
+                        | OperationState::Reserved
+                        | OperationState::Dispatched
+                        | OperationState::DownstreamAccepted
+                        | OperationState::Committed => {
                             return Err(TxEngineError::ApprovalServiceUnavailable(format!(
                                 "Broker signing operation is still {:?}; reconcile the same operation ID",
                                 status.state
                             )));
                         }
-                        OperationOutcomeClass::DefinitelyNoSignature => {
+                        OperationState::Denied
+                        | OperationState::Cancelled
+                        | OperationState::Failed => {
                             // A terminal operation that never reached Succeeded
                             // produced no signature, so nothing was signed and
                             // nothing can be double-signed. Atomically replace
@@ -3858,7 +3869,7 @@ impl TxEngine {
                             // this same call instead of stranding the entry.
                             state = replace_single_signing_lineage(&state_path, state, &new_state)?;
                         }
-                        OperationOutcomeClass::SignatureMayExist => {
+                        OperationState::Quarantined => {
                             state.ceremony_url = None;
                             state.ceremony_expires_at_ms = None;
                             write_triad_signing_state(&state_path, &state)?;
@@ -4198,8 +4209,8 @@ impl TxEngine {
                                 .into(),
                         ));
                     }
-                    match classify_operation_state(status.state) {
-                        OperationOutcomeClass::Succeeded => {
+                    match status.state {
+                        OperationState::Succeeded => {
                             let result = status.result.ok_or_else(|| {
                                 TxEngineError::ApprovalState(
                                     "succeeded Broker batch omitted its signing result".into(),
@@ -4208,19 +4219,26 @@ impl TxEngine {
                             validate_evm_batch_signing_result(&state, &result)?;
                             return Ok(result);
                         }
-                        OperationOutcomeClass::InFlight => {
+                        OperationState::Received
+                        | OperationState::Validated
+                        | OperationState::Reserved
+                        | OperationState::Dispatched
+                        | OperationState::DownstreamAccepted
+                        | OperationState::Committed => {
                             return Err(TxEngineError::ApprovalServiceUnavailable(format!(
                                 "Broker batch operation is still {:?}; reconcile the same operation ID",
                                 status.state
                             )));
                         }
-                        OperationOutcomeClass::DefinitelyNoSignature => {
+                        OperationState::Denied
+                        | OperationState::Cancelled
+                        | OperationState::Failed => {
                             // No signature was produced, so a fresh lineage
                             // cannot double-sign; atomically replace and
                             // prepare a new ceremony now.
                             state = replace_batch_signing_lineage(&state_path, state, &new_state)?;
                         }
-                        OperationOutcomeClass::SignatureMayExist => {
+                        OperationState::Quarantined => {
                             // A signature may exist. Keep its identity for
                             // reconciliation, but stop offering the dead URL.
                             state.ceremony_url = None;
@@ -5650,33 +5668,6 @@ fn write_triad_signing_state(
         let _ = std::fs::remove_file(&temporary);
     }
     result.map_err(|error| TxEngineError::Outbox(error.into()))
-}
-
-/// Shared single- and batch-payload classification of Broker's signing
-/// operation state. Distinguishes definite non-effect (safe to replace the
-/// approval/signing lineage) from any state where a signature may exist.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum OperationOutcomeClass {
-    Succeeded,
-    InFlight,
-    DefinitelyNoSignature,
-    SignatureMayExist,
-}
-
-fn classify_operation_state(state: OperationState) -> OperationOutcomeClass {
-    match state {
-        OperationState::Succeeded => OperationOutcomeClass::Succeeded,
-        OperationState::Received
-        | OperationState::Validated
-        | OperationState::Reserved
-        | OperationState::Dispatched
-        | OperationState::DownstreamAccepted
-        | OperationState::Committed => OperationOutcomeClass::InFlight,
-        OperationState::Denied | OperationState::Cancelled | OperationState::Failed => {
-            OperationOutcomeClass::DefinitelyNoSignature
-        }
-        OperationState::Quarantined => OperationOutcomeClass::SignatureMayExist,
-    }
 }
 
 /// Atomically replace a single-payload signing lineage after a definite

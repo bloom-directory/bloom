@@ -408,32 +408,14 @@ impl PetalKeyRequestState {
 fn terminal_petal_key_ceremony_status(
     state: bloom_broker_api::CeremonyState,
 ) -> Option<(&'static str, &'static str)> {
-    match state {
-        bloom_broker_api::CeremonyState::Failed => {
-            Some(("failed", "Petal key custody ceremony failed"))
-        }
-        bloom_broker_api::CeremonyState::Cancelled => {
-            Some(("cancelled", "Petal key custody ceremony was cancelled"))
-        }
-        bloom_broker_api::CeremonyState::Expired => Some((
-            "expired",
-            "Petal key custody ceremony expired before completion",
-        )),
-        _ => None,
-    }
-}
-
-fn terminal_petal_approval_status(
-    state: bloom_broker_api::ApprovalLifecycleState,
-) -> Option<&'static str> {
-    match state {
-        bloom_broker_api::ApprovalLifecycleState::Failed => Some("failed"),
-        bloom_broker_api::ApprovalLifecycleState::Cancelled => Some("cancelled"),
-        bloom_broker_api::ApprovalLifecycleState::Expired => Some("expired"),
-        bloom_broker_api::ApprovalLifecycleState::Revoked => Some("revoked"),
-        bloom_broker_api::ApprovalLifecycleState::Orphaned => Some("orphaned"),
-        _ => None,
-    }
+    let status =
+        bloom_vfs::handlers::petal_key_requests::terminal_petal_key_ceremony_status(state)?;
+    let message = match status {
+        "cancelled" => "Petal key custody ceremony was cancelled",
+        "expired" => "Petal key custody ceremony expired before completion",
+        _ => "Petal key custody ceremony failed",
+    };
+    Some((status, message))
 }
 
 #[derive(Clone)]
@@ -1712,7 +1694,11 @@ impl PetalHost for DaemonPetalHost {
                         bloom_broker_api::ApprovalLifecycleState::Prepared
                         | bloom_broker_api::ApprovalLifecycleState::AwaitingCeremony => {}
                         state => {
-                            if let Some(terminal_status) = terminal_petal_approval_status(state) {
+                            if let Some(terminal_status) =
+                                bloom_vfs::handlers::petal_key_requests::terminal_petal_approval_status(
+                                    state,
+                                )
+                            {
                                 stored.status = terminal_status.into();
                                 stored.ceremony_url = None;
                                 Self::write_petal_key_state(&path, &stored)?;
@@ -8921,6 +8907,16 @@ mod tests {
                     serde_json::from_slice(&owner_vfs.read(&mounted_path).await.unwrap()).unwrap();
                 assert_eq!(mounted["status"], expected_status);
                 assert!(mounted["ceremony_url"].is_null());
+                // Reading through the VFS handler must remain strictly read-only on disk.
+                let on_disk: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+                assert_eq!(on_disk["status"], "awaiting_user");
+                // Calling the host persists the terminal state.
+                let err = host.petal_key_request(request.clone()).await.unwrap_err();
+                assert!(
+                    matches!(err, HostError::Denied(_)),
+                    "terminal KeyDerive failure must be denied: {err:?}"
+                );
             } else {
                 let err = host.petal_key_request(request.clone()).await.unwrap_err();
                 assert!(
