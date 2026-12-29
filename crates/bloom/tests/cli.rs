@@ -3705,8 +3705,13 @@ fn wallet_confirm_fails_when_the_blockhash_expired_under_a_live_link() {
     );
     let handler = Arc::new(ServingHandler {
         files,
+        // The engine's own refusal, as a confirm of a prepared entry reports it.
         write_error: HandlerError::Refused(
-            "staged blockhash expired, or expires too soon to ask the owner: it is valid until block height 10, and the current block height is 11: write the transfer to send.tx again".into(),
+            bloom_solana_tx::engine::EngineError::BlockhashExpired {
+                last_valid_block_height: 10,
+                current: 11,
+            }
+            .to_string(),
         ),
     });
     let vfs = bloom_vfs::Vfs::builder().mount("wallets", handler).build();

@@ -1955,22 +1955,6 @@ async fn execute_wallet_outbox_action(
     action: &str,
     body: &[u8],
 ) -> Result<()> {
-    execute_wallet_outbox_control(vfs, wallet, account, chain, id, "pending", action, body).await
-}
-
-/// Write `body` to the `action` control of outbox entry `id` in `state`
-/// (`pending`, or `failed` for a swept Solana entry being restaged).
-#[allow(clippy::too_many_arguments)]
-async fn execute_wallet_outbox_control(
-    vfs: &bloom_vfs::Vfs,
-    wallet: &str,
-    account: u32,
-    chain: &str,
-    id: &str,
-    state: &str,
-    action: &str,
-    body: &[u8],
-) -> Result<()> {
     if account >= (1_u32 << 31) {
         return Err(machine_error(
             MachineErrorKind::InvalidParams,
@@ -1994,7 +1978,7 @@ async fn execute_wallet_outbox_control(
         }
     }
     let path = bloom_vfs::VfsPath::parse(&format!(
-        "/wallets/{wallet}/{account}/chains/{chain}/outbox/{state}/{id}/{action}"
+        "/wallets/{wallet}/{account}/chains/{chain}/outbox/pending/{id}/{action}"
     ))?;
     bloom_vfs::Handler::write(vfs, &path, body).await?;
     Ok(())
