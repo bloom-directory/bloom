@@ -115,7 +115,7 @@ async function useSaved(card_id) {
     if (!response.ok) {
       const reason = (await response.json().catch(() => ({}))).reason;
       throw Error(reason === 'receiving_origin_unreviewed'
-        ? "This page's card fields are not hosted over HTTPS, so Bloom will not fill a saved card here. You can type the card yourself in this view. Your seller session is still open."
+        ? 'Card fields must be hosted over HTTPS. You can finish in this view.'
         : 'Check the page and any previous payment before trying again. Your seller session is still open.');
     }
     const result = await response.json();
@@ -140,7 +140,7 @@ function showSaved(saved) {
   document.getElementById('saved-status').textContent = saved.busy
     ? 'Approve or cancel in the review tab. This seller session stays open; page controls are paused.'
     : savedNotice || (state?.state === 'failed_before_release'
-      ? 'No saved card was used. Correct the page or request a new approval.'
+      ? 'No card was filled. Correct the page or request a new approval.'
       : 'The result is uncertain. Check the seller before attempting payment again.');
 }
 document.getElementById('pay-saved').addEventListener('click', () => {
@@ -245,7 +245,7 @@ async function refresh() {
     status.textContent = reconnectFailures >= 10
       ? 'Connection lost. If Bloom restarted, close this tab and check Bloom for the recorded outcome; do not repeat a payment.'
       : 'Connection lost. Reconnecting; do not repeat a payment.';
-  } finally { if (!closed) setTimeout(refresh, reconnectFailures >= 10 ? 5000 : 300); }
+  } finally { if (!closed) setTimeout(refresh, reconnectFailures >= 10 ? 5000 : 100); }
 }
 async function openView() {
   try {
@@ -259,7 +259,7 @@ async function openView() {
       history.replaceState(null,'','/view');
     }
     if (!session) throw Error('Approval access unavailable');
-    await savedOptions().catch(() => {});
+    void savedOptions().catch(() => {});
     await refresh();
   } catch (_) {
     closeView('Private access is unavailable. Reopen the approval link in the browser you used to approve. Do not request another payment.');

@@ -3,9 +3,16 @@
 //! redirect, popup, subresource or changed DNS answer reaches loopback,
 //! private, link-local or cloud-metadata services on the agent's behalf.
 use anyhow::{Context, Result, bail};
+use parking_lot::Mutex;
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
+
+type DnsCache = Arc<Mutex<HashMap<(String, u16), (Instant, Vec<SocketAddr>)>>>;
+const DNS_CACHE_TTL: Duration = Duration::from_secs(60);
 
 /// What the proxy does with one resolved address.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,14 +37,17 @@ pub(crate) fn policy(allow_loopback: bool) -> Policy {
 pub(crate) async fn start(policy: Policy) -> Result<u16> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let port = listener.local_addr()?.port();
+    let dns_cache: DnsCache = Arc::new(Mutex::new(HashMap::new()));
     tokio::spawn(async move {
         loop {
             let Ok((client, _)) = listener.accept().await else {
                 continue;
             };
+            let _ = client.set_nodelay(true);
             let policy = policy.clone();
+            let dns_cache = dns_cache.clone();
             tokio::spawn(async move {
-                let _ = serve(client, &policy).await;
+                let _ = serve(client, &policy, &dns_cache).await;
             });
         }
     });
@@ -55,7 +65,7 @@ pub(crate) fn chromium_flags(port: u16) -> Vec<String> {
     ]
 }
 
-async fn serve(client: TcpStream, policy: &Policy) -> Result<()> {
+async fn serve(client: TcpStream, policy: &Policy, dns_cache: &DnsCache) -> Result<()> {
     let mut client = BufReader::new(client);
     let mut head = Vec::new();
     while !head.ends_with(b"\r\n\r\n") {
@@ -106,7 +116,7 @@ async fn serve(client: TcpStream, policy: &Policy) -> Result<()> {
         )
     };
     let host = host.trim_start_matches('[').trim_end_matches(']');
-    let upstream = match connect(host, port, policy).await {
+    let upstream = match connect(host, port, policy, dns_cache).await {
         Ok(upstream) => upstream,
         Err(_) => {
             client
@@ -137,12 +147,37 @@ async fn serve(client: TcpStream, policy: &Policy) -> Result<()> {
 
 /// Connects only to an address the policy allows. A name with any refused
 /// address is refused, so a mixed DNS answer cannot pick the private one.
-async fn connect(host: &str, port: u16, policy: &Policy) -> Result<TcpStream> {
-    let addresses = usable(tokio::net::lookup_host((host, port)).await?, policy)?;
+async fn connect(
+    host: &str,
+    port: u16,
+    policy: &Policy,
+    dns_cache: &DnsCache,
+) -> Result<TcpStream> {
+    let key = (host.to_ascii_lowercase(), port);
+    let cached = {
+        let cache = dns_cache.lock();
+        cache
+            .get(&key)
+            .filter(|(ts, _)| ts.elapsed() < DNS_CACHE_TTL)
+            .map(|(_, addrs)| addrs.clone())
+    };
+    let addresses = match cached {
+        Some(addrs) => addrs,
+        None => {
+            let addrs = usable(tokio::net::lookup_host((host, port)).await?, policy)?;
+            dns_cache
+                .lock()
+                .insert(key, (Instant::now(), addrs.clone()));
+            addrs
+        }
+    };
     let mut last = None;
     for address in addresses {
         match TcpStream::connect(address).await {
-            Ok(stream) => return Ok(stream),
+            Ok(stream) => {
+                let _ = stream.set_nodelay(true);
+                return Ok(stream);
+            }
             Err(error) => last = Some(error),
         }
     }

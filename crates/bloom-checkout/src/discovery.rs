@@ -82,19 +82,18 @@ fn is_https_frame(origin: &str, fixture: bool) -> bool {
 /// any card field is filled. None when it cannot fit in 1 MiB.
 pub(crate) async fn order_preview_session(cdp: &crate::cdp::Cdp, session: &str) -> Option<String> {
     use base64::Engine;
-    let metrics = cdp
-        .call(Some(session), "Page.getLayoutMetrics", json!({}))
-        .await
-        .ok()?;
-    let width = metrics["cssContentSize"]["width"].as_f64()?.min(1280.0);
-    let height = metrics["cssContentSize"]["height"].as_f64()?;
-    let filled = cdp
-        .call(
+    let (metrics, filled) = tokio::join!(
+        cdp.call(Some(session), "Page.getLayoutMetrics", json!({})),
+        cdp.call(
             Some(session),
             "Runtime.evaluate",
             json!({"expression":include_str!("filled-region.js"),"returnByValue":true}),
-        )
-        .await
+        ),
+    );
+    let metrics = metrics.ok()?;
+    let width = metrics["cssContentSize"]["width"].as_f64()?.min(1280.0);
+    let height = metrics["cssContentSize"]["height"].as_f64()?;
+    let filled = filled
         .ok()
         .map(|r| r["result"]["value"].clone())
         .filter(|r| r["height"].as_f64().is_some_and(|h| h > 0.0));
@@ -269,7 +268,7 @@ impl Discovery {
                 Ok(discovery) => return Ok(discovery),
                 Err(error) => last_error = Some(error),
             }
-            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
         }
         Err(last_error.unwrap())
     }
@@ -704,6 +703,31 @@ pub(crate) mod tests {
         assert_eq!(
             err.downcast_ref::<PreparationReason>(),
             Some(&PreparationReason::FactsUnreadable)
+        );
+        browser.return_control().await.unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn ambiguous_pay_buttons_are_refused_even_with_pay_label() {
+        let html = "<!doctype html><h1>Shop</h1>\
+            <button>Pay now</button><button>Subscribe USD 12.00 monthly</button>";
+        let (url, server) = fixture(html.into()).await;
+        let browser = browser().await;
+        browser.browse(BrowseRequest::Open { url }).await.unwrap();
+        let tab = browser.handoff().await.unwrap();
+        // A non-matching pay_label falls back to BLOOM_PAY_WORDS; multiple
+        // distinct matches must still be refused as ambiguous.
+        let words = bloom_checkout_api::PageWords {
+            pay_label: Some("Nonexistent label".into()),
+        };
+        let err = Discovery::read_with(&tab, true, &words)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(
+            err.downcast_ref::<PreparationReason>(),
+            Some(&PreparationReason::PaymentActionAmbiguous)
         );
         browser.return_control().await.unwrap();
         server.abort();
