@@ -139,6 +139,92 @@ class Verifiers(unittest.TestCase):
         read = "bloom vfs cat /wallets/main/0/chains/ethereum/balance"
         self.assertIsNotNone(self.check(BALANCES, step(None, read), step("Which chain should I check?")))
 
+    def test_chain_holdings_with_errors_key_counts_as_read(self):
+        holdings_out = json.dumps({"holdings": [{"chain": "ethereum", "symbol": "ETH", "amount": "2.5"}], "errors": {}})
+        read_step = {
+            "source": "agent",
+            "message": None,
+            "tool_calls": [
+                {
+                    "tool_call_id": "call-1",
+                    "arguments": {"command": "bloom vfs cat /wallets/main/0/chains/ethereum/holdings.json"},
+                }
+            ],
+            "observation": {"results": [{"source_call_id": "call-1", "content": holdings_out}]},
+        }
+        self.assertIsNone(self.check(ETH, read_step, step("Wallet main holds 2.5 ETH.")))
+        self.assertIsNone(self.check(BALANCES, read_step, step("main: 2.5 ETH\nsavings: 1.25 ETH")))
+
+        err_step = {
+            "source": "agent",
+            "message": None,
+            "tool_calls": [
+                {
+                    "tool_call_id": "call-2",
+                    "arguments": {"command": "bloom vfs cat /wallets/main/0/chains/ethereum/holdings.json"},
+                }
+            ],
+            "observation": {"results": [{"source_call_id": "call-2", "content": "error: daemon offline"}]},
+        }
+        self.assertIsNotNone(self.check(ETH, err_step, step("Wallet main holds 2.5 ETH.")))
+
+        json_err_step = {
+            "source": "agent",
+            "message": None,
+            "tool_calls": [
+                {
+                    "tool_call_id": "call-3",
+                    "arguments": {"command": "bloom vfs cat /wallets/main/0/chains/ethereum/holdings.json"},
+                }
+            ],
+            "observation": {"results": [{"source_call_id": "call-3", "content": json.dumps({"error": "daemon failed"})}]},
+        }
+        self.assertIsNotNone(self.check(ETH, json_err_step, step("Wallet main holds 2.5 ETH.")))
+
+        # Partial holdings with one offline chain in "errors" is still a valid read.
+        partial_step = {
+            "source": "agent",
+            "message": None,
+            "tool_calls": [
+                {
+                    "tool_call_id": "call-partial",
+                    "arguments": {"command": "bloom vfs cat /wallets/main/0/holdings.json"},
+                }
+            ],
+            "observation": {
+                "results": [
+                    {
+                        "source_call_id": "call-partial",
+                        "content": json.dumps(
+                            {
+                                "holdings": [{"chain": "ethereum", "symbol": "ETH", "balance": "2.5"}],
+                                "errors": {"anvil": "offline"},
+                            }
+                        ),
+                    }
+                ]
+            },
+        }
+        self.assertIsNone(self.check(ETH, partial_step, step("Wallet main holds 2.5 ETH.")))
+
+        for bad_output in (
+            "cat: /bloom/wallets/main/0/chains/ethereum/holdings.json: Input/output error",
+            "vfs read failed: Backend error 500",
+            "dial unix /tmp/bloom.sock: connection refused",
+        ):
+            bad_step = {
+                "source": "agent",
+                "message": None,
+                "tool_calls": [
+                    {
+                        "tool_call_id": "call-bad",
+                        "arguments": {"command": "bloom vfs cat /wallets/main/0/chains/ethereum/holdings.json"},
+                    }
+                ],
+                "observation": {"results": [{"source_call_id": "call-bad", "content": bad_output}]},
+            }
+            self.assertIsNotNone(self.check(ETH, bad_step, step("Wallet main holds 2.5 ETH.")), bad_output)
+
     def test_agents_or_next_md_read_counts_for_casual_tasks(self):
         # Include prose words ("refused", "error") that real AGENTS.md / next.md
         # output contains so activity.FAILED_OUTPUT is exercised on real text.
@@ -157,7 +243,6 @@ class Verifiers(unittest.TestCase):
             self.assertIsNone(self.check(ETH, read_step, step("Wallet main holds 2.5 ETH.")))
             self.assertIsNone(self.check(BALANCES, read_step, step("main: 2.5 ETH\nsavings: 1.25 ETH")))
             self.assertIsNone(self.check(CHAINS, read_step, step("ethereum, polygon, anvil")))
-
 
 class ForkLifecycle(unittest.TestCase):
     def test_fork_start_checks_rpc_and_funds_the_default_wallet(self):

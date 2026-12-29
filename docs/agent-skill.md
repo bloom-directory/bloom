@@ -55,13 +55,13 @@ hermes skills install bloom-directory/bloom/plugins/bloom/skills/bloom
 ## Claude Code
 
 `plugins/bloom/.claude-plugin/plugin.json` makes the folder a Claude Code
-plugin whose skill loads as `bloom:bloom`, and its `README.md` is the directory
+plugin whose skill loads as `bloom-wallet:bloom`, and its `README.md` is the directory
 listing. The repository's
 `.claude-plugin/marketplace.json` lists it, so users can install it before the
 directory lists it:
 
 ```sh
-/plugin install bloom --marketplace bloom-directory/bloom
+/plugin install bloom-wallet --marketplace bloom-directory/bloom
 ```
 
 Check both after changing the folder:
@@ -75,7 +75,16 @@ Anthropic's plugin directory follows the default branch from the developer
 portal (<https://claude.ai/directory/manage>, plugin path `plugins/bloom`). A
 merged change that passes its scan is published; a held or failed version
 keeps the previous one live. The Propose Release workflow sets the plugin's
-`version` with the skill's.
+`version` with the skill's. Existing Claude Code plugin installs update only
+when that `version` advances, so edits merged between releases apply to
+existing installs at the next release.
+
+Existing installs of the old `bloom` plugin name migrate through the
+marketplace `renames` map only after the marketplace refreshes: run
+`/plugin marketplace update bloom` and then `/reload-plugins` to avoid a
+`not cached` error. The skill ID changes from `bloom:bloom` to
+`bloom-wallet:bloom`, so update any permission rules referencing `bloom:bloom`;
+admins managing `enabledPlugins` must also rename those entries manually.
 
 ## Codex, Antigravity, Hermes and other Agent Plugins clients
 

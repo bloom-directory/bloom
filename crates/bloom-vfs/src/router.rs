@@ -13,8 +13,8 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
 use bloom_proto::audit::{AuditLog, AuditRecord};
@@ -70,6 +70,45 @@ pub struct Vfs {
     root_dynamic: Arc<BTreeMap<String, Arc<RootContentRenderer>>>,
 }
 
+/// A [`Vfs`] that does not keep it alive. [`VfsBuilder::build`] gives one to
+/// every mounted handler, so a handler's background task can run a write
+/// through the router (its effect journal and gates) without the handler
+/// and the router owning each other.
+#[derive(Clone)]
+pub struct WeakVfs {
+    handlers: Weak<BTreeMap<String, Arc<dyn Handler>>>,
+    audit: Option<Weak<AuditLog>>,
+    effect_journal_lock: Weak<tokio::sync::Mutex<()>>,
+    identity_capture_lock: Weak<tokio::sync::RwLock<()>>,
+    effect_slots: Weak<tokio::sync::Semaphore>,
+    effect_nonce: Weak<AtomicU64>,
+    cache: Option<Weak<PathCache>>,
+    root_dynamic: Weak<BTreeMap<String, Arc<RootContentRenderer>>>,
+}
+
+impl WeakVfs {
+    /// The router, while it is still running. Every part must still be
+    /// there: a router rebuilt without its journal would write unaudited.
+    pub fn upgrade(&self) -> Option<Vfs> {
+        Some(Vfs {
+            handlers: self.handlers.upgrade()?,
+            audit: match &self.audit {
+                Some(audit) => Some(audit.upgrade()?),
+                None => None,
+            },
+            effect_journal_lock: self.effect_journal_lock.upgrade()?,
+            identity_capture_lock: self.identity_capture_lock.upgrade()?,
+            effect_slots: self.effect_slots.upgrade()?,
+            effect_nonce: self.effect_nonce.upgrade()?,
+            cache: match &self.cache {
+                Some(cache) => Some(cache.upgrade()?),
+                None => None,
+            },
+            root_dynamic: self.root_dynamic.upgrade()?,
+        })
+    }
+}
+
 /// An audited effect that has a durable intent but no result yet. Holding it
 /// keeps the effect's admission slot occupied until [`Vfs::finish_effect`]
 /// records the outcome.
@@ -123,6 +162,20 @@ impl Default for Vfs {
 impl Vfs {
     pub fn new() -> Self {
         Self::builder().build()
+    }
+
+    /// A handle to this router that does not keep it alive.
+    pub fn downgrade(&self) -> WeakVfs {
+        WeakVfs {
+            handlers: Arc::downgrade(&self.handlers),
+            audit: self.audit.as_ref().map(Arc::downgrade),
+            effect_journal_lock: Arc::downgrade(&self.effect_journal_lock),
+            identity_capture_lock: Arc::downgrade(&self.identity_capture_lock),
+            effect_slots: Arc::downgrade(&self.effect_slots),
+            effect_nonce: Arc::downgrade(&self.effect_nonce),
+            cache: self.cache.as_ref().map(Arc::downgrade),
+            root_dynamic: Arc::downgrade(&self.root_dynamic),
+        }
     }
 
     /// The guide's size is known only while it is static; once it ends with
@@ -309,6 +362,22 @@ impl Vfs {
         )
     }
 
+    fn unknown_root_not_found(&self, path: &VfsPath) -> HandlerError {
+        if self.handlers.is_empty() {
+            return HandlerError::NotFound(path.to_string_path());
+        }
+        let roots = self
+            .handlers
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        HandlerError::NotFound(format!(
+            "{} (VFS roots: {roots}; use normal shell tools for local files)",
+            path.to_string_path()
+        ))
+    }
+
     /// Read `path` pinned to a historical block. This bypasses the router-level
     /// latest-state cache and only succeeds for handlers that explicitly
     /// implement historical reads.
@@ -319,7 +388,7 @@ impl Vfs {
         let h = self
             .handlers
             .get(head)
-            .ok_or_else(|| HandlerError::NotFound(path.to_string_path()))?;
+            .ok_or_else(|| self.unknown_root_not_found(path))?;
         let rest = path.shift();
         h.read_at_block(&rest, block).await
     }
@@ -333,7 +402,7 @@ impl Vfs {
         let h = self
             .handlers
             .get(head)
-            .ok_or_else(|| HandlerError::NotFound(path.to_string_path()))?;
+            .ok_or_else(|| self.unknown_root_not_found(path))?;
         let rest = path.shift();
         let effect = self.begin_effect(AUDIT_KIND_WRITE, path, data).await?;
         let correlation = effect.as_ref().map(|e| e.correlation_id.as_str());
@@ -487,7 +556,7 @@ impl Handler for Vfs {
         let h = self
             .handlers
             .get(head)
-            .ok_or_else(|| HandlerError::NotFound(path.to_string_path()))?;
+            .ok_or_else(|| self.unknown_root_not_found(path))?;
         let rest = path.shift();
         if rest.is_root() {
             return Ok(Entry::dir(head));
@@ -521,7 +590,7 @@ impl Handler for Vfs {
         let h = self
             .handlers
             .get(head)
-            .ok_or_else(|| HandlerError::NotFound(path.to_string_path()))?;
+            .ok_or_else(|| self.unknown_root_not_found(path))?;
         let rest = path.shift();
 
         // Cache fast path. We key on the *full* VFS path (including the
@@ -594,7 +663,7 @@ impl Handler for Vfs {
         let h = self
             .handlers
             .get(head)
-            .ok_or_else(|| HandlerError::NotFound(path.to_string_path()))?;
+            .ok_or_else(|| self.unknown_root_not_found(path))?;
         let rest = path.shift();
         h.prepare_write_open(&rest).await
     }
@@ -623,7 +692,7 @@ impl Handler for Vfs {
         let h = self
             .handlers
             .get(head)
-            .ok_or_else(|| HandlerError::NotFound(path.to_string_path()))?;
+            .ok_or_else(|| self.unknown_root_not_found(path))?;
         let rest = path.shift();
         let entries = h.list(&rest).await?;
         Ok(entries)
@@ -678,7 +747,7 @@ impl VfsBuilder {
     }
 
     pub fn build(self) -> Vfs {
-        Vfs {
+        let vfs = Vfs {
             handlers: Arc::new(self.handlers),
             audit: self.audit,
             effect_journal_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -687,7 +756,11 @@ impl VfsBuilder {
             effect_nonce: Arc::new(AtomicU64::new(0)),
             cache: self.cache,
             root_dynamic: Arc::new(self.root_dynamic),
+        };
+        for (prefix, handler) in vfs.handlers.iter() {
+            handler.attach_router(prefix, vfs.downgrade());
         }
+        vfs
     }
 }
 
@@ -1014,7 +1087,13 @@ mod tests {
     async fn unknown_prefix_not_found() {
         let vfs = Vfs::builder().mount("echo", Arc::new(EchoHandler)).build();
         let r = vfs.lookup(&VfsPath::parse("/nope").unwrap()).await;
-        assert!(matches!(r, Err(HandlerError::NotFound(_))));
+        match r {
+            Err(HandlerError::NotFound(msg)) => {
+                assert!(msg.contains("/nope"), "{msg}");
+                assert!(msg.contains("VFS roots: echo"), "{msg}");
+            }
+            other => panic!("expected NotFound with VFS roots hint, got {other:?}"),
+        }
     }
 
     #[tokio::test]
@@ -1161,6 +1240,55 @@ mod tests {
             3,
             "write should evict siblings"
         );
+    }
+
+    /// Keeps the router [`VfsBuilder::build`] hands it.
+    struct RouterKeeper {
+        router: parking_lot::Mutex<Option<(String, WeakVfs)>>,
+    }
+
+    #[async_trait]
+    impl Handler for RouterKeeper {
+        async fn lookup(&self, _: &VfsPath) -> Result<Entry, HandlerError> {
+            Ok(Entry::dir(""))
+        }
+
+        fn attach_router(&self, prefix: &str, router: WeakVfs) {
+            *self.router.lock() = Some((prefix.to_owned(), router));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_mounted_handler_can_write_through_its_router_without_keeping_it_alive() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = Arc::new(AuditLog::open(dir.path().join("audit.jsonl")).unwrap());
+        let keeper = Arc::new(RouterKeeper {
+            router: parking_lot::Mutex::new(None),
+        });
+        let counting = Arc::new(CountingHandler::new(None));
+        let vfs = Vfs::builder()
+            .mount("keeper", keeper.clone())
+            .mount("k", counting.clone())
+            .with_audit(log.clone())
+            .build();
+
+        let (prefix, router) = keeper.router.lock().clone().expect("attached at build");
+        assert_eq!(prefix, "keeper");
+        // A write through the handle is journalled like any other.
+        router
+            .upgrade()
+            .expect("router is running")
+            .write(&VfsPath::parse("/k/x").unwrap(), b"y")
+            .await
+            .unwrap();
+        assert_eq!(counting.writes.load(Ordering::SeqCst), 1);
+        let tail = log.tail(10).unwrap();
+        assert_eq!(tail[0].kind, "machine.effect.intent");
+        assert_eq!(tail[0].data["path"], "/k/x");
+
+        // The handle does not keep the router alive.
+        drop(vfs);
+        assert!(router.upgrade().is_none());
     }
 
     #[tokio::test]
