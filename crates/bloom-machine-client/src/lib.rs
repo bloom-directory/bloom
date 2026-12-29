@@ -365,7 +365,8 @@ impl UnixMachineBrokerService {
 }
 
 fn is_expected_read_only_not_found(method: &Token, error: &ProtocolError) -> bool {
-    is_read_only_method(method) && error.code == ProtocolErrorCode::ApprovalNotFound
+    matches!(method.as_str(), "wallet.get_public" | "policy.read")
+        && error.code == ProtocolErrorCode::ApprovalNotFound
 }
 
 fn checkpoint_outcome(outcome: CheckpointDecisionOutcome) -> &'static str {
@@ -6430,6 +6431,14 @@ mod tests {
         assert!(!is_expected_read_only_not_found(
             &token("wallet.get_public"),
             &unavailable
+        ));
+        assert!(!is_expected_read_only_not_found(
+            &token("operation.status"),
+            &not_found
+        ));
+        assert!(!is_expected_read_only_not_found(
+            &token("ceremony.status"),
+            &not_found
         ));
         assert!(!is_expected_read_only_not_found(
             &token("signing.sign"),
