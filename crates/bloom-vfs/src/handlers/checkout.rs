@@ -109,40 +109,18 @@ fn record(
         .as_ref()
         .and_then(|value| value["ceremony_url"].as_str())
     {
-        open_for_person(url);
+        open_ceremony_once(url);
     }
     std::fs::write(root.join(format!("{id}.json")), bytes)?;
     Ok(())
 }
-fn is_loopback_ceremony_url(raw: &str) -> bool {
-    let Ok(parsed) = url::Url::parse(raw) else {
-        return false;
-    };
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return false;
-    }
-    match parsed.host() {
-        Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
-        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-        None => false,
-    }
-}
 
-/// Opens an approval page in the person's browser, once per link. The person
-/// may not be reading the agent's chat, and the link expires. Best effort:
-/// a computer without a desktop keeps the link in the status file only.
-/// On in release builds; `BLOOM_OPEN_APPROVALS` set to `1` or `0` decides.
-fn open_for_person(url: &str) {
-    static OPENED: parking_lot::Mutex<Vec<String>> = parking_lot::Mutex::new(Vec::new());
-    let wanted = match std::env::var("BLOOM_OPEN_APPROVALS").as_deref() {
-        Ok("1") => true,
-        Ok(_) => false,
-        Err(_) => !cfg!(debug_assertions),
-    };
-    if !wanted || !is_loopback_ceremony_url(url) {
+/// Opens a loopback approval page in the default browser once per link.
+fn open_ceremony_once(url: &str) {
+    if cfg!(test) || crate::owner_wait::client_disables_browser_open() {
         return;
     }
+    static OPENED: parking_lot::Mutex<Vec<String>> = parking_lot::Mutex::new(Vec::new());
     {
         let mut opened = OPENED.lock();
         if opened.iter().any(|seen| seen == url) {
@@ -153,22 +131,7 @@ fn open_for_person(url: &str) {
         }
         opened.push(url.into());
     }
-    let program = if cfg!(target_os = "macos") {
-        "open"
-    } else {
-        "xdg-open"
-    };
-    let child = std::process::Command::new(program)
-        .arg(url)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
-    if let Ok(mut child) = child {
-        std::thread::spawn(move || {
-            let _ = child.wait();
-        });
-    }
+    let _ = crate::owner_wait::open_in_default_browser(url);
 }
 /// A status read waits this long for the person before it answers. Shorter
 /// than the 30 s after which a mount fails a read (`RENDER_TIMEOUT`).
@@ -436,7 +399,7 @@ impl Handler for CheckoutHandler {
                     .map_err(|_| HandlerError::backend("Invalid public checkout status"))?;
                     let waiting = match (status.state.as_str(), &status.ceremony_url) {
                         ("awaiting_approval", Some(url)) => {
-                            open_for_person(url);
+                            open_ceremony_once(url);
                             !self.linked.lock().insert((*id).into())
                         }
                         ("requested" | "preparing" | "release_started", _) => true,
@@ -723,32 +686,6 @@ mod tests {
                     }
                 }
             }
-        }
-    }
-
-    #[test]
-    fn loopback_ceremony_url_check_accepts_only_loopback_http_urls() {
-        for allowed in [
-            "http://127.0.0.1:18734/approve/abc",
-            "https://localhost:18734/approve/abc",
-            "http://[::1]:18734/approve/abc",
-            "http://LOCALHOST/approve",
-        ] {
-            assert!(is_loopback_ceremony_url(allowed), "should allow {allowed}");
-        }
-        for rejected in [
-            "https://evil.example/approve",
-            "http://127.0.0.1.evil.example/approve",
-            "http://localhost.evil.example/approve",
-            "http://127.0.0.1@evil.example/approve",
-            "file:///etc/passwd",
-            "javascript:alert(1)",
-            "not a url",
-        ] {
-            assert!(
-                !is_loopback_ceremony_url(rejected),
-                "should reject {rejected}"
-            );
         }
     }
 }
