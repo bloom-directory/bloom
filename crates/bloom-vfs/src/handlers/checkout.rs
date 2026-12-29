@@ -584,9 +584,7 @@ mod tests {
     fn an_id_that_starts_with_a_digit_is_named_in_the_refusal() {
         let op = "a".repeat(64);
         let refusal = |id: &str| {
-            let body = format!(
-                r#"{{"operation_id":"{op}","record_id":"{id}","kind":"person","label":"Home"}}"#
-            );
+            let body = format!(r#"{{"operation_id":"{op}","record_id":"{id}","label":"Home"}}"#);
             input::<RecordSaveRequest>(body.as_bytes())
                 .map(|_| ())
                 .map_err(|e| e.to_string())

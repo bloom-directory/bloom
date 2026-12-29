@@ -3,7 +3,7 @@
 //! fields in RAM for 8 hours so the agent can fill any form directly with normal
 //! `type` and `select` actions. Plaintext values are never persisted to SQLite.
 use super::*;
-use bloom_signer_api::{Digest32, FillScope, RecordField};
+use bloom_signer_api::RecordField;
 use std::collections::BTreeMap;
 
 /// One passkey unlocks a saved profile in memory for the shopping session.
@@ -100,20 +100,6 @@ impl CheckoutService {
             status.values = Some(values);
             return Ok(serde_json::to_value(status)?);
         }
-        let origin = self
-            .browser
-            .shopping_scope()
-            .await
-            .ok()
-            .map(|(_, o)| o)
-            .filter(|o| bloom_signer_api::is_https_origin(o))
-            .unwrap_or_else(|| "https://bloom.local".into());
-        let scope = FillScope {
-            origin: origin.clone(),
-            frame_origins: vec![origin],
-            document_binding: Digest32::from_bytes(rand::random()),
-            fields: safe_fields,
-        };
         let recipient = Recipient::generate();
         let challenge = format!("http://127.0.0.1:{}/view", self.view_port);
         let response = self
@@ -121,9 +107,8 @@ impl CheckoutService {
                 "method": "record",
                 "operation_id": operation_id,
                 "record_id": record_id,
-                "scope": scope,
+                "fields": safe_fields,
                 "recipient_key": recipient.public,
-                "agent_visible": true,
                 "agent_description": agent_description,
                 "challenge_url": challenge,
             }))
