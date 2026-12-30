@@ -875,8 +875,40 @@ impl WalletsHandler {
                 .ok_or_else(|| HandlerError::not_found(format!("chain '{chain}'")))?;
             let holder = Self::evm_address(Self::evm_family(view, chain)?)?;
             let spec = client.spec();
-            if spec.has_native_asset() {
-                match tokio::time::timeout_at(deadline, client.balance(holder)).await {
+            let tokens = holdings_tokens(spec.chain_id);
+            if !spec.has_native_asset() && tokens.is_empty() {
+                // Otherwise the chain would look checked and empty.
+                return Err(HandlerError::not_found(format!(
+                    "no balances checked: chain '{chain}' has no native token and no known \
+                     tokens; read chains/{chain}/addresses/<address>/tokens/<token>/ by address"
+                )));
+            }
+            let client = &client;
+            let contracts: Vec<_> = tokens.iter().map(|(contract, ..)| *contract).collect();
+            let mut done = vec![None; tokens.len()];
+            // Read native balance and Multicall3 token batch concurrently so
+            // every EVM chain pays one RPC round-trip instead of two.
+            let native_fut = async {
+                if spec.has_native_asset() {
+                    Some(tokio::time::timeout_at(deadline, client.balance(holder)).await)
+                } else {
+                    None
+                }
+            };
+            let batch_fut = async {
+                if contracts.is_empty() {
+                    Ok(Ok(Some(Vec::new())))
+                } else {
+                    tokio::time::timeout_at(
+                        deadline,
+                        client.token_balances_by_multicall(holder, &contracts),
+                    )
+                    .await
+                }
+            };
+            let (native_res, batch) = tokio::join!(native_fut, batch_fut);
+            if let Some(native_res) = native_res {
+                match native_res {
                     Ok(Ok(native)) => read.found.push(amount_fields(
                         chain,
                         "native",
@@ -891,29 +923,6 @@ impl WalletsHandler {
                     }
                 }
             }
-            let tokens = holdings_tokens(spec.chain_id);
-            if !spec.has_native_asset() && tokens.is_empty() {
-                // Otherwise the chain would look checked and empty.
-                return Err(HandlerError::not_found(format!(
-                    "no balances checked: chain '{chain}' has no native token and no known \
-                     tokens; read chains/{chain}/addresses/<address>/tokens/<token>/ by address"
-                )));
-            }
-            let client = &client;
-            let contracts: Vec<_> = tokens.iter().map(|(contract, ..)| *contract).collect();
-            let mut done = vec![None; tokens.len()];
-            // One Multicall3 request where the node has it. If the batch is
-            // unavailable there, read tokens one by one; if the node failed or
-            // throttled, send it nothing more.
-            let batch = if contracts.is_empty() {
-                Ok(Ok(Some(Vec::new())))
-            } else {
-                tokio::time::timeout_at(
-                    deadline,
-                    client.token_balances_by_multicall(holder, &contracts),
-                )
-                .await
-            };
             match batch {
                 Ok(Ok(Some(balances))) => {
                     for (slot, balance) in done.iter_mut().zip(balances) {

@@ -5960,7 +5960,7 @@ async fn render_next_actions_with_timeout(
             .map(|projection| projection.wallet.wallet_id.as_str().to_owned())
             .collect();
         md.push_str(
-            &render_pending_actions(
+            &render_next_actions_body(
                 wallet_tree,
                 petal_signing,
                 installed,
@@ -5969,9 +5969,29 @@ async fn render_next_actions_with_timeout(
             )
             .await,
         );
-        md.push_str(&render_wallet_paths(wallet_tree, &wallet_ids, live_timeout).await);
     }
     md.into_bytes()
+}
+
+async fn render_next_actions_body(
+    wallet_tree: &dyn Handler,
+    petal_signing: Option<&PetalSigningRequestsHandler>,
+    installed: &InstalledPetals,
+    wallet_ids: &[String],
+    live_timeout: Duration,
+) -> String {
+    let (mut body, paths) = tokio::join!(
+        render_pending_actions(
+            wallet_tree,
+            petal_signing,
+            installed,
+            wallet_ids,
+            live_timeout,
+        ),
+        render_wallet_paths(wallet_tree, wallet_ids, live_timeout),
+    );
+    body.push_str(&paths);
+    body
 }
 
 struct HeldNow {
@@ -6024,19 +6044,17 @@ async fn account_addresses(
     limit: Duration,
 ) -> Vec<String> {
     let cap = limit.min(Duration::from_secs(2));
-    let mut out = Vec::new();
-    for file in ["address.evm", "address.sol"] {
-        if let Ok(path) = VfsPath::parse(&format!("/{wallet}/{account}/{file}"))
-            && let Ok(Ok(bytes)) = tokio::time::timeout(cap, tree.read(&path)).await
-            && let Ok(text) = std::str::from_utf8(&bytes)
-        {
-            let trimmed = text.trim();
-            if !trimmed.is_empty() {
-                out.push(trimmed.to_owned());
-            }
-        }
-    }
-    out
+    let read_addr = |file: &'static str| async move {
+        let path = VfsPath::parse(&format!("/{wallet}/{account}/{file}")).ok()?;
+        let bytes = tokio::time::timeout(cap, tree.read(&path))
+            .await
+            .ok()?
+            .ok()?;
+        let trimmed = std::str::from_utf8(&bytes).ok()?.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    };
+    let (evm, sol) = tokio::join!(read_addr("address.evm"), read_addr("address.sol"));
+    evm.into_iter().chain(sol).collect()
 }
 
 /// Where each account's balances and outboxes are, so a reader of `next.md`
@@ -6068,20 +6086,41 @@ async fn render_wallet_paths(
     // Rows first, then every account's balances and addresses at once: each
     // read is capped, so one slow chain costs the whole render that cap, not
     // a multiple of it.
-    let mut rows = Vec::new();
-    for wallet in wallet_ids.iter().take(SHOWN) {
-        let accounts: Vec<String> = names(format!("/{wallet}"))
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|name| name.parse::<u32>().is_ok())
-            .collect();
-        for account in accounts.iter().take(SHOWN) {
-            let chains = names(format!("/{wallet}/{account}/chains"))
+    let shown_wallets: Vec<&String> = wallet_ids.iter().take(SHOWN).collect();
+    let wallet_accounts = futures::future::join_all(shown_wallets.iter().map(|wallet| {
+        let path = format!("/{wallet}");
+        async move {
+            names(path)
                 .await
-                .unwrap_or_default();
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|name| name.parse::<u32>().is_ok())
+                .collect::<Vec<_>>()
+        }
+    }))
+    .await;
+    let chain_requests: Vec<(&String, String)> = shown_wallets
+        .iter()
+        .zip(&wallet_accounts)
+        .flat_map(|(wallet, accounts)| {
+            accounts
+                .iter()
+                .take(SHOWN)
+                .map(move |account| (*wallet, account.clone()))
+        })
+        .collect();
+    let all_chains = futures::future::join_all(chain_requests.iter().map(|(wallet, account)| {
+        let path = format!("/{wallet}/{account}/chains");
+        async move { names(path).await.unwrap_or_default() }
+    }))
+    .await;
+    let mut chain_iter = all_chains.into_iter();
+    let mut rows = Vec::new();
+    for (wallet, accounts) in shown_wallets.iter().zip(&wallet_accounts) {
+        for account in accounts.iter().take(SHOWN) {
+            let chains = chain_iter.next().unwrap_or_default();
             if !chains.is_empty() {
-                rows.push((wallet, account.clone(), Some(chains)));
+                rows.push((*wallet, account.clone(), Some(chains)));
             }
         }
         let hidden = more(
@@ -6089,7 +6128,7 @@ async fn render_wallet_paths(
             &format!("wallets/{wallet}/"),
         );
         if !hidden.is_empty() {
-            rows.push((wallet, hidden, None));
+            rows.push((*wallet, hidden, None));
         }
     }
     let held = futures::future::join_all(rows.iter().map(|(wallet, account, chains)| async move {
@@ -6234,13 +6273,16 @@ async fn staging_petal(
 /// One line for a pending outbox entry. `ceremony_url` is an owner
 /// capability, so it stays in the challenge file.
 async fn outbox_entry_line(tree: &dyn Handler, installed: &InstalledPetals, entry: &str) -> String {
-    let read = match VfsPath::parse(&format!("{entry}/approval_challenge.json")) {
-        Ok(path) => tree.read(&path).await,
-        Err(error) => Err(HandlerError::invalid(error.to_string())),
+    let challenge_fut = async {
+        match VfsPath::parse(&format!("{entry}/approval_challenge.json")) {
+            Ok(path) => tree.read(&path).await,
+            Err(error) => Err(HandlerError::invalid(error.to_string())),
+        }
     };
+    let (read, petal) = tokio::join!(challenge_fut, staging_petal(tree, installed, entry));
     let challenge: serde_json::Value = match read {
         Err(HandlerError::NotFound(_)) => {
-            let confirm = match staging_petal(tree, installed, entry).await {
+            let confirm = match petal {
                 Some((petal, false)) => {
                     return format!(
                         "- `wallets/{entry}/`: staged, not confirmed. {}\n",
@@ -6299,49 +6341,119 @@ async fn render_pending_actions(
     let (mut outbox, mut policy, mut unreadable) = (Vec::new(), Vec::new(), Vec::new());
     let mut signing = Vec::new();
     let scan = async {
-        for wallet in wallets {
+        let wallet_scans = futures::future::join_all(wallets.iter().map(|wallet| async move {
+            let (mut w_outbox, mut w_policy, mut w_unreadable) =
+                (Vec::new(), Vec::new(), Vec::new());
             let updates = format!("{wallet}/policy-updates/pending");
-            for id in wallet_dirs(tree, &updates, &mut unreadable).await {
-                // Reading `status.json` reconciles a cancelled, expired or
-                // failed ceremony out of `pending/`.
-                let read = match VfsPath::parse(&format!("{updates}/{id}/status.json")) {
-                    Ok(path) => tree.read(&path).await,
-                    Err(error) => Err(HandlerError::invalid(error.to_string())),
-                };
-                match read.map(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes)) {
+            let ((policy_ids, mut policy_unread), (account_dirs, mut account_unread)) = tokio::join!(
+                async {
+                    let mut u = Vec::new();
+                    let dirs = wallet_dirs(tree, &updates, &mut u).await;
+                    (dirs, u)
+                },
+                async {
+                    let mut u = Vec::new();
+                    let dirs = wallet_dirs(tree, wallet, &mut u).await;
+                    (dirs, u)
+                },
+            );
+            w_unreadable.append(&mut policy_unread);
+            w_unreadable.append(&mut account_unread);
+
+            let policy_fut = futures::future::join_all(policy_ids.iter().map(|id| {
+                let updates = &updates;
+                async move {
+                    // Reading `status.json` reconciles a cancelled, expired or
+                    // failed ceremony out of `pending/`.
+                    let read = match VfsPath::parse(&format!("{updates}/{id}/status.json")) {
+                        Ok(path) => tree.read(&path).await,
+                        Err(error) => Err(HandlerError::invalid(error.to_string())),
+                    };
+                    (
+                        id,
+                        read.map(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes)),
+                    )
+                }
+            }));
+
+            let accounts: Vec<String> = account_dirs
+                .into_iter()
+                .filter(|account| account.parse::<u32>().is_ok())
+                .collect();
+            let outbox_fut = async {
+                let chain_lists = futures::future::join_all(accounts.iter().map(|account| {
+                    let chains = format!("{wallet}/{account}/chains");
+                    async move {
+                        let mut u = Vec::new();
+                        let dirs = wallet_dirs(tree, &chains, &mut u).await;
+                        (chains, dirs, u)
+                    }
+                }))
+                .await;
+                let mut chain_unread = Vec::new();
+                let mut pending_paths = Vec::new();
+                for (chains, dirs, mut u) in chain_lists {
+                    chain_unread.append(&mut u);
+                    for chain in dirs {
+                        pending_paths.push(format!("{chains}/{chain}/outbox/pending"));
+                    }
+                }
+                let pending_lists =
+                    futures::future::join_all(pending_paths.iter().map(|pending| async move {
+                        let mut u = Vec::new();
+                        let ids = wallet_dirs(tree, pending, &mut u).await;
+                        (pending, ids, u)
+                    }))
+                    .await;
+                let mut entry_paths = Vec::new();
+                for (pending, ids, mut u) in pending_lists {
+                    chain_unread.append(&mut u);
+                    for id in ids {
+                        entry_paths.push(format!("{pending}/{id}"));
+                    }
+                }
+                let lines = futures::future::join_all(
+                    entry_paths
+                        .iter()
+                        .map(|entry| outbox_entry_line(tree, installed, entry)),
+                )
+                .await;
+                (lines, chain_unread)
+            };
+
+            let (policy_reads, (mut lines, mut chain_unread)) = tokio::join!(policy_fut, outbox_fut);
+            for (id, result) in policy_reads {
+                match result {
                     Ok(Ok(status)) if status["state"] != "pending" => {}
-                    Ok(Ok(_)) => policy.push(format!(
+                    Ok(Ok(_)) => w_policy.push(format!(
                         "- `wallets/{updates}/{id}/`: awaits the owner's approval. Read its `status.json`.\n"
                     )),
-                    Ok(Err(error)) => unreadable.push(format!(
+                    Ok(Err(error)) => w_unreadable.push(format!(
                         "- `wallets/{updates}/{id}/status.json` could not be parsed: {error}\n"
                     )),
                     Err(HandlerError::NotFound(_)) => {}
-                    Err(error) => unreadable.push(format!(
+                    Err(error) => w_unreadable.push(format!(
                         "- `wallets/{updates}/{id}/status.json` could not be read: {error}\n"
                     )),
                 }
             }
-            for account in wallet_dirs(tree, wallet, &mut unreadable).await {
-                if account.parse::<u32>().is_err() {
-                    continue;
-                }
-                let chains = format!("{wallet}/{account}/chains");
-                for chain in wallet_dirs(tree, &chains, &mut unreadable).await {
-                    let pending = format!("{chains}/{chain}/outbox/pending");
-                    for id in wallet_dirs(tree, &pending, &mut unreadable).await {
-                        outbox.push(
-                            outbox_entry_line(tree, installed, &format!("{pending}/{id}")).await,
-                        );
-                    }
-                }
-            }
-        }
+            w_outbox.append(&mut lines);
+            w_unreadable.append(&mut chain_unread);
+            (w_outbox, w_policy, w_unreadable)
+        }));
         // `ceremony_url` is an owner capability, so it stays in the record.
-        let awaiting = match petal_signing {
-            Some(requests) => requests.awaiting_owner().await,
-            None => Ok(Vec::new()),
+        let signing_fut = async {
+            match petal_signing {
+                Some(requests) => requests.awaiting_owner().await,
+                None => Ok(Vec::new()),
+            }
         };
+        let (wallet_results, awaiting) = tokio::join!(wallet_scans, signing_fut);
+        for (mut w_outbox, mut w_policy, mut w_unreadable) in wallet_results {
+            outbox.append(&mut w_outbox);
+            policy.append(&mut w_policy);
+            unreadable.append(&mut w_unreadable);
+        }
         match awaiting {
             Ok(requests) => {
                 for (name, request) in requests {
