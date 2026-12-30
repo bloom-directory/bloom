@@ -116,13 +116,12 @@ For an expired pending entry, writing non-empty content to `restage` creates a
 new immutable stage with the same destination and lamports but a fresh
 blockhash and fee quote. The old entry becomes `failed/expired` and links to
 the replacement through `restage_advice.json`; approval and signature state
-are not reused. A
-blockhash too close to expiry for `sign` to ask the owner counts as expired.
-Restage refuses while the entry's approval can still send it: its page awaits
-the owner, or the owner approved (or Bloom recorded the signature) and Bloom's
-watch is sending, and the cluster has not passed the entry's last valid block.
-It also refuses, staging no replacement, when the RPC answers with the entry's
-own blockhash.
+are not reused. A blockhash too close to expiry for `sign` to ask the owner
+counts as expired. Restage refuses while the entry's approval can still send
+it: its page awaits the owner, or the owner approved (or Bloom recorded the
+signature) and Bloom's watch is sending, and the cluster has not passed the
+entry's last valid block. It also refuses, staging no replacement, when the RPC
+answers with the entry's own blockhash.
 
 Nothing restages an entry without being asked. The expiry sweep moves an
 unsigned expired entry to `failed/` with status `expired`. A `confirm` of an
@@ -131,8 +130,10 @@ challenge, no recorded signature, no broadcast marker) is refused without
 signing, leaves the entry pending, and records `kind: blockhash_expired` in
 its `last_error.json`: the caller writes the entry's `restage`, which retires
 it and links the replacement, rather than staging the transfer again beside it.
-Once a ceremony, signature or broadcast marker exists, an expired entry is
-left for the operator exactly as before.
+Once a ceremony, signature or broadcast marker exists, a `confirm` of an
+expired entry is refused the same way and never restages it; its
+`last_error.json` also records `kind: blockhash_expired` and says to restage
+it once its approval can no longer send it.
 
 The reconciler polls sent transfers every 2 s and publishes nothing before
 finality: a `sent` entry shows its signature in `broadcast_attempted.json`

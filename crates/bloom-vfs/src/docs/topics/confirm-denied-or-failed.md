@@ -19,16 +19,19 @@ or `refused`, tell the human.
   the owner must first allow that Petal through the ceremony link in `error`.
 
 Do not restage while an approval is pending, or because a pending path
-disappeared: list `sent/` and `failed/` first.
+disappeared: list `sent/` and `failed/` first. A Solana `restage` that
+answers Input/output error is usually too soon: the entry's approval can
+still send it, or its blockhash is still valid. If it is still pending, write
+`restage` again after about a minute.
 
 An entry a Petal staged is confirmed where that Petal's README says, and that
 confirm never waits for approval: retry it there once the owner approves.
 `Operation not permitted` on the entry's own `confirm` means either that Petal
 confirms it (its `plan.md` says where) or the owner declined: tell the human; do
 not retry. On a Solana entry read its `last_error.json` first:
-`kind: blockhash_expired` means it expired before the owner was asked and can
-never be sent; write `y` to its `restage` and confirm the replacement that
-`failed/<id>/restage_advice.json` names.
+`kind: blockhash_expired` means its blockhash expired and it can never be
+sent; follow its `next`: write `y` to its `restage` and confirm the
+replacement that `failed/<id>/restage_advice.json` names.
 Identify an entry by its `intent.json` and `plan.md`, never by position.
 
 When a Petal stages a canonical ERC-20 `transfer(address,uint256)` with no

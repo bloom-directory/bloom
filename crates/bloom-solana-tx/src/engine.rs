@@ -221,8 +221,10 @@ impl SolanaTransferEngine {
 
     /// Whether the cluster is past the last block at which `entry`'s
     /// blockhash is valid. Once it is, nothing can send that message, so no
-    /// approval of it can either.
+    /// approval of it can either. Another cluster's height says nothing about
+    /// that, so a chain that no longer answers as the entry's is refused.
     pub async fn blockhash_passed(&self, entry: &SolanaOutboxEntry) -> Result<bool, EngineError> {
+        self.require_cluster(&entry.staged).await?;
         Ok(self.client.get_block_height().await? > entry.staged.last_valid_block_height)
     }
 

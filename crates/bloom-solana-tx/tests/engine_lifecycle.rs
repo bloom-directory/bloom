@@ -2188,7 +2188,9 @@ async fn sign_reuses_recorded_signature_without_reasking_broker() {
 /// to mainnet, it is refused, and no replacement is written.
 #[tokio::test]
 async fn a_restage_refuses_a_cluster_other_than_the_one_staged_on() {
-    let endpoint = spawn_node_with_slot_rate(500, 510, Some(150)).await;
+    // Forty seconds from expiry on the cluster answering, so only a cluster
+    // check made before the expiry check refuses on the cluster.
+    let endpoint = spawn_node_with_slot_rate(500, 600, Some(150)).await;
     let dir = tempfile::tempdir().unwrap();
     let outbox = SolanaOutbox::new(dir.path().join("outbox")).unwrap();
     let broker = Arc::new(BrokerFixture::new());
