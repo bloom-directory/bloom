@@ -64,10 +64,6 @@ struct SolanaBroker {
     key_ref: KeyRef,
     approval_active: AtomicBool,
     sign_calls: parking_lot::Mutex<Vec<Vec<u8>>>,
-    /// Destinations the wallet policy allows. Machine refuses any other
-    /// before staging, as Broker would at signing, so the test's unique
-    /// destination is allowed once it is known.
-    allowed_destinations: parking_lot::Mutex<Vec<String>>,
 }
 
 impl SolanaBroker {
@@ -77,15 +73,7 @@ impl SolanaBroker {
             wallet_id: wallet_id.clone(),
             maximum_approval_lifetime_ms: 3_600_000,
             allowed_petal_packages: Vec::new(),
-            allowed_destinations: self
-                .allowed_destinations
-                .lock()
-                .iter()
-                .map(|destination| PolicyDestination {
-                    chain: tok("solana"),
-                    destination: destination.clone(),
-                })
-                .collect(),
+            allowed_destinations: Vec::new(),
             required_verifiers: Vec::new(),
         })
         .unwrap();
@@ -374,7 +362,6 @@ async fn solana_expired_blockhash_fails_closed_then_restages() -> Result<()> {
         },
         approval_active: AtomicBool::new(false),
         sign_calls: parking_lot::Mutex::new(Vec::new()),
-        allowed_destinations: parking_lot::Mutex::new(Vec::new()),
     });
 
     let genesis = rpc("getGenesisHash", serde_json::json!([]))?["result"]
@@ -451,7 +438,6 @@ async fn solana_expired_blockhash_fails_closed_then_restages() -> Result<()> {
     // 4. A unique, non-fixed destination — idempotent on a reused ledger.
     let destination_bytes = unique_destination();
     let destination = bs58::encode(destination_bytes).into_string();
-    broker.allowed_destinations.lock().push(destination.clone());
     let dest_before = rpc("getBalance", serde_json::json!([destination]))?["result"]["value"]
         .as_u64()
         .unwrap_or(0);
@@ -513,7 +499,7 @@ async fn solana_expired_blockhash_fails_closed_then_restages() -> Result<()> {
 
     // 7. Confirm expired T1 when no ceremony was ever prepared: Bloom refuses
     //    it without signing or broadcasting, keeps it pending, and records
-    //    that it must be sent again.
+    //    that it must be restaged.
     step(
         "7",
         "confirm expired unasked T1 must fail closed (no sign, no broadcast)",
@@ -534,7 +520,7 @@ async fn solana_expired_blockhash_fails_closed_then_restages() -> Result<()> {
     println!("    confirm correctly refused: {refusal_msg}");
     assert!(
         refusal_msg.contains("expired") && refusal_msg.contains("write y to its restage"),
-        "the refusal must say the blockhash expired and to send again, got: {refusal_msg}"
+        "the refusal must say the blockhash expired and to restage it, got: {refusal_msg}"
     );
     let last_error = read_json(
         &daemon,
@@ -800,7 +786,6 @@ async fn solana_prepared_ceremony_expired_blockhash_fails_closed_then_restages()
         },
         approval_active: AtomicBool::new(false),
         sign_calls: parking_lot::Mutex::new(Vec::new()),
-        allowed_destinations: parking_lot::Mutex::new(Vec::new()),
     });
 
     let genesis = rpc("getGenesisHash", serde_json::json!([]))?["result"]
@@ -870,7 +855,6 @@ async fn solana_prepared_ceremony_expired_blockhash_fails_closed_then_restages()
     ensure_funded(&address, 2_000_000_000).await?;
 
     let destination = bs58::encode(unique_destination()).into_string();
-    broker.allowed_destinations.lock().push(destination.clone());
 
     let new_tx = VfsPath::parse("/wallets/alice/0/chains/solana-local/outbox/new.tx").unwrap();
     let intent = serde_json::json!({"destination": destination, "lamports": LAMPORTS});

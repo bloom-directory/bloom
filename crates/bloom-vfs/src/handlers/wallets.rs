@@ -3629,6 +3629,13 @@ fn record_confirm_error(
                 "This Solana entry's blockhash expired before the owner was asked, so it can never be sent and confirming it again fails the same way. Write y to its restage, here or in failed/{id}/ once the expiry sweep has moved it: Bloom retires this entry, stages the same transfer with a fresh blockhash, and names the replacement in failed/{id}/restage_advice.json. Confirm the replacement to ask the owner. Do not write the transfer to send.tx again, which would leave this entry restageable beside the copy."
             ),
         )
+    } else if message.contains(bloom_solana_tx::engine::BLOCKHASH_EXPIRED) {
+        (
+            "blockhash_expired",
+            format!(
+                "This Solana entry's blockhash expired, so no approval can send it and confirming it again fails the same way. Write y to its restage, here or in failed/{id}/ once the expiry sweep has moved it; if that is refused as too soon, the approval can still send it until the block height it names passes, so restage after that. Confirm the replacement failed/{id}/restage_advice.json names: the owner is asked to approve it. Do not write the transfer to send.tx again, which would leave this entry restageable beside the copy."
+            ),
+        )
     } else if message.contains("POLICY_APPROVAL_REQUIRED") {
         (
             "policy_approval_required",
@@ -5284,12 +5291,18 @@ impl WalletsHandler {
                 // would retire a transfer the owner may approve, then ask
                 // them again for its replacement. Past its last valid block,
                 // no approval can send it; a height that cannot be read
-                // proves nothing, so the refusal stands.
+                // proves nothing, so the refusal stands. A chain that now
+                // answers as another cluster is refused for that instead:
+                // waiting never clears it.
                 if expired.state == bloom_solana_tx::outbox::SolanaOutboxState::Pending
                     && let Some(open_until) = self
                         .solana_approval_open_until(wallet, engine, &expired)
                         .await
-                    && !engine.blockhash_passed(&expired).await.unwrap_or(false)
+                    && !match engine.blockhash_passed(&expired).await {
+                        Ok(passed) => passed,
+                        Err(error) if error.is_permanent() => return Err(solana_stage_err(error)),
+                        Err(_) => false,
+                    }
                 {
                     return Err(solana_not_yet(format!(
                         "pending/{id}: its approval can still send it until {}: Bloom sends \
@@ -10334,9 +10347,6 @@ value = "0""#,
         /// Broker answers a sign with a signature by another key, which
         /// Bloom's own check of the answer rejects.
         bad_signature: std::sync::atomic::AtomicBool,
-        /// Preparing a ceremony fails, as it does while Broker is briefly
-        /// unavailable.
-        prepare_fails: std::sync::atomic::AtomicBool,
         /// The next sign's answer is lost: Broker signs and keeps the
         /// result, and the caller gets an error instead.
         lose_next_answer: std::sync::atomic::AtomicBool,
@@ -10363,7 +10373,6 @@ value = "0""#,
                 declined: std::sync::atomic::AtomicBool::new(false),
                 status_failures: std::sync::atomic::AtomicUsize::new(0),
                 bad_signature: std::sync::atomic::AtomicBool::new(false),
-                prepare_fails: std::sync::atomic::AtomicBool::new(false),
                 lose_next_answer: std::sync::atomic::AtomicBool::new(false),
                 retained: std::sync::Mutex::new(None),
                 hold_operation_status: std::sync::atomic::AtomicBool::new(false),
@@ -10410,14 +10419,6 @@ value = "0""#,
                                 bloom_broker_api::CryptoSuite::Ed25519Message,
                             ],
                         }))
-                    }
-                    Req::SealedApprovalPrepare(_)
-                        if self.prepare_fails.load(std::sync::atomic::Ordering::SeqCst) =>
-                    {
-                        Err(bloom_broker_api::ProtocolError::new(
-                            bloom_broker_api::ProtocolErrorCode::ServiceUnavailable,
-                            "try again shortly",
-                        ))
                     }
                     Req::SealedApprovalPrepare(bloom_broker_api::ApprovalPrepareRequest {
                         terms,
@@ -10795,6 +10796,45 @@ value = "0""#,
             waits(&declined, "remains valid")
                 && !declined.to_string().contains("can still send it"),
             "{declined:?}"
+        );
+    }
+
+    /// While the owner can still approve an entry, a restage on a chain that
+    /// now answers as another cluster is told so, not to wait: that cluster's
+    /// block height says nothing about when this entry expires.
+    #[tokio::test]
+    async fn solana_restage_on_a_repinned_chain_with_an_open_approval_says_the_cluster_changed() {
+        let SolanaCompleterFixture {
+            handler,
+            outbox,
+            id,
+            _tmp,
+            _solana_tmp,
+            _vfs,
+            ..
+        } = solana_completer_fixture(false).await;
+        let outbox_path = "/alice/0/chains/solana-devnet/outbox";
+        let confirm = VfsPath::parse(&format!("{outbox_path}/pending/{id}/confirm")).unwrap();
+        let restage = VfsPath::parse(&format!("{outbox_path}/pending/{id}/restage")).unwrap();
+        assert!(matches!(
+            handler.write(&confirm, b"y").await,
+            Err(HandlerError::ApprovalPending(_))
+        ));
+        let entry = outbox.read("alice", "solana-devnet", &id).unwrap();
+        let mut record: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(entry.dir.join("intent.json")).unwrap()).unwrap();
+        record["genesis_hash"] = "earlier-genesis".into();
+        std::fs::write(
+            entry.dir.join("intent.json"),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+
+        let error = handler.write(&restage, b"y").await.unwrap_err();
+        assert!(
+            matches!(&error, HandlerError::Invalid(message)
+                if message.contains("was staged on earlier-genesis")),
+            "{error:?}"
         );
     }
 
@@ -11192,13 +11232,42 @@ value = "0""#,
         )
         .unwrap();
         assert_eq!(record["kind"], "blockhash_expired", "{record}");
+
+        // Following that advice retires the entry and names its replacement.
+        handler
+            .write(
+                &VfsPath::parse(&format!("{outbox_path}/pending/{expired_id}/restage")).unwrap(),
+                b"y",
+            )
+            .await
+            .unwrap();
+        let advice: serde_json::Value = serde_json::from_slice(
+            &handler
+                .read(
+                    &VfsPath::parse(&format!(
+                        "{outbox_path}/failed/{expired_id}/restage_advice.json"
+                    ))
+                    .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let replacement = advice["replacement_id"].as_str().unwrap();
+        assert_ne!(replacement, expired_id);
+        assert_eq!(
+            outbox.list("alice", "solana-devnet", pending).unwrap(),
+            vec![replacement.to_owned()]
+        );
+        assert_eq!(broker.signs.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     /// Once a ceremony exists for an entry, an expired blockhash is reported
     /// and recorded, never restaged behind the owner's back: the approval
-    /// they may be completing names those bytes.
+    /// they may be completing names those bytes. Its record says to restage
+    /// it, not to confirm again.
     #[tokio::test]
-    async fn confirm_after_a_ceremony_never_restages_inline() {
+    async fn confirm_after_a_ceremony_never_restages() {
         let height = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1));
         let node = spawn_solana_node_with_height(height.clone()).await;
         let broker = std::sync::Arc::new(SolanaApprovingBroker::new());
@@ -11246,7 +11315,13 @@ value = "0""#,
         let entry = outbox
             .read_in_state("alice", "solana-devnet", &id, pending)
             .unwrap();
-        assert!(entry.dir.join(CONFIRM_ERROR_FILE).exists());
+        let record: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(entry.dir.join(CONFIRM_ERROR_FILE)).unwrap())
+                .unwrap();
+        assert_eq!(record["kind"], "blockhash_expired", "{record}");
+        let next = record["next"].as_str().unwrap();
+        assert!(next.contains("Write y to its restage"), "{next}");
+        assert!(!next.contains("write confirm again"), "{next}");
         assert_eq!(broker.signs.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
@@ -15981,7 +16056,7 @@ value = "0""#,
     }
 
     /// A mount shows a confirm refused for an expired, never-asked Solana
-    /// entry only as a code, so its record says to send again, not to
+    /// entry only as a code, so its record says to restage it, not to
     /// confirm again.
     #[test]
     fn confirm_error_record_tells_an_expired_unasked_solana_entry_to_restage() {
@@ -17252,32 +17327,21 @@ value = "0""#,
 
     /// A reads-only `solana-devnet` registry against `node`.
     fn solana_read_registry(node: String) -> bloom_solana::SolanaChainRegistry {
-        solana_read_registry_for(&[("solana-devnet", Some("test-genesis"))], node)
-    }
-
-    /// A registry of Solana chains, each `(name, pinned genesis)`, all served
-    /// by `node`.
-    fn solana_read_registry_for(
-        chains: &[(&str, Option<&str>)],
-        node: String,
-    ) -> bloom_solana::SolanaChainRegistry {
         let registry = bloom_solana::SolanaChainRegistry::new();
-        for (name, genesis) in chains {
-            registry.add(
-                bloom_solana::SolanaClient::build(&bloom_solana::SolanaSpec {
-                    name: (*name).into(),
-                    endpoints: vec![bloom_solana::EndpointSpec {
-                        url: node.clone(),
-                        weight: 100,
-                        cu_per_sec: None,
-                        max_rps: None,
-                        http_only: false,
-                    }],
-                    expected_genesis_base58: genesis.map(str::to_owned),
-                })
-                .unwrap(),
-            );
-        }
+        registry.add(
+            bloom_solana::SolanaClient::build(&bloom_solana::SolanaSpec {
+                name: "solana-devnet".into(),
+                endpoints: vec![bloom_solana::EndpointSpec {
+                    url: node,
+                    weight: 100,
+                    cu_per_sec: None,
+                    max_rps: None,
+                    http_only: false,
+                }],
+                expected_genesis_base58: Some("test-genesis".into()),
+            })
+            .unwrap(),
+        );
         registry
     }
 
