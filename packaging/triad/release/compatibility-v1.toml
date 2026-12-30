@@ -1,10 +1,10 @@
 schema = "bloom.triad-compatibility/1"
 
 [revisions]
-broker_commit = "64b14d75cddb1a34c8d2f388e1bca99298738916"
-signer_commit = "ea1f7bc9bb9d47f0b8ec57718ce695e8171577ce"
+broker_commit = "c294b86c216755b3ff3433d1beb61ca9d2a3be46"
+signer_commit = "cdb4d238631d3fa93dc233e638296d9a22f45491"
 service_runtime_commit = "49fbea461b9a58889b8b08be0c0c851f31fdafd2"
-petal_contract_commit = "7dd2722db5de305dd63ca4ed03591f3ab82fa40b"
+petal_contract_commit = "b3c4129c1d3421bb977c77854d0398b09eeda8fc"
 
 # Persisted credential surfaces and registration selections are unreadable by
 # the released Machine reader; see docs/reviews/2026-09-23-schema-migration.md.
@@ -27,13 +27,13 @@ migration_floor = 1
 
 [protocols.machine_broker]
 major = 1
-minor_min = 8
-minor_max = 8
+minor_min = 11
+minor_max = 11
 
 [protocols.broker_signer]
 major = 1
-minor_min = 6
-minor_max = 6
+minor_min = 8
+minor_max = 8
 
 [protocols.signer_control]
 major = 1

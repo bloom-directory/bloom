@@ -32,3 +32,4 @@ On a mount a write is refused: read `latest/plan.md`, write `y` to `latest/confi
 - Only change `wallets/<wallet>/policy.json` when the owner asks (`{"add_destinations":[{"chain":"<chain>","destination":"0x..."}]}`).
 - On an error, read the result before retrying; never re-stage while an outcome is pending or unknown.
 - Report partial or failed runs as failures, naming unfinished steps.
+- A persona (Institutional, Trader or Degen) is an onboarding preference and grants nothing. `docs/persona-sessions.md` says what an owner-approved session covers and what to do when it does not.

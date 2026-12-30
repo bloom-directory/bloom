@@ -947,6 +947,7 @@ fn init_ignores_legacy_preinstalled_opt_out() {
         .env("NO_PROXY", "")
         .env("no_proxy", "")
         .arg("init")
+        .arg("--no-browser")
         .assert()
         .failure()
         .stdout(predicate::str::contains(
@@ -976,6 +977,7 @@ fn init_runs_setup_once_even_when_the_config_already_exists() {
             .env("NO_PROXY", "")
             .env("no_proxy", "")
             .arg("init")
+            .arg("--no-browser")
             .assert()
             // Setup is saved before Petal provisioning, which is offline here.
             .failure()
@@ -1025,6 +1027,7 @@ fn init_keeps_an_existing_hand_edited_config() {
         .env("NO_PROXY", "")
         .env("no_proxy", "")
         .arg("init")
+        .arg("--no-browser")
         .assert()
         // Setup is saved before Petal provisioning, which is offline here.
         .failure();
@@ -1060,6 +1063,7 @@ fn init_with_a_read_only_config_still_installs_the_petals() {
         .env("NO_PROXY", "")
         .env("no_proxy", "")
         .arg("init")
+        .arg("--no-browser")
         .output()
         .unwrap();
     std::fs::set_permissions(&managed, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -1108,6 +1112,7 @@ fn init_setup_on_an_existing_config_keeps_earlier_choices() {
         .env("NO_PROXY", "")
         .env("no_proxy", "")
         .arg("init")
+        .arg("--no-browser")
         .assert()
         // Setup is saved before Petal provisioning, which is offline here.
         .failure()
@@ -1793,6 +1798,7 @@ fn lifecycle_commands_ignore_invalid_client_endpoint_configuration() {
         .env("NO_PROXY", "")
         .env("no_proxy", "")
         .arg("init")
+        .arg("--no-browser")
         .assert()
         .failure()
         .stderr(predicate::str::contains(
@@ -1948,6 +1954,7 @@ fn init_records_setup_while_machine_holds_the_lock() {
 
     bloom_cmd(home.path())
         .arg("init")
+        .arg("--no-browser")
         .write_stdin("")
         .assert()
         .success()
@@ -1983,6 +1990,7 @@ fn init_waits_for_a_starting_machine_to_write_its_config() {
 
     bloom_cmd(home.path())
         .arg("init")
+        .arg("--no-browser")
         .write_stdin("")
         .assert()
         .success()
@@ -2009,6 +2017,7 @@ fn init_beside_running_machine_never_writes_the_config_in_place() {
 
     bloom_cmd(home.path())
         .arg("init")
+        .arg("--no-browser")
         .write_stdin("")
         .assert()
         .success()
@@ -2033,6 +2042,7 @@ fn init_beside_running_machine_keeps_earlier_setup() {
 
     bloom_cmd(home.path())
         .arg("init")
+        .arg("--no-browser")
         .write_stdin("")
         .assert()
         .success();
@@ -2040,6 +2050,7 @@ fn init_beside_running_machine_keeps_earlier_setup() {
 
     bloom_cmd(home.path())
         .arg("init")
+        .arg("--no-browser")
         .write_stdin("")
         .assert()
         .success()
@@ -3540,6 +3551,7 @@ fn github_source_install_polymarket_dispatches_route_contract() {
 
     bloom_cmd(home.path())
         .arg("init")
+        .arg("--no-browser")
         .assert()
         .success()
         .stdout(predicate::str::contains("preinstalled_petals:"));

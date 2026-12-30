@@ -2340,6 +2340,7 @@ dependencies = [
  "flate2",
  "hex",
  "humantime",
+ "num-bigint",
  "openssl-sys",
  "oslog",
  "predicates",
@@ -2378,12 +2379,13 @@ dependencies = [
 [[package]]
 name = "bloom-broker-api"
 version = "0.1.0"
-source = "git+https://github.com/bloom-directory/bloom-broker.git?rev=64b14d75cddb1a34c8d2f388e1bca99298738916#64b14d75cddb1a34c8d2f388e1bca99298738916"
+source = "git+https://github.com/bloom-directory/bloom-broker.git?rev=c294b86c216755b3ff3433d1beb61ca9d2a3be46#c294b86c216755b3ff3433d1beb61ca9d2a3be46"
 dependencies = [
  "bech32",
  "bloom-rpc-wire",
  "bs58",
  "hex",
+ "num-bigint",
  "serde",
  "serde_jcs",
  "serde_json",
@@ -2396,6 +2398,7 @@ name = "bloom-daemon"
 version = "0.5.2"
 dependencies = [
  "alloy 2.4.2",
+ "alloy-dyn-abi",
  "anyhow",
  "async-trait",
  "base64 0.22.1",
@@ -2409,6 +2412,7 @@ dependencies = [
  "bloom-mempool",
  "bloom-mount",
  "bloom-paid-http",
+ "bloom-petal-contract",
  "bloom-petals",
  "bloom-prices",
  "bloom-proto",
@@ -2421,9 +2425,11 @@ dependencies = [
  "bloom-vfs",
  "bloom-watch",
  "bs58",
+ "ed25519-dalek",
  "fs2",
  "futures",
  "hex",
+ "k256 0.13.4",
  "parking_lot",
  "reqwest 0.12.28",
  "rustix 1.1.6",
@@ -2677,11 +2683,14 @@ dependencies = [
 
 [[package]]
 name = "bloom-petal-contract"
-version = "0.1.0"
-source = "git+https://github.com/bloom-directory/petal?rev=7dd2722db5de305dd63ca4ed03591f3ab82fa40b#7dd2722db5de305dd63ca4ed03591f3ab82fa40b"
+version = "0.2.0"
+source = "git+https://github.com/bloom-directory/petal?rev=b3c4129c1d3421bb977c77854d0398b09eeda8fc#b3c4129c1d3421bb977c77854d0398b09eeda8fc"
 dependencies = [
  "hex",
+ "serde",
+ "serde_json",
  "sha2 0.11.0",
+ "sha3 0.11.0",
 ]
 
 [[package]]
@@ -2844,7 +2853,7 @@ dependencies = [
 [[package]]
 name = "bloom-signer-api"
 version = "0.1.0"
-source = "git+https://github.com/bloom-directory/bloom-signer.git?rev=ea1f7bc9bb9d47f0b8ec57718ce695e8171577ce#ea1f7bc9bb9d47f0b8ec57718ce695e8171577ce"
+source = "git+https://github.com/bloom-directory/bloom-signer.git?rev=cdb4d238631d3fa93dc233e638296d9a22f45491#cdb4d238631d3fa93dc233e638296d9a22f45491"
 dependencies = [
  "bloom-rpc-wire",
  "ed25519-dalek",
@@ -2860,7 +2869,7 @@ dependencies = [
 [[package]]
 name = "bloom-signer-derive"
 version = "0.1.0"
-source = "git+https://github.com/bloom-directory/bloom-signer.git?rev=ea1f7bc9bb9d47f0b8ec57718ce695e8171577ce#ea1f7bc9bb9d47f0b8ec57718ce695e8171577ce"
+source = "git+https://github.com/bloom-directory/bloom-signer.git?rev=cdb4d238631d3fa93dc233e638296d9a22f45491#cdb4d238631d3fa93dc233e638296d9a22f45491"
 dependencies = [
  "bip39",
  "ed25519-dalek",
@@ -4276,6 +4285,7 @@ version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29fcf32e6c73d1079f83ab4d782de2d81620346a5f38c6237a86a22f8368980a"
 dependencies = [
+ "pkcs8 0.11.0",
  "signature 3.0.0",
 ]
 
@@ -5773,6 +5783,7 @@ dependencies = [
  "once_cell",
  "serdect 0.2.0",
  "sha2 0.10.9",
+ "signature 2.2.0",
 ]
 
 [[package]]
@@ -9147,7 +9158,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.2",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix 1.1.6",
  "windows-sys 0.61.2",

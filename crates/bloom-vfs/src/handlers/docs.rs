@@ -30,6 +30,10 @@ const TOPICS: &[(&str, &str)] = &[
         include_str!("../docs/topics/paid-http-requests.md"),
     ),
     (
+        "persona-sessions.md",
+        include_str!("../docs/topics/persona-sessions.md"),
+    ),
+    (
         "policy-change.md",
         include_str!("../docs/topics/policy-change.md"),
     ),
