@@ -864,54 +864,20 @@ impl SolanaOutbox {
         now_ms: u128,
         live_block_heights: &std::collections::HashMap<String, u64>,
     ) -> Result<Vec<SolanaOutboxEntry>, OutboxError> {
-        let mut expired = Vec::new();
-        if !self.inner.root.exists() {
-            return Ok(expired);
-        }
-        for w in fs::read_dir(&self.inner.root)? {
-            let w = w?;
-            if !w.file_type()?.is_dir() {
-                continue;
-            }
-            for c in fs::read_dir(w.path())? {
-                let c = c?;
-                if !c.file_type()?.is_dir() {
-                    continue;
-                }
-                let pending = c.path().join("pending");
-                if !pending.exists() {
-                    continue;
-                }
-                for ent in fs::read_dir(&pending)? {
-                    let ent = ent?;
-                    let intent_path = ent.path().join("intent.json");
-                    if !intent_path.exists() {
-                        continue;
-                    }
-                    let staged: StagedSolanaTransfer =
-                        serde_json::from_slice(&fs::read(&intent_path)?)?;
-                    // Signed bytes may already have reached an RPC, through
-                    // an older binary's simulation or a crash after the
-                    // broadcast marker. The sweep decides by marker and
-                    // observed signature; see `sweep_expired_with_statuses`.
-                    let entry = SolanaOutboxEntry {
-                        state: SolanaOutboxState::Pending,
-                        staged,
-                        dir: ent.path(),
-                    };
-                    let cluster_past_window = live_block_heights
-                        .get(&entry.staged.chain)
-                        .is_some_and(|height| *height > entry.staged.last_valid_block_height);
-                    if entry.staged.expires_ms != 0
-                        && now_ms >= entry.staged.expires_ms
-                        && cluster_past_window
-                    {
-                        expired.push(entry);
-                    }
-                }
-            }
-        }
-        Ok(expired)
+        // Signed bytes may already have reached an RPC, through an older
+        // binary's simulation or a crash after the broadcast marker. The
+        // sweep decides by marker and observed signature; see
+        // `sweep_expired_with_statuses`.
+        Ok(self
+            .pending_entries()?
+            .into_iter()
+            .filter(|entry| {
+                let cluster_past_window = live_block_heights
+                    .get(&entry.staged.chain)
+                    .is_some_and(|height| *height > entry.staged.last_valid_block_height);
+                past_expiry_estimate(&entry.staged, now_ms) && cluster_past_window
+            })
+            .collect())
     }
 
     /// Chains that currently have at least one pending entry whose wall-clock
@@ -921,9 +887,19 @@ impl SolanaOutbox {
         &self,
         now_ms: u128,
     ) -> Result<std::collections::HashSet<String>, OutboxError> {
-        let mut chains = std::collections::HashSet::new();
+        Ok(self
+            .pending_entries()?
+            .into_iter()
+            .filter(|entry| past_expiry_estimate(&entry.staged, now_ms))
+            .map(|entry| entry.staged.chain)
+            .collect())
+    }
+
+    /// Every pending entry of every wallet and chain.
+    fn pending_entries(&self) -> Result<Vec<SolanaOutboxEntry>, OutboxError> {
+        let mut entries = Vec::new();
         if !self.inner.root.exists() {
-            return Ok(chains);
+            return Ok(entries);
         }
         for w in fs::read_dir(&self.inner.root)? {
             let w = w?;
@@ -947,14 +923,22 @@ impl SolanaOutbox {
                     }
                     let staged: StagedSolanaTransfer =
                         serde_json::from_slice(&fs::read(&intent_path)?)?;
-                    if staged.expires_ms != 0 && now_ms >= staged.expires_ms {
-                        chains.insert(staged.chain);
-                    }
+                    entries.push(SolanaOutboxEntry {
+                        state: SolanaOutboxState::Pending,
+                        staged,
+                        dir: ent.path(),
+                    });
                 }
             }
         }
-        Ok(chains)
+        Ok(entries)
     }
+}
+
+/// Whether `staged`'s wall-clock expiry estimate has passed. An entry with
+/// no estimate (`expires_ms == 0`) is never due.
+fn past_expiry_estimate(staged: &StagedSolanaTransfer, now_ms: u128) -> bool {
+    staged.expires_ms != 0 && now_ms >= staged.expires_ms
 }
 
 fn blake3_hash(bytes: &[u8]) -> String {
