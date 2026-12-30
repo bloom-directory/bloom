@@ -174,7 +174,7 @@ distribution on pm#58. That number decides whether a longer approval window
 
 For scale, the first rehearsal of this guide (2026-12-04, devnet, one owner
 on a phone passkey) made seven attempts: four were never approved inside the
-40 s window, one was approved at 73 s and found the blockhash dead, one at
+window, which that run measured at about 40 s, one was approved at 73 s and found the blockhash dead, one at
 18 s was refused by the Broker as a self-transfer (hence the rule in step 3),
 and one approved at 31 s landed. On that one Bloom signed 0.4 s after the
 approval became active and broadcast 0.6 s after it; the finalized receipt

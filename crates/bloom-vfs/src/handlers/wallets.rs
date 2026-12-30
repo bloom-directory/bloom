@@ -5144,17 +5144,6 @@ impl WalletsHandler {
                 let child = self
                     .resolve_solana_child(wallet, intent.account_fingerprint.as_deref(), true)
                     .await?;
-                // A transfer to the paying account compiles to two account
-                // keys, and the Broker's transfer verifier refuses that
-                // layout after the owner has approved it. Refuse it here.
-                if destination == child.pubkey {
-                    return Err(HandlerError::invalid(format!(
-                        "destination {} is this account's own address; a Solana transfer to \
-                         itself has an account layout the Broker refuses, so nothing was \
-                         staged. Pay a different account.",
-                        intent.destination
-                    )));
-                }
                 let staged = engine
                     .stage(
                         wallet,
@@ -11758,7 +11747,7 @@ value = "0""#,
             panic!("{error:?}");
         };
         assert!(
-            message.contains("own address") && message.contains(&self_address),
+            message.contains("own address") && message.contains("nothing was staged"),
             "{message}"
         );
         assert!(

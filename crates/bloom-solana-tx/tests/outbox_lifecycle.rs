@@ -681,3 +681,44 @@ fn recorded_signature_is_private_and_absent_from_public_intent() {
         );
     }
 }
+
+/// The expiry sweep polls a chain's block height only when one of its pending
+/// entries is past its wall-clock expiry estimate: a chain with nothing due,
+/// or only entries with no estimate, is skipped, and one due entry among
+/// fresh ones is enough.
+#[test]
+fn only_chains_with_an_entry_past_its_expiry_estimate_are_due() {
+    let (_dir, outbox) = outbox();
+    assert!(
+        outbox
+            .chains_with_pending_past_expiry(1000)
+            .unwrap()
+            .is_empty()
+    );
+
+    let mut due = staged("0001-due");
+    due.expires_ms = 500;
+    outbox.write_pending(&due, "plan").unwrap();
+    let mut fresh = staged("0002-fresh");
+    fresh.expires_ms = 5_000;
+    outbox.write_pending(&fresh, "plan").unwrap();
+    let mut mainnet_fresh = staged("0003-mainnet-fresh");
+    mainnet_fresh.chain = "solana-mainnet".into();
+    mainnet_fresh.expires_ms = 5_000;
+    outbox.write_pending(&mainnet_fresh, "plan").unwrap();
+    let mut local_unestimated = staged("0004-local-unestimated");
+    local_unestimated.chain = "solana-local".into();
+    outbox.write_pending(&local_unestimated, "plan").unwrap();
+
+    assert_eq!(
+        outbox.chains_with_pending_past_expiry(1000).unwrap(),
+        std::collections::HashSet::from(["solana-devnet".to_string()])
+    );
+    assert_eq!(
+        outbox.chains_with_pending_past_expiry(5_000).unwrap(),
+        std::collections::HashSet::from([
+            "solana-devnet".to_string(),
+            "solana-mainnet".to_string()
+        ])
+    );
+}

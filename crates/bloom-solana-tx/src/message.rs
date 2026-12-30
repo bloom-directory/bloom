@@ -17,7 +17,10 @@ pub enum MessageError {
     /// A transfer to the fee payer compiles to two account keys, not the
     /// canonical three, and the Broker's transfer verifier refuses that
     /// layout after the owner has approved it.
-    #[error("destination is the fee payer itself; a Solana transfer to its own account is refused")]
+    #[error(
+        "destination is the paying account's own address; a Solana transfer to itself has an \
+         account layout the Broker refuses, so nothing was staged. Pay a different account."
+    )]
     SelfTransfer,
     #[error("message is not a canonical legacy message: {0}")]
     MalformedMessage(String),
