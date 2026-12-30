@@ -1990,6 +1990,7 @@ fn init_waits_for_a_starting_machine_to_write_its_config() {
 
     bloom_cmd(home.path())
         .arg("init")
+        .arg("--no-browser")
         .write_stdin("")
         .assert()
         .success()
@@ -2016,6 +2017,7 @@ fn init_beside_running_machine_never_writes_the_config_in_place() {
 
     bloom_cmd(home.path())
         .arg("init")
+        .arg("--no-browser")
         .write_stdin("")
         .assert()
         .success()
@@ -2040,6 +2042,7 @@ fn init_beside_running_machine_keeps_earlier_setup() {
 
     bloom_cmd(home.path())
         .arg("init")
+        .arg("--no-browser")
         .write_stdin("")
         .assert()
         .success();
@@ -2047,6 +2050,7 @@ fn init_beside_running_machine_keeps_earlier_setup() {
 
     bloom_cmd(home.path())
         .arg("init")
+        .arg("--no-browser")
         .write_stdin("")
         .assert()
         .success()
