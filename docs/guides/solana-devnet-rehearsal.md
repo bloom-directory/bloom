@@ -149,7 +149,7 @@ no ceremony. From the mount, over IPC or from the CLI. On a cluster not named
 ```sh
 printf 'y' > pending/<id>/cancel
 printf 'cancel' > pending/<id>/confirm             # the same, on any cluster name
-: > pending/<id>/cancel                            # never cancels: an empty body is refused
+: > pending/<id>/cancel                            # never cancels: only y, yes or cancel does
 bloom wallet cancel <wallet> solana-devnet <id> [--account <n>]
 ```
 

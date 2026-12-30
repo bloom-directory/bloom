@@ -5257,13 +5257,17 @@ impl WalletsHandler {
                 // write, and that write must say where the entry went.
                 self.solana_pending_entry(engine, wallet, chain, id, &pinned)?;
                 // A mount creates the sink with an empty write before the
-                // body arrives; only the body may discard the entry.
+                // body arrives; only an explicit yes may discard the entry,
+                // so neither that write nor a `n` cancels it.
                 let cancel_text = std::str::from_utf8(data)
                     .map_err(|_| HandlerError::invalid("non-utf8 cancel content"))?
                     .trim();
-                if cancel_text.is_empty() {
+                if !["y", "yes", "cancel"]
+                    .iter()
+                    .any(|accepted| cancel_text.eq_ignore_ascii_case(accepted))
+                {
                     return Err(HandlerError::invalid(
-                        "cancel requires non-empty content (e.g. 'y')",
+                        "cancel accepts only `y`, `yes`, or `cancel`",
                     ));
                 }
                 engine
@@ -11369,10 +11373,10 @@ value = "0""#,
     }
 
     /// Cancel from a mount or IPC: the `cancel` sink discards an unsigned
-    /// entry locally on a body, and never on the empty write a mount makes
-    /// when it creates the file.
+    /// entry locally on an explicit yes, and never on the empty write a mount
+    /// makes when it creates the file, or on a no.
     #[tokio::test]
-    async fn solana_cancel_sink_needs_a_body_and_discards_locally() {
+    async fn solana_cancel_sink_needs_a_yes_and_discards_locally() {
         let node = spawn_solana_node().await;
         let broker = std::sync::Arc::new(SolanaApprovingBroker::new());
         let (projection, _, _) =
@@ -11399,15 +11403,19 @@ value = "0""#,
             .remove(0);
         let cancel = VfsPath::parse(&format!("{outbox_path}/pending/{id}/cancel")).unwrap();
 
-        let error = handler.write(&cancel, b"").await.unwrap_err();
-        assert!(
-            matches!(&error, HandlerError::Invalid(message) if message.contains("non-empty")),
-            "{error:?}"
-        );
-        assert_eq!(
-            outbox.list("alice", "solana-devnet", pending).unwrap(),
-            vec![id.clone()]
-        );
+        for body in [&b""[..], b"n\n", b"no", b"0"] {
+            let error = handler.write(&cancel, body).await.unwrap_err();
+            assert!(
+                matches!(&error, HandlerError::Invalid(message)
+                    if message.contains("accepts only `y`, `yes`, or `cancel`")),
+                "{body:?}: {error:?}"
+            );
+            assert_eq!(
+                outbox.list("alice", "solana-devnet", pending).unwrap(),
+                vec![id.clone()],
+                "{body:?} must not cancel"
+            );
+        }
 
         handler.write(&cancel, b"y\n").await.unwrap();
         let cancelled = outbox
@@ -11590,6 +11598,15 @@ value = "0""#,
             .unwrap()
             .dir;
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        // Root ignores the mode, so the challenge write would succeed and
+        // this test would prove nothing.
+        let probe = dir.join(".write-probe");
+        if std::fs::write(&probe, b"").is_ok() {
+            let _ = std::fs::remove_file(&probe);
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            eprintln!("skipped: directory permissions are not enforced here (running as root?)");
+            return;
+        }
         let error = handler
             .write(
                 &VfsPath::parse(&format!("{outbox_path}/pending/{id}/confirm")).unwrap(),

@@ -510,8 +510,11 @@ fn seed_many_sent(dir: &TempDir, count: usize) -> SolanaOutbox {
     for n in 1..=count {
         let id = format!("0001-{n:05}");
         let mut staged = sent_entry(&id);
-        // The stub answers each at slot `n`.
-        let signature = bs58::encode([n as u8; 64]).into_string();
+        // The stub answers each at slot `n % 256`, its first byte; the
+        // second keeps signatures distinct past 255 entries.
+        let mut bytes = [n as u8; 64];
+        bytes[1] = (n >> 8) as u8;
+        let signature = bs58::encode(bytes).into_string();
         staged.signature = Some(signature.clone());
         outbox.write_pending(&staged, "plan").unwrap();
         let entry = outbox.read("alice", "solana-devnet", &id).unwrap();
@@ -771,4 +774,64 @@ async fn a_failed_height_read_is_not_retried_within_a_tick() {
     let one = height_calls(1).await;
     assert!(one > 0);
     assert_eq!(height_calls(3).await, one);
+}
+
+/// More unreconciled entries than one status call may carry are asked about
+/// in batches: 300 entries take two calls, and each still gets its own
+/// signature's status.
+#[tokio::test]
+async fn entries_beyond_one_batch_are_asked_in_a_second_call() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let endpoint = spawn_counting_status_stub(Some(1), false, true, 1, calls.clone()).await;
+    let dir = TempDir::new().unwrap();
+    let outbox = seed_many_sent(&dir, 300);
+    let registry = SolanaChainRegistry::new();
+    registry.add(client(&endpoint));
+    let reconciler = SolanaReconciler::new(outbox.clone(), registry, audit(&dir));
+
+    assert_eq!(reconciler.tick().await, 300);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    for n in [1_usize, 255, 256, 257, 300] {
+        let receipt = outbox
+            .read_receipt("alice", "solana-devnet", &format!("0001-{n:05}"))
+            .unwrap()
+            .expect("receipt written");
+        assert_eq!(receipt.slot, Some(u64::from(n as u8)), "entry {n}");
+    }
+}
+
+/// A status answer that does not hold one status per signature asked cannot
+/// be matched to its entries, so nothing is written from it: the entries
+/// stay sent, without receipts, for a later tick.
+#[tokio::test]
+async fn a_status_answer_of_the_wrong_length_writes_nothing() {
+    let finalized = json!({
+        "slot": 7,
+        "confirmations": null,
+        "err": null,
+        "confirmation_status": "finalized",
+    });
+    let endpoint = spawn_scripted_stub(move |method, _| match method {
+        "getSignatureStatuses" => status_answer(finalized.clone(), 2),
+        "getBlockHeight" => r#"{"jsonrpc":"2.0","id":1,"result":1}"#.to_string(),
+        _ => r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"method not found"}}"#
+            .to_string(),
+    })
+    .await;
+    let dir = TempDir::new().unwrap();
+    let outbox = seed_many_sent(&dir, 3);
+    let registry = SolanaChainRegistry::new();
+    registry.add(client(&endpoint));
+    let reconciler = SolanaReconciler::new(outbox.clone(), registry, audit(&dir));
+
+    assert_eq!(reconciler.tick().await, 0);
+    for n in 1..=3 {
+        assert!(
+            outbox
+                .read_receipt("alice", "solana-devnet", &format!("0001-{n:05}"))
+                .unwrap()
+                .is_none(),
+            "entry {n}"
+        );
+    }
 }

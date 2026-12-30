@@ -194,7 +194,9 @@ missing Arc, `solana-mainnet` and `solana-devnet` entries receive the default
 configuration, unless the name is already taken by another network. The names
 `solana` and `solana-*`, in any case, are reserved for Solana clusters: a
 config with an EVM chain so named no longer loads, and says to rename it in
-`chains`. Local validators and other custom clusters remain explicitly
+`chains`. The EVM outbox is filed under the chain's name, so let that chain's
+pending and sent transfers settle before renaming it, or move its outbox
+directory to the new name. Local validators and other custom clusters remain explicitly
 configured networks.
 Unpinned networks can be used for reads, but cannot submit transactions.
 

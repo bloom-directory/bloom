@@ -978,7 +978,9 @@ impl Config {
             if is_solana_chain_name(name) {
                 return Err(ConfigError::Invalid(format!(
                     "EVM chain name '{name}' is reserved for Solana clusters (solana or solana-*); \
-                     rename it in chains"
+                     rename it in chains. Bloom files a chain's outbox under its name, so let its \
+                     pending and sent transfers settle first, or move outbox/<wallet>/{name}/ to \
+                     the new name"
                 )));
             }
         }
