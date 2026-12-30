@@ -17,4 +17,5 @@ ignore = [
   { id = "RUSTSEC-2024-0384", reason = "instant unmaintained; heimdall-only (bytecode-decompile feature)" },
   { id = "RUSTSEC-2025-0119", reason = "number_prefix unmaintained; heimdall-only (bytecode-decompile feature)" },
   { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained; heimdall-only (bytecode-decompile feature)" },
+  { id = "RUSTSEC-2026-0733", reason = "eventsource-stream BOM panic (no release fix); heimdall-only (bytecode-decompile feature)" },
 ]
