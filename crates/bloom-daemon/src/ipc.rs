@@ -4205,6 +4205,9 @@ summary = "Demo app used by IPC tests."
             // A Solana outbox cancel signs nothing and reaches the handler directly.
             "/wallets/minnow/0/chains/solana-devnet/outbox/pending/sol-1/cancel",
             "/wallets/minnow/0/chains/solana-mainnet/outbox/pending/sol-1/cancel",
+            // A confirm reaches the handler on any chain name, so `cancel`
+            // written to it discards a custom-named cluster's entry too.
+            "/wallets/minnow/0/chains/localnet/outbox/pending/sol-1/confirm",
             // Paid-request confirm reaches its Broker exact-signing handler.
             "/requests/latest/confirm",
             "/requests/req_123/confirm",

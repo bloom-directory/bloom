@@ -191,8 +191,11 @@ test SOL. Broadcasting is available on every configured chain. The obsolete
 `allow_broadcast` configuration field is ignored and is not emitted into new
 configs. Existing network entries retain their endpoints and genesis pins;
 missing Arc, `solana-mainnet` and `solana-devnet` entries receive the default
-configuration, unless the name is already taken by another network. Local
-validators and other custom clusters remain explicitly configured networks.
+configuration, unless the name is already taken by another network. The names
+`solana` and `solana-*`, in any case, are reserved for Solana clusters: a
+config with an EVM chain so named no longer loads, and says to rename it in
+`chains`. Local validators and other custom clusters remain explicitly
+configured networks.
 Unpinned networks can be used for reads, but cannot submit transactions.
 
 The public endpoint is rate-limited; operators can replace it with their own

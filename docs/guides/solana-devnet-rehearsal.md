@@ -142,11 +142,13 @@ entry would stay restageable beside the copy.
 ## 7. Cancel
 
 A pending entry that was never broadcast is discarded locally; no signature,
-no ceremony. From the mount, over IPC or from the CLI (on a cluster not
-named `solana` or `solana-*`, only the CLI):
+no ceremony. From the mount, over IPC or from the CLI. On a cluster not named
+`solana` or `solana-*`, the mount and IPC refuse `pending/<id>/cancel`; write
+`cancel` to the `confirm` instead:
 
 ```sh
 printf 'y' > pending/<id>/cancel
+printf 'cancel' > pending/<id>/confirm             # the same, on any cluster name
 : > pending/<id>/cancel                            # never cancels: an empty body is refused
 bloom wallet cancel <wallet> solana-devnet <id> [--account <n>]
 ```

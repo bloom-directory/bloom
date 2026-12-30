@@ -14,8 +14,8 @@ The write asks the owner and gives their approval link. Then write `y` to
 the `confirm` it names: it sends once they have approved. Writing `cancel`
 there, or `y` to `pending/<id>/cancel`, discards the entry and asks Broker
 to close its approval page. On a chain not named `solana` or `solana-*` a
-mount refuses that write: use `bloom wallet cancel`. The approval page closes when the message it
-approves expires, after about a minute of blocks (about 36 s on devnet), so
+mount refuses `pending/<id>/cancel`: write `cancel` to the `confirm` instead.
+The approval page closes when the message it approves expires, after about a minute of blocks (about 36 s on devnet), so
 the owner should approve promptly; a `confirm` written after Bloom has sent
 the entry, at `pending/<id>/` or `latest/`, answers with that send and sends
 nothing more. So `pending/<id>` still resolves once sent: `ls pending/` says

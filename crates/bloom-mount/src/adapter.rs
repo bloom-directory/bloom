@@ -2465,6 +2465,9 @@ mod tests {
             // A Solana outbox cancel signs nothing and reaches the handler.
             "/wallets/minnow/0/chains/solana-devnet/outbox/pending/sol-1/cancel",
             "/wallets/minnow/0/chains/solana-mainnet/outbox/pending/sol-1/cancel",
+            // A confirm reaches the handler on any chain name, so `cancel`
+            // written to it discards a custom-named cluster's entry too.
+            "/wallets/minnow/0/chains/localnet/outbox/pending/sol-1/confirm",
         ] {
             let p = VfsPath::parse(path).unwrap();
             assert!(!bloom_vfs::write_path_uses_wallet_signer(&p), "{path}");
