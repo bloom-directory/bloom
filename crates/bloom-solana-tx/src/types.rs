@@ -86,6 +86,8 @@ pub struct SolanaSentEntry {
     pub lamports: u64,
     pub blockhash: String,
     pub last_valid_block_height: u64,
+    /// The genesis the transfer was staged on, which the cluster proved.
+    pub genesis_hash: String,
     /// `intent.json` mtime — the stable "sent at" proxy (the directory mtime
     /// is unreliable because scanners write sibling artefacts into it).
     pub sent_at: std::time::SystemTime,
@@ -97,6 +99,21 @@ pub struct SolanaSentEntry {
 pub const RECEIPT_FILE: &str = "receipt.json";
 /// Operator notice on a `sent` transfer that no RPC reports after expiry.
 pub const UNRESOLVED_FILE: &str = "unresolved.md";
+
+/// Where to look a signature up, for the clusters Bloom pins by default. A
+/// local validator or an unknown cluster has no explorer.
+pub fn explorer_url(genesis_hash: &str, signature: &str) -> Option<String> {
+    let cluster = if genesis_hash == bloom_proto::chain::SOLANA_MAINNET_BETA_GENESIS_HASH {
+        ""
+    } else if genesis_hash == bloom_proto::chain::SOLANA_DEVNET_GENESIS_HASH {
+        "?cluster=devnet"
+    } else {
+        return None;
+    };
+    Some(format!(
+        "https://explorer.solana.com/tx/{signature}{cluster}"
+    ))
+}
 
 /// The persistent record of a sent transfer's on-chain outcome.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,10 +131,31 @@ pub struct SolanaReceipt {
     /// The node's confirmation status (`processed`/`confirmed`/`finalized`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirmation_status: Option<String>,
+    /// Where to look the signature up, when the cluster has a public explorer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explorer_url: Option<String>,
 }
 
 impl SolanaReceipt {
     pub fn is_success(&self) -> bool {
         self.outcome == "success"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::explorer_url;
+
+    #[test]
+    fn explorer_links_only_the_clusters_bloom_pins() {
+        assert_eq!(
+            explorer_url(bloom_proto::chain::SOLANA_MAINNET_BETA_GENESIS_HASH, "5Sig").as_deref(),
+            Some("https://explorer.solana.com/tx/5Sig")
+        );
+        assert_eq!(
+            explorer_url(bloom_proto::chain::SOLANA_DEVNET_GENESIS_HASH, "5Sig").as_deref(),
+            Some("https://explorer.solana.com/tx/5Sig?cluster=devnet")
+        );
+        assert_eq!(explorer_url("test-genesis", "5Sig"), None);
     }
 }

@@ -170,42 +170,6 @@ fn blake3_like_hash(bytes: &[u8]) -> u64 {
     h
 }
 
-fn mount_write_path_uses_wallet_signer(path: &VfsPath) -> bool {
-    let segs = path.segments();
-    match segs {
-        [
-            root,
-            _wallet,
-            _account,
-            chains,
-            _chain,
-            outbox,
-            pending,
-            _id,
-            action,
-        ] if root == "wallets"
-            && chains == "chains"
-            && outbox == "outbox"
-            && pending == "pending"
-            && matches!(action.as_str(), "cancel" | "replace") =>
-        {
-            true
-        }
-        [root, _wallet, sign, kind]
-            if root == "wallets"
-                && sign == "sign"
-                && matches!(kind.as_str(), "message" | "hash" | "typed_data") =>
-        {
-            true
-        }
-        // Policy updates and sealed-approval lifecycle writes flow through to
-        // the VFS wallets handler. It delegates authority to Broker and never
-        // routes them through the disabled raw wallet-signer lane, so the mount
-        // must forward them to `vfs.write` rather than deny on flush.
-        _ => false,
-    }
-}
-
 /// The name a VFS segment is listed under. LOOKUP, CREATE and the other
 /// name-taking operations percent-decode what the kernel sends, so READDIR
 /// must escape the bytes decoding would otherwise change (`%`) or that cannot
@@ -1072,7 +1036,7 @@ impl BloomFs {
     /// `drop_stale_buffer` on a later read of the same path.
     async fn flush_path(&self, path: &VfsPath) -> FsResult<()> {
         if let Some(bytes) = self.take_complete_buffer(path) {
-            if mount_write_path_uses_wallet_signer(path) {
+            if bloom_vfs::write_path_uses_wallet_signer(path) {
                 return Err(FsError::PermissionDenied);
             }
             trace!(path = %path.to_string_path(), bytes = bytes.len(), "mount.adapter.flush");
@@ -1621,7 +1585,7 @@ impl FileSystem for BloomFs {
         };
 
         if let Some(payload) = complete_payload {
-            if mount_write_path_uses_wallet_signer(&path) {
+            if bloom_vfs::write_path_uses_wallet_signer(&path) {
                 return Err(FsError::PermissionDenied);
             }
             if let Some(error) = self.replay_failed_write(&path, &payload) {
@@ -1697,7 +1661,7 @@ impl FileSystem for BloomFs {
         })?;
         let parent_path = Self::path_of(parent);
         let child = parent_path.join(&decoded);
-        if mount_write_path_uses_wallet_signer(&child) {
+        if bloom_vfs::write_path_uses_wallet_signer(&child) {
             return Err(FsError::PermissionDenied);
         }
         self.vfs.write(&child, &[]).await.map_err(map_err)?;
@@ -1791,7 +1755,7 @@ impl OpenSupport<BloomHandle> for BloomFs {
             }
         };
         self.vfs.prepare_write_open(&path).await.map_err(map_err)?;
-        if mount_write_path_uses_wallet_signer(&path) {
+        if bloom_vfs::write_path_uses_wallet_signer(&path) {
             return Err(FsError::PermissionDenied);
         }
         Ok(())
@@ -2498,20 +2462,29 @@ mod tests {
             "/wallets/minnow/sealed-approvals/approval-id/revoke",
             "/wallets/minnow/sealed-approvals/revoke_all",
             "/requests/pending/req_1/confirm",
+            // A Solana outbox cancel signs nothing and reaches the handler.
+            "/wallets/minnow/0/chains/solana-devnet/outbox/pending/sol-1/cancel",
+            "/wallets/minnow/0/chains/solana-mainnet/outbox/pending/sol-1/cancel",
+            // A confirm reaches the handler on any chain name, so `cancel`
+            // written to it discards a custom-named cluster's entry too.
+            "/wallets/minnow/0/chains/localnet/outbox/pending/sol-1/confirm",
         ] {
             let p = VfsPath::parse(path).unwrap();
-            assert!(!mount_write_path_uses_wallet_signer(&p), "{path}");
+            assert!(!bloom_vfs::write_path_uses_wallet_signer(&p), "{path}");
         }
         // Truly raw signer lanes remain denied at the mount lane.
         for path in [
             "/wallets/minnow/sign/message",
             "/wallets/minnow/sign/hash",
             "/wallets/minnow/sign/typed_data",
-            "/wallets/minnow/0/chains/polygon/outbox/pending/0001/cancel",
             "/wallets/minnow/0/chains/polygon/outbox/pending/0001/replace",
+            "/wallets/minnow/0/chains/polygon/outbox/pending/0001/cancel",
+            // Only a chain named `solana` or `solana-*` forwards a cancel.
+            "/wallets/minnow/0/chains/bitcoin/outbox/pending/btc-1/cancel",
+            "/wallets/minnow/0/chains/localnet/outbox/pending/sol-1/cancel",
         ] {
             let p = VfsPath::parse(path).unwrap();
-            assert!(mount_write_path_uses_wallet_signer(&p), "{path}");
+            assert!(bloom_vfs::write_path_uses_wallet_signer(&p), "{path}");
         }
     }
 

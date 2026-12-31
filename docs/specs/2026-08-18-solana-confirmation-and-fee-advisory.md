@@ -135,12 +135,17 @@ expired entry is refused the same way and never restages it; its
 `last_error.json` also records `kind: blockhash_expired` and says to restage
 it once its approval can no longer send it.
 
+The reconciler polls sent transfers every 2 s and publishes nothing before
+finality: a `sent` entry shows its signature in `broadcast_attempted.json`
+until the receipt. `broadcast_attempted.json` and the receipt carry an
+`explorer_url` on the clusters Bloom pins (mainnet-beta and devnet).
+
 A `sent` transfer gets a receipt only from a finalized observation, from the
 failover endpoint or from any configured endpoint asked directly. If no
 endpoint reports it after the blockhash window closes, it stays in `sent`
 without a receipt, and Bloom writes `unresolved.md` beside it. The notice
 names the signature and tells the operator to look it up in a block explorer
-or archival RPC. If it landed, the payment is done. If it did not, it can no
+or archival RPC. If it landed, the transfer is done. If it did not, it can no
 longer land, and the operator stages a new transfer; the old entry stays in
 `sent` as a record.
 

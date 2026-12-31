@@ -100,18 +100,19 @@ approves. The owner is never asked twice for one transfer.
 ## 5. Read the result
 
 Bloom writes `receipt.json` only at **finality**, about 13 s after the
-transfer lands, and its reconciler polls on top of that. Expect the receipt
-15 to 30 s after broadcast:
+transfer lands. Its reconciler polls every 2 s, so expect the receipt 15 to
+20 s after broadcast:
 
 ```sh
-cat latest/broadcast_attempted.json                # the signature
-cat latest/receipt.json                            # outcome, slot, confirmation_status
+cat latest/broadcast_attempted.json                # the signature and explorer_url
+cat latest/receipt.json                            # outcome, slot, confirmation_status, explorer_url
 ```
 
-Look the signature up at `https://explorer.solana.com/tx/<signature>?cluster=devnet`.
+Open the `explorer_url` (`https://explorer.solana.com/tx/<signature>?cluster=devnet`).
 From the CLI, `bloom wallet confirm <wallet> solana-devnet <id>` reports an
-already sent entry by its signature and waits up to 35 s for the finalized
-receipt; a receipt whose `outcome` is `failed` makes it exit non-zero.
+already sent entry by its signature with the explorer link and waits up to
+35 s for the finalized receipt; a receipt whose `outcome` is `failed` makes it
+exit non-zero.
 
 ## 6. Let one expire
 
@@ -141,13 +142,16 @@ entry would stay restageable beside the copy.
 ## 7. Cancel
 
 A pending entry that was never broadcast is discarded locally; no signature,
-no ceremony:
+no ceremony. From the mount, over IPC or from the CLI. On a cluster not named
+`solana` or `solana-*`, the mount and IPC refuse `pending/<id>/cancel`; write
+`cancel` to the `confirm` instead:
 
 ```sh
+printf 'y' > pending/<id>/cancel
+printf 'cancel' > pending/<id>/confirm             # the same, on any cluster name
+: > pending/<id>/cancel                            # never cancels: only y, yes or cancel does
 bloom wallet cancel <wallet> solana-devnet <id> [--account <n>]
 ```
-
-Writing `cancel` to the entry's `confirm` does the same through the mount.
 
 ## 8. Record the timing
 

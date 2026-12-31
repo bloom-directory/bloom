@@ -9885,6 +9885,123 @@ mod tests {
             .expect("shutdown timed out");
     }
 
+    /// The IPC lane hands a Solana `cancel` to the running daemon's own
+    /// wallet handler, which discards the pending entry, while an EVM
+    /// `cancel`, which signs a replacement, stays guarded on the same lane.
+    #[tokio::test]
+    async fn an_ipc_solana_cancel_reaches_the_daemons_wallet_handler() {
+        let genesis_hash = bloom_proto::SOLANA_MAINNET_BETA_GENESIS_HASH.to_string();
+        let rpc_endpoint = spawn_solana_node_stub(genesis_hash.clone()).await;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = HomeDir::at(tmp.path());
+        home.ensure().unwrap();
+        std::fs::write(
+            home.config_path(),
+            format!(
+                r#"
+default_chain = "ethereum"
+
+[chains.ethereum]
+name = "ethereum"
+chain_id = 31337
+rpc_urls = ["http://127.0.0.1:1"]
+native_symbol = "ETH"
+native_decimals = 18
+
+[solana_chains.solana-devnet]
+name = "solana-devnet"
+expected_genesis_base58 = "{genesis_hash}"
+[[solana_chains.solana-devnet.endpoints]]
+url = "{rpc_endpoint}"
+weight = 100
+"#
+            ),
+        )
+        .unwrap();
+        let broker = TwoFamilyAccountBroker::new();
+        let outbox = bloom_solana_tx::outbox::SolanaOutbox::new(home.solana_outbox_dir()).unwrap();
+        let staged = bloom_solana_tx::types::StagedSolanaTransfer {
+            id: "0001-00001".into(),
+            wallet: "w".into(),
+            chain: "solana-devnet".into(),
+            fee_payer: broker.child(false, 0).address.clone(),
+            account_fingerprint: None,
+            account_derivation_path: None,
+            destination: "DEST111111111111111111111111111111111111111".into(),
+            lamports: 1_000_000,
+            fee_lamports: 5_000,
+            genesis_hash,
+            blockhash: "BLOCKHASH111111111111111111111111111111111111".into(),
+            last_valid_block_height: u64::MAX,
+            message_b64: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b"m"),
+            payload_digest_hex: "ab".repeat(32),
+            signature: None,
+            created_ms: 1,
+            expires_ms: 4_102_444_800_000,
+            status: bloom_solana_tx::types::SolanaTxStatus::Pending,
+        };
+        outbox.write_pending(&staged, "plan").unwrap();
+
+        let permit = Arc::new(HomeWritePermit::acquire(&home).unwrap());
+        let daemon = Daemon::from_home_with_permit_and_broker(
+            home.clone(),
+            permit,
+            MachineBrokerClient::new(broker.clone()),
+            solana_and_evm_catalog(),
+        )
+        .expect("daemon boots");
+        let server = crate::ipc::IpcServer::new(daemon.vfs.clone(), "0", vec![]);
+        let socket_dir = tempfile::tempdir().unwrap();
+        let socket = socket_dir.path().join("private-run/bloom.sock");
+        let serving = server.clone();
+        let serving_socket = socket.clone();
+        let serve = tokio::spawn(async move { serving.serve(&serving_socket).await });
+        for _ in 0..200 {
+            if socket.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let client = crate::ipc::IpcClient::new(&socket);
+        let write = |path: &str| {
+            client.call(
+                "write",
+                serde_json::json!({
+                    "path": path,
+                    "bytes_b64": base64::Engine::encode(
+                        &base64::engine::general_purpose::STANDARD,
+                        b"y",
+                    ),
+                }),
+            )
+        };
+
+        let guarded = write("/wallets/w/0/chains/ethereum/outbox/pending/0001/cancel")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&guarded, crate::ipc::IpcClientError::Rpc(error) if error.rpc_code == -32007),
+            "{guarded:?}"
+        );
+        write("/wallets/w/0/chains/solana-devnet/outbox/pending/0001-00001/cancel")
+            .await
+            .expect("a Solana cancel reaches the wallet handler");
+        outbox
+            .read_in_state(
+                "w",
+                "solana-devnet",
+                &staged.id,
+                bloom_solana_tx::outbox::SolanaOutboxState::Failed,
+            )
+            .expect("the cancelled entry moves to failed/");
+
+        server.trigger_shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(2), serve).await;
+        tokio::time::timeout(Duration::from_secs(2), daemon.shutdown())
+            .await
+            .expect("shutdown timed out");
+    }
+
     /// A minimal loopback JSON-RPC stub answering just enough Solana RPC
     /// methods to exercise a real daemon boot: `getGenesisHash` and
     /// `getSignatureStatuses` (so the spawned reconciler can mine whatever
@@ -10005,7 +10122,9 @@ mod tests {
         // A real 32-byte base58 genesis hash: config validation rejects a
         // broadcast-enabled pin that cannot decode to 32 bytes.
         let genesis_hash = bloom_proto::SOLANA_MAINNET_BETA_GENESIS_HASH.to_string();
-        let signature = "sig-0001".to_string();
+        // Real-shaped: the reconciler leaves a malformed signature out of
+        // its status call, as a node would refuse the whole batch over it.
+        let signature = bs58::encode([7_u8; 64]).into_string();
         let rpc_endpoint = spawn_solana_node_stub(genesis_hash.clone()).await;
 
         let tmp = tempfile::TempDir::new().unwrap();

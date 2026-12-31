@@ -44,3 +44,44 @@ pub use paginate::{PAGE_SIZE, Projection, page_indices, page_name, page_slice, p
 pub use path::{PercentDecodeError, VfsPath, percent_decode_segment};
 pub use planning::{advisory_evm_policy, advisory_exact_evm_policy, advisory_paid_http_policy};
 pub use router::{Vfs, WeakVfs};
+
+/// Whether a VFS write path targets a legacy local wallet-signer lane that
+/// the plain IPC and mount write paths must reject.
+///
+/// Outbox `cancel` requires a signer on EVM chains, where it signs a
+/// same-nonce replacement. On a Solana cluster it only discards a pending
+/// entry. A chain counts as Solana by its name (`solana` or `solana-*`), which
+/// config refuses on an EVM chain; a cancel on any other chain stays guarded,
+/// so a Solana cluster named otherwise is cancelled from the CLI.
+pub fn write_path_uses_wallet_signer(path: &VfsPath) -> bool {
+    let segs = path.segments();
+    match segs {
+        [
+            root,
+            _wallet,
+            _account,
+            chains,
+            chain,
+            outbox,
+            pending,
+            _id,
+            action,
+        ] if root == "wallets"
+            && chains == "chains"
+            && outbox == "outbox"
+            && pending == "pending"
+            && (action == "replace"
+                || (action == "cancel" && !bloom_proto::config::is_solana_chain_name(chain))) =>
+        {
+            true
+        }
+        [root, _wallet, sign, kind]
+            if root == "wallets"
+                && sign == "sign"
+                && matches!(kind.as_str(), "message" | "hash" | "typed_data") =>
+        {
+            true
+        }
+        _ => false,
+    }
+}
