@@ -405,6 +405,19 @@ impl PetalKeyRequestState {
     }
 }
 
+fn terminal_petal_key_ceremony_status(
+    state: bloom_broker_api::CeremonyState,
+) -> Option<(&'static str, &'static str)> {
+    let status =
+        bloom_vfs::handlers::petal_key_requests::terminal_petal_key_ceremony_status(state)?;
+    let message = match status {
+        "cancelled" => "Petal key custody ceremony was cancelled",
+        "expired" => "Petal key custody ceremony expired before completion",
+        _ => "Petal key custody ceremony failed",
+    };
+    Some((status, message))
+}
+
 #[derive(Clone)]
 struct PetalTxOutbox {
     tx_engine: TxEngine,
@@ -1628,6 +1641,7 @@ impl PetalHost for DaemonPetalHost {
                     ("awaiting_user", false, true)
                         | ("awaiting_user", true, true)
                         | ("succeeded", true, false)
+                        | ("failed" | "cancelled" | "expired" | "revoked" | "orphaned", _, false)
                         // A record this process retired at startup advertises
                         // no ceremony. Its terms are still this request's
                         // terms, so it is reconciled and restaged below rather
@@ -1638,6 +1652,15 @@ impl PetalHost for DaemonPetalHost {
                 return Err(HostError::Denied(
                     "Petal key request_id was already used with different terms".into(),
                 ));
+            }
+            if matches!(
+                stored.status.as_str(),
+                "failed" | "cancelled" | "expired" | "revoked" | "orphaned"
+            ) {
+                return Err(HostError::Denied(format!(
+                    "Petal key custody ceremony already ended in terminal state: {}",
+                    stored.status
+                )));
             }
             if let Some(derived_key_ref) = stored.public_key.as_ref().map(|key| key.key_ref.clone())
             {
@@ -1671,6 +1694,15 @@ impl PetalHost for DaemonPetalHost {
                         bloom_broker_api::ApprovalLifecycleState::Prepared
                         | bloom_broker_api::ApprovalLifecycleState::AwaitingCeremony => {}
                         state => {
+                            if let Some(terminal_status) =
+                                bloom_vfs::handlers::petal_key_requests::terminal_petal_approval_status(
+                                    state,
+                                )
+                            {
+                                stored.status = terminal_status.into();
+                                stored.ceremony_url = None;
+                                Self::write_petal_key_state(&path, &stored)?;
+                            }
                             return Err(HostError::Denied(format!(
                                 "Petal reusable approval is not active: {state:?}"
                             )));
@@ -1775,11 +1807,25 @@ impl PetalHost for DaemonPetalHost {
                     // left to wait on, so fall through to restage custody from
                     // the start under the same deterministic operation ID.
                     if stored.status != PETAL_CEREMONY_INVALIDATED_STATUS {
+                        if let Ok(status) =
+                            broker.ceremony_status(custody_operation_id.clone()).await
+                            && status.operation_id == custody_operation_id
+                            && let Some((terminal_status, message)) =
+                                terminal_petal_key_ceremony_status(status.state)
+                        {
+                            stored.status = terminal_status.into();
+                            stored.ceremony_url = None;
+                            Self::write_petal_key_state(&path, &stored)?;
+                            return Err(HostError::Denied(message.into()));
+                        }
                         let now_ms = SystemTime::now()
                             .duration_since(UNIX_EPOCH)
                             .map(|duration| duration.as_millis() as u64)
                             .unwrap_or(0);
                         if stored.ceremony_expires_at_ms.get() <= now_ms {
+                            stored.status = "expired".into();
+                            stored.ceremony_url = None;
+                            Self::write_petal_key_state(&path, &stored)?;
                             return Err(HostError::Denied(
                                 "Petal key custody ceremony expired before completion".into(),
                             ));
@@ -1788,6 +1834,23 @@ impl PetalHost for DaemonPetalHost {
                     }
                 }
                 Err(error) => {
+                    let terminal_status =
+                        match broker.ceremony_status(custody_operation_id.clone()).await {
+                            Ok(status) if status.operation_id == custody_operation_id => {
+                                terminal_petal_key_ceremony_status(status.state)
+                                    .map(|(status_str, _)| status_str)
+                            }
+                            _ => None,
+                        }
+                        .or_else(|| {
+                            (error.code.contract().retry == bloom_broker_api::RetryClass::Never)
+                                .then_some("failed")
+                        });
+                    if let Some(terminal_status) = terminal_status {
+                        stored.status = terminal_status.into();
+                        stored.ceremony_url = None;
+                        Self::write_petal_key_state(&path, &stored)?;
+                    }
                     return Err(HostError::Denied(format!(
                         "{}: {}",
                         error.code.as_str(),
@@ -3929,6 +3992,17 @@ impl AccountPetals {
             .is_some_and(|expires| now_ms >= expires)
         {
             "expired"
+        } else if matches!(
+            state.status.as_str(),
+            "failed" | "cancelled" | "expired" | "revoked" | "orphaned"
+        ) {
+            match state.status.as_str() {
+                "cancelled" => "cancelled",
+                "expired" => "expired",
+                "revoked" => "revoked",
+                "orphaned" => "orphaned",
+                _ => "failed",
+            }
         } else if state.status != "succeeded" {
             "pending"
         } else {
@@ -5268,9 +5342,10 @@ impl Daemon {
         let mut vfs_builder = Vfs::builder()
             .mount(
                 "petal-key-requests",
-                Arc::new(PetalKeyRequestsHandler::new(
-                    home.cache_dir().join("petal-key-requests"),
-                )) as _,
+                Arc::new(
+                    PetalKeyRequestsHandler::new(home.cache_dir().join("petal-key-requests"))
+                        .with_broker(broker.clone()),
+                ) as _,
             )
             .mount(
                 "petal-signing-requests",
@@ -8003,6 +8078,7 @@ mod tests {
     struct PetalKeyBrokerFixture {
         completed: std::sync::atomic::AtomicBool,
         approval_active: std::sync::atomic::AtomicBool,
+        ceremony_state: std::sync::Mutex<bloom_broker_api::CeremonyState>,
         prepares: std::sync::atomic::AtomicUsize,
         parent: bloom_broker_api::KeyRef,
         child: bloom_broker_api::KeyRef,
@@ -8185,6 +8261,9 @@ mod tests {
             Self {
                 completed: std::sync::atomic::AtomicBool::new(false),
                 approval_active: std::sync::atomic::AtomicBool::new(false),
+                ceremony_state: std::sync::Mutex::new(
+                    bloom_broker_api::CeremonyState::AwaitingUser,
+                ),
                 prepares: std::sync::atomic::AtomicUsize::new(0),
                 parent: key_ref("wallet/primary/root", 1),
                 child,
@@ -8328,6 +8407,24 @@ mod tests {
                                 ),
                                 ceremony_url: None,
                                 ceremony_expires_at_ms: None,
+                            },
+                        ))
+                    }
+                    MachineBrokerRequest::CeremonyStatus(request) => {
+                        let state = *self.ceremony_state.lock().unwrap();
+                        Ok(MachineBrokerResponse::CeremonyStatus(
+                            bloom_broker_api::CeremonyPublicStatus {
+                                ceremony_id: bloom_broker_api::Digest32::from_bytes([8; 32]),
+                                ceremony_kind: bloom_broker_api::CeremonyKind::KeyDerive,
+                                operation_id: bloom_broker_api::OperationId::new(
+                                    request.id.as_str().to_owned(),
+                                )?,
+                                state,
+                                ceremony_url: (state
+                                    == bloom_broker_api::CeremonyState::AwaitingUser)
+                                    .then(|| "http://127.0.0.1:18734/ceremony/owner-only".into()),
+                                expires_at_ms: bloom_broker_api::DecimalU64::new(u64::MAX),
+                                receipt_digest: None,
                             },
                         ))
                     }
@@ -8706,6 +8803,146 @@ mod tests {
         std::fs::write(&state_path, serde_json::to_vec(&tampered).unwrap()).unwrap();
         let tamper_error = host.petal_key_request(request).await.unwrap_err();
         assert!(tamper_error.to_string().contains("different terms"));
+    }
+
+    #[tokio::test]
+    async fn petal_key_request_terminal_keyderive_failure_updates_record_and_drops_ceremony_url() {
+        for (terminal_state, expected_status, reconcile_via_vfs) in [
+            (bloom_broker_api::CeremonyState::Failed, "failed", false),
+            (
+                bloom_broker_api::CeremonyState::Cancelled,
+                "cancelled",
+                true,
+            ),
+            (bloom_broker_api::CeremonyState::Expired, "expired", false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let audit = Arc::new(
+                bloom_proto::audit::AuditLog::open(dir.path().join("audit.jsonl")).unwrap(),
+            );
+            let fixture = Arc::new(PetalKeyBrokerFixture::new());
+            let provenance_record = bloom_broker_api::ProvenanceRecord {
+                subject: bloom_broker_api::ProvenanceSubject::Petal {
+                    package_hash: bloom_broker_api::Digest32::new("aa".repeat(32)).unwrap(),
+                    route: "r000007".into(),
+                },
+                publisher: bloom_broker_api::Token::new("bloom-official").unwrap(),
+                petal_lineage: Some(bloom_broker_api::PetalLineageMembership {
+                    lineage_id: "pln1_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+                    release_sequence: bloom_broker_api::DecimalU64::new(1),
+                    predecessor_package_hashes: vec![],
+                    controller_key_id: bloom_broker_api::Token::new("fixture-controller").unwrap(),
+                    controller_signature: bloom_broker_api::Base64UrlBytes::from_bytes(&[0x44; 64]),
+                    active: true,
+                }),
+                operation_classes: vec![bloom_broker_api::ProvenanceOperationClass {
+                    operation_class: bloom_broker_api::Token::new("exchange-agent").unwrap(),
+                    fee_asset: None,
+                }],
+                installer_key_id: bloom_broker_api::Token::new("installer").unwrap(),
+                installer_signature: bloom_broker_api::Base64UrlBytes::from_bytes(&[9; 64]),
+            };
+            let broker = MachineBrokerClient::new(fixture.clone());
+            let host = DaemonPetalHost::new(Arc::new(LateVfsHost::new()), audit)
+                .with_broker(Some(broker.clone()))
+                .with_provenance_catalog(Some(bloom_broker_api::ProvenanceCatalog {
+                    schema: bloom_broker_api::PROVENANCE_CATALOG_SCHEMA.into(),
+                    records: vec![provenance_record],
+                }))
+                .with_petal_key_state_root(dir.path().join("petal-key-requests"));
+            let request = bloom_petals::PetalKeyRequest {
+                wallet_id: "primary".into(),
+                key_slot: "desk-a".into(),
+                allowed_routes: vec!["r000007".into()],
+                allowed_operation_classes: vec!["exchange-agent".into()],
+                allowed_crypto_suites: vec!["secp256k1-keccak256-recoverable".into()],
+                maximum_lifetime_ms: 60_000,
+                context: Some(PetalRouteContext {
+                    petal_root: "exchange".into(),
+                    package_hash: "aa".repeat(32),
+                    route_id: "r000007".into(),
+                    op: "write".into(),
+                    path: "orders/new".into(),
+                    params: vec![
+                        ("bloom.wallet".into(), "primary".into()),
+                        ("bloom.account".into(), "0".into()),
+                    ],
+                    actor: None,
+                }),
+            };
+
+            let pending = host.petal_key_request(request.clone()).await.unwrap();
+            assert_eq!(serde_json::to_value(&pending).unwrap()["state"], "pending");
+            let state_path = host
+                .petal_key_state_path(
+                    "primary",
+                    "pln1_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    &request.key_slot,
+                )
+                .unwrap();
+            let before: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+            assert_eq!(before["status"], "awaiting_user");
+            assert!(before["ceremony_url"].is_string());
+
+            // Broker moves the KeyDerive ceremony to a terminal failure state.
+            *fixture.ceremony_state.lock().unwrap() = terminal_state;
+
+            if reconcile_via_vfs {
+                let owner_vfs = Vfs::builder()
+                    .mount(
+                        "petal-key-requests",
+                        Arc::new(
+                            PetalKeyRequestsHandler::new(dir.path().join("petal-key-requests"))
+                                .with_broker(Some(broker.clone())),
+                        ),
+                    )
+                    .build();
+                let mounted_path = VfsPath::parse(&format!(
+                    "petal-key-requests/{}",
+                    state_path.file_name().unwrap().to_str().unwrap()
+                ))
+                .unwrap();
+                let mounted: serde_json::Value =
+                    serde_json::from_slice(&owner_vfs.read(&mounted_path).await.unwrap()).unwrap();
+                assert_eq!(mounted["status"], expected_status);
+                assert!(mounted["ceremony_url"].is_null());
+                // Reading through the VFS handler must remain strictly read-only on disk.
+                let on_disk: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+                assert_eq!(on_disk["status"], "awaiting_user");
+                // Calling the host persists the terminal state.
+                let err = host.petal_key_request(request.clone()).await.unwrap_err();
+                assert!(
+                    matches!(err, HostError::Denied(_)),
+                    "terminal KeyDerive failure must be denied: {err:?}"
+                );
+            } else {
+                let err = host.petal_key_request(request.clone()).await.unwrap_err();
+                assert!(
+                    matches!(err, HostError::Denied(_)),
+                    "terminal KeyDerive failure must be denied: {err:?}"
+                );
+            }
+
+            // Persisted record must immediately show the terminal status with
+            // ceremony_url dropped (no restart required).
+            let after: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+            assert_eq!(after["status"], expected_status);
+            assert!(
+                after["ceremony_url"].is_null(),
+                "terminal KeyDerive failure must drop ceremony_url: {after}"
+            );
+
+            // A follow-up petal_key_request must report the terminal state
+            // rather than "different terms".
+            let follow_up = host.petal_key_request(request).await.unwrap_err();
+            assert!(
+                follow_up.to_string().contains(expected_status),
+                "follow-up should report terminal state {expected_status}, got {follow_up}"
+            );
+        }
     }
 
     #[tokio::test]

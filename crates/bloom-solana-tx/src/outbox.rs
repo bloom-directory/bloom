@@ -126,6 +126,7 @@ pub const SUBMISSION_FILE: &str = "submitted.json";
 pub const BROADCAST_ERROR_FILE: &str = "broadcast_error.json";
 const PRIVATE_SIGNATURE_FILE: &str = ".signature";
 const PRIVATE_APPROVAL_FILE: &str = "approval.json";
+const APPROVAL_ATTEMPT_FILE: &str = ".approval_attempt";
 const RESTAGE_RESERVATION_FILE: &str = ".restage_replacement";
 /// The schema of a Solana `broadcast_attempted.json`, which tells it apart
 /// from the EVM file of the same name.
@@ -724,6 +725,44 @@ impl SolanaOutbox {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error.into()),
         }
+    }
+
+    /// Read the current approval lineage attempt counter for a pending entry.
+    /// Defaults to `0` before any prior approval has been retired.
+    pub fn approval_attempt(&self, entry: &SolanaOutboxEntry) -> Result<u64, OutboxError> {
+        let path = entry.dir.join(APPROVAL_ATTEMPT_FILE);
+        match fs::read_to_string(&path) {
+            Ok(raw) => raw.trim().parse::<u64>().map_err(|error| {
+                OutboxError::Other(format!("invalid approval attempt counter: {error}"))
+            }),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Retire a dead approval challenge after a definite Broker non-effect
+    /// refusal and bump the entry's approval lineage counter so the next
+    /// confirm derives a distinct operation ID and reaches a fresh ceremony.
+    pub fn retire_approval_lineage(&self, entry: &SolanaOutboxEntry) -> Result<u64, OutboxError> {
+        if entry.state != SolanaOutboxState::Pending {
+            return Err(OutboxError::StateMismatch {
+                id: entry.staged.id.clone(),
+                expected: SolanaOutboxState::Pending.dirname(),
+                actual: entry.state.dirname(),
+            });
+        }
+        let next = self.approval_attempt(entry)?.saturating_add(1);
+        write_private_atomic(
+            &entry.dir.join(APPROVAL_ATTEMPT_FILE),
+            next.to_string().as_bytes(),
+        )?;
+        self.clear_approval_challenge(entry)?;
+        match fs::remove_file(entry.dir.join(PRIVATE_APPROVAL_FILE)) {
+            Ok(()) => sync_dir(&entry.dir)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        Ok(next)
     }
 
     /// Link an expired entry to its freshly staged successor without copying

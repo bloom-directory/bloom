@@ -3737,6 +3737,40 @@ fn refused_for_approval_state(error: &bloom_solana_tx::engine::EngineError) -> b
     )
 }
 
+/// Whether Broker's signing refusal is a definite non-effect rejection of the
+/// approval/terms binding itself (expired, revoked, rearm required,
+/// revocation-epoch mismatch, selector/keyref/claim/fee-quote mismatch), so
+/// retiring `approval_challenge.json` and bumping the lineage lets the next
+/// confirm mint a fresh ceremony. Policy-limit refusals (e.g.
+/// `LimitExceededValue`) and ambiguous/retryable errors retain the challenge.
+fn solana_refusal_releases_approval(error: &bloom_solana_tx::engine::EngineError) -> bool {
+    use bloom_broker_api::{DurableEffect, ProtocolErrorCode as Code, RetryClass};
+    let bloom_solana_tx::engine::EngineError::Signer(
+        bloom_solana_tx::signing::SolanaSignError::Broker(refusal),
+    ) = error
+    else {
+        return false;
+    };
+    let contract = refusal.code.contract();
+    contract.retry == RetryClass::Never
+        && matches!(
+            contract.durable_effect,
+            DurableEffect::None | DurableEffect::ReservationReleased
+        )
+        && matches!(
+            refusal.code,
+            Code::ApprovalNotFound
+                | Code::ApprovalExpired
+                | Code::ApprovalRevoked
+                | Code::ApprovalRearmRequired
+                | Code::RevocationEpochUnreconciled
+                | Code::SelectorMismatch
+                | Code::KeyrefMismatch
+                | Code::ClaimInvalid
+                | Code::ProvenanceMismatch
+        )
+}
+
 /// Whether a confirm failed for a reason no retry can fix; see
 /// [`solana_confirm_err`]. Only a backend or I/O failure (Broker or the RPC
 /// briefly unavailable) may pass, and an approval still pending is a wait.
@@ -5742,14 +5776,52 @@ impl WalletsHandler {
                         "{error}; Broker's approval status could not be read, so this may only mean the owner has not approved yet"
                     )));
                 }
-                // The approval itself ended (declined, expired, revoked):
-                // say that, not Broker's code.
-                Some((_, state)) if broker_refused => {
+                // The approval itself ended (declined, expired, revoked,
+                // failed, orphaned) with no signature possible: retire the
+                // dead challenge and bump the entry's approval lineage so the
+                // next confirm mints a fresh ceremony with a distinct
+                // operation ID instead of replaying a dead approval forever.
+                Some((_, state))
+                    if broker_refused
+                        && matches!(
+                            state,
+                            S::Cancelled | S::Expired | S::Revoked | S::Failed | S::Orphaned
+                        ) =>
+                {
+                    engine
+                        .outbox()
+                        .retire_approval_lineage(entry)
+                        .map_err(solana_outbox_err)?;
                     let outbox_path = format!("wallets/{wallet}/{account}/chains/{chain}/outbox");
                     return Err(solana_sign_approval_error(state, &outbox_path, id)
                         .unwrap_or_else(|| solana_confirm_err(&error)));
                 }
-                _ => return Err(solana_confirm_err(&error)),
+                // Approval is still active, or its status could not be read
+                // for a non-approval-state refusal: retire the challenge only
+                // if Broker's own protocol contract guarantees no durable
+                // effect occurred (e.g. revocation-epoch or fee-quote
+                // mismatch). Ambiguous or retryable errors retain it so
+                // reconciliation can still resolve by signature.
+                Some((_, state)) if broker_refused => {
+                    if state == S::Active && solana_refusal_releases_approval(&error) {
+                        engine
+                            .outbox()
+                            .retire_approval_lineage(entry)
+                            .map_err(solana_outbox_err)?;
+                    }
+                    let outbox_path = format!("wallets/{wallet}/{account}/chains/{chain}/outbox");
+                    return Err(solana_sign_approval_error(state, &outbox_path, id)
+                        .unwrap_or_else(|| solana_confirm_err(&error)));
+                }
+                _ => {
+                    if broker_refused && solana_refusal_releases_approval(&error) {
+                        engine
+                            .outbox()
+                            .retire_approval_lineage(entry)
+                            .map_err(solana_outbox_err)?;
+                    }
+                    return Err(solana_confirm_err(&error));
+                }
             }
         };
         match signed {
@@ -10234,10 +10306,21 @@ value = "0""#,
         /// Every sign under an active approval is refused for a reason that
         /// stands: a policy value limit.
         permanent_refusal: std::sync::atomic::AtomicBool,
+        /// Every sign under an active approval is refused with `ClaimInvalid`
+        /// (e.g. fee-quote or revocation-epoch mismatch).
+        claim_mismatch_refusal: std::sync::atomic::AtomicBool,
         /// Every `signing.sign` request, refused or not.
         sign_attempts: std::sync::atomic::AtomicUsize,
         /// The owner declined the ceremony.
         declined: std::sync::atomic::AtomicBool,
+        /// The ceremony expired without owner approval.
+        expired: std::sync::atomic::AtomicBool,
+        /// Recorded ceremony operation IDs → approval digests, enforcing
+        /// Broker's `OPERATION_ID_CONFLICT` check when an operation ID is
+        /// reused with different terms (e.g. a later wall-clock expiry).
+        prepared_operations: std::sync::Mutex<
+            std::collections::HashMap<bloom_broker_api::OperationId, bloom_broker_api::Digest32>,
+        >,
         /// Approval status reads that fail, as they do while Broker is
         /// briefly unavailable.
         status_failures: std::sync::atomic::AtomicUsize,
@@ -10266,8 +10349,11 @@ value = "0""#,
                 active_reads_exhausted: std::sync::atomic::AtomicBool::new(false),
                 transient_sign_failures: std::sync::atomic::AtomicUsize::new(0),
                 permanent_refusal: std::sync::atomic::AtomicBool::new(false),
+                claim_mismatch_refusal: std::sync::atomic::AtomicBool::new(false),
                 sign_attempts: std::sync::atomic::AtomicUsize::new(0),
                 declined: std::sync::atomic::AtomicBool::new(false),
+                expired: std::sync::atomic::AtomicBool::new(false),
+                prepared_operations: std::sync::Mutex::new(std::collections::HashMap::new()),
                 status_failures: std::sync::atomic::AtomicUsize::new(0),
                 bad_signature: std::sync::atomic::AtomicBool::new(false),
                 lose_next_answer: std::sync::atomic::AtomicBool::new(false),
@@ -10318,17 +10404,34 @@ value = "0""#,
                         }))
                     }
                     Req::SealedApprovalPrepare(bloom_broker_api::ApprovalPrepareRequest {
+                        operation_id,
                         terms,
                         ..
-                    }) => Ok(Resp::SealedApprovalPrepare(
-                        bloom_broker_api::SealedApprovalPrepareResponse {
-                            approval_id: terms.approval_id()?,
-                            state: bloom_broker_api::ApprovalPrepareState::AwaitingCeremony,
-                            ceremony_url: url,
-                            ceremony_expires_at_ms: terms.expires_at_ms,
-                            review_manifest_digest: bloom_broker_api::Digest32::from_bytes([9; 32]),
-                        },
-                    )),
+                    }) => {
+                        let approval_id = terms.approval_id()?;
+                        let mut ops = self.prepared_operations.lock().unwrap();
+                        if let Some(prev) = ops.get(&operation_id) {
+                            if prev != &approval_id {
+                                return Err(bloom_broker_api::ProtocolError::new(
+                                    bloom_broker_api::ProtocolErrorCode::OperationIdConflict,
+                                    "ceremony operation ID was reused with different stable input",
+                                ));
+                            }
+                        } else {
+                            ops.insert(operation_id, approval_id.clone());
+                        }
+                        Ok(Resp::SealedApprovalPrepare(
+                            bloom_broker_api::SealedApprovalPrepareResponse {
+                                approval_id,
+                                state: bloom_broker_api::ApprovalPrepareState::AwaitingCeremony,
+                                ceremony_url: url,
+                                ceremony_expires_at_ms: terms.expires_at_ms,
+                                review_manifest_digest: bloom_broker_api::Digest32::from_bytes(
+                                    [9; 32],
+                                ),
+                            },
+                        ))
+                    }
                     Req::SealedApprovalStatus(_) if take_one(&self.status_failures) => {
                         Err(bloom_broker_api::ProtocolError::new(
                             bloom_broker_api::ProtocolErrorCode::ServiceUnavailable,
@@ -10343,6 +10446,8 @@ value = "0""#,
                                 wallet_id: token("alice"),
                                 state: if self.declined.load(std::sync::atomic::Ordering::SeqCst) {
                                     bloom_broker_api::ApprovalLifecycleState::Cancelled
+                                } else if self.expired.load(std::sync::atomic::Ordering::SeqCst) {
+                                    bloom_broker_api::ApprovalLifecycleState::Expired
                                 } else if active
                                     && (self
                                         .active_reads_exhausted
@@ -10377,6 +10482,15 @@ value = "0""#,
                             return Err(bloom_broker_api::ProtocolError::new(
                                 bloom_broker_api::ProtocolErrorCode::ClaimInvalid,
                                 "approval is not active",
+                            ));
+                        }
+                        if self
+                            .claim_mismatch_refusal
+                            .load(std::sync::atomic::Ordering::SeqCst)
+                        {
+                            return Err(bloom_broker_api::ProtocolError::new(
+                                bloom_broker_api::ProtocolErrorCode::ClaimInvalid,
+                                "restaged fee quote does not match approved terms",
                             ));
                         }
                         if self
@@ -10931,6 +11045,155 @@ value = "0""#,
             "{error:?}"
         );
         assert_eq!(broker.signs.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn solana_expired_approval_retires_challenge_and_next_confirm_reaches_fresh_ceremony() {
+        let SolanaCompleterFixture {
+            handler,
+            broker,
+            outbox,
+            id,
+            _tmp,
+            _solana_tmp,
+            _vfs,
+            ..
+        } = solana_completer_fixture(false).await;
+        let outbox_path = "/alice/0/chains/solana-devnet/outbox";
+        let confirm = VfsPath::parse(&format!("{outbox_path}/pending/{id}/confirm")).unwrap();
+
+        // First confirm mints ceremony 1 and writes approval_challenge.json.
+        let error = handler.write(&confirm, b"y").await.unwrap_err();
+        assert!(
+            matches!(error, HandlerError::ApprovalPending(_)),
+            "{error:?}"
+        );
+        let entry = outbox.read("alice", "solana-devnet", &id).unwrap();
+        let challenge_path = entry
+            .dir
+            .join(bloom_solana_tx::outbox::APPROVAL_CHALLENGE_FILE);
+        let first_challenge: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&challenge_path).unwrap()).unwrap();
+        let first_approval_id = first_challenge["approval_id"].as_str().unwrap().to_owned();
+        assert_eq!(outbox.approval_attempt(&entry).unwrap(), 0);
+
+        // The approval expires without owner action. Confirm sees a definite
+        // Broker non-effect refusal, retires approval_challenge.json, and bumps
+        // the approval lineage counter.
+        broker
+            .expired
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let expired_err = handler.write(&confirm, b"y").await.unwrap_err();
+        assert!(
+            matches!(&expired_err, HandlerError::Denied(msg) if msg.contains("expired")),
+            "{expired_err:?}"
+        );
+        assert!(
+            !challenge_path.exists(),
+            "definite Broker refusal must retire approval_challenge.json"
+        );
+        assert_eq!(outbox.approval_attempt(&entry).unwrap(), 1);
+
+        // Next confirm must reach a fresh ceremony with a distinct operation ID
+        // (enforced by SolanaApprovingBroker's OPERATION_ID_CONFLICT check)
+        // instead of replaying the dead approval or colliding on operation_id.
+        broker
+            .expired
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let next = handler.write(&confirm, b"y").await.unwrap_err();
+        assert!(
+            matches!(next, HandlerError::ApprovalPending(_)),
+            "next confirm after retiring expired approval must reach a fresh ceremony: {next:?}"
+        );
+        let second_challenge: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&challenge_path).unwrap()).unwrap();
+        assert_ne!(
+            second_challenge["approval_id"].as_str().unwrap(),
+            first_approval_id
+        );
+        assert_eq!(broker.prepared_operations.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn solana_definite_refusal_under_active_approval_retires_challenge_and_ambiguous_retains_it()
+     {
+        let SolanaCompleterFixture {
+            handler,
+            broker,
+            outbox,
+            id,
+            _tmp,
+            _solana_tmp,
+            _vfs,
+            ..
+        } = solana_completer_fixture(false).await;
+        let outbox_path = "/alice/0/chains/solana-devnet/outbox";
+        let confirm = VfsPath::parse(&format!("{outbox_path}/pending/{id}/confirm")).unwrap();
+
+        // First confirm mints ceremony 1.
+        assert!(matches!(
+            handler.write(&confirm, b"y").await.unwrap_err(),
+            HandlerError::ApprovalPending(_)
+        ));
+        let entry = outbox.read("alice", "solana-devnet", &id).unwrap();
+        let challenge_path = entry
+            .dir
+            .join(bloom_solana_tx::outbox::APPROVAL_CHALLENGE_FILE);
+        assert!(challenge_path.exists());
+
+        // An ambiguous outcome (transient service failure under active
+        // approval) MUST retain approval_challenge.json and keep
+        // approval_attempt at 0.
+        broker
+            .transient_sign_failures
+            .store(10, std::sync::atomic::Ordering::SeqCst);
+        broker
+            .active
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let transient_err = handler.write(&confirm, b"y").await.unwrap_err();
+        assert!(
+            matches!(transient_err, HandlerError::Backend(_)),
+            "{transient_err:?}"
+        );
+        assert!(
+            challenge_path.exists(),
+            "ambiguous/transient outcome must retain approval_challenge.json"
+        );
+        assert_eq!(outbox.approval_attempt(&entry).unwrap(), 0);
+
+        // A definite non-effect approval/terms refusal under an active approval
+        // (e.g. fee-quote or revocation-epoch mismatch) MUST retire
+        // approval_challenge.json and bump the lineage so the next confirm
+        // mints a fresh ceremony.
+        broker
+            .transient_sign_failures
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        broker
+            .claim_mismatch_refusal
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let refused_err = handler.write(&confirm, b"y").await.unwrap_err();
+        assert!(
+            matches!(refused_err, HandlerError::Refused(_)),
+            "{refused_err:?}"
+        );
+        assert!(
+            !challenge_path.exists(),
+            "definite non-effect refusal under active approval must retire approval_challenge.json"
+        );
+        assert_eq!(outbox.approval_attempt(&entry).unwrap(), 1);
+
+        broker
+            .claim_mismatch_refusal
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        broker
+            .active
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(matches!(
+            handler.write(&confirm, b"y").await.unwrap_err(),
+            HandlerError::ApprovalPending(_)
+        ));
+        assert!(challenge_path.exists());
+        assert_eq!(broker.prepared_operations.lock().unwrap().len(), 2);
     }
 
     /// A Machine restart ends the watch. Until a confirm starts it again, the

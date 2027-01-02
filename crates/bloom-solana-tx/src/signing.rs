@@ -112,6 +112,15 @@ pub struct SignTransferRequest<'a> {
     pub recent_blockhash: &'a str,
     /// The last block height at which `recent_blockhash` is valid.
     pub last_valid_block_height: u64,
+    /// Outbox entry identifier, binding operation IDs to this staged entry so a
+    /// newly staged transfer with identical intent never collides with a prior
+    /// entry's Broker ceremony session.
+    pub outbox_id: &'a str,
+    /// Monotonic approval lineage attempt counter for this entry. Stays fixed
+    /// across retries of the same live attempt and increments when a
+    /// definitely-refused approval is retired, so the next confirm derives a
+    /// distinct operation ID instead of hitting `OPERATION_ID_CONFLICT`.
+    pub approval_attempt: u64,
     /// `None` on the first attempt (prepares the ceremony) and the id returned
     /// by [`SolanaSignOutcome::ApprovalRequired`] on retry.
     pub approval_id: Option<Digest32>,
@@ -186,6 +195,8 @@ impl SolanaTransferSigner {
             genesis_hash,
             recent_blockhash,
             last_valid_block_height,
+            outbox_id,
+            approval_attempt,
             approval_id,
             issued_at_ms,
             expires_at_ms,
@@ -196,11 +207,11 @@ impl SolanaTransferSigner {
         let maximum_native_debit = lamports
             .checked_add(fee_lamports)
             .ok_or_else(|| "Solana transfer value plus fee exceeds u64".to_owned())?;
-        // These authority identities must survive the owner-ceremony retry
-        // and an unknown-result process restart. The immutable Solana message
-        // includes its recent blockhash, so domain-separated hashes are both
-        // collision resistant and unique to this staged transfer.
-        let request_nonce = deterministic_request_nonce(message_bytes);
+        // These authority identities must survive retries of the same live
+        // ceremony/sign attempt and an unknown-result process restart, while
+        // producing distinct operation IDs for a newly staged entry or a fresh
+        // approval attempt after a definite Broker refusal.
+        let request_nonce = deterministic_request_nonce(outbox_id, approval_attempt, message_bytes);
         let system_use_claim = SystemUseClaim {
             component_id: Token::new("bloom-machine").map_err(|e| e.to_string())?,
             action_class: Token::new(SOLANA_CONFIRM_ACTION_CLASS).map_err(|e| e.to_string())?,
@@ -249,10 +260,14 @@ impl SolanaTransferSigner {
             activation_mode: None,
             approval_operation_id: deterministic_operation_id(
                 SOLANA_APPROVAL_OPERATION_DOMAIN,
+                outbox_id,
+                approval_attempt,
                 message_bytes,
             ),
             signing_operation_id: deterministic_operation_id(
                 SOLANA_SIGNING_OPERATION_DOMAIN,
+                outbox_id,
+                approval_attempt,
                 message_bytes,
             ),
             request_nonce,
@@ -324,16 +339,31 @@ fn normalized_ed25519_signature(
         .map_err(|_| format!("Broker returned a {len} byte signature, expected 64"))
 }
 
-fn deterministic_operation_id(domain: &[u8], message: &[u8]) -> OperationId {
+fn deterministic_operation_id(
+    domain: &[u8],
+    outbox_id: &str,
+    approval_attempt: u64,
+    message: &[u8],
+) -> OperationId {
     let mut hasher = Sha256::new();
     hasher.update(domain);
+    hasher.update((outbox_id.len() as u64).to_le_bytes());
+    hasher.update(outbox_id.as_bytes());
+    hasher.update(approval_attempt.to_le_bytes());
     hasher.update(message);
     OperationId::from_bytes(hasher.finalize().into())
 }
 
-fn deterministic_request_nonce(message: &[u8]) -> RequestNonce {
+fn deterministic_request_nonce(
+    outbox_id: &str,
+    approval_attempt: u64,
+    message: &[u8],
+) -> RequestNonce {
     let mut hasher = Sha256::new();
     hasher.update(SOLANA_REQUEST_NONCE_DOMAIN);
+    hasher.update((outbox_id.len() as u64).to_le_bytes());
+    hasher.update(outbox_id.as_bytes());
+    hasher.update(approval_attempt.to_le_bytes());
     hasher.update(message);
     let digest = hasher.finalize();
     let mut bytes = [0_u8; 16];

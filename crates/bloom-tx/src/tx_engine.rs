@@ -3864,16 +3864,10 @@ impl TxEngine {
                         | OperationState::Failed => {
                             // A terminal operation that never reached Succeeded
                             // produced no signature, so nothing was signed and
-                            // nothing can be double-signed. Replace the dead
-                            // lineage and prepare a fresh ceremony in this same
-                            // call instead of stranding the outbox entry. Record
-                            // that first: after expiry no fresh lineage can be
-                            // prepared, and the entry is then provably unsigned.
-                            state.sign_dispatched = false;
-                            state.expected_operation_digest = None;
-                            write_triad_signing_state(&state_path, &state)?;
-                            state = new_state()?;
-                            write_triad_signing_state(&state_path, &state)?;
+                            // nothing can be double-signed. Atomically replace
+                            // the dead lineage and prepare a fresh ceremony in
+                            // this same call instead of stranding the entry.
+                            state = replace_single_signing_lineage(&state_path, state, &new_state)?;
                         }
                         OperationState::Quarantined => {
                             state.ceremony_url = None;
@@ -4027,13 +4021,9 @@ impl TxEngine {
                 {
                     // Approval and operation IDs are immutable: clearing only
                     // the dispatch marker would reuse the same dead request.
-                    // Record the refusal first: after expiry no fresh lineage
-                    // can be prepared, and the entry is then provably unsigned.
-                    state.sign_dispatched = false;
-                    state.expected_operation_digest = None;
-                    write_triad_signing_state(&state_path, &state)?;
-                    state = new_state()?;
-                    write_triad_signing_state(&state_path, &state)?;
+                    // Replace the entire lineage atomically (or clear every
+                    // stale approval/dispatch field if the entry expired).
+                    state = replace_single_signing_lineage(&state_path, state, &new_state)?;
                     refused = Some(refusal_reason(&error));
                 }
                 Err(error) if state.sign_dispatched => {
@@ -4244,12 +4234,9 @@ impl TxEngine {
                         | OperationState::Cancelled
                         | OperationState::Failed => {
                             // No signature was produced, so a fresh lineage
-                            // cannot double-sign; prepare a new ceremony now.
-                            state.sign_dispatched = false;
-                            state.expected_operation_digest = None;
-                            write_triad_batch_signing_state(&state_path, &state)?;
-                            state = new_state()?;
-                            write_triad_batch_signing_state(&state_path, &state)?;
+                            // cannot double-sign; atomically replace and
+                            // prepare a new ceremony now.
+                            state = replace_batch_signing_lineage(&state_path, state, &new_state)?;
                         }
                         OperationState::Quarantined => {
                             // A signature may exist. Keep its identity for
@@ -4403,11 +4390,7 @@ impl TxEngine {
                     if state.approval_id.is_some()
                         && signing_refusal_releases_reservation(error.code) =>
                 {
-                    state.sign_dispatched = false;
-                    state.expected_operation_digest = None;
-                    write_triad_batch_signing_state(&state_path, &state)?;
-                    state = new_state()?;
-                    write_triad_batch_signing_state(&state_path, &state)?;
+                    state = replace_batch_signing_lineage(&state_path, state, &new_state)?;
                     refused = Some(refusal_reason(&error));
                 }
                 Err(error) if state.sign_dispatched => {
@@ -5685,6 +5668,58 @@ fn write_triad_signing_state(
         let _ = std::fs::remove_file(&temporary);
     }
     result.map_err(|error| TxEngineError::Outbox(error.into()))
+}
+
+/// Atomically replace a single-payload signing lineage after a definite
+/// non-effect failure. If the staged transaction expired before a fresh
+/// lineage can be built, atomically clear all stale approval and dispatch
+/// markers so the entry is provably unsigned and holds no dead ceremony URL.
+fn replace_single_signing_lineage(
+    state_path: &std::path::Path,
+    mut prior: TriadEvmSigningState,
+    new_state: &dyn Fn() -> Result<TriadEvmSigningState, TxEngineError>,
+) -> Result<TriadEvmSigningState, TxEngineError> {
+    match new_state() {
+        Ok(fresh) => {
+            write_triad_signing_state(state_path, &fresh)?;
+            Ok(fresh)
+        }
+        Err(error) => {
+            prior.sign_dispatched = false;
+            prior.expected_operation_digest = None;
+            prior.approval_id = None;
+            prior.ceremony_url = None;
+            prior.ceremony_expires_at_ms = None;
+            prior.review_manifest_digest = None;
+            write_triad_signing_state(state_path, &prior)?;
+            Err(error)
+        }
+    }
+}
+
+/// Atomically replace a batch signing lineage after a definite non-effect
+/// failure, matching [`replace_single_signing_lineage`].
+fn replace_batch_signing_lineage(
+    state_path: &std::path::Path,
+    mut prior: TriadEvmBatchSigningState,
+    new_state: &dyn Fn() -> Result<TriadEvmBatchSigningState, TxEngineError>,
+) -> Result<TriadEvmBatchSigningState, TxEngineError> {
+    match new_state() {
+        Ok(fresh) => {
+            write_triad_batch_signing_state(state_path, &fresh)?;
+            Ok(fresh)
+        }
+        Err(error) => {
+            prior.sign_dispatched = false;
+            prior.expected_operation_digest = None;
+            prior.approval_id = None;
+            prior.ceremony_url = None;
+            prior.ceremony_expires_at_ms = None;
+            prior.review_manifest_digest = None;
+            write_triad_batch_signing_state(state_path, &prior)?;
+            Err(error)
+        }
+    }
 }
 
 fn signing_refusal_releases_reservation(code: ProtocolErrorCode) -> bool {
@@ -11687,6 +11722,257 @@ mod tests {
                 .count(),
             1,
             "operation-status reconciliation must not dispatch a second signing request"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_definitely_terminal_single_operation_replaces_lineage_across_restart_but_quarantine_holds_it()
+     {
+        for (terminal, should_reset) in [
+            (OperationState::Denied, true),
+            (OperationState::Cancelled, true),
+            (OperationState::Failed, true),
+            (OperationState::Quarantined, false),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let outbox = Outbox::new(directory.path().join("outbox")).unwrap();
+            let (engine, fixture, broker) = triad_batch_fixture(outbox.clone(), false, true);
+            let mut staged = fake_staged_1559("triad-single-terminal");
+            staged.wallet = "alice".into();
+            staged.created_ms = now_ms();
+            outbox.write_pending(&staged, "exact EVM review").unwrap();
+            let entry = outbox
+                .read_in_state(
+                    "alice",
+                    "anvil",
+                    "triad-single-terminal",
+                    OutboxState::Pending,
+                )
+                .unwrap();
+            let unsigned = UnsignedEvmTx::Eip1559(TxEip1559 {
+                chain_id: staged.chain_id,
+                nonce: staged.nonce,
+                gas_limit: staged.gas_limit,
+                max_fee_per_gas: 100,
+                max_priority_fee_per_gas: 10,
+                to: TxKind::Call(staged.to.as_deref().unwrap().parse().unwrap()),
+                value: U256::ZERO,
+                access_list: AccessList::default(),
+                input: Bytes::new(),
+            });
+            let preimage = TxEngine::unsigned_signing_preimage(&unsigned);
+            let signing_hash = TxEngine::unsigned_signing_hash(&unsigned);
+
+            assert!(matches!(
+                engine
+                    .triad_sign_evm_payload(
+                        &entry,
+                        &staged,
+                        EvmOutboxActionKind::Confirm,
+                        &preimage,
+                        signing_hash,
+                    )
+                    .await,
+                Err(TxEngineError::ApprovalRequired(_))
+            ));
+            // Activate and lose the signing response so `sign_dispatched` is
+            // durably set on disk when the process restarts.
+            fixture.active.store(true, Ordering::SeqCst);
+            assert!(matches!(
+                engine
+                    .triad_sign_evm_payload(
+                        &entry,
+                        &staged,
+                        EvmOutboxActionKind::Confirm,
+                        &preimage,
+                        signing_hash,
+                    )
+                    .await,
+                Err(TxEngineError::ApprovalServiceUnavailable(_))
+            ));
+            let state_path = entry.dir.join(TRIAD_SIGNING_STATE_FILE);
+            let dispatched = read_triad_signing_state(&state_path).unwrap().unwrap();
+            assert!(dispatched.sign_dispatched);
+            assert!(dispatched.expected_operation_digest.is_some());
+
+            *fixture.operation_terminal.lock() = Some(terminal);
+            fixture.active.store(false, Ordering::SeqCst);
+
+            // Simulate a process restart before reconciling the terminal state.
+            let restarted = TxEngine::new(outbox.clone(), 60_000)
+                .with_triad_signing(broker.clone(), triad_catalog())
+                .unwrap();
+            let outcome = restarted
+                .triad_sign_evm_payload(
+                    &entry,
+                    &staged,
+                    EvmOutboxActionKind::Confirm,
+                    &preimage,
+                    signing_hash,
+                )
+                .await;
+            let after = read_triad_signing_state(&state_path).unwrap().unwrap();
+
+            if should_reset {
+                assert!(
+                    matches!(outcome, Err(TxEngineError::ApprovalRequired(_))),
+                    "{terminal:?} must replace the dead lineage and prepare a fresh ceremony: {outcome:?}"
+                );
+                assert!(!after.sign_dispatched, "{terminal:?}");
+                assert!(after.expected_operation_digest.is_none(), "{terminal:?}");
+                assert!(after.approval_id.is_some(), "{terminal:?}");
+                assert_ne!(after.approval_id, dispatched.approval_id, "{terminal:?}");
+                assert_ne!(
+                    after.approval_operation_id, dispatched.approval_operation_id,
+                    "{terminal:?}"
+                );
+                assert_ne!(
+                    after.signing_operation_id, dispatched.signing_operation_id,
+                    "{terminal:?}"
+                );
+                assert_ne!(
+                    after.request_nonce, dispatched.request_nonce,
+                    "{terminal:?}"
+                );
+                assert!(after.ceremony_url.is_some(), "{terminal:?}");
+
+                // Exact retry for the same bytes must now complete cleanly once
+                // the fresh ceremony is approved.
+                *fixture.operation_terminal.lock() = None;
+                *fixture.completed_result.lock() = None;
+                fixture.active.store(true, Ordering::SeqCst);
+                let signed = restarted
+                    .triad_sign_evm_payload(
+                        &entry,
+                        &staged,
+                        EvmOutboxActionKind::Confirm,
+                        &preimage,
+                        signing_hash,
+                    )
+                    .await
+                    .expect("exact retry after definite terminal failure must sign");
+                assert!(!signed.as_bytes().is_empty());
+            } else {
+                assert!(
+                    matches!(outcome, Err(TxEngineError::ApprovalState(_))),
+                    "quarantined operation must stay blocked: {outcome:?}"
+                );
+                assert!(
+                    after.sign_dispatched,
+                    "quarantine must keep dispatch marker"
+                );
+                assert_eq!(
+                    after.signing_operation_id, dispatched.signing_operation_id,
+                    "quarantine must keep original signing operation id"
+                );
+                assert!(after.ceremony_url.is_none());
+
+                // A second retry after another restart must still refuse to re-sign.
+                let restarted_again = TxEngine::new(outbox.clone(), 60_000)
+                    .with_triad_signing(broker.clone(), triad_catalog())
+                    .unwrap();
+                assert!(matches!(
+                    restarted_again
+                        .triad_sign_evm_payload(
+                            &entry,
+                            &staged,
+                            EvmOutboxActionKind::Confirm,
+                            &preimage,
+                            signing_hash,
+                        )
+                        .await,
+                    Err(TxEngineError::ApprovalState(_))
+                ));
+                assert_eq!(
+                    fixture
+                        .requests
+                        .lock()
+                        .iter()
+                        .filter(|request| matches!(request, MachineBrokerRequest::SigningSign(_)))
+                        .count(),
+                    1,
+                    "quarantined operation must never dispatch a second signature"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn triad_confirm_response_loss_before_dispatch_clears_marker_and_signs_same_lineage() {
+        let directory = tempfile::tempdir().unwrap();
+        let outbox = Outbox::new(directory.path().join("outbox")).unwrap();
+        let (engine, fixture, broker) = triad_batch_fixture(outbox.clone(), false, false);
+        let mut staged = fake_staged_1559("triad-pre-dispatch-loss");
+        staged.wallet = "alice".into();
+        staged.created_ms = now_ms();
+        outbox.write_pending(&staged, "exact EVM review").unwrap();
+        let entry = outbox
+            .read_in_state(
+                "alice",
+                "anvil",
+                "triad-pre-dispatch-loss",
+                OutboxState::Pending,
+            )
+            .unwrap();
+        let unsigned = UnsignedEvmTx::Eip1559(TxEip1559 {
+            chain_id: staged.chain_id,
+            nonce: staged.nonce,
+            gas_limit: staged.gas_limit,
+            max_fee_per_gas: 100,
+            max_priority_fee_per_gas: 10,
+            to: TxKind::Call(staged.to.as_deref().unwrap().parse().unwrap()),
+            value: U256::ZERO,
+            access_list: AccessList::default(),
+            input: Bytes::new(),
+        });
+        let preimage = TxEngine::unsigned_signing_preimage(&unsigned);
+        let signing_hash = TxEngine::unsigned_signing_hash(&unsigned);
+
+        assert!(matches!(
+            engine
+                .triad_sign_evm_payload(
+                    &entry,
+                    &staged,
+                    EvmOutboxActionKind::Confirm,
+                    &preimage,
+                    signing_hash,
+                )
+                .await,
+            Err(TxEngineError::ApprovalRequired(_))
+        ));
+        let state_path = entry.dir.join(TRIAD_SIGNING_STATE_FILE);
+        let mut crashed = read_triad_signing_state(&state_path).unwrap().unwrap();
+        // Crash right after writing `sign_dispatched`, before Broker ever
+        // received the signing request (`operation_status` -> ApprovalNotFound).
+        crashed.sign_dispatched = true;
+        crashed.expected_operation_digest = Some(Digest32::from_bytes([22; 32]));
+        write_triad_signing_state(&state_path, &crashed).unwrap();
+
+        fixture.active.store(true, Ordering::SeqCst);
+        let restarted = TxEngine::new(outbox, 60_000)
+            .with_triad_signing(broker, triad_catalog())
+            .unwrap();
+        let signed = restarted
+            .triad_sign_evm_payload(
+                &entry,
+                &staged,
+                EvmOutboxActionKind::Confirm,
+                &preimage,
+                signing_hash,
+            )
+            .await
+            .expect("pre-dispatch crash must reconcile ApprovalNotFound and sign");
+        assert!(!signed.as_bytes().is_empty());
+        let after = read_triad_signing_state(&state_path).unwrap().unwrap();
+        assert_eq!(after.signing_operation_id, crashed.signing_operation_id);
+        assert_eq!(
+            fixture
+                .requests
+                .lock()
+                .iter()
+                .filter(|request| matches!(request, MachineBrokerRequest::SigningSign(_)))
+                .count(),
+            1
         );
     }
 
