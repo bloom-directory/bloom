@@ -14,7 +14,7 @@
 //!   Stale-cache risk is acceptable because the VFS namespace is
 //!   functionally immutable during a single mount session.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -857,8 +857,16 @@ pub struct BloomFs {
     /// the replay cache in the NFS layer does not cover it. Answering it from
     /// here keeps one refused command from running twice.
     failed_writes: Arc<Mutex<LruCache<VfsPath, FailedWrite>>>,
-    /// Bounds how many writes wait for the owner at once.
+    /// Bounds how many writes may wait for the owner at once.
     owner_waiters: Arc<tokio::sync::Semaphore>,
+    /// Paths opened via NFS `CREATE` that have not yet been written to the
+    /// VFS. Validating handlers (e.g. addressbook aliases, JSON Petal records)
+    /// reject a zero-byte create write, so `create` defers the VFS write until
+    /// the first real `WRITE` (or flush). While pending, `getattr`/`setattr`
+    /// and `read` on the created handle treat it as a size-0 writable file
+    /// instead of hitting `vfs.read` (which returns `NotFound` before bytes
+    /// arrive). Cleared on flush or `close`.
+    pending_creates: Arc<Mutex<HashSet<VfsPath>>>,
 }
 
 /// A command write that the handler refused, kept for
@@ -885,6 +893,7 @@ impl BloomFs {
                 NonZeroUsize::new(FAILED_WRITE_CAPACITY).expect("capacity > 0"),
             ))),
             owner_waiters: Arc::new(tokio::sync::Semaphore::new(OWNER_WAITERS)),
+            pending_creates: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -1032,6 +1041,7 @@ impl BloomFs {
     }
 
     fn invalidate_after_write(&self, path: &VfsPath) {
+        self.pending_creates.lock().remove(path);
         self.render_cache.invalidate(path);
         self.directory_cache.invalidate(path);
         self.directory_in_flight.lock().remove(path);
@@ -1235,6 +1245,9 @@ impl FileSystem for BloomFs {
                 Ok(a)
             }
             BloomHandle::Path { entry: e, path } => {
+                if self.pending_creates.lock().contains(path) {
+                    return Ok(entry_to_attrs(path, e, 0));
+                }
                 // For renderable read-only files, materialise the body
                 // so we can return an accurate `st_size`. The bytes
                 // are stashed in the mount-side cache so the imminent
@@ -1520,6 +1533,13 @@ impl FileSystem for BloomFs {
         self.flush_path(&path).await?;
         let _ = self.drop_stale_buffer(&path);
 
+        if self.pending_creates.lock().contains(&path) {
+            return Ok(ReadResult {
+                data: Bytes::new(),
+                eof: true,
+            });
+        }
+
         // Fast path: GETATTR usually runs immediately before READ
         // (especially with `noac`/`actimeo=0`) and stashes the
         // rendered body. Reading from that cache guarantees the size
@@ -1723,17 +1743,20 @@ impl FileSystem for BloomFs {
         name: &str,
         req: CreateRequest,
     ) -> FsResult<CreateResult<BloomHandle>> {
-        // VFS doesn't expose a create-empty op; for files we issue a
-        // zero-byte write (writable handlers are expected to materialise
-        // an entry). For content-sensitive handlers, a successful
-        // zero-byte create is not a guarantee that the subsequent
-        // content write will succeed. Directory creation is not
-        // supported in v1 — the VFS structure is fixed.
+        // Directory creation is not supported in v1 — the VFS structure is
+        // fixed. For files, defer the VFS write until the first real WRITE
+        // (or flush/close): validating handlers (addressbook aliases, JSON
+        // Petal records) reject an empty zero-byte body.
         if matches!(req.kind, CreateKind::Directory) {
             return Err(FsError::Unsupported);
         }
-        if name.is_empty() || name.contains('/') {
+        if name.is_empty() || name == "." || name == ".." || name.contains('/') {
             return Err(FsError::InvalidInput);
+        }
+        if let BloomHandle::Path { entry, .. } = parent
+            && entry.kind != EntryKind::Dir
+        {
+            return Err(FsError::NotDirectory);
         }
         // Same chokepoint as `lookup`: percent-decode the kernel-
         // supplied component before it becomes a VFS path segment.
@@ -1742,22 +1765,19 @@ impl FileSystem for BloomFs {
             FsError::InvalidInput
         })?;
         let parent_path = Self::path_of(parent);
+        if parent_path.is_root() {
+            return Err(FsError::PermissionDenied);
+        }
         let child = parent_path.join(&decoded);
         if mount_write_path_uses_wallet_signer(&child) {
             return Err(FsError::PermissionDenied);
         }
-        self.vfs.write(&child, &[]).await.map_err(map_err)?;
-        self.invalidate_after_write(&child);
-        let e = self.vfs.lookup(&child).await.map_err(map_err)?;
-        // CREATE returns initial attrs; the file has just been written
-        // empty (or with a zero-byte body). Report `e.size` so a
-        // handler that knows its post-create size can inform the
-        // client; otherwise 0 is honest.
-        let attrs = entry_to_attrs(&child, &e, e.size);
-        let handle = BloomHandle::Path {
-            entry: e,
-            path: child,
-        };
+        self.vfs.prepare_write_open(&child).await.map_err(map_err)?;
+        self.render_cache.invalidate(&child);
+        self.pending_creates.lock().insert(child.clone());
+        let entry = Entry::writable_file(&decoded);
+        let attrs = entry_to_attrs(&child, &entry, 0);
+        let handle = BloomHandle::Path { entry, path: child };
         Ok(CreateResult { handle, attrs })
     }
 
@@ -1881,6 +1901,7 @@ impl CloseSupport<BloomHandle> for BloomFs {
         // payload is still held. An incomplete buffer is left for the idle
         // reaper — a partial command must never run.
         let flushed = self.flush_path(&path).await;
+        self.pending_creates.lock().remove(&path);
         // A re-flush of a refused write comes before its file is closed, so
         // the same bytes written after this are the caller's own repeat.
         self.failed_writes.lock().pop(&path);
@@ -4760,5 +4781,387 @@ mod tests {
         assert!(matches!(err, FsError::InvalidInput));
         let err = fs.lookup(&ctx, &dir, "ab%ZZ").await.unwrap_err();
         assert!(matches!(err, FsError::InvalidInput));
+    }
+
+    fn temp_addressbook_path(label: &str) -> std::path::PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!(
+            "bloom-mount-ab-{label}-{}-{nanos}.toml",
+            std::process::id()
+        ))
+    }
+
+    #[tokio::test]
+    async fn addressbook_missing_alias_lookup_returns_enoent() {
+        let path = temp_addressbook_path("missing");
+        let ab = Arc::new(bloom_vfs::handlers::AddressBookHandler::open(&path).unwrap());
+        let vfs = Vfs::builder().mount("addressbook", ab).build();
+        let fs = BloomFs::new(vfs);
+        let ctx = fake_ctx();
+        let dir = fs
+            .lookup(&ctx, &BloomHandle::Root, "addressbook")
+            .await
+            .unwrap();
+
+        // `test -e` / `cat` on an unwritten alias sends LOOKUP and must see
+        // ENOENT rather than a phantom empty file.
+        assert_eq!(
+            fs.lookup(&ctx, &dir, "mistyped").await.unwrap_err(),
+            FsError::NotFound
+        );
+        assert_eq!(
+            fs.lookup(&ctx, &dir, "bad alias").await.unwrap_err(),
+            FsError::NotFound
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn addressbook_create_write_round_trip_through_nfs_ops() {
+        let path = temp_addressbook_path("create");
+        let ab = Arc::new(bloom_vfs::handlers::AddressBookHandler::open(&path).unwrap());
+        let vfs = Vfs::builder().mount("addressbook", ab).build();
+        let fs = BloomFs::new(vfs);
+        let ctx = fake_ctx();
+        let dir = fs
+            .lookup(&ctx, &BloomHandle::Root, "addressbook")
+            .await
+            .unwrap();
+
+        // 1. LOOKUP on new alias returns ENOENT, prompting OPEN(CREATE).
+        assert_eq!(
+            fs.lookup(&ctx, &dir, "alice").await.unwrap_err(),
+            FsError::NotFound
+        );
+
+        // 2. OPEN(CREATE): embednfs calls create -> getattr -> open(write=true).
+        let created = fs
+            .create(
+                &ctx,
+                &dir,
+                "alice",
+                CreateRequest {
+                    kind: CreateKind::File,
+                    attrs: SetAttrs::default(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.attrs.size, 0);
+        assert_eq!(created.attrs.mode, 0o644);
+
+        let attrs_after_create = fs.getattr(&ctx, &created.handle).await.unwrap();
+        assert_eq!(attrs_after_create.size, 0);
+
+        fs.open_support()
+            .unwrap()
+            .open(
+                &ctx,
+                &created.handle,
+                OpenRequest {
+                    read: false,
+                    write: true,
+                },
+            )
+            .await
+            .unwrap();
+
+        // Shell redirect `>` may issue SETATTR(size=0) before WRITE.
+        let attrs_after_trunc = fs
+            .setattr(
+                &ctx,
+                &created.handle,
+                &SetAttrs {
+                    size: Some(0),
+                    ..SetAttrs::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(attrs_after_trunc.size, 0);
+
+        // Before any WRITE, LOOKUP still reports ENOENT (no phantom file).
+        assert_eq!(
+            fs.lookup(&ctx, &dir, "alice").await.unwrap_err(),
+            FsError::NotFound
+        );
+
+        // 3. WRITE + CLOSE persists the alias.
+        let body = b"0x000000000000000000000000000000000000beef\n";
+        let res = fs
+            .write(
+                &ctx,
+                &created.handle,
+                0,
+                Bytes::from_static(body),
+                WriteStability::FileSync,
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.written as usize, body.len());
+        fs.close_support()
+            .unwrap()
+            .close(&ctx, &created.handle)
+            .await
+            .unwrap();
+
+        // 4. Subsequent LOOKUP + GETATTR + READ returns the checksummed address.
+        let looked_up = fs.lookup(&ctx, &dir, "alice").await.unwrap();
+        let attrs = fs.getattr(&ctx, &looked_up).await.unwrap();
+        let expected = b"0x000000000000000000000000000000000000bEEF\n";
+        assert_eq!(attrs.size, expected.len() as u64);
+        let read = fs.read(&ctx, &looked_up, 0, 4096).await.unwrap();
+        assert_eq!(&read.data[..], expected);
+        assert!(read.eof);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn addressbook_create_without_write_leaves_no_phantom_file() {
+        let path = temp_addressbook_path("ghost");
+        let ab = Arc::new(bloom_vfs::handlers::AddressBookHandler::open(&path).unwrap());
+        let vfs = Vfs::builder().mount("addressbook", ab).build();
+        let fs = BloomFs::new(vfs);
+        let ctx = fake_ctx();
+        let dir = fs
+            .lookup(&ctx, &BloomHandle::Root, "addressbook")
+            .await
+            .unwrap();
+
+        let created = fs
+            .create(
+                &ctx,
+                &dir,
+                "ghost",
+                CreateRequest {
+                    kind: CreateKind::File,
+                    attrs: SetAttrs::default(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(fs.getattr(&ctx, &created.handle).await.unwrap().size, 0);
+        fs.close_support()
+            .unwrap()
+            .close(&ctx, &created.handle)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            fs.lookup(&ctx, &dir, "ghost").await.unwrap_err(),
+            FsError::NotFound
+        );
+        assert_eq!(
+            fs.getattr(&ctx, &created.handle).await.unwrap_err(),
+            FsError::NotFound
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Mock of a writable parameterized Petal route (`/records/<id>`) that:
+    /// - returns `NotFound` from `lookup` and `read` until written, and
+    /// - validates its body on `write` (rejecting empty or non-JSON payloads).
+    #[derive(Default)]
+    struct ValidatingPetalRouteHandler {
+        records: parking_lot::RwLock<HashMap<String, Vec<u8>>>,
+        write_calls: AtomicU64,
+    }
+
+    #[async_trait]
+    impl Handler for ValidatingPetalRouteHandler {
+        async fn lookup(&self, path: &VfsPath) -> Result<Entry, HandlerError> {
+            match path.segments() {
+                [] => Ok(Entry::dir("")),
+                [dir] if dir == "records" => Ok(Entry::dir("records")),
+                [dir, id] if dir == "records" => {
+                    if self.records.read().contains_key(id) {
+                        Ok(Entry::writable_file(id))
+                    } else {
+                        Err(HandlerError::NotFound(path.to_string_path()))
+                    }
+                }
+                _ => Err(HandlerError::NotFound(path.to_string_path())),
+            }
+        }
+
+        async fn read(&self, path: &VfsPath) -> Result<Vec<u8>, HandlerError> {
+            match path.segments() {
+                [dir, id] if dir == "records" => self
+                    .records
+                    .read()
+                    .get(id)
+                    .cloned()
+                    .ok_or_else(|| HandlerError::NotFound(path.to_string_path())),
+                _ => Err(HandlerError::NotFound(path.to_string_path())),
+            }
+        }
+
+        async fn write(&self, path: &VfsPath, data: &[u8]) -> Result<(), HandlerError> {
+            self.write_calls.fetch_add(1, Ordering::SeqCst);
+            match path.segments() {
+                [dir, id] if dir == "records" => {
+                    let trimmed = std::str::from_utf8(data)
+                        .map_err(|e| HandlerError::invalid(e.to_string()))?
+                        .trim();
+                    if !(trimmed.starts_with('{') && trimmed.ends_with('}')) {
+                        return Err(HandlerError::invalid("expected JSON object body"));
+                    }
+                    self.records.write().insert(id.clone(), data.to_vec());
+                    Ok(())
+                }
+                _ => Err(HandlerError::PermissionDenied),
+            }
+        }
+
+        async fn list(&self, path: &VfsPath) -> Result<Vec<Entry>, HandlerError> {
+            match path.segments() {
+                [] => Ok(vec![Entry::dir("records")]),
+                [dir] if dir == "records" => Ok(self
+                    .records
+                    .read()
+                    .keys()
+                    .map(|k| Entry::writable_file(k))
+                    .collect()),
+                _ => Err(HandlerError::NotADir(path.to_string_path())),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn validating_petal_route_create_does_not_send_zero_byte_write() {
+        let handler = Arc::new(ValidatingPetalRouteHandler::default());
+        let vfs = Vfs::builder().mount("petal", handler.clone()).build();
+        let fs = BloomFs::new(vfs);
+        let ctx = fake_ctx();
+        let root = fs.lookup(&ctx, &BloomHandle::Root, "petal").await.unwrap();
+        let records = fs.lookup(&ctx, &root, "records").await.unwrap();
+
+        // Missing record returns ENOENT on LOOKUP.
+        assert_eq!(
+            fs.lookup(&ctx, &records, "rec1").await.unwrap_err(),
+            FsError::NotFound
+        );
+
+        // CREATE succeeds without calling Handler::write with an empty body.
+        let created = fs
+            .create(
+                &ctx,
+                &records,
+                "rec1",
+                CreateRequest {
+                    kind: CreateKind::File,
+                    attrs: SetAttrs::default(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(handler.write_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(fs.getattr(&ctx, &created.handle).await.unwrap().size, 0);
+        fs.open_support()
+            .unwrap()
+            .open(
+                &ctx,
+                &created.handle,
+                OpenRequest {
+                    read: false,
+                    write: true,
+                },
+            )
+            .await
+            .unwrap();
+
+        // Unstable WRITE + COMMIT + CLOSE delivers the JSON body once.
+        let json = br#"{"amount":"100"}"#;
+        fs.write(
+            &ctx,
+            &created.handle,
+            0,
+            Bytes::from_static(json),
+            WriteStability::Unstable,
+        )
+        .await
+        .unwrap();
+        fs.commit_support()
+            .unwrap()
+            .commit(&ctx, &created.handle, 0, 0)
+            .await
+            .unwrap();
+        fs.close_support()
+            .unwrap()
+            .close(&ctx, &created.handle)
+            .await
+            .unwrap();
+        assert_eq!(handler.write_calls.load(Ordering::SeqCst), 1);
+
+        // Record now exists on LOOKUP, GETATTR reports real size, READ returns it.
+        let found = fs.lookup(&ctx, &records, "rec1").await.unwrap();
+        assert_eq!(
+            fs.getattr(&ctx, &found).await.unwrap().size,
+            json.len() as u64
+        );
+        let read = fs.read(&ctx, &found, 0, 4096).await.unwrap();
+        assert_eq!(&read.data[..], json);
+        assert!(read.eof);
+
+        // Invalid payload after CREATE is rejected and leaves no record behind.
+        let bad = fs
+            .create(
+                &ctx,
+                &records,
+                "rec2",
+                CreateRequest {
+                    kind: CreateKind::File,
+                    attrs: SetAttrs::default(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            fs.write(
+                &ctx,
+                &bad.handle,
+                0,
+                Bytes::from_static(b"not-json"),
+                WriteStability::FileSync,
+            )
+            .await
+            .unwrap_err(),
+            FsError::InvalidInput
+        );
+        fs.close_support()
+            .unwrap()
+            .close(&ctx, &bad.handle)
+            .await
+            .unwrap();
+        assert_eq!(
+            fs.lookup(&ctx, &records, "rec2").await.unwrap_err(),
+            FsError::NotFound
+        );
+    }
+
+    #[tokio::test]
+    async fn create_directly_under_root_is_denied() {
+        let vfs = Vfs::builder()
+            .mount("echo", Arc::new(EchoSegmentHandler))
+            .build();
+        let fs = BloomFs::new(vfs);
+        let ctx = fake_ctx();
+        let err = fs
+            .create(
+                &ctx,
+                &BloomHandle::Root,
+                "bogus",
+                CreateRequest {
+                    kind: CreateKind::File,
+                    attrs: SetAttrs::default(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err, FsError::PermissionDenied);
     }
 }
