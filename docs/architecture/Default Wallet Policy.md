@@ -143,7 +143,8 @@ other change, such as an agent's proposal of the default policy plus a
 destination of its own, or Bloom's own proposal while a chosen Petal is
 missing, is reported as "a policy change is waiting" at its link, so the
 owner is never told something else is the default policy. A Petal's own use
-still waits on such a change, since its one ceremony covers that Petal.
+still waits on such a change unless the committed policy already allows it
+(and it needs no new ceremony).
 
 Broker owns a ceremony's expiry: it retires an expired one when Machine next
 reads its status, and Machine never judges expiry by its own clock. Once a
