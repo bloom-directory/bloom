@@ -2,9 +2,10 @@
 //!
 //! Hits `api.openchain.xyz/signature-database/v1/lookup?function=0x<sel>`
 //! with the 4-byte returndata selector; errors and functions share the
-//! 4-byte selector space and the same database bucket. When the lookup yields one or more candidate signatures we
-//! pick the highest-scoring (i.e. least-likely-to-be-a-collision) one
-//! and decode the returndata payload against it via `alloy_dyn_abi`.
+//! 4-byte selector space and the same database bucket. When the lookup
+//! yields one or more candidate signatures we pick the highest-scoring
+//! (i.e. least-likely-to-be-a-collision) one and decode the returndata
+//! payload against it via `alloy_dyn_abi`.
 //!
 //! Network failures and lookup misses both return `None` so the chain
 //! can fall through to the next decoder.

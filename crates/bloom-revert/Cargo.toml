@@ -13,7 +13,7 @@ hex.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tokio = { workspace = true, features = ["sync", "time"] }
+tokio = { workspace = true, features = ["sync"] }
 tracing.workspace = true
 
 bloom-etherscan.workspace = true
