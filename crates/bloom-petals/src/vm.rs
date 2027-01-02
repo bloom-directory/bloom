@@ -931,7 +931,7 @@ fn link_component_host_imports(linker: &mut ComponentLinker<StoreData>) -> anyho
         })?;
     }
     {
-        let mut tx = linker.instance("bloom:tx/outbox@0.1.0")?;
+        let mut tx = linker.instance("bloom:tx/outbox@0.2.0")?;
         tx.func_new_async("stage", |store, params, results| {
             Box::new(async move { component_evm_tx_stage(store, params, results).await })
         })?;
