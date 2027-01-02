@@ -5210,6 +5210,8 @@ async fn run_petals(endpoint: &ResolvedEndpoint, cmd: PetalsCmd) -> Result<()> {
                 let local = absolute_cli_path(&path)?;
                 serde_json::json!({ "path": local, "ref": null, "force": force })
             };
+            println!("Installing Petal from {path}...");
+            let _ = std::io::Write::flush(&mut std::io::stdout());
             let reply = try_ipc_streaming(
                 &client,
                 endpoint,
