@@ -18,7 +18,7 @@ impl DecoderChain {
     }
 
     /// Append a decoder. The conventional order is builtin → ABI →
-    /// public selector lookup → bytecode decompile.
+    /// public selector lookup.
     pub fn push(&mut self, d: Arc<dyn RevertDecoder>) -> &mut Self {
         self.decoders.push(d);
         self
