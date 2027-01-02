@@ -5789,29 +5789,40 @@ impl Daemon {
                             },
                         }
                         if let Some(solana_outbox) = &solana_outbox {
-                            let live_heights = solana_sweep_heights(&solana_chains).await;
-                            let mut observed = std::collections::HashSet::new();
-                            match solana_outbox.expired_pending(now_ms, &live_heights) {
-                                Ok(entries) => for entry in entries {
-                                    let Ok(Some(signature)) = solana_outbox.recorded_signature(&entry) else {
-                                        continue;
-                                    };
-                                    let Some(client) = solana_chains.get(&entry.staged.chain) else {
-                                        continue;
-                                    };
-                                    // Each probe searches transaction history. Only an
-                                    // observation counts; absence never retires a signature.
-                                    let probes = client.probe_signature_status_all_endpoints(&signature).await;
-                                    if probes.iter().any(|probe| matches!(&probe.status, Ok(Some(_)))) {
-                                        observed.insert((entry.staged.chain, signature));
-                                    }
-                                },
-                                Err(error) => warn!(error = %error, "solana_outbox.sweep_signature_scan_failed"),
-                            }
-                            match run_solana_expiry_sweep_once(solana_outbox, &audit, now_ms, &live_heights, &observed) {
-                                Ok(0) => tracing::trace!("solana_outbox.sweep_expired.empty"),
-                                Ok(n) => info!(swept = n, "solana_outbox.sweep_expired"),
-                                Err(e) => warn!(error = %e, "solana_outbox.sweep_expired_failed"),
+                            let due_chains = match solana_outbox.chains_with_pending_past_expiry(now_ms) {
+                                Ok(chains) => chains,
+                                Err(error) => {
+                                    warn!(error = %error, "solana_outbox.sweep_scan_failed");
+                                    std::collections::HashSet::new()
+                                }
+                            };
+                            if due_chains.is_empty() {
+                                tracing::trace!("solana_outbox.sweep_expired.empty");
+                            } else {
+                                let live_heights = solana_sweep_heights(&solana_chains, &due_chains).await;
+                                let mut observed = std::collections::HashSet::new();
+                                match solana_outbox.expired_pending(now_ms, &live_heights) {
+                                    Ok(entries) => for entry in entries {
+                                        let Ok(Some(signature)) = solana_outbox.recorded_signature(&entry) else {
+                                            continue;
+                                        };
+                                        let Some(client) = solana_chains.get(&entry.staged.chain) else {
+                                            continue;
+                                        };
+                                        // Each probe searches transaction history. Only an
+                                        // observation counts; absence never retires a signature.
+                                        let probes = client.probe_signature_status_all_endpoints(&signature).await;
+                                        if probes.iter().any(|probe| matches!(&probe.status, Ok(Some(_)))) {
+                                            observed.insert((entry.staged.chain, signature));
+                                        }
+                                    },
+                                    Err(error) => warn!(error = %error, "solana_outbox.sweep_signature_scan_failed"),
+                                }
+                                match run_solana_expiry_sweep_once(solana_outbox, &audit, now_ms, &live_heights, &observed) {
+                                    Ok(0) => tracing::trace!("solana_outbox.sweep_expired.empty"),
+                                    Ok(n) => info!(swept = n, "solana_outbox.sweep_expired"),
+                                    Err(e) => warn!(error = %e, "solana_outbox.sweep_expired_failed"),
+                                }
                             }
                         }
                     }
@@ -6456,9 +6467,13 @@ fn run_expiry_sweep_once(
 /// than judged by the wall estimate.
 async fn solana_sweep_heights(
     chains: &bloom_solana::SolanaChainRegistry,
+    due_chains: &std::collections::HashSet<String>,
 ) -> std::collections::HashMap<String, u64> {
     let mut live_heights = std::collections::HashMap::new();
     for name in chains.list_names() {
+        if !due_chains.contains(&name) {
+            continue;
+        }
         let Some(client) = chains.get(&name) else {
             continue;
         };
@@ -10681,7 +10696,8 @@ ws_url = "wss://example.invalid"
                 })
                 .unwrap(),
             );
-            let heights = solana_sweep_heights(&registry).await;
+            let due = std::collections::HashSet::from(["solana-devnet".to_string()]);
+            let heights = solana_sweep_heights(&registry, &due).await;
             assert!(heights.get("solana-devnet").is_none_or(|h| *h <= 50));
         }
     }

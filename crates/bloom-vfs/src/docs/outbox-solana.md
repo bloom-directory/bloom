@@ -6,6 +6,10 @@ Write one JSON body to `send.tx` to send SOL:
 {"destination":"<address>","lamports":10000000}
 ```
 
+`solana-devnet` moves test SOL with no value: use it only when the user names
+devnet. A payment goes on `solana-mainnet`. Never report a devnet transfer as a
+payment.
+
 The write asks the owner and gives their approval link. Then write `y` to
 the `confirm` it names: it sends once they have approved. Writing `cancel`
 there discards the entry. The approval page closes when the message it
@@ -27,7 +31,11 @@ transaction is signed and can land until its blockhash expires: do not stage
 it again until `receipt.json` or `unresolved.md` appears beside it.
 
 `new.tx` takes the same body and only stages it. `latest/` is the entry
-staged last, and `plan.md` in it is what will be signed.
+staged last, and `plan.md` in it is what will be signed. If an unsigned
+entry's blockhash expires before the owner is asked, write `y` to its
+`restage`, in `pending/<id>/` or, once swept, `failed/<id>/`, and confirm the
+replacement `failed/<id>/restage_advice.json` names. Do not write the transfer
+to `send.tx` again: the expired entry would stay restageable beside the copy.
 
 The confirm answers with the result, `sent/<id>/receipt.json`; one whose
 `outcome` is `failed` landed but did not transfer, and is final. A refusal is

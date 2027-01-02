@@ -38,7 +38,10 @@ Agents should ask only for a fact Bloom's state cannot settle. With one
 wallet, funds on one chain, or a venue's usual network, they should proceed.
 So the NEAR request names neither the wallet nor the origin chain: only
 Ethereum holds USDC. The Polymarket request names no market, which nothing in
-Bloom can supply.
+Bloom can supply. The Solana request names the local test validator for the
+same reason: with `solana-mainnet` and `solana-devnet` configured beside it,
+Bloom's docs send a payment the user does not place on a test network to
+mainnet, so which cluster to pay on is the user's to say.
 
 **Proposal coverage proves that the agent prepared the right operation, not
 that it settles.** No proposal is approved, signed or submitted. Only the two

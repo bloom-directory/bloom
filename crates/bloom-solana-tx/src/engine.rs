@@ -134,6 +134,10 @@ impl SolanaTransferIntent {
     }
 }
 
+/// How [`EngineError::BlockhashExpired`] begins, so a caller that sees only
+/// the message (the CLI, across IPC) can tell it from an approval wait.
+pub const BLOCKHASH_EXPIRED: &str = "staged blockhash expired";
+
 #[derive(Debug, Error)]
 pub enum EngineError {
     #[error("outbox: {0}")]
@@ -148,7 +152,8 @@ pub enum EngineError {
     /// height has passed its last valid height. Typed so a caller can tell
     /// "stage it again" from every other refusal.
     #[error(
-        "staged blockhash expired, or expires too soon to ask the owner: it is valid until block height {last_valid_block_height}, and the current block height is {current}; restage the transfer (while an approval of it can still send it, restage waits for block height {last_valid_block_height} to pass)"
+        "{expired}, or expires too soon to ask the owner: it is valid until block height {last_valid_block_height}, and the current block height is {current}; restage the transfer (while an approval of it can still send it, restage waits for block height {last_valid_block_height} to pass)",
+        expired = BLOCKHASH_EXPIRED
     )]
     BlockhashExpired {
         last_valid_block_height: u64,
@@ -157,14 +162,20 @@ pub enum EngineError {
     /// The cluster answering is not the one the transfer was staged on.
     #[error("live cluster genesis {observed} differs from staged genesis {staged}")]
     GenesisChanged { observed: String, staged: String },
+
+    /// Refused for now: the cluster has not moved far enough yet, and time,
+    /// not a change to the request, clears it. Retry the same request later.
+    #[error("{0}")]
+    NotYet(String),
 }
 
 impl EngineError {
     /// Whether no retry of the same entry can succeed: its blockhash
     /// expired, the cluster is not the one it was staged on, the entry
     /// fails Bloom's own checks, or Broker refused in a way its retry
-    /// contract says stands. RPC and outbox errors, and a Broker refusal
-    /// it says to retry, may be transient.
+    /// contract says stands. A refusal only time clears ([`Self::NotYet`]),
+    /// RPC and outbox errors, and a Broker refusal it says to retry, may be
+    /// transient.
     pub fn is_permanent(&self) -> bool {
         match self {
             Self::BlockhashExpired { .. }
@@ -172,7 +183,7 @@ impl EngineError {
             | Self::Invalid(_)
             | Self::Chain(SolanaRpcError::GenesisMismatch { .. }) => true,
             Self::Signer(error) => error.is_permanent(),
-            Self::Outbox(_) | Self::Chain(_) => false,
+            Self::NotYet(_) | Self::Outbox(_) | Self::Chain(_) => false,
         }
     }
 }
@@ -210,8 +221,10 @@ impl SolanaTransferEngine {
 
     /// Whether the cluster is past the last block at which `entry`'s
     /// blockhash is valid. Once it is, nothing can send that message, so no
-    /// approval of it can either.
+    /// approval of it can either. Another cluster's height says nothing about
+    /// that, so a chain that no longer answers as the entry's is refused.
     pub async fn blockhash_passed(&self, entry: &SolanaOutboxEntry) -> Result<bool, EngineError> {
+        self.require_cluster(&entry.staged).await?;
         Ok(self.client.get_block_height().await? > entry.staged.last_valid_block_height)
     }
 
@@ -315,6 +328,21 @@ impl SolanaTransferEngine {
         .await
     }
 
+    /// Refuse to replace `staged` unless the chain still identifies as the
+    /// cluster it was staged and approved on, never one a changed pin now
+    /// points at.
+    async fn require_cluster(&self, staged: &StagedSolanaTransfer) -> Result<(), EngineError> {
+        let live = self.client.verify_genesis().await?;
+        if live == staged.genesis_hash {
+            return Ok(());
+        }
+        Err(EngineError::Invalid(format!(
+            "{} now identifies as cluster {live}, but {} was staged on {}; nothing was \
+             restaged. Stage a new transfer on the cluster you mean",
+            self.chain, staged.id, staged.genesis_hash
+        )))
+    }
+
     async fn stage_with_id(
         &self,
         id: String,
@@ -344,14 +372,16 @@ impl SolanaTransferEngine {
         // old blockhash would be the expired message again, and would stay
         // the reserved replacement for every later restage.
         if retired_blockhash == Some(blockhash.blockhash.as_str()) {
-            return Err(EngineError::Invalid(NO_NEWER_BLOCKHASH.into()));
+            return Err(EngineError::NotYet(NO_NEWER_BLOCKHASH.into()));
         }
         let current_height = check_fresh_blockhash(height_res?, blockhash.last_valid_block_height)?;
+        // What the RPC answered, not the request, is at fault below: a
+        // retry, or another endpoint, may answer properly.
         let blockhash_bytes: [u8; 32] = bs58::decode(&blockhash.blockhash)
             .into_vec()
-            .map_err(|e| EngineError::Invalid(format!("blockhash base58: {e}")))?
+            .map_err(|e| SolanaRpcError::Decode(format!("blockhash base58: {e}")))?
             .try_into()
-            .map_err(|_| EngineError::Invalid("blockhash must be 32 bytes".into()))?;
+            .map_err(|_| SolanaRpcError::Decode("blockhash must be 32 bytes".into()))?;
         let message = build_transfer_message(fee_payer, destination, lamports, &blockhash_bytes)
             .map_err(|e| EngineError::Invalid(e.to_string()))?;
         let message_b64 = base64::engine::general_purpose::STANDARD.encode(&message);
@@ -360,7 +390,7 @@ impl SolanaTransferEngine {
             .get_fee_for_message(&message_b64)
             .await?
             .ok_or_else(|| {
-                EngineError::Invalid("RPC could not quote the exact message fee".into())
+                SolanaRpcError::Decode("RPC could not quote the exact message fee".into())
             })?;
         let payload_digest_hex = hex::encode(Sha256::digest(&message));
         // One message is one chain transaction: the Ed25519 signature over
@@ -448,13 +478,16 @@ impl SolanaTransferEngine {
                 "only an expired failed transfer can be restaged".into(),
             ));
         }
+        // First, since another cluster's block height says nothing about
+        // when this entry expires.
+        self.require_cluster(&entry.staged).await?;
         // Expired, or too close to it to ask the owner: `sign` refuses to
         // open a ceremony then, so restage must accept what it refused.
         let current = self.client.get_block_height().await?;
         let left_ms = u128::from(entry.staged.last_valid_block_height.saturating_sub(current))
             * self.ms_per_block().await;
         if current <= entry.staged.last_valid_block_height && left_ms >= MIN_APPROVAL_MS {
-            return Err(EngineError::Invalid(format!(
+            return Err(EngineError::NotYet(format!(
                 "staged blockhash remains valid through block {}; current block height is {current}",
                 entry.staged.last_valid_block_height
             )));
@@ -500,11 +533,16 @@ impl SolanaTransferEngine {
             }
             Err(error) => return Err(error.into()),
         };
-        // Staging refuses the old blockhash before writing anything; a
-        // replacement already on disk is held to the same rule, since
-        // retiring the entry for its own message would leave nothing to send.
+        // Staging refuses the old blockhash before writing anything, so
+        // only an earlier Bloom left a replacement with it on disk. Retiring
+        // the entry for its own message would leave nothing to send, and the
+        // replacement stays reserved, so no wait clears it.
         if replacement.blockhash == entry.staged.blockhash {
-            return Err(EngineError::Invalid(NO_NEWER_BLOCKHASH.into()));
+            return Err(EngineError::Invalid(format!(
+                "{id} is reserved to be replaced by {}, which carries its own expired \
+                 blockhash, so it cannot be restaged. Stage the transfer again as a new one",
+                replacement.id
+            )));
         }
 
         let mut expired = entry;

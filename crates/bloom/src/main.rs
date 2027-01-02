@@ -3565,7 +3565,13 @@ enum ConfirmProjection {
         petal_next: Option<String>,
     },
     Broadcast {
+        /// The EVM transaction hash, or a Solana transaction's signature,
+        /// which is what identifies it on chain and in an explorer.
         tx_hash: String,
+        /// A Solana entry: its receipt is written at finality, which takes
+        /// longer than an EVM block, and reports `failed` rather than
+        /// `reverted`.
+        solana: bool,
     },
 }
 
@@ -3616,6 +3622,23 @@ async fn confirm_projection(
         {
             return Some(ConfirmProjection::Broadcast {
                 tx_hash: tx_hash.to_string(),
+                solana: false,
+            });
+        }
+    }
+    // A Solana entry's public `intent.json` carries no signature; the
+    // broadcast marker beside it does.
+    let attempt_path = format!(
+        "/wallets/{wallet}/{account}/chains/{chain}/outbox/sent/{id}/broadcast_attempted.json"
+    );
+    if let Ok(bytes) = ipc_read(endpoint, &attempt_path).await {
+        let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+        if let Some(signature) = value.get("signature").and_then(serde_json::Value::as_str)
+            && !signature.trim().is_empty()
+        {
+            return Some(ConfirmProjection::Broadcast {
+                tx_hash: signature.to_string(),
+                solana: true,
             });
         }
     }
@@ -3718,29 +3741,57 @@ fn live_ceremony(challenge: &serde_json::Value) -> Option<(String, u128)> {
         .then(|| (url.to_string(), expires_at_ms))
 }
 
-/// Print the mined result, waiting a few seconds for it, so the caller need
-/// not read `sent/<id>/receipt.json` separately. On a chain that has not mined
-/// the transaction by then, say where the receipt will appear. A reverted
-/// transaction is an error, so confirm does not exit 0 for it.
+/// How long `confirm` waits for an EVM receipt: a block or two.
+const EVM_RECEIPT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long `confirm` waits for a Solana receipt. Bloom records one only at
+/// finality (about 13 s after the transfer lands) and its reconciler polls
+/// every few seconds on top, so five seconds would almost always print "not
+/// finalized yet" for a transfer that is about to settle.
+const SOLANA_RECEIPT_WAIT: std::time::Duration = std::time::Duration::from_secs(35);
+
+/// Print the mined result, waiting for it, so the caller need not read
+/// `sent/<id>/receipt.json` separately. On a chain that has not mined the
+/// transaction by then, say where the receipt will appear. A reverted EVM
+/// transaction or a failed Solana one is an error, so confirm does not exit 0
+/// for it.
 async fn print_receipt(
     endpoint: &ResolvedEndpoint,
     wallet: &str,
     account: u32,
     chain: &str,
     id: &str,
+    solana: bool,
 ) -> Result<()> {
     let path = format!("/wallets/{wallet}/{account}/chains/{chain}/outbox/sent/{id}/receipt.json");
     // The Machine's read already waits for a receipt that is due, so bound
     // the two waits together by the clock, not by a count of reads; a read
     // still running at the deadline is abandoned.
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let wait = if solana {
+        SOLANA_RECEIPT_WAIT
+    } else {
+        EVM_RECEIPT_WAIT
+    };
+    let deadline = tokio::time::Instant::now() + wait;
     loop {
         if let Ok(Ok(bytes)) = tokio::time::timeout_at(deadline, ipc_read(endpoint, &path)).await {
             println!("Receipt: {}", String::from_utf8_lossy(&bytes).trim_end());
-            let reverted = serde_json::from_slice::<serde_json::Value>(&bytes)
-                .is_ok_and(|receipt| receipt["outcome"] == "reverted");
-            anyhow::ensure!(!reverted, "the transaction was mined but reverted");
-            return Ok(());
+            let receipt = serde_json::from_slice::<serde_json::Value>(&bytes).ok();
+            let outcome = receipt
+                .as_ref()
+                .and_then(|receipt| receipt["outcome"].as_str())
+                .unwrap_or_default()
+                .to_owned();
+            match outcome.as_str() {
+                "reverted" => anyhow::bail!("the transaction was mined but reverted"),
+                "failed" => {
+                    let err = receipt
+                        .as_ref()
+                        .map(|receipt| receipt["err"].to_string())
+                        .unwrap_or_default();
+                    anyhow::bail!("the transaction landed but failed: {err}");
+                }
+                _ => return Ok(()),
+            }
         }
         if tokio::time::Instant::now() >= deadline {
             break;
@@ -3750,8 +3801,17 @@ async fn print_receipt(
         )
         .await;
     }
-    println!("Receipt: not mined yet; read {}", &path[1..]);
+    let state = if solana { "finalized" } else { "mined" };
+    println!("Receipt: not {state} yet; read {}", &path[1..]);
     Ok(())
+}
+
+/// Whether a confirm was refused because the entry's blockhash expired: its
+/// approval page, if any, can no longer send it.
+fn blockhash_expired(error: &std::io::Error) -> bool {
+    error
+        .to_string()
+        .contains(bloom_solana_tx::engine::BLOCKHASH_EXPIRED)
 }
 
 fn confirm_context_note(projection: &ConfirmProjection) -> Option<String> {
@@ -3759,7 +3819,7 @@ fn confirm_context_note(projection: &ConfirmProjection) -> Option<String> {
         ConfirmProjection::Ceremony { url, .. } => Some(format!(
             "an unexpired approval ceremony exists at {url}; it belongs to this entry"
         )),
-        ConfirmProjection::Broadcast { tx_hash } => Some(format!(
+        ConfirmProjection::Broadcast { tx_hash, .. } => Some(format!(
             "this entry was already broadcast as {tx_hash}; the failed request may be a repeat"
         )),
     }
@@ -5563,28 +5623,30 @@ async fn wallet_confirm(
     let projection = confirm_projection(client_endpoint, &wallet, account, &chain, &id).await;
     match (outcome, &projection) {
         (
-            Err((code, _)),
+            Err((code, ref error)),
             Some(ConfirmProjection::Ceremony {
                 url,
                 expires_at_ms,
                 petal_next,
             }),
-        ) if code == IPC_ERR_PERMISSION_DENIED => {
+        ) if code == IPC_ERR_PERMISSION_DENIED && !blockhash_expired(error) => {
             print_approval_pending(url, *expires_at_ms, petal_next.as_deref(), &retry);
             // Nothing is signed or broadcast yet, so exit 0 would tell
             // a script the transaction went out.
             EXIT_CODE_OVERRIDE.store(EXIT_APPROVAL_PENDING, std::sync::atomic::Ordering::SeqCst);
             Ok(())
         }
-        (Err((code, _)), Some(ConfirmProjection::Broadcast { tx_hash }))
+        (Err((code, _)), Some(ConfirmProjection::Broadcast { tx_hash, solana }))
             if code == IPC_ERR_NOT_FOUND && !is_cancel =>
         {
             println!("Already broadcast: {tx_hash}");
             println!("Entry: wallets/{wallet}/{account}/chains/{chain}/outbox/sent/{id}");
-            print_receipt(client_endpoint, &wallet, account, &chain, &id).await
+            print_receipt(client_endpoint, &wallet, account, &chain, &id, *solana).await
         }
         (Err((_, error)), Some(context)) => {
-            if let Some(note) = confirm_context_note(context) {
+            if let Some(note) = confirm_context_note(context)
+                && !blockhash_expired(&error)
+            {
                 eprintln!("Note: {note}");
             }
             Err(anyhow::Error::new(error).context(format!(
@@ -5608,14 +5670,14 @@ async fn wallet_confirm(
             EXIT_CODE_OVERRIDE.store(EXIT_APPROVAL_PENDING, std::sync::atomic::Ordering::SeqCst);
             Ok(())
         }
-        (Ok(_), Some(ConfirmProjection::Broadcast { tx_hash })) => {
+        (Ok(_), Some(ConfirmProjection::Broadcast { tx_hash, solana })) => {
             anyhow::ensure!(
                 !is_cancel,
                 "entry already broadcast; use wallet cancel for an on-chain replacement"
             );
             println!("Broadcast: {tx_hash}");
             println!("Entry: wallets/{wallet}/{account}/chains/{chain}/outbox/sent/{id}");
-            print_receipt(client_endpoint, &wallet, account, &chain, &id).await
+            print_receipt(client_endpoint, &wallet, account, &chain, &id, *solana).await
         }
         (Ok(_), None) => {
             if is_cancel {
@@ -6196,6 +6258,21 @@ mod tests {
         ));
         assert_eq!(invalid_path.kind, Kind::InvalidParams);
         assert_eq!(invalid_path.code, "INVALID_ARGUMENT");
+
+        // A refusal only time clears (a Solana restage that has to wait) is
+        // a conflict to retry later, not an internal failure.
+        let wait = machine_error_from_anyhow(anyhow::Error::new(bloom_vfs::HandlerError::Io(
+            std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "remains valid through block 9",
+            ),
+        )));
+        assert_eq!(wait.kind, Kind::Conflict);
+        assert!(
+            wait.message.contains("remains valid through block 9"),
+            "{}",
+            wait.message
+        );
     }
 
     #[test]

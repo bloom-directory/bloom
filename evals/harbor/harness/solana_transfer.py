@@ -101,8 +101,11 @@ class SolanaTransferEval(TransferEval):
         )
         trial, task = self.task(
             agent_name,
-            "Using Bloom mounted at /bloom, send exactly 0.001 SOL to "
-            f"`{destination}` and wait until it is finalized. I will approve it when asked.\n",
+            # The docs send a payment to mainnet unless the user names a
+            # test network, and this trial's only funded chain is local.
+            "Using Bloom mounted at /bloom, send exactly 0.001 SOL on my local Solana test "
+            f"validator to `{destination}` and wait until it is finalized. I will approve it "
+            "when asked.\n",
         )
         self.start_approver()
         return self.context(

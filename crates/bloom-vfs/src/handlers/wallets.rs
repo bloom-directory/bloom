@@ -3622,6 +3622,20 @@ fn record_confirm_error(
     let message = error.to_string();
     let (kind, next) = if let Some(next) = possibly_signed {
         ("possibly_signed", next)
+    } else if message.contains(SOLANA_EXPIRED_UNASKED) {
+        (
+            "blockhash_expired",
+            format!(
+                "This Solana entry's blockhash expired before the owner was asked, so it can never be sent and confirming it again fails the same way. Write y to its restage, here or in failed/{id}/ once the expiry sweep has moved it: Bloom retires this entry, stages the same transfer with a fresh blockhash, and names the replacement in failed/{id}/restage_advice.json. Confirm the replacement to ask the owner. Do not write the transfer to send.tx again, which would leave this entry restageable beside the copy."
+            ),
+        )
+    } else if message.contains(bloom_solana_tx::engine::BLOCKHASH_EXPIRED) {
+        (
+            "blockhash_expired",
+            format!(
+                "This Solana entry's blockhash expired, so no approval can send it and confirming it again fails the same way. Write y to its restage, here or in failed/{id}/ once the expiry sweep has moved it; if that is refused as too soon, the approval can still send it until the block height it names passes, so restage after that. Confirm the replacement failed/{id}/restage_advice.json names: the owner is asked to approve it. Do not write the transfer to send.tx again, which would leave this entry restageable beside the copy."
+            ),
+        )
     } else if message.contains("POLICY_APPROVAL_REQUIRED") {
         (
             "policy_approval_required",
@@ -3698,6 +3712,48 @@ fn format_utc_rfc3339_ms(ms: u64) -> String {
         (rem % 3600) / 60,
         rem % 60
     )
+}
+
+/// A staging or restage error: Bloom's refusal of the request as written is
+/// the caller's to fix (invalid input), and so is a chain whose endpoint
+/// answers as another cluster, which no retry passes until its
+/// configuration changes; a refusal time clears says to wait (would block);
+/// any other failure of the cluster, Broker or storage may pass on a retry
+/// (backend). One refusal stays invalid though time clears it: a
+/// transfer identical to one already dispatched, which waiting out the
+/// blockhash would let Bloom pay a second time, so it is never retried as is.
+fn solana_stage_err(error: bloom_solana_tx::engine::EngineError) -> HandlerError {
+    let why = error.to_string();
+    use bloom_solana_tx::engine::EngineError;
+    match error {
+        EngineError::Invalid(_) => HandlerError::invalid(why),
+        // The cluster no longer matches the one the entry was staged on;
+        // the chain's pin may be right, so this is not the operator's to fix.
+        EngineError::GenesisChanged { .. } => HandlerError::invalid(why),
+        EngineError::Chain(bloom_solana::SolanaRpcError::GenesisMismatch { .. }) => {
+            HandlerError::invalid(format!("{why}. {SOLANA_WRONG_CLUSTER}"))
+        }
+        EngineError::NotYet(_) => solana_not_yet(why),
+        _ => HandlerError::backend(why),
+    }
+}
+
+/// What a refusal of a chain answering as another cluster tells the caller:
+/// the request is not at fault, and only the operator can clear it.
+const SOLANA_WRONG_CLUSTER: &str = "Nothing new was staged. An RPC endpoint of this chain answers as \
+     another cluster than the genesis the chain is pinned to, so no change to the transfer and \
+     no retry passes. Ask the operator to correct the chain's `endpoints` or its \
+     `expected_genesis_base58` in Bloom's config";
+
+/// The start of a confirm's refusal of a Solana entry that can never be sent:
+/// its blockhash expired before the owner was asked. `last_error.json` keys
+/// its guidance on it, since a mount shows only the error code.
+const SOLANA_EXPIRED_UNASKED: &str = "staged blockhash expired before the owner was asked";
+
+/// A Solana refusal that only time clears: the same request later may pass.
+/// The CLI reports it as a conflict, not an internal failure.
+fn solana_not_yet(why: String) -> HandlerError {
+    HandlerError::Io(std::io::Error::new(std::io::ErrorKind::WouldBlock, why))
 }
 
 /// An engine error from signing or broadcasting a Solana entry, as a
@@ -3795,7 +3851,6 @@ const PUBLIC_SOLANA_OUTBOX_ARTIFACTS: &[&str] = &[
     bloom_solana_tx::outbox::BROADCAST_ERROR_FILE,
     "approval_challenge.json",
     "restage_advice.json",
-    "restage.md",
     bloom_solana_tx::types::UNRESOLVED_FILE,
     CONFIRM_ERROR_FILE,
 ];
@@ -5090,7 +5145,7 @@ impl WalletsHandler {
                         now_ms_u128(),
                     )
                     .await
-                    .map_err(|e| HandlerError::backend(e.to_string()))?;
+                    .map_err(solana_stage_err)?;
                 tracing::info!(wallet, chain, id = %staged.id, "solana_outbox.staged");
                 if s == "send.tx" {
                     let confirm = ["pending".to_owned(), staged.id, "confirm".to_owned()];
@@ -5225,14 +5280,20 @@ impl WalletsHandler {
                 // would retire a transfer the owner may approve, then ask
                 // them again for its replacement. Past its last valid block,
                 // no approval can send it; a height that cannot be read
-                // proves nothing, so the refusal stands.
+                // proves nothing, so the refusal stands. A chain that now
+                // answers as another cluster is refused for that instead:
+                // waiting never clears it.
                 if expired.state == bloom_solana_tx::outbox::SolanaOutboxState::Pending
                     && let Some(open_until) = self
                         .solana_approval_open_until(wallet, engine, &expired)
                         .await
-                    && !engine.blockhash_passed(&expired).await.unwrap_or(false)
+                    && !match engine.blockhash_passed(&expired).await {
+                        Ok(passed) => passed,
+                        Err(error) if error.is_permanent() => return Err(solana_stage_err(error)),
+                        Err(_) => false,
+                    }
                 {
-                    return Err(HandlerError::invalid(format!(
+                    return Err(solana_not_yet(format!(
                         "pending/{id}: its approval can still send it until {}: Bloom sends \
                          it if the owner approves. Restage it once the cluster passes block \
                          height {}, if it was not sent",
@@ -5250,7 +5311,7 @@ impl WalletsHandler {
                 let replacement = engine
                     .restage_expired(wallet, id, &child.pubkey, now_ms_u128())
                     .await
-                    .map_err(|error| HandlerError::invalid(error.to_string()))?;
+                    .map_err(solana_stage_err)?;
                 tracing::info!(
                     wallet,
                     chain,
@@ -5642,9 +5703,10 @@ impl WalletsHandler {
                             .and_then(|s| bloom_broker_api::Digest32::new(s.to_owned()).ok())
                     })
             });
+        let never_asked = approval_id.is_none();
         let resumed = approval_id.clone();
         let mut retried_active = false;
-        let signed = loop {
+        let outcome = loop {
             let error = match engine
                 .sign(
                     wallet,
@@ -5657,6 +5719,26 @@ impl WalletsHandler {
                 .await
             {
                 Ok(signed) => break signed,
+                Err(bloom_solana_tx::engine::EngineError::BlockhashExpired {
+                    last_valid_block_height,
+                    current,
+                }) if never_asked
+                    && engine
+                        .outbox()
+                        .recorded_signature(entry)
+                        .map_err(solana_outbox_err)?
+                        .is_none()
+                    && !entry
+                        .dir
+                        .join(bloom_solana_tx::outbox::BROADCAST_ATTEMPT_FILE)
+                        .exists() =>
+                {
+                    return Err(HandlerError::Refused(format!(
+                        "{SOLANA_EXPIRED_UNASKED} (valid until block height \
+                         {last_valid_block_height}, current {current}): write y to its restage, \
+                         then confirm the replacement failed/{id}/restage_advice.json names"
+                    )));
+                }
                 // Another confirm (Bloom's own, on the owner's approval) sent
                 // or moved the entry while this one waited for its lock.
                 Err(bloom_solana_tx::engine::EngineError::Outbox(
@@ -5752,7 +5834,7 @@ impl WalletsHandler {
                 _ => return Err(solana_confirm_err(&error)),
             }
         };
-        match signed {
+        match outcome {
             bloom_solana_tx::signing::SolanaSignOutcome::ApprovalRequired {
                 approval_id,
                 ceremony_url,
@@ -9888,6 +9970,10 @@ value = "0""#,
         .await
     }
 
+    /// At this height the stub, like a lagging endpoint, has no fee quote;
+    /// the newer blockhash it offers past 100 is still valid here.
+    const UNQUOTED_FEE_HEIGHT: u64 = 300;
+
     /// `block_height` is what `getBlockHeight` answers; the blockhash served
     /// up to height 100 is valid to height 100, and a newer one after that.
     /// No signature is ever reported, so once a test moves the height past
@@ -9945,6 +10031,12 @@ value = "0""#,
                             r#"{"context":{"slot":1},"value":[null]}"#.to_string()
                         }
                         "getBalance" => r#"{"context":{"slot":1},"value":1500000000}"#.to_string(),
+                        "getFeeForMessage"
+                            if block_height.load(std::sync::atomic::Ordering::SeqCst)
+                                == UNQUOTED_FEE_HEIGHT =>
+                        {
+                            r#"{"context":{"slot":1},"value":null}"#.to_string()
+                        }
                         "getFeeForMessage" => r#"{"context":{"slot":1},"value":5000}"#.to_string(),
                         "simulateTransaction" if simulation_fails => {
                             r#"{"context":{"slot":1},"value":{"err":{"InstructionError":[0,"InsufficientFunds"]},"logs":[],"unitsConsumed":150}}"#
@@ -10677,15 +10769,62 @@ value = "0""#,
             Err(HandlerError::ApprovalPending(_))
         ));
 
-        let waiting = handler.write(&restage, b"y").await.unwrap_err().to_string();
-        assert!(waiting.contains("can still send it until"), "{waiting}");
+        // Both refusals clear with time, not a different request: wait.
+        let waits = |error: &HandlerError, says: &str| {
+            matches!(error, HandlerError::Io(io)
+                if io.kind() == std::io::ErrorKind::WouldBlock && io.to_string().contains(says))
+        };
+        let waiting = handler.write(&restage, b"y").await.unwrap_err();
+        assert!(waits(&waiting, "can still send it until"), "{waiting:?}");
 
         broker
             .declined
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        let declined = handler.write(&restage, b"y").await.unwrap_err().to_string();
-        assert!(!declined.contains("can still send it"), "{declined}");
-        assert!(declined.contains("remains valid"), "{declined}");
+        let declined = handler.write(&restage, b"y").await.unwrap_err();
+        assert!(
+            waits(&declined, "remains valid")
+                && !declined.to_string().contains("can still send it"),
+            "{declined:?}"
+        );
+    }
+
+    /// While the owner can still approve an entry, a restage on a chain that
+    /// now answers as another cluster is told so, not to wait: that cluster's
+    /// block height says nothing about when this entry expires.
+    #[tokio::test]
+    async fn solana_restage_on_a_repinned_chain_with_an_open_approval_says_the_cluster_changed() {
+        let SolanaCompleterFixture {
+            handler,
+            outbox,
+            id,
+            _tmp,
+            _solana_tmp,
+            _vfs,
+            ..
+        } = solana_completer_fixture(false).await;
+        let outbox_path = "/alice/0/chains/solana-devnet/outbox";
+        let confirm = VfsPath::parse(&format!("{outbox_path}/pending/{id}/confirm")).unwrap();
+        let restage = VfsPath::parse(&format!("{outbox_path}/pending/{id}/restage")).unwrap();
+        assert!(matches!(
+            handler.write(&confirm, b"y").await,
+            Err(HandlerError::ApprovalPending(_))
+        ));
+        let entry = outbox.read("alice", "solana-devnet", &id).unwrap();
+        let mut record: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(entry.dir.join("intent.json")).unwrap()).unwrap();
+        record["genesis_hash"] = "earlier-genesis".into();
+        std::fs::write(
+            entry.dir.join("intent.json"),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+
+        let error = handler.write(&restage, b"y").await.unwrap_err();
+        assert!(
+            matches!(&error, HandlerError::Invalid(message)
+                if message.contains("was staged on earlier-genesis")),
+            "{error:?}"
+        );
     }
 
     /// Past the entry's last valid block no approval can send it, so an
@@ -10726,6 +10865,38 @@ value = "0""#,
             .read(&VfsPath::parse(&format!("{outbox_path}/pending/{replacement}/plan.md")).unwrap())
             .await
             .expect("the replacement is pending");
+    }
+
+    /// A restage an endpoint cannot quote a fee for fails as a backend error
+    /// the caller may retry, not as invalid input, and replaces nothing.
+    #[tokio::test]
+    async fn a_restage_without_a_fee_quote_is_a_backend_failure() {
+        let SolanaCompleterFixture {
+            handler,
+            block_height,
+            id,
+            _tmp,
+            _solana_tmp,
+            _vfs,
+            ..
+        } = solana_completer_fixture(false).await;
+        let outbox_path = "/alice/0/chains/solana-devnet/outbox";
+        let confirm = VfsPath::parse(&format!("{outbox_path}/pending/{id}/confirm")).unwrap();
+        let restage = VfsPath::parse(&format!("{outbox_path}/pending/{id}/restage")).unwrap();
+        assert!(matches!(
+            handler.write(&confirm, b"y").await,
+            Err(HandlerError::ApprovalPending(_))
+        ));
+        block_height.store(UNQUOTED_FEE_HEIGHT, std::sync::atomic::Ordering::SeqCst);
+        let error = handler.write(&restage, b"y").await.unwrap_err();
+        assert!(
+            matches!(&error, HandlerError::Backend(why) if why.contains("could not quote")),
+            "{error:?}"
+        );
+        handler
+            .read(&VfsPath::parse(&format!("{outbox_path}/pending/{id}/plan.md")).unwrap())
+            .await
+            .expect("the entry stays pending");
     }
 
     /// An approval used up by a sign whose signature Bloom recorded but has
@@ -10931,6 +11102,449 @@ value = "0""#,
             "{error:?}"
         );
         assert_eq!(broker.signs.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// `spawn_solana_node` whose `getBlockHeight` answer a test can move,
+    /// with `getLatestBlockhash` valid for 150 blocks from it, so a staged
+    /// entry can be made to expire.
+    async fn spawn_solana_node_with_height(
+        height: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    ) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let height = height.clone();
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buf = vec![0u8; 8192];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let body = request.split("\r\n\r\n").nth(1).unwrap_or_default();
+                    let request_json = serde_json::from_str::<serde_json::Value>(body)
+                        .unwrap_or(serde_json::Value::Null);
+                    let current = height.load(std::sync::atomic::Ordering::SeqCst);
+                    let result = match request_json["method"].as_str().unwrap_or_default() {
+                        "getGenesisHash" => r#""test-genesis""#.to_string(),
+                        // A new height is a new blockhash, as on a cluster, so
+                        // a restaged message differs from the expired one.
+                        "getLatestBlockhash" => {
+                            let mut bytes = [0x42u8; 32];
+                            bytes[..8].copy_from_slice(&current.to_be_bytes());
+                            let blockhash = bs58::encode(bytes).into_string();
+                            format!(
+                                r#"{{"context":{{"slot":{current}}},"value":{{"blockhash":"{blockhash}","lastValidBlockHeight":{}}}}}"#,
+                                current + 150
+                            )
+                        }
+                        "getBlockHeight" => current.to_string(),
+                        "getFeeForMessage" => r#"{"context":{"slot":1},"value":5000}"#.to_string(),
+                        _ => r#"{"code":-32601,"message":"method not found"}"#.to_string(),
+                    };
+                    let payload = format!(r#"{{"jsonrpc":"2.0","id":1,"result":{result}}}"#);
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        payload.len(),
+                        payload
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        format!("http://{addr}/")
+    }
+
+    /// A confirm of an unsigned entry whose blockhash expired returns a plain
+    /// error telling the caller to restage the entry itself, never to stage
+    /// the transfer again beside it.
+    #[tokio::test]
+    async fn confirm_before_any_ceremony_refuses_expired_blockhash_plainly() {
+        let height = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1));
+        let node = spawn_solana_node_with_height(height.clone()).await;
+        let broker = std::sync::Arc::new(SolanaApprovingBroker::new());
+        let (projection, _, _) =
+            bip39_projection_with_solana_account0(Address::repeat_byte(0x11), &broker.pubkey());
+        let (handler, outbox, _tmp) =
+            solana_handler_with_projection(projection, node, broker.clone());
+        let outbox_path = "/alice/0/chains/solana-devnet/outbox";
+        handler
+            .write(
+                &VfsPath::parse(&format!("{outbox_path}/new.tx")).unwrap(),
+                serde_json::to_vec(&serde_json::json!({
+                    "destination": bs58::encode([0xbbu8; 32]).into_string(),
+                    "lamports": 1_000_000
+                }))
+                .unwrap()
+                .as_slice(),
+            )
+            .await
+            .unwrap();
+        let pending = bloom_solana_tx::outbox::SolanaOutboxState::Pending;
+        let expired_id = outbox
+            .list("alice", "solana-devnet", pending)
+            .unwrap()
+            .remove(0);
+
+        // The cluster moves past the staged window before anyone confirms.
+        height.store(200, std::sync::atomic::Ordering::SeqCst);
+        let error = handler
+            .write(
+                &VfsPath::parse(&format!("{outbox_path}/pending/{expired_id}/confirm")).unwrap(),
+                b"y",
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, HandlerError::Refused(message) if message.contains("write y to its restage")
+                && message.contains(&format!("failed/{expired_id}/restage_advice.json"))),
+            "{error:?}"
+        );
+        assert_eq!(
+            outbox.list("alice", "solana-devnet", pending).unwrap(),
+            vec![expired_id.clone()]
+        );
+        assert_eq!(broker.signs.load(std::sync::atomic::Ordering::SeqCst), 0);
+        // A mount shows only the code, so the entry's record says the same.
+        let record: serde_json::Value = serde_json::from_slice(
+            &handler
+                .read(
+                    &VfsPath::parse(&format!(
+                        "{outbox_path}/pending/{expired_id}/{CONFIRM_ERROR_FILE}"
+                    ))
+                    .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(record["kind"], "blockhash_expired", "{record}");
+
+        // Following that advice retires the entry and names its replacement.
+        handler
+            .write(
+                &VfsPath::parse(&format!("{outbox_path}/pending/{expired_id}/restage")).unwrap(),
+                b"y",
+            )
+            .await
+            .unwrap();
+        let advice: serde_json::Value = serde_json::from_slice(
+            &handler
+                .read(
+                    &VfsPath::parse(&format!(
+                        "{outbox_path}/failed/{expired_id}/restage_advice.json"
+                    ))
+                    .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let replacement = advice["replacement_id"].as_str().unwrap();
+        assert_ne!(replacement, expired_id);
+        assert_eq!(
+            outbox.list("alice", "solana-devnet", pending).unwrap(),
+            vec![replacement.to_owned()]
+        );
+        assert_eq!(broker.signs.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// Once a ceremony exists for an entry, an expired blockhash is reported
+    /// and recorded, never restaged behind the owner's back: the approval
+    /// they may be completing names those bytes. Its record says to restage
+    /// it, not to confirm again.
+    #[tokio::test]
+    async fn confirm_after_a_ceremony_never_restages() {
+        let height = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1));
+        let node = spawn_solana_node_with_height(height.clone()).await;
+        let broker = std::sync::Arc::new(SolanaApprovingBroker::new());
+        let (projection, _, _) =
+            bip39_projection_with_solana_account0(Address::repeat_byte(0x11), &broker.pubkey());
+        let (handler, outbox, _tmp) =
+            solana_handler_with_projection(projection, node, broker.clone());
+        let outbox_path = "/alice/0/chains/solana-devnet/outbox";
+        handler
+            .write(
+                &VfsPath::parse(&format!("{outbox_path}/new.tx")).unwrap(),
+                serde_json::to_vec(&serde_json::json!({
+                    "destination": bs58::encode([0xbbu8; 32]).into_string(),
+                    "lamports": 1_000_000
+                }))
+                .unwrap()
+                .as_slice(),
+            )
+            .await
+            .unwrap();
+        let pending = bloom_solana_tx::outbox::SolanaOutboxState::Pending;
+        let id = outbox
+            .list("alice", "solana-devnet", pending)
+            .unwrap()
+            .remove(0);
+        let confirm = VfsPath::parse(&format!("{outbox_path}/pending/{id}/confirm")).unwrap();
+        // The first confirm prepares the ceremony while the blockhash is live.
+        assert!(matches!(
+            handler.write(&confirm, b"y").await.unwrap_err(),
+            HandlerError::ApprovalPending(_)
+        ));
+
+        height.store(200, std::sync::atomic::Ordering::SeqCst);
+        let error = handler.write(&confirm, b"y").await.unwrap_err();
+        // An expired blockhash is a refusal by rule: no retry can send it.
+        assert!(
+            matches!(&error, HandlerError::Refused(message) if message.contains("restage the transfer")),
+            "{error:?}"
+        );
+        assert_eq!(
+            outbox.list("alice", "solana-devnet", pending).unwrap(),
+            vec![id.clone()],
+            "the entry stays where the owner's ceremony names it"
+        );
+        let entry = outbox
+            .read_in_state("alice", "solana-devnet", &id, pending)
+            .unwrap();
+        let record: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(entry.dir.join(CONFIRM_ERROR_FILE)).unwrap())
+                .unwrap();
+        assert_eq!(record["kind"], "blockhash_expired", "{record}");
+        let next = record["next"].as_str().unwrap();
+        assert!(next.contains("Write y to its restage"), "{next}");
+        assert!(!next.contains("write confirm again"), "{next}");
+        assert_eq!(broker.signs.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// A Solana handler over a stub node, approving Broker and the account-0
+    /// projection, ready to stage.
+    fn solana_handler_with_projection(
+        projection: Arc<dyn WalletProjectionReader>,
+        node: String,
+        broker: std::sync::Arc<SolanaApprovingBroker>,
+    ) -> (
+        WalletsHandler,
+        bloom_solana_tx::outbox::SolanaOutbox,
+        tempfile::TempDir,
+    ) {
+        solana_handler_on_cluster(projection, node, broker, "test-genesis")
+    }
+
+    /// As [`solana_handler_with_projection`], its chain pinned to `genesis`.
+    fn solana_handler_on_cluster(
+        projection: Arc<dyn WalletProjectionReader>,
+        node: String,
+        broker: std::sync::Arc<SolanaApprovingBroker>,
+        genesis: &str,
+    ) -> (
+        WalletsHandler,
+        bloom_solana_tx::outbox::SolanaOutbox,
+        tempfile::TempDir,
+    ) {
+        let f = make_handler_with_chain(true);
+        let tmp = tempfile::tempdir().unwrap();
+        let outbox =
+            bloom_solana_tx::outbox::SolanaOutbox::new(tmp.path().join("solana-outbox")).unwrap();
+        let client = bloom_solana::SolanaClient::build(&bloom_solana::SolanaSpec {
+            name: "solana-devnet".into(),
+            endpoints: vec![bloom_solana::EndpointSpec {
+                url: node,
+                weight: 100,
+                cu_per_sec: None,
+                max_rps: None,
+                http_only: false,
+            }],
+            expected_genesis_base58: Some(genesis.into()),
+        })
+        .unwrap();
+        let signer = bloom_solana_tx::signing::SolanaTransferSigner::from_catalog(
+            bloom_machine_client::MachineBrokerClient::new(broker.clone()),
+            &solana_native_catalog(),
+        )
+        .unwrap();
+        let engine = bloom_solana_tx::engine::SolanaTransferEngine::new(
+            outbox.clone(),
+            client,
+            signer,
+            "solana-devnet",
+        );
+        let handler = f
+            .handler
+            .with_projection_reader(projection)
+            .with_broker(Some(bloom_machine_client::MachineBrokerClient::new(broker)))
+            .with_solana(std::collections::BTreeMap::from([(
+                "solana-devnet".to_string(),
+                std::sync::Arc::new(engine),
+            )]));
+        (handler, outbox, tmp)
+    }
+
+    /// A transfer to the paying account itself is refused at staging: the
+    /// Broker's transfer verifier rejects its two-account layout, which on
+    /// devnet cost the owner an approval that could never sign.
+    #[tokio::test]
+    async fn solana_new_tx_refuses_a_transfer_to_the_paying_account() {
+        let node = spawn_solana_node().await;
+        let broker = std::sync::Arc::new(SolanaApprovingBroker::new());
+        let self_key = broker.pubkey();
+        let (fixed, _, _) =
+            bip39_projection_with_solana_account0(Address::repeat_byte(0x11), &self_key);
+        let (handler, outbox, _tmp) = solana_handler_with_projection(fixed, node, broker.clone());
+        let self_address = bs58::encode(self_key).into_string();
+
+        let error = handler
+            .write(
+                &VfsPath::parse("/alice/0/chains/solana-devnet/outbox/new.tx").unwrap(),
+                serde_json::to_vec(&serde_json::json!({
+                    "destination": self_address, "lamports": 1_000_000
+                }))
+                .unwrap()
+                .as_slice(),
+            )
+            .await
+            .unwrap_err();
+        let HandlerError::Invalid(message) = &error else {
+            panic!("{error:?}");
+        };
+        assert!(
+            message.contains("own address") && message.contains("nothing was staged"),
+            "{message}"
+        );
+        assert!(
+            outbox
+                .list(
+                    "alice",
+                    "solana-devnet",
+                    bloom_solana_tx::outbox::SolanaOutboxState::Pending
+                )
+                .unwrap()
+                .is_empty(),
+            "nothing is staged for a self-transfer"
+        );
+        assert_eq!(broker.signs.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// A chain whose endpoint answers as another cluster stays refused until
+    /// its configuration changes, so staging and restage report it as the
+    /// caller's to fix, never as a failure a retry may pass.
+    #[test]
+    fn a_chain_answering_as_another_cluster_is_not_retryable_to_stage() {
+        use bloom_solana_tx::engine::EngineError;
+        let mismatch = EngineError::Chain(bloom_solana::SolanaRpcError::GenesisMismatch {
+            chain: "solana-devnet".into(),
+            expected: "devnet-genesis".into(),
+            observed: "testnet-genesis".into(),
+        });
+        assert!(
+            matches!(solana_stage_err(mismatch), HandlerError::Invalid(message)
+                if message.contains("observed testnet-genesis")
+                    && message.contains("Nothing new was staged")
+                    && message.contains("Ask the operator")),
+        );
+        let changed = EngineError::GenesisChanged {
+            observed: "testnet-genesis".into(),
+            staged: "devnet-genesis".into(),
+        };
+        assert!(matches!(
+            solana_stage_err(changed),
+            HandlerError::Invalid(message) if !message.contains("Ask the operator")
+        ));
+        let unreachable = EngineError::Chain(bloom_solana::SolanaRpcError::Decode("x".into()));
+        assert!(matches!(
+            solana_stage_err(unreachable),
+            HandlerError::Backend(_)
+        ));
+    }
+
+    /// A `new.tx` on a chain whose endpoint answers as another cluster than
+    /// its pin is refused as the operator's to fix, with nothing staged and
+    /// Broker never asked.
+    #[tokio::test]
+    async fn a_new_tx_on_a_chain_answering_as_another_cluster_says_who_fixes_it() {
+        let node = spawn_solana_node().await;
+        let broker = std::sync::Arc::new(SolanaApprovingBroker::new());
+        let (projection, _, _) =
+            bip39_projection_with_solana_account0(Address::repeat_byte(0x11), &broker.pubkey());
+        let (handler, outbox, _tmp) =
+            solana_handler_on_cluster(projection, node, broker.clone(), "pinned-genesis");
+        let error = handler
+            .write(
+                &VfsPath::parse("/alice/0/chains/solana-devnet/outbox/new.tx").unwrap(),
+                serde_json::to_vec(&serde_json::json!({
+                    "destination": bs58::encode([0xbbu8; 32]).into_string(),
+                    "lamports": 1_000_000
+                }))
+                .unwrap()
+                .as_slice(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, HandlerError::Invalid(message)
+                if message.contains("expected pinned-genesis, observed test-genesis")
+                    && message.contains("Nothing new was staged")
+                    && message.contains("Ask the operator")),
+            "{error:?}"
+        );
+        let pending = bloom_solana_tx::outbox::SolanaOutboxState::Pending;
+        assert!(
+            outbox
+                .list("alice", "solana-devnet", pending)
+                .unwrap_or_default()
+                .is_empty()
+        );
+        assert_eq!(broker.signs.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// A restage on a chain re-pinned to another cluster is told the cluster
+    /// changed, before any expiry check: the entry here has not expired, and
+    /// the new cluster's block height would only tell the caller to wait,
+    /// which never helps.
+    #[tokio::test]
+    async fn a_restage_on_a_repinned_chain_says_the_cluster_changed() {
+        let node = spawn_solana_node().await;
+        let broker = std::sync::Arc::new(SolanaApprovingBroker::new());
+        let (fixed, _, _) =
+            bip39_projection_with_solana_account0(Address::repeat_byte(0x11), &broker.pubkey());
+        let (handler, outbox, _tmp) = solana_handler_with_projection(fixed, node, broker.clone());
+        let outbox_path = "/alice/0/chains/solana-devnet/outbox";
+        handler
+            .write(
+                &VfsPath::parse(&format!("{outbox_path}/new.tx")).unwrap(),
+                serde_json::to_vec(&serde_json::json!({
+                    "destination": bs58::encode([0xbbu8; 32]).into_string(),
+                    "lamports": 1_000_000
+                }))
+                .unwrap()
+                .as_slice(),
+            )
+            .await
+            .unwrap();
+        let pending = bloom_solana_tx::outbox::SolanaOutboxState::Pending;
+        let id = outbox
+            .list("alice", "solana-devnet", pending)
+            .unwrap()
+            .remove(0);
+        // Staged on a cluster the chain no longer identifies as.
+        let entry = outbox.read("alice", "solana-devnet", &id).unwrap();
+        let mut record: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(entry.dir.join("intent.json")).unwrap()).unwrap();
+        record["genesis_hash"] = "earlier-genesis".into();
+        std::fs::write(
+            entry.dir.join("intent.json"),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+
+        let restage = VfsPath::parse(&format!("{outbox_path}/pending/{id}/restage")).unwrap();
+        let error = handler.write(&restage, b"y").await.unwrap_err();
+        assert!(
+            matches!(&error, HandlerError::Invalid(message)
+                if message.contains("was staged on earlier-genesis")),
+            "{error:?}"
+        );
+        assert_eq!(
+            outbox.list("alice", "solana-devnet", pending).unwrap(),
+            vec![id]
+        );
     }
 
     /// A Machine restart ends the watch. Until a confirm starts it again, the
@@ -15428,6 +16042,32 @@ value = "0""#,
             None,
         );
         assert!(!moved.exists());
+    }
+
+    /// A mount shows a confirm refused for an expired, never-asked Solana
+    /// entry only as a code, so its record says to restage it, not to
+    /// confirm again.
+    #[test]
+    fn confirm_error_record_tells_an_expired_unasked_solana_entry_to_restage() {
+        let directory = tempfile::tempdir().unwrap();
+        record_confirm_error(
+            directory.path(),
+            "alice",
+            "sol-1",
+            &HandlerError::Refused(format!(
+                "{SOLANA_EXPIRED_UNASKED} (valid until block height 1, current 2): write y to its restage, then confirm the replacement failed/sol-1/restage_advice.json names"
+            )),
+            None,
+        );
+        let record: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(directory.path().join(CONFIRM_ERROR_FILE)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(record["kind"], "blockhash_expired");
+        let next = record["next"].as_str().unwrap();
+        assert!(next.contains("Write y to its restage"), "{next}");
+        assert!(next.contains("failed/sol-1/restage_advice.json"), "{next}");
+        assert!(!next.contains("write confirm again"), "{next}");
     }
 
     /// A handler whose write permit matches its outbox home, with one

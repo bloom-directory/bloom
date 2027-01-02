@@ -3013,6 +3013,77 @@ fn wallet_confirm_reports_an_already_broadcast_transaction_instead_of_not_found(
     stop_ipc_server(server, server_thread);
 }
 
+/// A Solana entry's public `intent.json` carries no `tx_hash`; its signature
+/// lives in `broadcast_attempted.json`. Confirm reports it from there and
+/// reads the finalized receipt.
+#[test]
+fn wallet_confirm_reports_a_solana_broadcast_by_its_signature() {
+    let home = fresh_home();
+    let mut files = std::collections::HashMap::new();
+    files.insert(
+        "/alice/0/chains/solana-devnet/outbox/sent/sol-0001/intent.json".to_string(),
+        b"{\"status\":\"sent\"}".to_vec(),
+    );
+    files.insert(
+        "/alice/0/chains/solana-devnet/outbox/sent/sol-0001/broadcast_attempted.json".to_string(),
+        b"{\"signature\":\"5SigSigSig\"}".to_vec(),
+    );
+    files.insert(
+        "/alice/0/chains/solana-devnet/outbox/sent/sol-0001/receipt.json".to_string(),
+        b"{\"outcome\":\"success\",\"signature\":\"5SigSigSig\",\"confirmation_status\":\"finalized\"}\n".to_vec(),
+    );
+    let handler = Arc::new(ServingHandler {
+        files,
+        write_error: HandlerError::NotFound("state mismatch".into()),
+    });
+    let vfs = bloom_vfs::Vfs::builder().mount("wallets", handler).build();
+    let (server, server_thread) = spawn_ipc_server(home.path(), vfs);
+
+    bloom_cmd(home.path())
+        .args(["wallet", "confirm", "alice", "solana-devnet", "sol-0001"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Already broadcast: 5SigSigSig"))
+        .stdout(predicate::str::contains("outbox/sent/sol-0001"))
+        .stdout(predicate::str::contains(
+            "\"confirmation_status\":\"finalized\"",
+        ));
+
+    stop_ipc_server(server, server_thread);
+}
+
+/// A Solana transfer that landed but failed reports `failed`, not
+/// `reverted`; confirm must not exit 0 for it either.
+#[test]
+fn wallet_confirm_fails_on_a_failed_solana_receipt() {
+    let home = fresh_home();
+    let mut files = std::collections::HashMap::new();
+    files.insert(
+        "/alice/0/chains/solana-devnet/outbox/sent/sol-0002/broadcast_attempted.json".to_string(),
+        b"{\"signature\":\"5BadBadBad\"}".to_vec(),
+    );
+    files.insert(
+        "/alice/0/chains/solana-devnet/outbox/sent/sol-0002/receipt.json".to_string(),
+        b"{\"outcome\":\"failed\",\"signature\":\"5BadBadBad\",\"err\":{\"InstructionError\":[0,\"Custom\"]}}\n".to_vec(),
+    );
+    let handler = Arc::new(ServingHandler {
+        files,
+        write_error: HandlerError::NotFound("state mismatch".into()),
+    });
+    let vfs = bloom_vfs::Vfs::builder().mount("wallets", handler).build();
+    let (server, server_thread) = spawn_ipc_server(home.path(), vfs);
+
+    bloom_cmd(home.path())
+        .args(["wallet", "confirm", "alice", "solana-devnet", "sol-0002"])
+        .assert()
+        .failure()
+        .stdout(predicate::str::contains("Already broadcast: 5BadBadBad"))
+        .stderr(predicate::str::contains("landed but failed"))
+        .stderr(predicate::str::contains("InstructionError"));
+
+    stop_ipc_server(server, server_thread);
+}
+
 #[test]
 fn wallet_confirm_surfaces_unrelated_failures_despite_an_existing_ceremony() {
     let home = fresh_home();
@@ -3134,6 +3205,7 @@ impl Handler for ServingHandler {
             HandlerError::NotFound(what) => HandlerError::NotFound(what.clone()),
             HandlerError::Backend(what) => HandlerError::Backend(what.clone()),
             HandlerError::ApprovalPending(what) => HandlerError::ApprovalPending(what.clone()),
+            HandlerError::Refused(what) => HandlerError::Refused(what.clone()),
             HandlerError::OperationNotPermitted => HandlerError::OperationNotPermitted,
             _ => HandlerError::PermissionDenied,
         })
@@ -3616,5 +3688,42 @@ fn petals_install_rejects_untrusted_owner_and_raw_remote_wasm() {
         .stderr(predicate::str::contains(
             "raw remote .wasm installs are not supported",
         ));
+    stop_ipc_server(server, server_thread);
+}
+
+/// A confirm refused because the blockhash expired is no approval wait,
+/// though the page's estimated close is still ahead: the command fails
+/// without handing on a link that can no longer approve anything.
+#[test]
+fn wallet_confirm_fails_when_the_blockhash_expired_under_a_live_link() {
+    let home = fresh_home();
+    let mut files = std::collections::HashMap::new();
+    files.insert(
+        "/alice/0/chains/solana-devnet/outbox/pending/sol-0001/approval_challenge.json"
+            .to_string(),
+        b"{\"schema\":\"bloom.solana-approval-challenge/1\",\"ceremony_url\":\"https://approve.example/c/1\",\"expiry_ms\":32503680000000}".to_vec(),
+    );
+    let handler = Arc::new(ServingHandler {
+        files,
+        // The engine's own refusal, as a confirm of a prepared entry reports it.
+        write_error: HandlerError::Refused(
+            bloom_solana_tx::engine::EngineError::BlockhashExpired {
+                last_valid_block_height: 10,
+                current: 11,
+            }
+            .to_string(),
+        ),
+    });
+    let vfs = bloom_vfs::Vfs::builder().mount("wallets", handler).build();
+    let (server, server_thread) = spawn_ipc_server(home.path(), vfs);
+
+    bloom_cmd(home.path())
+        .args(["wallet", "confirm", "alice", "solana-devnet", "sol-0001"])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains("approve.example").not())
+        .stderr(predicate::str::contains("staged blockhash expired"))
+        .stderr(predicate::str::contains("approve.example").not());
+
     stop_ipc_server(server, server_thread);
 }

@@ -123,6 +123,18 @@ signature) and Bloom's watch is sending, and the cluster has not passed the
 entry's last valid block. It also refuses, staging no replacement, when the RPC
 answers with the entry's own blockhash.
 
+Nothing restages an entry without being asked. The expiry sweep moves an
+unsigned expired entry to `failed/` with status `expired`. A `confirm` of an
+entry whose blockhash expired before any ceremony was prepared (no approval
+challenge, no recorded signature, no broadcast marker) is refused without
+signing, leaves the entry pending, and records `kind: blockhash_expired` in
+its `last_error.json`: the caller writes the entry's `restage`, which retires
+it and links the replacement, rather than staging the transfer again beside it.
+Once a ceremony, signature or broadcast marker exists, a `confirm` of an
+expired entry is refused the same way and never restages it; its
+`last_error.json` also records `kind: blockhash_expired` and says to restage
+it once its approval can no longer send it.
+
 A `sent` transfer gets a receipt only from a finalized observation, from the
 failover endpoint or from any configured endpoint asked directly. If no
 endpoint reports it after the blockhash window closes, it stays in `sent`
@@ -142,9 +154,8 @@ longer land, and the operator stages a new transfer; the old entry stays in
 
 ## Out of scope / deferred
 
-- Auto-restage or auto-approve (a new message requires a new signature and
-  violate the "construction code cannot change destination/amount without
-  invalidating the signature" invariant).
+- Auto-restage or auto-approve: a new message needs a new signature, so it
+  needs a new approval.
 - Durable nonce accounts / offline signing (the v1 message is legacy,
   single-signer, System Program transfer).
 - Estimating compute units for the transfer beyond the verifier-pinned shape.

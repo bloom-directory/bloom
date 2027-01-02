@@ -348,6 +348,84 @@ async fn spawn_node_with_sampled_slot_rate(
     format!("http://{addr}/")
 }
 
+/// A stub node that answers everything staging asks but has no fee quote
+/// for the message, as a lagging endpoint may.
+async fn spawn_unquoting_node() -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut buf = vec![0u8; 8192];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                let body = request.split("\r\n\r\n").nth(1).unwrap_or_default();
+                let method = serde_json::from_str::<serde_json::Value>(body)
+                    .ok()
+                    .and_then(|v| v.get("method")?.as_str().map(String::from))
+                    .unwrap_or_default();
+                let result = match method.as_str() {
+                    "getGenesisHash" => r#""test-genesis""#.to_string(),
+                    "getLatestBlockhash" => format!(
+                        r#"{{"context":{{"slot":1}},"value":{{"blockhash":"{}","lastValidBlockHeight":100}}}}"#,
+                        bs58::encode([0x42u8; 32]).into_string()
+                    ),
+                    "getBlockHeight" => "1".to_string(),
+                    _ => r#"{"context":{"slot":1},"value":null}"#.to_string(),
+                };
+                let payload = format!(r#"{{"jsonrpc":"2.0","id":1,"result":{result}}}"#);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    format!("http://{addr}/")
+}
+
+/// An endpoint with no fee quote is the RPC's failure, not the request's:
+/// staging fails as a chain error a retry may clear, and stages nothing.
+#[tokio::test]
+async fn a_missing_fee_quote_is_an_rpc_failure() {
+    let endpoint = spawn_unquoting_node().await;
+    let dir = tempfile::tempdir().unwrap();
+    let outbox = SolanaOutbox::new(dir.path().join("outbox")).unwrap();
+    let broker = Arc::new(BrokerFixture::new());
+    let signer =
+        SolanaTransferSigner::from_catalog(MachineBrokerClient::new(broker.clone()), &catalog())
+            .unwrap();
+    let engine =
+        SolanaTransferEngine::new(outbox.clone(), client(&endpoint), signer, "solana-devnet");
+    let destination = ed25519_dalek::SigningKey::from_bytes(&[0xbb; 32])
+        .verifying_key()
+        .to_bytes();
+    let error = engine
+        .stage(
+            "wallet",
+            &broker.child_pubkey(),
+            Default::default(),
+            &destination,
+            1_000_000,
+            1_000_000,
+        )
+        .await
+        .expect_err("no fee quote, no staged entry");
+    assert!(
+        matches!(error, bloom_solana_tx::engine::EngineError::Chain(_)) && !error.is_permanent(),
+        "{error:?}"
+    );
+    assert!(
+        outbox
+            .list("wallet", "solana-devnet", SolanaOutboxState::Pending)
+            .unwrap()
+            .is_empty()
+    );
+}
+
 // Fix D (PLAN-SOLANA-PR-FIXES.md): stage() hardcoded expires_ms: 0, which
 // sweep_expired's `!= 0` guard treats as "never expires". A staged transfer
 // whose blockhash has already gone (or is about to go) stale must get a
@@ -535,7 +613,8 @@ async fn a_restage_given_the_same_blockhash_keeps_the_entry() {
         .await
         .unwrap_err();
     assert!(
-        refused.to_string().contains("no newer blockhash"),
+        matches!(&refused, bloom_solana_tx::engine::EngineError::NotYet(why)
+            if why.contains("no newer blockhash")),
         "{refused}"
     );
     assert!(
@@ -609,6 +688,39 @@ async fn a_failed_entry_restaged_on_its_own_blockhash_writes_no_replacement() {
                 .is_empty()
         );
     }
+
+    // A replacement an earlier Bloom already wrote with the old blockhash
+    // stays reserved, so no wait clears it: the refusal is permanent and
+    // says so, rather than "restage again in a few seconds".
+    let stuck_id = format!("{}-stuck", staged.id);
+    let pending_dir = entry
+        .dir
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("pending");
+    let stuck_dir = pending_dir.join(&stuck_id);
+    std::fs::create_dir_all(&stuck_dir).unwrap();
+    let mut intent: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(entry.dir.join("intent.json")).unwrap()).unwrap();
+    intent["id"] = stuck_id.clone().into();
+    intent["status"] = "pending".into();
+    std::fs::write(
+        stuck_dir.join("intent.json"),
+        serde_json::to_vec(&intent).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(entry.dir.join(".restage_replacement"), &stuck_id).unwrap();
+    let refused = engine
+        .restage_expired("wallet", &staged.id, &fee_payer, 2_000)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&refused, bloom_solana_tx::engine::EngineError::Invalid(why)
+            if why.contains(&stuck_id) && !why.contains("few seconds")),
+        "{refused:?}"
+    );
 }
 
 /// `sign` and `restage` judge one blockhash at one slot rate, even when the
@@ -1614,7 +1726,11 @@ async fn expired_transfer_restages_with_fresh_facts_and_no_reused_authority() {
         .restage_expired("wallet", &original.id, &broker.child_pubkey(), 1_250)
         .await
         .unwrap_err();
-    assert!(too_early.to_string().contains("remains valid"));
+    assert!(
+        matches!(&too_early, bloom_solana_tx::engine::EngineError::NotYet(why)
+            if why.contains("remains valid")),
+        "{too_early}"
+    );
 
     assert_eq!(
         outbox
@@ -2065,4 +2181,66 @@ async fn sign_reuses_recorded_signature_without_reasking_broker() {
         }
         other => panic!("expected recorded Signed outcome, got {other:?}"),
     }
+}
+
+/// A restage replaces a transfer on the cluster it was staged and approved
+/// on. Once the chain's pin points at another cluster, say a test pin moved
+/// to mainnet, it is refused, and no replacement is written.
+#[tokio::test]
+async fn a_restage_refuses_a_cluster_other_than_the_one_staged_on() {
+    // Forty seconds from expiry on the cluster answering, so only a cluster
+    // check made before the expiry check refuses on the cluster.
+    let endpoint = spawn_node_with_slot_rate(500, 600, Some(150)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let outbox = SolanaOutbox::new(dir.path().join("outbox")).unwrap();
+    let broker = Arc::new(BrokerFixture::new());
+    let signer =
+        SolanaTransferSigner::from_catalog(MachineBrokerClient::new(broker.clone()), &catalog())
+            .unwrap();
+    let engine =
+        SolanaTransferEngine::new(outbox.clone(), client(&endpoint), signer, "solana-devnet");
+    let fee_payer = broker.child_pubkey();
+    let destination = ed25519_dalek::SigningKey::from_bytes(&[0xbb; 32])
+        .verifying_key()
+        .to_bytes();
+    let staged = engine
+        .stage(
+            "wallet",
+            &fee_payer,
+            Default::default(),
+            &destination,
+            1_000_000,
+            1_000,
+        )
+        .await
+        .unwrap();
+    // Staged on a cluster the chain no longer identifies as.
+    let intent = dir
+        .path()
+        .join("outbox/wallet/solana-devnet/pending")
+        .join(&staged.id)
+        .join("intent.json");
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&intent).unwrap()).unwrap();
+    record["genesis_hash"] = "earlier-genesis".into();
+    std::fs::write(&intent, serde_json::to_vec(&record).unwrap()).unwrap();
+
+    let refused = engine
+        .restage_expired("wallet", &staged.id, &fee_payer, 2_000)
+        .await
+        .expect_err("a different cluster is refused")
+        .to_string();
+    assert!(
+        refused.contains("was staged on earlier-genesis")
+            && refused.contains("nothing was restaged"),
+        "{refused}"
+    );
+    assert_eq!(
+        outbox
+            .list("wallet", "solana-devnet", SolanaOutboxState::Pending)
+            .unwrap()
+            .len(),
+        1,
+        "no replacement is staged"
+    );
 }

@@ -3208,7 +3208,7 @@ fn approval_next_step(
         // watch has ended by now, so this keys on the chain, not on it.
         S::Expired if is_solana => (
             "expired",
-            "This approval expired unused, and this transfer is not asked for again: its approval binds its blockhash. Ask the owner whether to retry; if so, write y to restage beside this entry (or run bloom wallet restage), which stages it again once its blockhash has expired, then write y to the replacement's confirm.".into(),
+            "This approval expired unused, and this transfer is not asked for again: its approval binds its blockhash. Ask the owner whether to retry; if so, write y to restage beside this entry, which stages it again once its blockhash has expired, then write y to the replacement's confirm.".into(),
         ),
         S::Expired => (
             "expired",

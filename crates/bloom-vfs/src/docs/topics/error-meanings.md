@@ -12,7 +12,11 @@ An error alone does not show whether an earlier operation completed.
   interface to get around it. If it refused a contract you chose, such as a
   router, use one for the same action that `wallets/<wallet>/policy.json`
   allows; never change a payee.
-- **Input/output error**: on an outbox confirm, see
+- **Invalid argument**: the body or path was refused as written; the CLI and
+  MCP give the reason, a mount does not. One that says to ask the operator,
+  such as a Solana chain answering as another cluster, no body change fixes:
+  tell the human.
+- **Input/output error**: on an outbox confirm or a Solana `restage`, see
   `confirm-denied-or-failed.md`.
 
 A refused Petal write gives its reason in the error; on a mount it is in
