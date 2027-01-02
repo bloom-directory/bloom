@@ -10,11 +10,12 @@ ignore = [
   { id = "RUSTSEC-2024-0436", reason = "paste is unmaintained, no known vulnerability; compile-time macro only" },
   { id = "RUSTSEC-2026-0173", reason = "proc-macro-error2 is unmaintained, no known vulnerability; compile-time macro only" },
   { id = "RUSTSEC-2026-0542", reason = "humantime is unmaintained, no known vulnerability; parses config durations (via humantime-serde) and formats one timestamp" },
-  # Advisories reached only through heimdall-rs, behind the optional
+  { id = "RUSTSEC-2026-0441", reason = "pin-utils is unmaintained, no known vulnerability; reached only through alloy's wasm-only wasmtimer, never built for Linux or macOS" },
+  # Crates reached only through heimdall-rs, behind the optional
   # `bytecode-decompile` feature that release builds do not enable.
   { id = "RUSTSEC-2025-0012", reason = "backoff unmaintained; heimdall-only (bytecode-decompile feature)" },
   { id = "RUSTSEC-2024-0384", reason = "instant unmaintained; heimdall-only (bytecode-decompile feature)" },
   { id = "RUSTSEC-2025-0119", reason = "number_prefix unmaintained; heimdall-only (bytecode-decompile feature)" },
   { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained; heimdall-only (bytecode-decompile feature)" },
-  { id = "RUSTSEC-2026-0733", reason = "eventsource-stream panics on a leading BOM, no fixed release; heimdall-only (bytecode-decompile feature), via the async-openai that heimdall-common and heimdall-vm depend on; Bloom never calls it: it leaves llm_postprocess off and passes no OpenRouter key" },
+  { id = "RUSTSEC-2026-0733", reason = "eventsource-stream 0.2.3 BOM panic has no upstream fix; heimdall-only via async-openai (bytecode-decompile feature)" },
 ]
